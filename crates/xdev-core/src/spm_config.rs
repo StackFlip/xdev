@@ -1,0 +1,414 @@
+//! Parser and evaluator for Expo `spm.config.json` manifests (ADR-002).
+//!
+//! Covers both in-package `spm.config.json` files and Expo's `external-configs/ios/<pkg>/`
+//! manifests shipped inside `expo-modules-autolinking`, including `autolinkWhen` build switches
+//! and `${PACKAGE_VERSION}` / `${REACT_NATIVE_MINOR_VERSION}` compiler flag expansion.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use crate::error::{ErrorCode, XdevError};
+use crate::model::BuildConfiguration;
+
+/// Upper bound on a single `spm.config.json` file (2 MiB).
+pub const SPM_CONFIG_BYTES_MAX: u64 = 2 * 1024 * 1024;
+
+/// Root `spm.config.json` document.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct SpmConfig {
+    /// Declared SwiftPM products exported by this package.
+    #[serde(default)]
+    pub products: Vec<SpmProduct>,
+}
+
+/// Product entry inside `spm.config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmProduct {
+    /// SwiftPM product / framework name.
+    pub name: String,
+    /// Optional codegen header directory alias (for example `rnscreens`).
+    #[serde(default)]
+    pub codegen_name: Option<String>,
+    /// Optional Podfile property switch controlling whether this product links.
+    #[serde(default)]
+    pub autolink_when: Option<AutolinkWhen>,
+    /// SwiftPM targets composing this product.
+    #[serde(default)]
+    pub targets: Vec<SpmTarget>,
+    /// Optional remote Swift package dependencies referenced by targets.
+    #[serde(default)]
+    pub spm_packages: Vec<SpmPackageDep>,
+}
+
+/// Podfile property condition matching Expo's SwiftPM `autolinkWhen` contract.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutolinkWhen {
+    /// Key inside `ios/Podfile.properties.json`.
+    pub podfile_property: String,
+    /// Link unless the property equals this value.
+    #[serde(default)]
+    pub disabled_value: Option<String>,
+    /// Link only when the property equals this value.
+    #[serde(default)]
+    pub equals: Option<String>,
+}
+
+impl AutolinkWhen {
+    /// Evaluates whether the condition enables autolinking given `Podfile.properties.json` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] when both `disabledValue` and `equals` are set (invalid per Expo spec).
+    pub fn is_enabled(&self, properties: &BTreeMap<String, String>) -> Result<bool, XdevError> {
+        if self.disabled_value.is_some() && self.equals.is_some() {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "autolinkWhen for '{}' cannot declare both disabledValue and equals",
+                    self.podfile_property
+                ),
+            ));
+        }
+        let actual = properties.get(&self.podfile_property).map(String::as_str);
+        if let Some(disabled) = &self.disabled_value {
+            return Ok(actual != Some(disabled.as_str()));
+        }
+        if let Some(expected) = &self.equals {
+            return Ok(actual == Some(expected.as_str()));
+        }
+        Ok(true)
+    }
+}
+
+/// Remote SwiftPM package entry inside `spmPackages`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmPackageDep {
+    /// Repository URL.
+    pub url: String,
+    /// Product name exported by the package.
+    pub product_name: String,
+    /// Optional exact version pin.
+    #[serde(default)]
+    pub exact: Option<String>,
+    /// Optional minimum version constraint.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Optional Podfile property gate.
+    #[serde(default)]
+    pub autolink_when: Option<AutolinkWhen>,
+}
+
+/// Header or directory mapping rule inside an `spm.config.json` target.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmFileMapping {
+    /// Optional mapping type (`symlink` for directory alias, omitted for header glob link).
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    /// Source glob or relative header directory.
+    pub from: String,
+    /// Destination path template (may contain `{filename}`).
+    pub to: String,
+}
+
+/// Compiler flag declaration supporting flat arrays or per-language/per-config objects.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum SpmCompilerFlags {
+    /// Flat list applied to both C and C++ compilation units.
+    List(Vec<String>),
+    /// Structured `{ common, debug, release }` flag set.
+    Structured(SpmStructuredFlags),
+}
+
+/// Structured compiler flag object inside `spm.config.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct SpmStructuredFlags {
+    /// Common flags applied across configurations.
+    #[serde(default)]
+    pub common: Option<SpmCommonFlags>,
+    /// Debug-only flags.
+    #[serde(default)]
+    pub debug: Vec<String>,
+    /// Release-only flags.
+    #[serde(default)]
+    pub release: Vec<String>,
+}
+
+/// Common flags shared across configurations (flat list or `{ c, cxx }` split).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum SpmCommonFlags {
+    /// Applied to both C and C++.
+    List(Vec<String>),
+    /// Separate C and C++ lists.
+    ByLanguage {
+        /// C-specific flags.
+        #[serde(default)]
+        c: Vec<String>,
+        /// C++-specific flags.
+        #[serde(default)]
+        cxx: Vec<String>,
+    },
+}
+
+/// Expanded C and C++ compiler flag vectors for a single target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ResolvedCompilerFlags {
+    /// C compiler flags.
+    pub c: Vec<String>,
+    /// C++ compiler flags.
+    pub cxx: Vec<String>,
+}
+
+/// Target entry inside an `spm.config.json` product.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmTarget {
+    /// SwiftPM target name.
+    pub name: String,
+    /// Target kind (`swift`, `objc`, `cpp`, `c`, `asm`, etc.).
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Single source root relative to package root.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Multiple source roots relative to package root.
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// Source file glob pattern.
+    #[serde(default)]
+    pub pattern: Option<String>,
+    /// Excluded relative path globs.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Target or package dependencies.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    /// Header/directory mapping rules.
+    #[serde(default)]
+    pub file_mapping: Vec<SpmFileMapping>,
+    /// Extra header include directories relative to target roots.
+    #[serde(default)]
+    pub include_directories: Vec<String>,
+    /// C/C++ compiler flags.
+    #[serde(default)]
+    pub compiler_flags: Option<SpmCompilerFlags>,
+    /// Extra Swift compiler flags.
+    #[serde(default)]
+    pub swift_flags: Vec<String>,
+    /// Apple system frameworks to link.
+    #[serde(default)]
+    pub linked_frameworks: Vec<String>,
+    /// System libraries to link (for example `z`, `bz2`, `c++`).
+    #[serde(default)]
+    pub linked_libraries: Vec<String>,
+}
+
+/// Reads and parses an `spm.config.json` file with a strict [`SPM_CONFIG_BYTES_MAX`] cap.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when reading fails, the file exceeds [`SPM_CONFIG_BYTES_MAX`],
+/// or the JSON is invalid.
+pub fn read_spm_config(path: &Path) -> Result<SpmConfig, XdevError> {
+    let file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let meta = file.metadata().map_err(|err| XdevError::io(path, &err))?;
+    if meta.len() > SPM_CONFIG_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!(
+                "spm.config.json exceeds {SPM_CONFIG_BYTES_MAX} bytes: {}",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(SPM_CONFIG_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| XdevError::io(path, &err))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SPM_CONFIG_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("spm.config.json exceeded {SPM_CONFIG_BYTES_MAX} bytes while reading"),
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid JSON in {}: {err}", path.display()),
+        )
+    })
+}
+
+/// Resolves and expands `${VAR}` placeholders in a target's compiler flags.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if a flag references an undefined `${VAR}` placeholder.
+pub fn resolve_compiler_flags(
+    target_name: &str,
+    raw: Option<&SpmCompilerFlags>,
+    configuration: BuildConfiguration,
+    variables: &BTreeMap<String, String>,
+) -> Result<ResolvedCompilerFlags, XdevError> {
+    let Some(flags) = raw else {
+        return Ok(ResolvedCompilerFlags::default());
+    };
+    let (raw_c, raw_cxx) = match flags {
+        SpmCompilerFlags::List(items) => (items.clone(), items.clone()),
+        SpmCompilerFlags::Structured(structured) => {
+            let (mut c_list, mut cxx_list) = match &structured.common {
+                None => (Vec::new(), Vec::new()),
+                Some(SpmCommonFlags::List(items)) => (items.clone(), items.clone()),
+                Some(SpmCommonFlags::ByLanguage { c, cxx }) => (c.clone(), cxx.clone()),
+            };
+            let cfg_flags = match configuration {
+                BuildConfiguration::Debug => &structured.debug,
+                BuildConfiguration::Release => &structured.release,
+            };
+            c_list.extend(cfg_flags.iter().cloned());
+            cxx_list.extend(cfg_flags.iter().cloned());
+            (c_list, cxx_list)
+        }
+    };
+
+    let mut resolved = ResolvedCompilerFlags::default();
+    for flag in raw_c {
+        resolved
+            .c
+            .push(expand_flag_vars(target_name, &flag, variables)?);
+    }
+    for flag in raw_cxx {
+        resolved
+            .cxx
+            .push(expand_flag_vars(target_name, &flag, variables)?);
+    }
+    Ok(resolved)
+}
+
+fn expand_flag_vars(
+    target_name: &str,
+    raw: &str,
+    variables: &BTreeMap<String, String>,
+) -> Result<String, XdevError> {
+    let unescaped = raw.replace("\\\"", "\"");
+    let mut out = String::with_capacity(unescaped.len());
+    let mut rest = unescaped.as_str();
+
+    while let Some(start) = rest.find("${") {
+        if let Some(prefix) = rest.get(..start) {
+            out.push_str(prefix);
+        }
+        let Some(after_open) = rest.get(start + 2..) else {
+            break;
+        };
+        let Some(end) = after_open.find('}') else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("unterminated variable placeholder in target '{target_name}': {raw}"),
+            ));
+        };
+        let var_name = after_open.get(..end).unwrap_or("");
+        let Some(value) = variables.get(var_name) else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("unknown spm.config variable '${{{var_name}}}' in target '{target_name}'"),
+            ));
+        };
+        out.push_str(value);
+        rest = after_open.get(end + 1..).unwrap_or("");
+    }
+
+    out.push_str(rest);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_compiler_flags_and_expands_variables() {
+        let json = r#"{
+            "products": [{
+                "name": "RNReanimated",
+                "codegenName": "rnreanimated",
+                "targets": [{
+                    "name": "RNReanimated",
+                    "type": "objc",
+                    "path": "apple",
+                    "compilerFlags": {
+                        "common": {
+                            "c": ["-DVERSION=\"${PACKAGE_VERSION}\""],
+                            "cxx": ["-DRN_MINOR=${REACT_NATIVE_MINOR_VERSION}"]
+                        },
+                        "debug": ["-DDEBUG=1"],
+                        "release": ["-DNDEBUG=1"]
+                    }
+                }]
+            }]
+        }"#;
+        let cfg: SpmConfig = serde_json::from_str(json).unwrap();
+        let vars = BTreeMap::from([
+            ("PACKAGE_VERSION".to_owned(), "4.7.1".to_owned()),
+            ("REACT_NATIVE_MINOR_VERSION".to_owned(), "88".to_owned()),
+        ]);
+        let target = &cfg.products[0].targets[0];
+        let flags = resolve_compiler_flags(
+            &target.name,
+            target.compiler_flags.as_ref(),
+            BuildConfiguration::Debug,
+            &vars,
+        )
+        .unwrap();
+        assert_eq!(flags.c, vec!["-DVERSION=\"4.7.1\"", "-DDEBUG=1"]);
+        assert_eq!(flags.cxx, vec!["-DRN_MINOR=88", "-DDEBUG=1"]);
+    }
+
+    #[test]
+    fn evaluates_autolink_when_switches_and_rejects_ambiguous_spec() {
+        let props = BTreeMap::from([("expo-sqlite.useVec".to_owned(), "true".to_owned())]);
+        let eq_rule = AutolinkWhen {
+            podfile_property: "expo-sqlite.useVec".to_owned(),
+            disabled_value: None,
+            equals: Some("true".to_owned()),
+        };
+        assert!(eq_rule.is_enabled(&props).unwrap());
+
+        let disabled_rule = AutolinkWhen {
+            podfile_property: "expo-image.disable-libdav1d".to_owned(),
+            disabled_value: Some("true".to_owned()),
+            equals: None,
+        };
+        assert!(disabled_rule.is_enabled(&props).unwrap());
+
+        let invalid = AutolinkWhen {
+            podfile_property: "x".to_owned(),
+            disabled_value: Some("true".to_owned()),
+            equals: Some("false".to_owned()),
+        };
+        assert_eq!(
+            invalid.is_enabled(&props).unwrap_err().code(),
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_compiler_flag_variable() {
+        let flags = SpmCompilerFlags::List(vec!["-DFOO=${MISSING}".to_owned()]);
+        let err = resolve_compiler_flags(
+            "TargetA",
+            Some(&flags),
+            BuildConfiguration::Debug,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidManifest);
+    }
+}
