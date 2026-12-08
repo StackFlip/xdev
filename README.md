@@ -14,7 +14,8 @@
 ```text
 xdev/
 ├── crates/
-│   ├── xdev-core/     # Pure domain types, project detection, and CLI contract
+│   ├── xdev-core/     # Pure domain types, parsers, overlays, Mach-O gates, fingerprinting, CLI
+│   ├── xdev-runtime/  # Linux Expo / bare RN / NitroUI engines, usbmuxd, Metro, plan, passthrough
 │   └── xdev/          # Thin CLI entry point (process-boundary seam only)
 ├── docs/
 │   ├── STYLE.md       # TigerStyle rules enforced by rustc, Clippy, and CI
@@ -39,7 +40,7 @@ build on the same SwiftPM + Darwin SDK core in Stage 3.
 | **Stage 0** | Repo bootstrap, Rust `1.100.1` + TigerStyle parity, ADRs `0001` to `0003`, Stage 0 CLI + project detector, MedMate / Expo CLI / NitroUI inventories | **Complete** |
 | **Stage 1** | **Expo-first** pure-Rust build graph (`spm.config.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, pure-Rust Mach-O `@rpath` + Fabric link verification gates, `xdev doctor`, `xdev verify-bundle`, USB install, macOS passthrough | **Complete** |
 | **Stage 2** | Pure-Rust `usbmuxd` USB reverse tunnel & `xdev devices`, LAN IPv4 discovery, Metro / NitroUI dev server (`xdev start`), `--dev-client <ipa>` ZIP/IPA fast-path | **Complete** |
-| **Stage 3** | Content-hashed Native Fingerprint cache (`xdev fingerprint`), first-class **NitroUI** Linux builder (`.nitro/app/Package.swift` + SwiftPM wrapper), Nitro Modules (`nitrogen`) Swift 6.4 `__OBJC__` interop helpers | **Complete** |
+| **Stage 3** | Content-hashed Native Fingerprint cache (`xdev fingerprint`), read-only Build Graph inspector (`xdev plan`), first-class **NitroUI** Linux builder (`.nitro/app/Package.swift` + SwiftPM wrapper), bare React Native + Nitro Modules (`nitrogen`) Linux builder & Swift 6.4 `__OBJC__` interop | **Complete** |
 | **Stage 4** | `xtoolbox` managed component integration + Apple `simctl` simulator target support (`xtoolbox simctl`, gated on `xsim` Metal Step 2+) | Planned |
 
 See [docs/roadmap.md](docs/roadmap.md) for milestone exit criteria.

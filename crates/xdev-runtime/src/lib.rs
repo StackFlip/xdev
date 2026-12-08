@@ -12,6 +12,7 @@ pub mod expo_targets;
 pub mod metro;
 pub mod nitro_ui;
 pub mod passthrough;
+pub mod plan;
 pub mod pod_quirks;
 pub mod toolchain;
 pub mod usbmux;

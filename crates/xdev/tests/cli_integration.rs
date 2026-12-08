@@ -138,6 +138,33 @@ fn fingerprint_json_is_deterministic_and_ignores_js_screen_edits() {
 }
 
 #[test]
+fn plan_json_inspects_nitro_ui_fixture_read_only() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{"name": "nitro-plan", "dependencies": {"nitro-ui-cli": "0.1.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app.json"),
+        r#"{"name": "NitroPlanApp", "ios": {"project": "NitroPlanApp.xcodeproj", "scheme": "NitroPlanApp"}}"#,
+    )
+    .unwrap();
+
+    let out = Command::new(xdev_bin())
+        .args(["plan", dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stderr, [] as [u8; 0]);
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["project"]["kind"], "nitro_ui");
+    assert_eq!(parsed["app_name"], "NitroPlanApp");
+    assert_eq!(parsed["pending_packages"], serde_json::json!([]));
+    assert!(!dir.path().join(".xdev").exists());
+}
+
+#[test]
 fn invalid_flag_writes_human_error_to_stderr_only() {
     let out = Command::new(xdev_bin())
         .args(["run:ios", "--nonexistent-flag"])

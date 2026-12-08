@@ -18,12 +18,14 @@ use xdev_core::model::{
     NetworkMode, OutputFormat, ProjectKind, RunIosOptions, StartOptions, StartPlatforms,
     StartRuntimeTarget, TransportScheme,
 };
+use xdev_runtime::bare_rn::run_linux_bare_rn_build;
 use xdev_runtime::expo_build::run_linux_expo_build;
 use xdev_runtime::metro::{run_dev_client_fast_path, run_linux_start};
 use xdev_runtime::nitro_ui::run_linux_nitro_ui_build;
 use xdev_runtime::passthrough::{
     execute_passthrough, plan_run_ios_passthrough, plan_start_passthrough,
 };
+use xdev_runtime::plan::plan_project_build;
 use xdev_runtime::toolchain::{
     DEFAULT_USBMUXD_SOCKET, EnvSnapshot, ToolchainProbe, probe_toolchain,
 };
@@ -68,6 +70,19 @@ fn main() -> ExitCode {
             run_doctor(host, &env, fmt, &mut stdout, &mut stderr)
         }
         Ok(Command::Devices { output_format: fmt }) => run_devices(fmt, &mut stdout, &mut stderr),
+        Ok(Command::Plan {
+            project_dir,
+            configuration,
+            output_format: fmt,
+        }) => run_plan(
+            &project_dir,
+            configuration,
+            host,
+            &env,
+            fmt,
+            &mut stdout,
+            &mut stderr,
+        ),
         Ok(Command::RunIos(options)) => {
             run_ios_command(&options, host, &env, &mut stdout, &mut stderr)
         }
@@ -198,17 +213,79 @@ fn run_ios_command(
             Ok(report) => emit_json_or_human_nitro_build(&report, options.output_format, stdout),
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
         },
-        ProjectKind::BareReactNative | ProjectKind::SwiftPackage => {
+        ProjectKind::BareReactNative => match run_linux_bare_rn_build(options, &probe, env) {
+            Ok(report) => emit_json_or_human_bare_rn_build(&report, options.output_format, stdout),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        ProjectKind::SwiftPackage => {
             let err = XdevError::new(
                 ErrorCode::StageUnimplemented,
-                format!(
-                    "Linux `run:ios` for {:?} projects requires an Expo or NitroUI app workspace",
-                    summary.kind
-                ),
+                "Linux `run:ios` for standalone SwiftPackage workspaces is handled directly by `xtool dev build`",
             );
             emit_error(&err, options.output_format, stdout, stderr)
         }
     }
+}
+
+fn run_plan(
+    project_dir: &std::path::Path,
+    configuration: xdev_core::model::BuildConfiguration,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let probe = probe_toolchain(host, env);
+    match plan_project_build(project_dir, configuration, host, &probe, env) {
+        Ok(report) => {
+            let res = match output_format {
+                OutputFormat::Json => serde_json::to_string_pretty(&report).map_or_else(
+                    |_| Err(io::Error::other("json error")),
+                    |json| writeln!(stdout, "{json}"),
+                ),
+                OutputFormat::Human => writeln!(
+                    stdout,
+                    "plan {:?} ({}) [expo_modules: {}, rn_libraries: {}, remote_packages: {}, pending: {}, fingerprint: {}, cache_hit: {}]",
+                    report.project.kind,
+                    report.app_name.as_deref().unwrap_or("unknown"),
+                    report.expo_modules.len(),
+                    report.rn_libraries.len(),
+                    report.remote_packages.len(),
+                    report.pending_packages.len(),
+                    report.fingerprint.sha256,
+                    report.cache_hit
+                ),
+            };
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+        Err(err) => emit_error(&err, output_format, stdout, stderr),
+    }
+}
+
+fn emit_json_or_human_bare_rn_build(
+    report: &xdev_runtime::bare_rn::BareRnBuildReport,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+) -> u8 {
+    let res = match output_format {
+        OutputFormat::Json => serde_json::to_string_pretty(report).map_or_else(
+            |_| Err(io::Error::other("json error")),
+            |json| writeln!(stdout, "{json}"),
+        ),
+        OutputFormat::Human => writeln!(
+            stdout,
+            "built bare RN {} ({}) at {} [nitro: {}, rpath: {}, cache_hit: {}, installed: {}]",
+            report.app_name,
+            report.bundle_identifier,
+            report.app_bundle_path.display(),
+            report.nitro_modules.len(),
+            report.rpath_audit.binaries_checked,
+            report.cache_hit,
+            report.installed
+        ),
+    };
+    if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }
 
 fn emit_json_or_human_nitro_build(

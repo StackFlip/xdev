@@ -56,6 +56,15 @@ pub enum Command {
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
+    /// Inspect the read-only SwiftPM Build Graph plan without mutating the project.
+    Plan {
+        /// Project root path.
+        project_dir: PathBuf,
+        /// Target build configuration (`Debug` or `Release`).
+        configuration: BuildConfiguration,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
     /// Run pure-Rust Mach-O `@rpath` and Fabric component Link Verification Gates on a `.app`.
     VerifyBundle {
         /// Path to the `.app` bundle directory.
@@ -98,7 +107,8 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         "detect" => parse_detect_args(rest, default_dir),
         "doctor" => parse_format_only_args("doctor", rest, |fmt| Command::Doctor { output_format: fmt }),
         "devices" => parse_format_only_args("devices", rest, |fmt| Command::Devices { output_format: fmt }),
-        "fingerprint" => parse_fingerprint_args(rest, default_dir),
+        "fingerprint" => parse_dir_and_config_args("fingerprint", rest, default_dir, false),
+        "plan" => parse_dir_and_config_args("plan", rest, default_dir, true),
         "verify-bundle" => parse_verify_bundle_args(rest),
         "run:ios" => {
             if has_help_flag(rest) {
@@ -118,12 +128,17 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, fingerprint, verify-bundle, run:ios, start, --help, --version",
+            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, --help, --version",
         )),
     }
 }
 
-fn parse_fingerprint_args(args: &[String], default_dir: &Path) -> Result<Command, XdevError> {
+fn parse_dir_and_config_args(
+    subcmd: &str,
+    args: &[String],
+    default_dir: &Path,
+    is_plan: bool,
+) -> Result<Command, XdevError> {
     let mut project_dir = default_dir.to_path_buf();
     let mut positional_set = false;
     let mut configuration = BuildConfiguration::Debug;
@@ -162,14 +177,14 @@ fn parse_fingerprint_args(args: &[String], default_dir: &Path) -> Result<Command
             other if other.starts_with('-') => {
                 return Err(XdevError::new(
                     ErrorCode::InvalidArgument,
-                    format!("unknown flag for fingerprint: '{other}'"),
+                    format!("unknown flag for {subcmd}: '{other}'"),
                 ));
             }
             pos => {
                 if positional_set {
                     return Err(XdevError::new(
                         ErrorCode::InvalidArgument,
-                        format!("unexpected positional argument for fingerprint: '{pos}'"),
+                        format!("unexpected positional argument for {subcmd}: '{pos}'"),
                     ));
                 }
                 project_dir = PathBuf::from(pos);
@@ -179,11 +194,19 @@ fn parse_fingerprint_args(args: &[String], default_dir: &Path) -> Result<Command
         }
     }
 
-    Ok(Command::Fingerprint {
-        project_dir,
-        configuration,
-        output_format,
-    })
+    if is_plan {
+        Ok(Command::Plan {
+            project_dir,
+            configuration,
+            output_format,
+        })
+    } else {
+        Ok(Command::Fingerprint {
+            project_dir,
+            configuration,
+            output_format,
+        })
+    }
 }
 
 fn parse_format_only_args(
@@ -356,24 +379,12 @@ pub fn execute(
             project_dir,
             output_format,
         } => run_detect(project_dir, host, *output_format, stdout, stderr),
-        Command::Doctor { output_format } => emit_error(
-            &XdevError::new(
-                ErrorCode::StageUnimplemented,
-                "`doctor` requires the xdev runtime binary",
-            ),
-            *output_format,
-            stdout,
-            stderr,
-        ),
-        Command::Devices { output_format } => emit_error(
-            &XdevError::new(
-                ErrorCode::StageUnimplemented,
-                "`devices` requires the xdev runtime binary",
-            ),
-            *output_format,
-            stdout,
-            stderr,
-        ),
+        Command::Doctor { output_format } => {
+            emit_runtime_only_error("doctor", *output_format, stdout, stderr)
+        }
+        Command::Devices { output_format } => {
+            emit_runtime_only_error("devices", *output_format, stdout, stderr)
+        }
         Command::Fingerprint {
             project_dir,
             configuration,
@@ -383,6 +394,19 @@ pub fn execute(
             host,
             *configuration,
             *output_format,
+            stdout,
+            stderr,
+        ),
+        Command::Plan {
+            project_dir,
+            output_format,
+            ..
+        } => run_stage_gated(
+            "plan",
+            project_dir,
+            host,
+            *output_format,
+            "run `xdev plan` through the full `xdev` binary",
             stdout,
             stderr,
         ),
@@ -418,6 +442,23 @@ pub fn execute(
             stderr,
         ),
     }
+}
+
+fn emit_runtime_only_error(
+    subcmd: &str,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    emit_error(
+        &XdevError::new(
+            ErrorCode::StageUnimplemented,
+            format!("`{subcmd}` requires the xdev runtime binary"),
+        ),
+        output_format,
+        stdout,
+        stderr,
+    )
 }
 
 fn exit_for_write(result: &std::io::Result<()>) -> u8 {
@@ -700,6 +741,7 @@ USAGE:\n\
   xdev doctor [--json]\n\
   xdev devices [--json]\n\
   xdev fingerprint [dir] [--configuration Debug|Release] [--json]\n\
+  xdev plan [dir] [--configuration Debug|Release] [--json]\n\
   xdev verify-bundle <app.app> [executable] [--provider <mm>] [--json]\n\
   xdev run:ios [dir] [options]\n\
   xdev start [dir] [options]\n\
