@@ -4,7 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub mod artifacts;
+pub mod dev_client;
 pub mod expo_build;
 pub mod expo_targets;
+pub mod metro;
 pub mod passthrough;
 pub mod toolchain;
+pub mod usbmux;

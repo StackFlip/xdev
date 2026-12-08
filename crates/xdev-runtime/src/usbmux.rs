@@ -1,0 +1,486 @@
+//! Pure-Rust, zero-`unsafe` Apple `usbmuxd` v1 client, USB Reverse Tunnel, and LAN IP discovery.
+//!
+//! Speaks Apple's binary-framed XML plist protocol directly over `/var/run/usbmuxd` (or any UNIX
+//! socket path for hermetic testing) without linking `libusbmuxd` or calling Python tools.
+
+use std::io::{Cursor, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use plist::{Dictionary, Value};
+use xdev_core::error::{ErrorCode, XdevError};
+
+const USBMUX_PROTOCOL_PLIST: u32 = 1;
+const USBMUX_MESSAGE_PLIST: u32 = 8;
+const USBMUX_HEADER_BYTES: usize = 16;
+
+/// Maximum `usbmuxd` packet payload accepted (1 MiB).
+pub const USBMUX_PACKET_BYTES_MAX: usize = 1024 * 1024;
+
+/// Maximum concurrent forwarded connections accepted by one tunnel handle before backpressure.
+const TUNNEL_POLL_MS: u64 = 50;
+
+/// Metadata for a USB-attached iOS/iPadOS device reported by `usbmuxd`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UsbDevice {
+    /// Numeric `usbmuxd` device ID used in `Connect` requests.
+    pub device_id: u32,
+    /// Apple device UDID (`SerialNumber`).
+    pub udid: String,
+    /// Connection medium (typically `"USB"` or `"Network"`).
+    pub connection_type: String,
+    /// Optional USB Product ID.
+    pub product_id: Option<u32>,
+}
+
+/// Active loopback TCP <-> `usbmuxd` forwarder with clean shutdown semantics.
+#[derive(Debug)]
+pub struct UsbPortForwarder {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl UsbPortForwarder {
+    /// Returns the bound local TCP socket address (`127.0.0.1:<port>`).
+    #[must_use]
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Signals the forwarding listener loop to exit cleanly.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.worker.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+impl Drop for UsbPortForwarder {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Queries `usbmuxd` at `socket_path` (`ListDevices`) and returns attached USB iOS devices.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `socket_path` cannot be opened or `usbmuxd` emits invalid framing.
+pub fn list_usb_devices(socket_path: &Path) -> Result<Vec<UsbDevice>, XdevError> {
+    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!(
+                "failed connecting to usbmuxd at {}: {err}",
+                socket_path.display()
+            ),
+        )
+        .with_hint("ensure usbmuxd service is running (`sudo systemctl start usbmuxd`)")
+    })?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+
+    let mut req = Dictionary::new();
+    req.insert(
+        "MessageType".to_owned(),
+        Value::String("ListDevices".to_owned()),
+    );
+    req.insert(
+        "ClientVersionString".to_owned(),
+        Value::String("xdev".to_owned()),
+    );
+    req.insert("ProgName".to_owned(), Value::String("xdev".to_owned()));
+    write_usbmux_plist(&mut stream, 1, &req, socket_path)?;
+
+    let response = read_usbmux_plist(&mut stream, socket_path)?;
+    parse_device_list(&response)
+}
+
+/// Opens a raw TCP tunnel stream to `device_port` on `device_id` through `usbmuxd`.
+///
+/// Note that Apple's `usbmuxd` protocol requires `PortNumber` in **network byte order** (`to_be`).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when connection fails or `usbmuxd` rejects the connect request.
+pub fn connect_device_port(
+    socket_path: &Path,
+    device_id: u32,
+    device_port: u16,
+) -> Result<UnixStream, XdevError> {
+    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!(
+                "failed connecting to usbmuxd at {}: {err}",
+                socket_path.display()
+            ),
+        )
+    })?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+
+    let mut req = Dictionary::new();
+    req.insert(
+        "MessageType".to_owned(),
+        Value::String("Connect".to_owned()),
+    );
+    req.insert(
+        "ClientVersionString".to_owned(),
+        Value::String("xdev".to_owned()),
+    );
+    req.insert("ProgName".to_owned(), Value::String("xdev".to_owned()));
+    req.insert(
+        "DeviceID".to_owned(),
+        Value::Integer(i64::from(device_id).into()),
+    );
+    req.insert(
+        "PortNumber".to_owned(),
+        Value::Integer(i64::from(device_port.to_be()).into()),
+    );
+    write_usbmux_plist(&mut stream, 2, &req, socket_path)?;
+
+    let response = read_usbmux_plist(&mut stream, socket_path)?;
+    let result_code = response
+        .as_dictionary()
+        .and_then(|d| d.get("Number"))
+        .and_then(Value::as_signed_integer)
+        .unwrap_or(-1);
+    if result_code != 0 {
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            format!(
+                "usbmuxd Connect to device {device_id} port {device_port} refused (code {result_code})"
+            ),
+        ));
+    }
+    stream
+        .set_read_timeout(None)
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    stream
+        .set_write_timeout(None)
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    Ok(stream)
+}
+
+/// Starts a background loopback TCP forwarder bridging `127.0.0.1:<local_port>` to `device_port`
+/// on `device_id` via `usbmuxd`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if binding the local TCP port fails.
+pub fn start_usb_port_forwarder(
+    socket_path: PathBuf,
+    device_id: u32,
+    local_port: u16,
+    device_port: u16,
+) -> Result<UsbPortForwarder, XdevError> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("failed binding USB tunnel listener on 127.0.0.1:{local_port}: {err}"),
+        )
+    })?;
+    let local_addr = listener.local_addr().map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("failed reading tunnel address: {err}"),
+        )
+    })?;
+    listener.set_nonblocking(true).map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("failed configuring tunnel socket: {err}"),
+        )
+    })?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    let worker = thread::spawn(move || {
+        run_forward_accept_loop(
+            &listener,
+            &socket_path,
+            device_id,
+            device_port,
+            &worker_stop,
+        );
+    });
+
+    Ok(UsbPortForwarder {
+        local_addr,
+        stop,
+        worker: Some(worker),
+    })
+}
+
+/// Discovers the host's primary non-loopback LAN IPv4 address using a zero-packet UDP route probe.
+#[must_use]
+pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // RFC 5737 documentation address; UDP connect selects the outbound interface without transmitting.
+    socket.connect("192.0.2.1:80").ok()?;
+    match socket.local_addr().ok()? {
+        SocketAddr::V4(v4) if !v4.ip().is_loopback() && !v4.ip().is_unspecified() => Some(*v4.ip()),
+        _ => None,
+    }
+}
+
+/// Encodes a `usbmuxd` v1 XML-plist packet frame (16-byte LE header + XML plist bytes).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if XML serialization fails or payload exceeds [`USBMUX_PACKET_BYTES_MAX`].
+pub fn encode_usbmux_plist_packet(tag: u32, payload: &Dictionary) -> Result<Vec<u8>, XdevError> {
+    let mut xml = Vec::new();
+    Value::Dictionary(payload.clone())
+        .to_writer_xml(&mut xml)
+        .map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("usbmux plist encode: {err}"),
+            )
+        })?;
+    let total_len = USBMUX_HEADER_BYTES.saturating_add(xml.len());
+    if total_len > USBMUX_PACKET_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("usbmux packet exceeds {USBMUX_PACKET_BYTES_MAX} bytes"),
+        ));
+    }
+    let len_u32 = u32::try_from(total_len).unwrap_or(u32::MAX);
+    let mut frame = Vec::with_capacity(total_len);
+    frame.extend_from_slice(&len_u32.to_le_bytes());
+    frame.extend_from_slice(&USBMUX_PROTOCOL_PLIST.to_le_bytes());
+    frame.extend_from_slice(&USBMUX_MESSAGE_PLIST.to_le_bytes());
+    frame.extend_from_slice(&tag.to_le_bytes());
+    frame.extend_from_slice(&xml);
+    Ok(frame)
+}
+
+fn write_usbmux_plist(
+    stream: &mut UnixStream,
+    tag: u32,
+    payload: &Dictionary,
+    path: &Path,
+) -> Result<(), XdevError> {
+    let frame = encode_usbmux_plist_packet(tag, payload)?;
+    stream
+        .write_all(&frame)
+        .map_err(|err| XdevError::io(path, &err))
+}
+
+fn read_usbmux_plist(stream: &mut UnixStream, path: &Path) -> Result<Value, XdevError> {
+    let mut header = [0u8; USBMUX_HEADER_BYTES];
+    stream
+        .read_exact(&mut header)
+        .map_err(|err| XdevError::io(path, &err))?;
+    let len_bytes: [u8; 4] = header
+        .get(0..4)
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or([0; 4]);
+    let total_len = usize::try_from(u32::from_le_bytes(len_bytes)).unwrap_or(0);
+    if !(USBMUX_HEADER_BYTES..=USBMUX_PACKET_BYTES_MAX).contains(&total_len) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid usbmuxd packet length: {total_len}"),
+        ));
+    }
+    let body_len = total_len - USBMUX_HEADER_BYTES;
+    let mut body = vec![0u8; body_len];
+    stream
+        .read_exact(&mut body)
+        .map_err(|err| XdevError::io(path, &err))?;
+    Value::from_reader(Cursor::new(&body)).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid plist payload from usbmuxd: {err}"),
+        )
+    })
+}
+
+fn parse_device_list(value: &Value) -> Result<Vec<UsbDevice>, XdevError> {
+    let Some(list) = value
+        .as_dictionary()
+        .and_then(|d| d.get("DeviceList"))
+        .and_then(Value::as_array)
+    else {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "usbmuxd ListDevices response missing DeviceList array",
+        ));
+    };
+
+    let mut devices = Vec::new();
+    for item in list {
+        let Some(dict) = item.as_dictionary() else {
+            continue;
+        };
+        let Some(device_id) = dict
+            .get("DeviceID")
+            .and_then(Value::as_unsigned_integer)
+            .and_then(|id| u32::try_from(id).ok())
+        else {
+            continue;
+        };
+        let props = dict.get("Properties").and_then(Value::as_dictionary);
+        let udid = props
+            .and_then(|p| p.get("SerialNumber"))
+            .and_then(Value::as_string)
+            .unwrap_or("")
+            .to_owned();
+        let connection_type = props
+            .and_then(|p| p.get("ConnectionType"))
+            .and_then(Value::as_string)
+            .unwrap_or("USB")
+            .to_owned();
+        let product_id = props
+            .and_then(|p| p.get("ProductID"))
+            .and_then(Value::as_unsigned_integer)
+            .and_then(|id| u32::try_from(id).ok());
+        devices.push(UsbDevice {
+            device_id,
+            udid,
+            connection_type,
+            product_id,
+        });
+    }
+    Ok(devices)
+}
+
+fn run_forward_accept_loop(
+    listener: &TcpListener,
+    socket_path: &Path,
+    device_id: u32,
+    device_port: u16,
+    stop: &AtomicBool,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((client, _)) => {
+                if let Ok(upstream) = connect_device_port(socket_path, device_id, device_port) {
+                    spawn_bidirectional_proxy(client, upstream);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(TUNNEL_POLL_MS));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn spawn_bidirectional_proxy(mut tcp_rx: TcpStream, mut unix_tx: UnixStream) {
+    let Ok(mut tcp_tx) = tcp_rx.try_clone() else {
+        return;
+    };
+    let Ok(mut unix_rx) = unix_tx.try_clone() else {
+        return;
+    };
+    thread::spawn(move || {
+        drop(std::io::copy(&mut tcp_rx, &mut unix_tx));
+    });
+    thread::spawn(move || {
+        drop(std::io::copy(&mut unix_rx, &mut tcp_tx));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn lists_devices_and_connects_over_hermetic_usbmuxd_socket() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("usbmuxd.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            // 1) Handle ListDevices
+            let (mut s1, _) = listener.accept().unwrap();
+            let req1 = read_usbmux_plist(&mut s1, Path::new("mock")).unwrap();
+            assert_eq!(
+                req1.as_dictionary().unwrap()["MessageType"].as_string(),
+                Some("ListDevices")
+            );
+            let mut props = Dictionary::new();
+            props.insert(
+                "SerialNumber".to_owned(),
+                Value::String("00008120-TEST".to_owned()),
+            );
+            props.insert("ConnectionType".to_owned(), Value::String("USB".to_owned()));
+            props.insert("ProductID".to_owned(), Value::Integer(4776u64.into()));
+            let mut entry = Dictionary::new();
+            entry.insert("DeviceID".to_owned(), Value::Integer(7u64.into()));
+            entry.insert("Properties".to_owned(), Value::Dictionary(props));
+            let mut resp1 = Dictionary::new();
+            resp1.insert(
+                "DeviceList".to_owned(),
+                Value::Array(vec![Value::Dictionary(entry)]),
+            );
+            write_usbmux_plist(&mut s1, 1, &resp1, Path::new("mock")).unwrap();
+
+            // 2) Handle Connect and verify network byte order port
+            let (mut s2, _) = listener.accept().unwrap();
+            let req2 = read_usbmux_plist(&mut s2, Path::new("mock")).unwrap();
+            let req2_dict = req2.as_dictionary().unwrap();
+            assert_eq!(req2_dict["MessageType"].as_string(), Some("Connect"));
+            assert_eq!(
+                req2_dict["PortNumber"].as_signed_integer(),
+                Some(i64::from(8081u16.to_be()))
+            );
+            let mut resp2 = Dictionary::new();
+            resp2.insert("Number".to_owned(), Value::Integer(0i64.into()));
+            write_usbmux_plist(&mut s2, 2, &resp2, Path::new("mock")).unwrap();
+            s2.write_all(b"METRO_OK").unwrap();
+        });
+
+        let devices = list_usb_devices(&sock_path).unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].device_id, 7);
+        assert_eq!(devices[0].udid, "00008120-TEST");
+
+        let mut tunnel = connect_device_port(&sock_path, 7, 8081).unwrap();
+        let mut greeting = [0u8; 8];
+        tunnel.read_exact(&mut greeting).unwrap();
+        assert_eq!(&greeting, b"METRO_OK");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_connect_when_usbmuxd_returns_nonzero_result() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("usbmuxd-err.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_usbmux_plist(&mut stream, Path::new("mock")).unwrap();
+            let mut resp = Dictionary::new();
+            resp.insert("Number".to_owned(), Value::Integer(3i64.into()));
+            write_usbmux_plist(&mut stream, 2, &resp, Path::new("mock")).unwrap();
+        });
+
+        let err = connect_device_port(&sock_path, 1, 8081).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::IoError);
+        server.join().unwrap();
+    }
+}

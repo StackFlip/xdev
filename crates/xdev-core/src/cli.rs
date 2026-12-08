@@ -40,6 +40,11 @@ pub enum Command {
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
+    /// List USB-attached iOS devices directly from `usbmuxd`.
+    Devices {
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
     /// Run pure-Rust Mach-O `@rpath` and Fabric component Link Verification Gates on a `.app`.
     VerifyBundle {
         /// Path to the `.app` bundle directory.
@@ -80,7 +85,8 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "detect" => parse_detect_args(rest, default_dir),
-        "doctor" => parse_doctor_args(rest),
+        "doctor" => parse_format_only_args("doctor", rest, |fmt| Command::Doctor { output_format: fmt }),
+        "devices" => parse_format_only_args("devices", rest, |fmt| Command::Devices { output_format: fmt }),
         "verify-bundle" => parse_verify_bundle_args(rest),
         "run:ios" => {
             if has_help_flag(rest) {
@@ -100,12 +106,16 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, verify-bundle, run:ios, start, --help, --version",
+            "expected one of: detect, doctor, devices, verify-bundle, run:ios, start, --help, --version",
         )),
     }
 }
 
-fn parse_doctor_args(args: &[String]) -> Result<Command, XdevError> {
+fn parse_format_only_args(
+    name: &str,
+    args: &[String],
+    ctor: fn(OutputFormat) -> Command,
+) -> Result<Command, XdevError> {
     let mut output_format = OutputFormat::Human;
     for token in args {
         match token.as_str() {
@@ -114,12 +124,12 @@ fn parse_doctor_args(args: &[String]) -> Result<Command, XdevError> {
             other => {
                 return Err(XdevError::new(
                     ErrorCode::InvalidArgument,
-                    format!("unknown flag for doctor: '{other}'"),
+                    format!("unknown flag for {name}: '{other}'"),
                 ));
             }
         }
     }
-    Ok(Command::Doctor { output_format })
+    Ok(ctor(output_format))
 }
 
 fn parse_verify_bundle_args(args: &[String]) -> Result<Command, XdevError> {
@@ -275,6 +285,15 @@ pub fn execute(
             &XdevError::new(
                 ErrorCode::StageUnimplemented,
                 "`doctor` requires the xdev runtime binary",
+            ),
+            *output_format,
+            stdout,
+            stderr,
+        ),
+        Command::Devices { output_format } => emit_error(
+            &XdevError::new(
+                ErrorCode::StageUnimplemented,
+                "`devices` requires the xdev runtime binary",
             ),
             *output_format,
             stdout,
@@ -534,6 +553,7 @@ pub const fn usage_text() -> &'static str {
 USAGE:\n\
   xdev detect [dir] [--json]\n\
   xdev doctor [--json]\n\
+  xdev devices [--json]\n\
   xdev verify-bundle <app.app> [executable] [--provider <mm>] [--json]\n\
   xdev run:ios [dir] [options]\n\
   xdev start [dir] [options]\n\
