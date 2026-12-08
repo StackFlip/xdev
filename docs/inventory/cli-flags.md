@@ -66,12 +66,12 @@ Also accepts the two-word alias `xdev run ios [dir] [options]`.
 | `xdev --version` / `-V` | **Stage 0 (implemented)** | Print `xdev <version>` on stdout. |
 | `xdev --help` / `-h` | **Stage 0 (implemented)** | Print usage summary on stdout. |
 
-## NitroUI CLI mapping (`nitro-ui-cli`)
+## NitroUI CLI mapping (`nitro-ui-cli`, Stage 3)
 
-For `ProjectKind::NitroUi` projects (`create-nitro-ui` / `nitro-ui-renderer` /
-`nitro-ui-cli`), `xdev` maps the same unified commands cleanly:
+Verified against `/home/sal/repo/margelo/nitro-ui/packages/nitro-ui-cli/src/cli.ts`
+(see [nitro-ui.md](nitro-ui.md) for full layout details):
 
-| `xdev` command | Upstream `nitro-ui` equivalent | Linux backend behavior |
+| `xdev` command | Upstream `nitro-ui` equivalent | Linux backend behavior (Stage 3) |
 | :--- | :--- | :--- |
-| `xdev run:ios [dir] [-d <device>]` | `nitro-ui prepare` + `bun run ios --device <udid>` | Runs `nitro-ui prepare`, builds `.nitro/` SwiftPM wrappers + `ios/*.xcodeproj` against Darwin SDK, verifies Mach-O `@rpath`, installs over USB |
-| `xdev start [dir] [-p <port>]` | `bun run start` (`nitro-ui` Rolldown dev server) | Starts `nitro-ui` dev server and opens USB Reverse Tunnel / LAN reachability |
+| `xdev run:ios [dir] [-d <device>] [--configuration Release] [--no-install]` | `nitro-ui prepare` + `nitro-ui ios --device <UDID> [--release] [--build-only]` | Runs `nitro-ui prepare` (already Linux-compatible), compiles `.nitro/app/Package.swift` + `.xcodeproj` app target via SwiftPM + Darwin SDK, verifies Mach-O `@rpath`, installs over USB (`xtool`), and passes `-NitroUIDevServerURL` in Debug |
+| `xdev start [dir] [-p <port>]` | `nitro-ui start` (`nitro-ui-bundler/src/dev.ts`) | Starts `nitro-ui start` and pairs with USB Reverse Tunnel / LAN reachability |

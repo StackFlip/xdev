@@ -1,7 +1,9 @@
 # xdev roadmap
 
-`xdev` is delivered in five focused stages. Each stage has concrete exit criteria and
-stays offline-testable via `just check`.
+`xdev` is delivered in five focused stages. **Expo is Priority #1** (Stages 1 and 2
+ship end-to-end Expo builds, USB install, and Metro Fast Refresh first), followed by
+**NitroUI**, bare React Native, and Native Fingerprint caching in Stage 3. Each stage
+has concrete exit criteria and stays offline-testable via `just check`.
 
 ## Stage 0: Repo Bootstrap, Architecture & Empirical Inventory (Active)
 
@@ -18,12 +20,12 @@ reflect verified ground truth from both real projects.
 
 ## Stage 1: Native iOS Build Engine & USB Install
 
-- **1.1 Project & Autolinking ingestion:** Invoke upstream `expo-modules-autolinking`
-  (plus direct Linux `@expo/modules-macros-linux-x64` module scanning on SDK 58+ where
-  Expo's JS gate checks `darwin`), consume Expo's `spm.config.json` + `prebuilds/` and
-  **NitroUI**'s `nitro-ui prepare` / `.nitro/` SwiftPM wrappers (`nitro.json`)
-  first-class, evaluate legacy `.podspec` files via a minimal Ruby `Pod::Spec` JSON
-  stub, and read app target metadata from `.xcodeproj/project.pbxproj` in pure Rust.
+- **1.1 Project & Autolinking ingestion (Expo-first):** Invoke upstream
+  `expo-modules-autolinking` (plus direct Linux `@expo/modules-macros-linux-x64` module
+  scanning on SDK 58+ where Expo's JS gate checks `darwin`), consume Expo's
+  `spm.config.json` + `prebuilds/` first-class, evaluate legacy `.podspec` files via a
+  minimal Ruby `Pod::Spec` JSON stub, and read app target metadata from
+  `.xcodeproj/project.pbxproj` in pure Rust.
 - **1.2 Artifact fetcher & Header Overlays:** Parallel, resumable, file-locked,
   SHA-256-verified Maven Central fetcher for `ReactNative`, `ReactNativeDependencies`,
   and `Hermes` XCFrameworks (handling both RN 0.86 VFS overlays and RN 0.88+
@@ -67,11 +69,11 @@ Refresh** over USB on a real device with zero native rebuild.
   outputs, toolchain identity) so JS-only runs skip SwiftPM compilation automatically
   (ADR-003).
 - **3.2 First-class NitroUI, Bare React Native & Nitro Modules:** End-to-end Linux
-  build, USB install, and live reload for **NitroUI** (`create-nitro-ui` /
-  `nitro-ui-cli` / `nitro-ui-renderer` / `.nitro/` SwiftPM wrappers + Static Hermes +
-  Rolldown), bare React Native without Expo (`react-native run-ios` semantics), and
-  `react-native-nitro-modules` (including Swift 6.4 `__OBJC__` header-guard handling
-  proven on `music-app`).
+  build, USB install, and live reload for **NitroUI** (`nitro-ui prepare`, `.nitro/app/Package.swift`
+  + `.nitro/native/*`, `nitro-ui-bundler`, `-NitroUIDevServerURL`, verified in
+  [docs/inventory/nitro-ui.md](inventory/nitro-ui.md)), bare React Native without Expo
+  (`react-native run-ios` semantics), and `react-native-nitro-modules` (including Swift
+  6.4 `__OBJC__` header-guard handling proven on `music-app`).
 
 **Exit gate:** Repeat `xdev run:ios` after JS edits takes `< 5 s`; a `create-nitro-ui`
 fixture and a bare RN + Nitro fixture both build, install, and live-reload cleanly on

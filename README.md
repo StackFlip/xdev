@@ -28,14 +28,18 @@ xdev/
 └── Cargo.toml         # Rust 1.100.1 workspace with strict TigerStyle lints
 ```
 
-## Staged roadmap
+## Priority and staged roadmap
+
+**Priority #1 is Expo** (established production ecosystem; Stages 1 and 2 deliver
+end-to-end Expo builds and Fast Refresh first). **NitroUI** and bare React Native
+build on the same SwiftPM + Darwin SDK core in Stage 3.
 
 | Stage | Goal | Status |
 | :--- | :--- | :--- |
-| **Stage 0** | Repo bootstrap, Rust `1.100.1` + TigerStyle parity, ADRs `0001`–`0003`, Stage 0 CLI + project detector, MedMate & Expo CLI inventory | **In progress** |
-| **Stage 1** | Pure-Rust build graph (`spm.config.json` + NitroUI `.nitro/` / `nitro.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, `@rpath` + Fabric link verification gates, USB install | Planned |
-| **Stage 2** | Dev server (Metro / NitroUI Rolldown) + `usbmuxd` USB reverse tunnel & LAN Fast Refresh, `--dev-client <ipa>` fast-path, `xdev start` | Planned |
-| **Stage 3** | Content-hashed Native Fingerprint cache, first-class **NitroUI** (`nitro-ui prepare` + Static Hermes + SwiftPM), Nitro Modules (`nitrogen`), monorepo & bare RN parity | Planned |
+| **Stage 0** | Repo bootstrap, Rust `1.100.1` + TigerStyle parity, ADRs `0001` to `0003`, Stage 0 CLI + project detector, MedMate / Expo CLI / NitroUI inventories | **Complete** |
+| **Stage 1** | **Expo-first** pure-Rust build graph (`spm.config.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, `@rpath` + Fabric link verification gates, USB install, macOS passthrough | Next |
+| **Stage 2** | **Expo-first** Metro bundler + `usbmuxd` USB reverse tunnel & LAN Fast Refresh, `--dev-client <ipa>` fast-path, `xdev start` | Planned |
+| **Stage 3** | Content-hashed Native Fingerprint cache, first-class **NitroUI** (`nitro-ui prepare` + `.nitro/app/Package.swift` + `nitro-ui-bundler`), Nitro Modules (`nitrogen`), monorepo & bare RN parity | Planned |
 | **Stage 4** | `xtoolbox` managed component integration + Apple `simctl` simulator target support (`xtoolbox simctl`) | Planned |
 
 See [docs/roadmap.md](docs/roadmap.md) for milestone exit criteria.
