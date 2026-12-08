@@ -31,6 +31,10 @@ pub struct EnvSnapshot {
     pub packager_hostname: Option<String>,
     /// Optional `XDEV_EXCLUDE_EXPO` comma-separated exclusion override.
     pub exclude_expo: Option<String>,
+    /// Optional `XDEV_BUILD_DIR` override (defaults to `<project_dir>/.xdev/build`).
+    pub xdev_build_dir: Option<PathBuf>,
+    /// Optional `XDEV_CACHE_DIR` override for shared Maven / framework downloads.
+    pub xdev_cache_dir: Option<PathBuf>,
 }
 
 /// Discovered Darwin SDK metadata parsed from `darwin.artifactbundle/swift-sdk.json`.

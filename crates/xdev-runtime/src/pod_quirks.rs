@@ -1,0 +1,365 @@
+//! Minimal built-in SwiftPM quirk descriptors for upstream pods that ship no `spm.config.json`
+//! and need non-standard compiler flags, assembly splits, or remote SwiftPM packages (ADR-002).
+//!
+//! All other CocoaPods-only packages fall through automatically to the embedded Ruby `Pod::Spec`
+//! evaluator (`xdev_core::podspec`).
+
+use std::path::Path;
+
+use xdev_core::spm_config::{
+    SpmCompilerFlags, SpmFileMapping, SpmProduct, SpmSwiftHeader, SpmTarget,
+};
+
+/// Remote SwiftPM package declaration + `.product(...)` dependency reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteSpmProduct {
+    /// `.package(url: ..., from: ...)` clause for root `Package.swift`.
+    pub package_clause: &'static str,
+    /// `.product(name: ..., package: ...)` clause for target `dependencies:`.
+    pub product_clause: &'static str,
+}
+
+/// Resolves a well-known remote SwiftPM product name used by pod dependencies.
+#[must_use]
+pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
+    match product_name {
+        "SwiftUIIntrospect" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/siteline/swiftui-introspect\", from: \"1.3.0\")",
+            product_clause: ".product(name: \"SwiftUIIntrospect\", package: \"swiftui-introspect\")",
+        }),
+        "Reachability" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/ashleymills/Reachability.swift\", from: \"5.2.4\")",
+            product_clause: ".product(name: \"Reachability\", package: \"Reachability.swift\")",
+        }),
+        _ => None,
+    }
+}
+
+/// Returns a quirk [`SpmProduct`] for Expo modules whose `.podspec` uses non-standard layouts.
+///
+/// Only activates when the installed package layout matches the expected quirk (for example
+/// `expo-constants` SDK 58 `ios/EXConstantsObjC` split); otherwise returns `None` so Ruby
+/// `Pod::Spec` evaluation handles older/newer layouts generically.
+#[must_use]
+pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Option<SpmProduct> {
+    match pkg_name {
+        "expo-constants" if pkg_root.join("ios/EXConstantsObjC").is_dir() => Some(SpmProduct {
+            name: pod_name.to_owned(),
+            codegen_name: None,
+            autolink_when: None,
+            spm_packages: Vec::new(),
+            targets: vec![
+                target_objc("EXConstants_ObjC", "ios/EXConstantsObjC", Some("**/*.m")),
+                SpmTarget {
+                    dependencies: vec!["EXConstants_ObjC".to_owned()],
+                    ..target_swift(pod_name, "ios/EXConstants", Some("**/*.swift"))
+                },
+            ],
+        }),
+        "@expo/dom-webview" | "@expo/log-box" => Some(SpmProduct {
+            name: pod_name.to_owned(),
+            codegen_name: None,
+            autolink_when: None,
+            spm_packages: Vec::new(),
+            targets: vec![target_swift(pod_name, "ios", Some("*.swift"))],
+        }),
+        "expo-router" => Some(SpmProduct {
+            name: pod_name.to_owned(),
+            codegen_name: None,
+            autolink_when: None,
+            spm_packages: Vec::new(),
+            targets: vec![SpmTarget {
+                dependencies: vec!["RNScreens".to_owned()],
+                swift_flags: vec!["-DRCT_NEW_ARCH_ENABLED".to_owned()],
+                ..target_swift(pod_name, "ios", Some("**/*.swift"))
+            }],
+        }),
+        "expo-updates" if pkg_root.join("vendor/bspatch/bspatch.c").is_file() => {
+            Some(expo_updates_quirk(pod_name))
+        }
+        _ => None,
+    }
+}
+
+/// Returns a quirk [`SpmProduct`] for React Native libraries that lack `spm.config.json`.
+///
+/// Notice `react-native-mmkv` only matches v3 (`MMKV/Core` assembly layout); v4 uses Nitro
+/// Modules (`nitrogen/`) and intentionally falls through to the Nitro/podspec path.
+#[must_use]
+pub fn lookup_rn_quirk(pkg_name: &str, pkg_root: &Path) -> Option<SpmProduct> {
+    match pkg_name {
+        "react-native-mmkv" if pkg_root.join("MMKV/Core").is_dir() => Some(rn_mmkv_v3_quirk()),
+        "@react-native-masked-view/masked-view" => {
+            Some(simple_objc_product("RNCMaskedView", "ios"))
+        }
+        "react-native-date-picker" => Some(simple_objc_product("RNDatePicker", "ios")),
+        "react-native-webview" => Some(SpmProduct {
+            name: "RNCWebView".to_owned(),
+            codegen_name: None,
+            autolink_when: None,
+            spm_packages: Vec::new(),
+            targets: vec![SpmTarget {
+                linked_frameworks: vec![
+                    "Foundation".to_owned(),
+                    "UIKit".to_owned(),
+                    "WebKit".to_owned(),
+                ],
+                ..target_objc("RNCWebView", "apple", None)
+            }],
+        }),
+        "react-native-gesture-handler" => Some(rn_gesture_handler_quirk()),
+        "react-native-uitextview" => Some(rn_uitextview_quirk()),
+        "react-native-keyboard-controller" => Some(rn_keyboard_controller_quirk()),
+        "react-native-pager-view" => Some(rn_pager_view_quirk()),
+        _ => None,
+    }
+}
+
+fn expo_updates_quirk(pod_name: &str) -> SpmProduct {
+    SpmProduct {
+        name: pod_name.to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        spm_packages: Vec::new(),
+        targets: vec![
+            SpmTarget {
+                exclude: vec!["EXUpdates.h".to_owned()],
+                extra_sources: vec!["vendor/bspatch/bspatch.c".to_owned()],
+                linked_libraries: vec!["bz2".to_owned()],
+                ..target_objc("EXUpdates_ObjC", "ios/EXUpdates", Some("**/*.m"))
+            },
+            SpmTarget {
+                dependencies: vec![
+                    "EXUpdates_ObjC".to_owned(),
+                    "EXManifests".to_owned(),
+                    "EXStructuredHeaders".to_owned(),
+                    "EXUpdatesInterface".to_owned(),
+                    "EASClient".to_owned(),
+                ],
+                products: vec!["Reachability".to_owned()],
+                ..target_swift(pod_name, "ios/EXUpdates", Some("**/*.swift"))
+            },
+        ],
+    }
+}
+
+fn rn_mmkv_v3_quirk() -> SpmProduct {
+    SpmProduct {
+        name: "RNMMKV".to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        spm_packages: Vec::new(),
+        targets: vec![
+            SpmTarget {
+                name: "RNMMKV_Assembly".to_owned(),
+                kind: "asm".to_owned(),
+                path: Some("MMKV/Core".to_owned()),
+                pattern: Some("**/*.S".to_owned()),
+                ..empty_target()
+            },
+            SpmTarget {
+                name: "RNMMKV".to_owned(),
+                kind: "objc".to_owned(),
+                paths: Some(vec![
+                    "ios".to_owned(),
+                    "cpp".to_owned(),
+                    "MMKV/Core".to_owned(),
+                ]),
+                dependencies: vec!["RNMMKV_Assembly".to_owned()],
+                compiler_flags: Some(SpmCompilerFlags::List(vec![
+                    "-x".to_owned(),
+                    "objective-c++".to_owned(),
+                    "-DFORCE_POSIX".to_owned(),
+                    "-std=c++20".to_owned(),
+                    "-fobjc-arc".to_owned(),
+                ])),
+                linked_libraries: vec!["z".to_owned()],
+                ..empty_target()
+            },
+        ],
+    }
+}
+
+fn rn_gesture_handler_quirk() -> SpmProduct {
+    SpmProduct {
+        name: "RNGestureHandler".to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        spm_packages: Vec::new(),
+        targets: vec![SpmTarget {
+            name: "RNGestureHandler".to_owned(),
+            kind: "objc".to_owned(),
+            paths: Some(vec!["apple".to_owned(), "shared".to_owned()]),
+            dependencies: vec!["RNWorklets".to_owned()],
+            compiler_flags: Some(SpmCompilerFlags::List(vec![
+                "-DRNGH_USE_WORKLETS=1".to_owned(),
+            ])),
+            ..empty_target()
+        }],
+    }
+}
+
+fn rn_uitextview_quirk() -> SpmProduct {
+    SpmProduct {
+        name: "RNUITextView".to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        spm_packages: Vec::new(),
+        targets: vec![
+            SpmTarget {
+                bridging_header: Some("ios/RNUITextView-Bridging-Header.h".to_owned()),
+                ..target_swift("RNUITextViewSwift", "ios", None)
+            },
+            SpmTarget {
+                dependencies: vec!["RNUITextViewSwift".to_owned()],
+                ..target_objc("RNUITextView", "ios", None)
+            },
+        ],
+    }
+}
+
+fn rn_keyboard_controller_quirk() -> SpmProduct {
+    SpmProduct {
+        name: "RNKeyboardController".to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        spm_packages: Vec::new(),
+        targets: vec![
+            SpmTarget {
+                name: "RNKeyboardController_common".to_owned(),
+                kind: "cpp".to_owned(),
+                path: Some("common/cpp".to_owned()),
+                file_mapping: vec![SpmFileMapping {
+                    kind: None,
+                    from: "**/*.h".to_owned(),
+                    to: "react/renderer/components/RNKC/{filename}".to_owned(),
+                }],
+                ..empty_target()
+            },
+            SpmTarget {
+                exclude: vec!["KeyboardControllerNative/**".to_owned()],
+                bridging_header: Some("ios/KeyboardController-Bridging-Header.h".to_owned()),
+                swift_flags: vec!["-DKEYBOARD_CONTROLLER_NEW_ARCH_ENABLED".to_owned()],
+                ..target_swift("RNKeyboardControllerSwift", "ios", None)
+            },
+            SpmTarget {
+                exclude: vec!["KeyboardControllerNative/**".to_owned()],
+                dependencies: vec![
+                    "RNKeyboardControllerSwift".to_owned(),
+                    "RNKeyboardController_common".to_owned(),
+                ],
+                swift_header: Some(SpmSwiftHeader {
+                    target: "RNKeyboardControllerSwift".to_owned(),
+                    names: vec![
+                        "react_native_keyboard_controller-Swift.h".to_owned(),
+                        "react_native_keyboard_controller/react_native_keyboard_controller-Swift.h"
+                            .to_owned(),
+                    ],
+                }),
+                ..target_objc("RNKeyboardController", "ios", None)
+            },
+        ],
+    }
+}
+
+fn rn_pager_view_quirk() -> SpmProduct {
+    SpmProduct {
+        name: "RNCPagerView".to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        spm_packages: Vec::new(),
+        targets: vec![
+            SpmTarget {
+                products: vec!["SwiftUIIntrospect".to_owned()],
+                ..target_swift("RNCPagerViewSwift", "ios", None)
+            },
+            SpmTarget {
+                dependencies: vec!["RNCPagerViewSwift".to_owned()],
+                swift_header: Some(SpmSwiftHeader {
+                    target: "RNCPagerViewSwift".to_owned(),
+                    names: vec![
+                        "react_native_pager_view-Swift.h".to_owned(),
+                        "react_native_pager_view/react_native_pager_view-Swift.h".to_owned(),
+                    ],
+                }),
+                ..target_objc("RNCPagerView", "ios", None)
+            },
+        ],
+    }
+}
+
+fn simple_objc_product(name: &str, path: &str) -> SpmProduct {
+    SpmProduct {
+        name: name.to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        spm_packages: Vec::new(),
+        targets: vec![target_objc(name, path, None)],
+    }
+}
+
+fn target_objc(name: &str, path: &str, pattern: Option<&str>) -> SpmTarget {
+    SpmTarget {
+        name: name.to_owned(),
+        kind: "objc".to_owned(),
+        path: Some(path.to_owned()),
+        pattern: pattern.map(str::to_owned),
+        ..empty_target()
+    }
+}
+
+fn target_swift(name: &str, path: &str, pattern: Option<&str>) -> SpmTarget {
+    SpmTarget {
+        name: name.to_owned(),
+        kind: "swift".to_owned(),
+        path: Some(path.to_owned()),
+        pattern: pattern.map(str::to_owned),
+        ..empty_target()
+    }
+}
+
+fn empty_target() -> SpmTarget {
+    SpmTarget {
+        name: String::new(),
+        kind: String::new(),
+        path: None,
+        paths: None,
+        pattern: None,
+        exclude: Vec::new(),
+        dependencies: Vec::new(),
+        file_mapping: Vec::new(),
+        include_directories: Vec::new(),
+        compiler_flags: None,
+        swift_flags: Vec::new(),
+        linked_frameworks: Vec::new(),
+        linked_libraries: Vec::new(),
+        bridging_header: None,
+        swift_header: None,
+        products: Vec::new(),
+        extra_sources: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn matches_mmkv_v3_only_when_core_asm_exists_and_resolves_remote_products() {
+        let dir = TempDir::new().unwrap();
+        assert!(lookup_rn_quirk("react-native-mmkv", dir.path()).is_none());
+
+        std::fs::create_dir_all(dir.path().join("MMKV/Core")).unwrap();
+        let mmkv = lookup_rn_quirk("react-native-mmkv", dir.path()).unwrap();
+        assert_eq!(mmkv.targets.len(), 2);
+        assert_eq!(mmkv.targets.first().map(|t| t.kind.as_str()), Some("asm"));
+
+        let introspect = lookup_remote_spm_product("SwiftUIIntrospect").unwrap();
+        assert!(introspect.package_clause.contains("swiftui-introspect"));
+        let reach = lookup_remote_spm_product("Reachability").unwrap();
+        assert!(reach.product_clause.contains("Reachability.swift"));
+        assert!(lookup_remote_spm_product("Unknown").is_none());
+    }
+}

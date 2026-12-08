@@ -249,8 +249,15 @@ pub fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(),
         }
 
         let target_path = canonical_dest.join(&rel_path);
+        if entry.header().entry_type().is_dir() {
+            fs::create_dir_all(&target_path).map_err(|err| XdevError::io(&target_path, &err))?;
+            continue;
+        }
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
+        }
+        if fs::symlink_metadata(&target_path).is_ok() {
+            drop(fs::remove_file(&target_path));
         }
         entry
             .unpack(&target_path)

@@ -166,6 +166,17 @@ pub struct ResolvedCompilerFlags {
     pub cxx: Vec<String>,
 }
 
+/// Swift-to-ObjC generated header alias mapping for mixed Swift/ObjC pods.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmSwiftHeader {
+    /// Swift target whose generated `<target>-Swift.h` is exposed.
+    pub target: String,
+    /// Relative alias header paths written under `Headers/SwiftInterop/`.
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
 /// Target entry inside an `spm.config.json` product.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -208,6 +219,18 @@ pub struct SpmTarget {
     /// System libraries to link (for example `z`, `bz2`, `c++`).
     #[serde(default)]
     pub linked_libraries: Vec<String>,
+    /// Optional Objective-C bridging header relative to package root (for Swift targets).
+    #[serde(default)]
+    pub bridging_header: Option<String>,
+    /// Optional Swift generated header aliases exposed to Objective-C targets.
+    #[serde(default)]
+    pub swift_header: Option<SpmSwiftHeader>,
+    /// Optional remote SwiftPM product names (for example `SwiftUIIntrospect`, `Reachability`).
+    #[serde(default)]
+    pub products: Vec<String>,
+    /// Optional additional source files relative to package root (for example `vendor/bspatch/bspatch.c`).
+    #[serde(default)]
+    pub extra_sources: Vec<String>,
 }
 
 /// Reads and parses an `spm.config.json` file with a strict [`SPM_CONFIG_BYTES_MAX`] cap.

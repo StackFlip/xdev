@@ -9,6 +9,35 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{ErrorCode, XdevError};
 
+/// Computes a clean relative path from directory `from_dir` to `to_path` without filesystem calls.
+#[must_use]
+pub fn relative_path(from_dir: &Path, to_path: &Path) -> PathBuf {
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let to_comps: Vec<Component<'_>> = to_path.components().collect();
+
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps.get(common) == to_comps.get(common)
+    {
+        common += 1;
+    }
+
+    let mut out = PathBuf::new();
+    for comp in from_comps.iter().skip(common) {
+        if matches!(comp, Component::Normal(_)) {
+            out.push("..");
+        }
+    }
+    for comp in to_comps.iter().skip(common) {
+        out.push(comp.as_os_str());
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 /// Canonicalized build output directory enforcing strict write and symlink containment.
 #[derive(Debug, Clone)]
 pub struct SafeOutputRoot {
@@ -544,5 +573,31 @@ mod tests {
         .unwrap();
         let body = fs::read_to_string(dir.path().join("SwiftInterop/NitroMmkv-Swift.h")).unwrap();
         assert!(body.contains("#undef __OBJC__"));
+    }
+
+    #[test]
+    fn computes_relative_paths_across_sibling_and_nested_directories() {
+        assert_eq!(
+            relative_path(
+                Path::new("/tmp/build/app"),
+                Path::new("/tmp/build/frameworks/React.xcframework")
+            ),
+            PathBuf::from("../frameworks/React.xcframework")
+        );
+        assert_eq!(
+            relative_path(
+                Path::new("/tmp/build/packages/ExpoModulesJSI"),
+                Path::new("/tmp/build/frameworks/React.xcframework")
+            ),
+            PathBuf::from("../../frameworks/React.xcframework")
+        );
+        assert_eq!(
+            relative_path(Path::new("/tmp/a/b"), Path::new("/tmp/a/b")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            relative_path(Path::new("/tmp/a"), Path::new("/tmp/a/sub/file.txt")),
+            PathBuf::from("sub/file.txt")
+        );
     }
 }

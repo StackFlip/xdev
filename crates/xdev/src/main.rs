@@ -45,6 +45,8 @@ fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot) {
         xtoolbox_home: std::env::var_os("XTOOLBOX_HOME").map(PathBuf::from),
         packager_hostname: std::env::var("REACT_NATIVE_PACKAGER_HOSTNAME").ok(),
         exclude_expo: std::env::var("XDEV_EXCLUDE_EXPO").ok(),
+        xdev_build_dir: std::env::var_os("XDEV_BUILD_DIR").map(PathBuf::from),
+        xdev_cache_dir: std::env::var_os("XDEV_CACHE_DIR").map(PathBuf::from),
     };
     (args, cwd, env)
 }
