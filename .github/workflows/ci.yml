@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Check & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - name: Workspace fmt, check, clippy, test, and rustdoc
+        run: |
+          cargo fmt --check
+          cargo check --workspace --all-targets --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
+
+      - name: Verify lint-suppression hygiene
+        run: |
+          ! grep -rn '#\[allow(' crates/
+
+  musl-static:
+    name: Static Linux musl build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+
+      - name: Install Rust musl target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-musl
+
+      - name: Build static musl binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl -p xdev
+
+      - name: Assert static linkage
+        run: |
+          bin="target/x86_64-unknown-linux-musl/release/xdev"
+          info="$(file "${bin}")"
+          echo "${info}"
+          echo "${info}" | grep -E 'statically linked|static-pie linked'
+          ! echo "${info}" | grep -q 'dynamically linked'

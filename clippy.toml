@@ -1,0 +1,64 @@
+# docs/STYLE.md: explicit function size, nesting, stack, and embed limits
+# (aligned with StackFlip xsim and xtoolbox).
+too-many-lines-threshold = 70
+excessive-nesting-threshold = 5
+stack-size-threshold = 131072
+max-include-file-size = 65536
+
+# Tests may unwrap, expect, panic, index, and print; production code may not.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-print-in-tests = true
+
+# Internal workspace (`publish = false`): lint pub items strictly and enforce formatting/field order.
+avoid-breaking-exported-api = false
+allow-mixed-uninlined-format-args = false
+check-inconsistent-struct-field-initializers = true
+
+# Domain nouns recognized by `clippy::doc_markdown` alongside defaults ("..").
+doc-valid-idents = [
+    "AppDelegate",
+    "CocoaPods",
+    "CoreSimulator",
+    "DevClient",
+    "Expo",
+    "FastRefresh",
+    "Hermes",
+    "InfoPlist",
+    "Metro",
+    "Nitro",
+    "ObjC",
+    "ReactNative",
+    "SceneDelegate",
+    "SemVer",
+    "StackFlip",
+    "SwiftPM",
+    "TigerStyle",
+    "XCFramework",
+    "Xcode",
+    "iOS",
+    "iPadOS",
+    "macOS",
+    "usbmuxd",
+    "..",
+]
+
+# Enforce docs/STYLE.md: process-global reads/mutations belong only at explicit boundary seams
+# annotated with `#[expect(clippy::disallowed_methods, reason = "...")]`.
+disallowed-methods = [
+    { path = "std::env::var", reason = "pass configuration explicitly (docs/STYLE.md)" },
+    { path = "std::env::var_os", reason = "pass configuration explicitly (docs/STYLE.md)" },
+    { path = "std::env::vars", reason = "pass configuration explicitly (docs/STYLE.md)" },
+    { path = "std::env::vars_os", reason = "pass configuration explicitly (docs/STYLE.md)" },
+    { path = "std::env::args", reason = "parse argv only at binary entry points with #[expect]" },
+    { path = "std::env::args_os", reason = "parse argv only at binary entry points with #[expect]" },
+    { path = "std::env::set_var", reason = "process-global mutation is UB with concurrent threads" },
+    { path = "std::env::remove_var", reason = "process-global mutation is UB with concurrent threads" },
+    { path = "std::env::current_dir", reason = "ambient state; accept explicit paths" },
+    { path = "std::env::set_current_dir", reason = "process-global mutation" },
+    { path = "std::env::temp_dir", reason = "ambient state; accept explicit paths" },
+    { path = "std::env::home_dir", reason = "resolve paths through explicit environment config, never home_dir" },
+    { path = "std::process::abort", reason = "return structured errors instead of skipping Drop cleanup" },
+]

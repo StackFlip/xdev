@@ -1,0 +1,148 @@
+# xdev Cargo workspace.
+# Lints follow docs/STYLE.md (aligned with StackFlip xsim and xtoolbox); every member opts in
+# with `[lints] workspace = true`. Every crate declares `#![forbid(unsafe_code)]`.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0-dev"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+# Safety & silent-failure guards (fail local cargo check/build as well as CI)
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+non_ascii_idents = "deny"
+unused_must_use = "deny"
+
+# API, lifetime, FFI, and import hygiene (hard errors under `just rust-check`'s `-D warnings`)
+missing_debug_implementations = "warn"
+unnameable_types = "warn"
+unused_qualifications = "warn"
+unused_lifetimes = "warn"
+redundant_lifetimes = "warn"
+unused_import_braces = "warn"
+redundant_imports = "warn"
+unused_macro_rules = "warn"
+trivial_numeric_casts = "warn"
+meta_variable_misuse = "warn"
+unit_bindings = "warn"
+ambiguous_negative_literals = "warn"
+elided_lifetimes_in_paths = "warn"
+explicit_outlives_requirements = "warn"
+unused_extern_crates = "warn"
+ffi_unwind_calls = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+unescaped_backticks = "warn"
+
+[workspace.lints.clippy]
+# Base groups (`all` covers correctness, suspicious, complexity, perf, and style —
+# including disallowed_methods, disallowed_macros, disallowed_types, missing_safety_doc,
+# and excessive_nesting). Wholesale `restriction`, `nursery`, and `cargo` are intentionally omitted.
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# TigerStyle: zero panics, unchecked slicing, silent discards, or unbounded loops in production
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+exit = "deny"
+infinite_loop = "deny"
+fallible_impl_from = "deny"
+let_underscore_must_use = "deny"
+# The 70-line limit is configured in clippy.toml (docs/STYLE.md).
+too_many_lines = "deny"
+
+# Audited unsafe, FFI layout, and endianness
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+as_ptr_cast_mut = "deny"
+as_underscore = "deny"
+as_pointer_underscore = "deny"
+fn_to_numeric_cast_any = "deny"
+transmute_undefined_repr = "deny"
+default_union_representation = "deny"
+trailing_empty_array = "deny"
+host_endian_bytes = "deny"
+uninhabited_references = "deny"
+non_send_fields_in_send_ty = "deny"
+mem_forget = "deny"
+
+# Correctness, concurrency, and test hygiene
+mixed_read_write_in_expression = "deny"
+debug_assert_with_mut_call = "deny"
+significant_drop_in_scrutinee = "deny"
+read_zero_byte_vec = "deny"
+path_buf_push_overwrite = "deny"
+lossy_float_literal = "deny"
+suspicious_xor_used_as_pow = "deny"
+cfg_not_test = "deny"
+
+# Output discipline, self-expiring suppressions, and dependency pinning
+print_stdout = "deny"
+print_stderr = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+wildcard_dependencies = "deny"
+
+# High-signal safety-hygiene, concurrency, performance, and API checks (`-D warnings` in CI)
+unnecessary_safety_comment = "warn"
+unnecessary_safety_doc = "warn"
+float_cmp_const = "warn"
+suspicious_operation_groupings = "warn"
+precedence_bits = "warn"
+iter_over_hash_type = "warn"
+collection_is_never_read = "warn"
+empty_drop = "warn"
+try_err = "warn"
+large_stack_frames = "warn"
+large_include_file = "warn"
+rc_buffer = "warn"
+rc_mutex = "warn"
+mutex_atomic = "warn"
+mutex_integer = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+needless_collect = "warn"
+or_fun_call = "warn"
+same_name_method = "warn"
+self_named_module_files = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+str_to_string = "warn"
+unnecessary_self_imports = "warn"
+pathbuf_init_then_push = "warn"
+verbose_file_reads = "warn"
+negative_feature_names = "warn"
+redundant_feature_names = "warn"
+
+[workspace.dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tempfile = "=3.27.0"
+
+[profile.dev]
+panic = "abort"
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+strip = true
+overflow-checks = true

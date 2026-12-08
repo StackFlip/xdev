@@ -1,0 +1,83 @@
+# xdev roadmap
+
+`xdev` is delivered in five focused stages. Each stage has concrete exit criteria and
+stays offline-testable via `just check`.
+
+## Stage 0 — Repo Bootstrap, Architecture & Empirical Inventory (Active)
+
+- **0.1 Repo bootstrap & TigerStyle parity:** MIT repo at `/home/sal/dev/stackflip/xdev`,
+  Rust `1.100.1` workspace matching `xsim` and `xtoolbox` lints/profiles, `GLOSSARY.md`,
+  `docs/STYLE.md`, `docs/dependencies.md`, ADRs `0001`–`0003`, Stage 0 CLI (`detect`,
+  `run:ios` & `start` flag parity, `--json` contract), and offline `just check`.
+- **0.2 Empirical inventory:** Verified MedMate (Expo `58.0.26` / RN `0.88.1`) and
+  `music-app` (Expo `57.0.18` / RN `0.86.2`) native pod matrices plus upstream
+  `@expo/cli` flag contracts in [docs/inventory/](inventory/medmate-pods.md).
+
+**Exit gate:** `just check` passes 100% offline with zero warnings; ADRs and inventories
+reflect verified ground truth from both real projects.
+
+## Stage 1 — Native iOS Build Engine & USB Install
+
+- **1.1 Project & Autolinking ingestion:** Invoke upstream `expo-modules-autolinking`
+  (plus direct Linux `@expo/modules-macros-linux-x64` module scanning on SDK 58+ where
+  Expo's JS gate checks `darwin`), consume `spm.config.json` + `prebuilds/` first-class,
+  evaluate legacy `.podspec` files via a minimal Ruby `Pod::Spec` JSON stub, and read
+  app target metadata from `.xcodeproj/project.pbxproj` in pure Rust.
+- **1.2 Artifact fetcher & Header Overlays:** Parallel, resumable, file-locked,
+  SHA-256-verified Maven Central fetcher for `ReactNative`, `ReactNativeDependencies`,
+  and `Hermes` XCFrameworks (handling both RN 0.86 VFS overlays and RN 0.88+
+  `ReactNativeHeaders.xcframework`). Strict output-root **Header Overlay** generator
+  (flattened CocoaPods public headers, `extern module` bridges, forwarding headers,
+  mixed Swift/ObjC dual targets, Swift 5 app-target mode, recursive `$(PRODUCT_MODULE_NAME)`
+  `Info.plist` expansion) that never mutates `node_modules/`.
+- **1.3 SwiftPM + Darwin SDK compile & Link Verification Gates:** Compile via SwiftPM +
+  Darwin SDK (`xtool` SDK layout), run the pure-Rust **Link Verification Gate**
+  (Mach-O `@rpath` dependency check across the app and all embedded frameworks + Fabric
+  component symbol verification), sign & install over USB via `xtool` (with bounded
+  retry on first-time personal-team device registration and explicit free-team
+  entitlement diagnostics).
+- **1.4 macOS passthrough:** Delegate `xdev run:ios` and `xdev start` on macOS directly
+  to real `expo` / `react-native` with untouched stdout/exit codes.
+
+**Exit gate:** `xdev run:ios` compiles, verifies, signs, installs, and launches both
+`music-app` (Expo 57 / RN 0.86 / Nitro) and MedMate (Expo 58 / RN 0.88 / 39 Expo + 14
+RN pods) on a real USB-connected iOS/iPadOS device from Linux.
+
+## Stage 2 — Live Reload (Metro, USB Reverse Tunnel & Dev Client Fast-Path)
+
+- **2.1 Metro Bundler & USB Reverse Tunnel:** Spawn the project's own Metro server
+  (with monorepo absolute-entry resolution), establish a pure-Rust `usbmuxd` reverse
+  loopback tunnel on `--localhost` or auto-advertised LAN IP on `--lan`, and stream
+  device logs.
+- **2.2 `expo-dev-client` & `--dev-client <ipa>` fast-path:** Enable Dev Client builds
+  for iterative JS editing and support `xdev run:ios --dev-client <ipa>` to install a
+  prebuilt Dev Client IPA and jump directly into **Fast Refresh** in seconds (ADR-003).
+- **2.3 `xdev start`:** Full interactive and headless `expo start` parity on Linux and
+  macOS passthrough.
+
+**Exit gate:** Editing a React screen in MedMate on Linux triggers sub-second **Fast
+Refresh** over USB on a real device with zero native rebuild.
+
+## Stage 3 — Native Fingerprint Cache, Bare RN & Nitro Modules
+
+- **3.1 Content-hashed Native Fingerprint cache:** Hash all native inputs (lockfile
+  native packages, pod/SPM manifests, native source trees, config plugin outputs,
+  toolchain identity) so JS-only runs skip SwiftPM compilation automatically (ADR-003).
+- **3.2 Bare React Native & Nitro Modules:** First-class support for bare RN projects
+  without Expo (`react-native run-ios` semantics) and `react-native-nitro-modules`
+  (including Swift 6.4 `__OBJC__` header-guard handling proven on `music-app`).
+
+**Exit gate:** Repeat `xdev run:ios` after JS edits takes `< 5 s`; bare RN + Nitro
+fixture builds and launches cleanly.
+
+## Stage 4 — `xtoolbox` Integration & Simulator Support (`simctl`)
+
+- **4.1 Managed `xtoolbox` component:** Package static `xdev` Linux musl + macOS
+  binaries for `xtoolbox` manifest distribution and rollback.
+- **4.2 Apple `simctl` target backend:** Talk strictly through Apple's `simctl` CLI
+  contract (`xtoolbox simctl` on Linux once `xsim` locks its Stage 3 contract; `xcrun
+  simctl` on macOS) to support `-d/--device` simulator boot, install, launch, and log
+  streaming with zero coupling to `xsim` internals (ADR-001).
+
+**Exit gate:** `xdev run:ios` targets a local simulator via `simctl` identically on
+macOS and Linux.

@@ -1,0 +1,147 @@
+# Glossary
+
+Canonical domain vocabulary for `xdev`. Every term here is used consistently across
+code, CLI flags, JSON fields, ADRs, and documentation. Words listed under _Avoid_
+must not appear in new code or docs.
+
+## Application Project
+
+A mobile application workspace targeted by `xdev`. An **Application Project** is
+classified as one of three kinds: an Expo project (`expo` dependency or Expo app
+config), a bare React Native project (`react-native` without `expo`), or a native
+Swift Package (`Package.swift`).
+
+_Avoid:_ repo, workspace (when meaning the specific app package inside a monorepo),
+template.
+
+## Artifact Store
+
+The read-only, content-addressed cache of Apple SDKs and runtime artifacts managed by
+`xtoolbox` and consumed by `xdev` on Linux without modification or redistribution.
+
+_Avoid:_ SDK mirror, Apple cache, toolchain blob.
+
+## Build Graph
+
+The resolved, deterministic dependency graph of native targets (Swift, Objective-C,
+Objective-C++, C/C++, **Precompiled Frameworks**, resource bundles, and compiler flags)
+derived from **SPM Configs**, **Pod Specifications**, and project metadata before
+invoking SwiftPM.
+
+_Avoid:_ pod tree, compile plan, manifest dump.
+
+## Dev Client
+
+A debug iOS application bundle compiled with `expo-dev-client` (or React Native dev
+support) that connects to the **Metro Bundler** over a **USB Reverse Tunnel** or LAN
+for **Fast Refresh** without recompiling native code on JavaScript edits.
+
+_Avoid:_ Expo Go clone, debug shell, dev wrapper.
+
+## Execution Backend
+
+The platform-specific execution path selected for the active **Host Platform**:
+`linux_native` (local SwiftPM cross-compilation, Mach-O verification, and USB/LAN
+delivery) or `macos_passthrough` (direct delegation to upstream `expo` /
+`react-native` and Xcode).
+
+_Avoid:_ driver, runner mode, platform shim.
+
+## Fast Refresh
+
+Live JavaScript and React state reloading served from the **Metro Bundler** to a
+running **Dev Client** on a connected iOS device or simulator.
+
+_Avoid:_ hot swap, live patch, OTA reload.
+
+## Header Overlay
+
+A non-mutating virtual or symlinked include layout (module maps, `extern module`
+bridges, flattened CocoaPods public headers, or forwarding headers) created strictly
+inside `xdev`'s build output root so Swift and Clang resolve headers with a single
+canonical header identity without ever touching `node_modules/`.
+
+_Avoid:_ header patch, node_modules shim, VFS hack.
+
+## Host Platform
+
+The operating system executing `xdev` (`linux`, `macos`, or `unsupported`), which
+determines the **Execution Backend**.
+
+_Avoid:_ host OS, target OS (target OS is always iOS/iPadOS).
+
+## Link Verification Gate
+
+An automated post-link inspection run on the compiled `.app` bundle before signing or
+installation: verifying that every Mach-O `@rpath` dynamic library dependency across
+the main executable and embedded frameworks resolves inside `Frameworks/`, and that
+every registered Fabric component class symbol exists in the linked binary.
+
+_Avoid:_ sanity check, smoke test, post-build script.
+
+## Metro Bundler
+
+The JavaScript and asset bundler owned by the **Application Project** (`metro` /
+`expo start`) that serves development bundles and **Fast Refresh** updates or emits
+embedded production bundles.
+
+_Avoid:_ JS compiler, packager server, webpack.
+
+## Native Fingerprint
+
+A deterministic content hash over all inputs that affect the native iOS binary (Expo
+and React Native versions, resolved **Native Modules**, pod/SPM manifests, native
+source trees, `Info.plist`/config-plugin outputs, entitlements, and compiler toolchain
+identity). When the **Native Fingerprint** matches a cached build, `xdev` skips native
+recompilation and jumps straight to JavaScript bundling or **Dev Client** launch.
+
+_Avoid:_ build checksum, cache key, pod hash.
+
+## Native Module
+
+A third-party or first-party iOS native library linked into an **Application Project**,
+supplied via Expo Modules (`@ExpoModule`), React Native TurboModules/Fabric, Nitro
+Modules (`react-native-nitro-modules`), or a pure Swift package.
+
+_Avoid:_ plugin (ambiguous with Expo config plugins), extension, native addon.
+
+## Pod Specification
+
+A CocoaPods `.podspec` or `.podspec.json` file describing a **Native Module**'s source
+globs, header layout, frameworks, resources, subspecs, and compiler settings. On Linux,
+`xdev` evaluates `.podspec` files through a minimal Ruby `Pod::Spec` JSON stub without
+installing or running CocoaPods.
+
+_Avoid:_ CocoaPods manifest, podfile entry, Ruby spec.
+
+## Precompiled Framework
+
+An immutable `.xcframework` (debug/release flavored or configuration-invariant) shipped
+by React Native, Hermes, or an Expo module's `prebuilds/` directory and linked/embedded
+without recompiling its upstream sources.
+
+_Avoid:_ binary blob, vendored framework, static dylib.
+
+## Simulator Interface
+
+Apple's `xcrun simctl` command-line contract (`xtoolbox simctl` on Linux). In Stage 4,
+the **Simulator Interface** is the sole boundary through which `xdev` interacts with
+local iOS simulators; `xdev` never couples to simulator implementation internals.
+
+_Avoid:_ simulator API, xsim bridge, container controller.
+
+## SPM Config
+
+An upstream `spm.config.json` file (and optional checked-in `Package.swift`) shipped
+inside an Expo or React Native package describing SwiftPM targets, **Precompiled
+Frameworks**, `autolinkWhen` build switches, and third-party package constraints.
+
+_Avoid:_ Swift config, Expo package manifest.
+
+## USB Reverse Tunnel
+
+A loopback TCP port forward established over `usbmuxd` between a USB-connected iOS
+device and the host **Metro Bundler** port, enabling reliable **Fast Refresh** without
+Wi-Fi firewall or subnet dependencies.
+
+_Avoid:_ adb reverse, USB proxy, device tunnel.

@@ -1,0 +1,5 @@
+# Stable only. Aligned with StackFlip xsim and xtoolbox toolchains.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy", "rust-src"]
+profile = "minimal"

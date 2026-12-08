@@ -1,0 +1,339 @@
+//! Pure filesystem project detection for Expo, bare React Native, and SwiftPM projects.
+
+use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use crate::error::{ErrorCode, XdevError};
+use crate::model::{HostPlatform, NativeCapabilities, ProjectKind, ProjectLayout, ProjectSummary};
+
+/// Upper bound for reading `package.json` (1 MiB) so malformed inputs cannot exhaust memory.
+pub const PACKAGE_JSON_BYTES_MAX: u64 = 1_048_576;
+
+/// Known Expo app configuration filenames scanned inside a project root.
+const APP_CONFIG_FILES: [&str; 5] = [
+    "app.json",
+    "app.config.js",
+    "app.config.ts",
+    "app.config.cjs",
+    "app.config.mjs",
+];
+
+#[derive(Debug, serde::Deserialize)]
+struct PackageManifest {
+    name: Option<String>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: BTreeMap<String, String>,
+}
+
+impl PackageManifest {
+    fn dependency_version(&self, name: &str) -> Option<&str> {
+        self.dependencies
+            .get(name)
+            .or_else(|| self.dev_dependencies.get(name))
+            .map(String::as_str)
+    }
+}
+
+/// Inspects `project_dir` and classifies the project without reading ambient process globals.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `project_dir` does not exist, is not a directory, contains an
+/// unreadable, oversized, or malformed `package.json`, or matches no supported project kind.
+pub fn detect_project(project_dir: &Path, host: HostPlatform) -> Result<ProjectSummary, XdevError> {
+    if !project_dir.exists() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "project directory does not exist: {}",
+                project_dir.display()
+            ),
+        )
+        .with_hint("pass an existing Expo, React Native, or SwiftPM project directory"));
+    }
+    if !project_dir.is_dir() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("project path is not a directory: {}", project_dir.display()),
+        ));
+    }
+
+    let layout = inspect_layout(project_dir);
+    let has_package_swift = project_dir.join("Package.swift").is_file();
+    let package_json_path = project_dir.join("package.json");
+
+    if package_json_path.is_file() {
+        let manifest = read_package_manifest(&package_json_path)?;
+        return summarize_js_project(project_dir, &manifest, layout, has_package_swift, host);
+    }
+
+    if has_package_swift {
+        return Ok(ProjectSummary {
+            project_dir: project_dir.to_path_buf(),
+            kind: ProjectKind::SwiftPackage,
+            package_name: None,
+            expo_version: None,
+            react_native_version: None,
+            layout,
+            capabilities: NativeCapabilities {
+                has_expo_dev_client: false,
+                has_expo_updates: false,
+                has_nitro_modules: false,
+            },
+            has_package_swift: true,
+            recommended_backend: host.recommended_backend(),
+        });
+    }
+
+    Err(XdevError::new(
+        ErrorCode::ProjectNotFound,
+        format!(
+            "no Expo, React Native, or SwiftPM project found in {}",
+            project_dir.display()
+        ),
+    )
+    .with_hint("expected package.json (with expo or react-native) or Package.swift"))
+}
+
+fn inspect_layout(project_dir: &Path) -> ProjectLayout {
+    let ios_dir = project_dir.join("ios");
+    let has_ios_dir = ios_dir.is_dir();
+    let has_podfile = ios_dir.join("Podfile").is_file();
+    let mut has_app_config = false;
+    for filename in APP_CONFIG_FILES {
+        if project_dir.join(filename).is_file() {
+            has_app_config = true;
+            break;
+        }
+    }
+    ProjectLayout {
+        has_ios_dir,
+        has_podfile,
+        has_app_config,
+    }
+}
+
+fn read_package_manifest(path: &Path) -> Result<PackageManifest, XdevError> {
+    let file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let metadata = file.metadata().map_err(|err| XdevError::io(path, &err))?;
+    if metadata.len() > PACKAGE_JSON_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!(
+                "package.json exceeds {PACKAGE_JSON_BYTES_MAX} bytes ({} bytes): {}",
+                metadata.len(),
+                path.display()
+            ),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    let read_limit = PACKAGE_JSON_BYTES_MAX.saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|err| XdevError::io(path, &err))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > PACKAGE_JSON_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!(
+                "package.json exceeded {PACKAGE_JSON_BYTES_MAX} bytes while reading: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    serde_json::from_slice(&bytes).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid JSON in {}: {err}", path.display()),
+        )
+    })
+}
+
+fn summarize_js_project(
+    project_dir: &Path,
+    manifest: &PackageManifest,
+    layout: ProjectLayout,
+    has_package_swift: bool,
+    host: HostPlatform,
+) -> Result<ProjectSummary, XdevError> {
+    let expo_version = manifest.dependency_version("expo").map(str::to_owned);
+    let react_native_version = manifest
+        .dependency_version("react-native")
+        .map(str::to_owned);
+
+    let kind = if expo_version.is_some() || layout.has_app_config {
+        ProjectKind::Expo
+    } else if react_native_version.is_some() {
+        ProjectKind::BareReactNative
+    } else if has_package_swift {
+        ProjectKind::SwiftPackage
+    } else {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "package.json in {} does not declare expo or react-native",
+                project_dir.display()
+            ),
+        )
+        .with_hint("run inside an Expo or React Native app package directory"));
+    };
+
+    let capabilities = NativeCapabilities {
+        has_expo_dev_client: manifest.dependency_version("expo-dev-client").is_some(),
+        has_expo_updates: manifest.dependency_version("expo-updates").is_some(),
+        has_nitro_modules: manifest
+            .dependency_version("react-native-nitro-modules")
+            .is_some(),
+    };
+
+    Ok(ProjectSummary {
+        project_dir: project_dir.to_path_buf(),
+        kind,
+        package_name: manifest.name.clone(),
+        expo_version,
+        react_native_version,
+        layout,
+        capabilities,
+        has_package_swift,
+        recommended_backend: host.recommended_backend(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::model::ExecutionBackend;
+
+    #[test]
+    fn detects_expo_project_with_native_capabilities() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{
+                "name": "@medmate/mobile",
+                "dependencies": {
+                    "expo": "~58.0.26",
+                    "react-native": "0.88.1",
+                    "expo-dev-client": "~58.0.0",
+                    "expo-updates": "~58.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("ios")).unwrap();
+        fs::write(dir.path().join("ios/Podfile"), "platform :ios, '16.4'\n").unwrap();
+        fs::write(dir.path().join("app.config.js"), "module.exports = {};\n").unwrap();
+
+        let summary = detect_project(dir.path(), HostPlatform::Linux).unwrap();
+        assert_eq!(summary.kind, ProjectKind::Expo);
+        assert_eq!(summary.package_name.as_deref(), Some("@medmate/mobile"));
+        assert_eq!(summary.expo_version.as_deref(), Some("~58.0.26"));
+        assert_eq!(summary.react_native_version.as_deref(), Some("0.88.1"));
+        assert!(summary.layout.has_ios_dir);
+        assert!(summary.layout.has_podfile);
+        assert!(summary.layout.has_app_config);
+        assert!(summary.capabilities.has_expo_dev_client);
+        assert!(summary.capabilities.has_expo_updates);
+        assert!(!summary.capabilities.has_nitro_modules);
+        assert_eq!(summary.recommended_backend, ExecutionBackend::LinuxNative);
+    }
+
+    #[test]
+    fn detects_bare_react_native_with_nitro_on_macos() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{
+                "name": "bare-nitro-app",
+                "dependencies": {
+                    "react-native": "0.86.2",
+                    "react-native-nitro-modules": "0.37.1"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let summary = detect_project(dir.path(), HostPlatform::MacOs).unwrap();
+        assert_eq!(summary.kind, ProjectKind::BareReactNative);
+        assert!(summary.capabilities.has_nitro_modules);
+        assert_eq!(
+            summary.recommended_backend,
+            ExecutionBackend::MacOsPassthrough
+        );
+    }
+
+    #[test]
+    fn detects_swift_package_without_package_json() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("Package.swift"),
+            "// swift-tools-version: 6.0\n",
+        )
+        .unwrap();
+
+        let summary = detect_project(dir.path(), HostPlatform::Linux).unwrap();
+        assert_eq!(summary.kind, ProjectKind::SwiftPackage);
+        assert!(summary.has_package_swift);
+    }
+
+    #[test]
+    fn rejects_empty_directory() {
+        let dir = TempDir::new().unwrap();
+        let err = detect_project(dir.path(), HostPlatform::Linux).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+    }
+
+    #[test]
+    fn rejects_non_mobile_node_package() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "plain-web", "dependencies": {"react": "19.0.0"}}"#,
+        )
+        .unwrap();
+
+        let err = detect_project(dir.path(), HostPlatform::Linux).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+    }
+
+    #[test]
+    fn rejects_malformed_package_json() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("package.json"), "{ not valid json").unwrap();
+
+        let err = detect_project(dir.path(), HostPlatform::Linux).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidManifest);
+    }
+
+    #[test]
+    fn rejects_oversized_package_json() {
+        let dir = TempDir::new().unwrap();
+        let oversized = " ".repeat(usize::try_from(PACKAGE_JSON_BYTES_MAX + 16).unwrap());
+        fs::write(dir.path().join("package.json"), oversized).unwrap();
+
+        let err = detect_project(dir.path(), HostPlatform::Linux).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ManifestTooLarge);
+    }
+
+    #[test]
+    fn rejects_missing_directory_and_file_path() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let err_missing = detect_project(&missing, HostPlatform::Linux).unwrap_err();
+        assert_eq!(err_missing.code(), ErrorCode::ProjectNotFound);
+
+        let regular_file = dir.path().join("README.md");
+        fs::write(&regular_file, "hello").unwrap();
+        let err_file = detect_project(&regular_file, HostPlatform::Linux).unwrap_err();
+        assert_eq!(err_file.code(), ErrorCode::ProjectNotFound);
+    }
+}

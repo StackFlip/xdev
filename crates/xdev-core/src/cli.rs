@@ -1,0 +1,542 @@
+//! Pure CLI parsing and command execution for `xdev`.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::cli_run_ios::parse_run_ios_args;
+use crate::cli_start::parse_start_args;
+use crate::detect::detect_project;
+use crate::error::{ErrorCode, XdevError};
+use crate::model::{HostPlatform, OutputFormat, ProjectSummary, RunIosOptions, StartOptions};
+
+/// Upper bound on accepted CLI argument tokens to prevent pathological invocations.
+pub const ARGS_COUNT_MAX: usize = 256;
+
+/// Workspace version embedded at compile time.
+pub const XDEV_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Exit code indicating clean success.
+pub const EXIT_OK: u8 = 0;
+
+/// Exit code indicating user/argument/project error or unimplemented stage.
+pub const EXIT_ERROR: u8 = 1;
+
+/// Parsed top-level CLI command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Print top-level usage text.
+    Help,
+    /// Print `xdev` version string.
+    Version,
+    /// Inspect and classify a mobile project directory.
+    Detect {
+        /// Project root path to inspect.
+        project_dir: PathBuf,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Build, install, and launch an iOS app (`expo run:ios` drop-in).
+    RunIos(RunIosOptions),
+    /// Start the Metro bundler and HMR lifecycle (`expo start` drop-in).
+    Start(StartOptions),
+}
+
+/// Parses CLI arguments (excluding `argv[0]`) without reading ambient process globals.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when argument bounds are exceeded, a subcommand is unrecognized,
+/// or any subcommand flag fails validation.
+pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, XdevError> {
+    if args.len() > ARGS_COUNT_MAX {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("argument count exceeds limit of {ARGS_COUNT_MAX}"),
+        ));
+    }
+
+    let Some(first) = args.first() else {
+        return Ok(Command::Help);
+    };
+
+    let rest = args.get(1..).unwrap_or(&[]);
+    match first.as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => Ok(Command::Version),
+        "detect" => parse_detect_args(rest, default_dir),
+        "run:ios" => {
+            if has_help_flag(rest) {
+                return Ok(Command::Help);
+            }
+            Ok(Command::RunIos(parse_run_ios_args(rest, default_dir)?))
+        }
+        "run" => parse_run_subcommand(rest, default_dir),
+        "start" => {
+            if has_help_flag(rest) {
+                return Ok(Command::Help);
+            }
+            Ok(Command::Start(parse_start_args(rest, default_dir)?))
+        }
+        unknown => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("unknown command '{unknown}'"),
+        )
+        .with_hint("expected one of: detect, run:ios, start, --help, --version")),
+    }
+}
+
+fn parse_run_subcommand(args: &[String], default_dir: &Path) -> Result<Command, XdevError> {
+    let Some(platform) = args.first() else {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "missing platform after `run` (expected `xdev run:ios` or `xdev run ios`)",
+        ));
+    };
+    let rest = args.get(1..).unwrap_or(&[]);
+    if platform == "ios" {
+        if has_help_flag(rest) {
+            return Ok(Command::Help);
+        }
+        return Ok(Command::RunIos(parse_run_ios_args(rest, default_dir)?));
+    }
+    Err(XdevError::new(
+        ErrorCode::InvalidArgument,
+        format!("unsupported `run` target '{platform}' (only `ios` is supported)"),
+    ))
+}
+
+fn parse_detect_args(args: &[String], default_dir: &Path) -> Result<Command, XdevError> {
+    let mut project_dir = default_dir.to_path_buf();
+    let mut positional_set = false;
+    let mut output_format = OutputFormat::Human;
+
+    for token in args {
+        match token.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--json" => output_format = OutputFormat::Json,
+            other if other.starts_with('-') => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("unknown flag for detect: '{other}'"),
+                ));
+            }
+            path_arg => {
+                if positional_set {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("unexpected positional argument for detect: '{path_arg}'"),
+                    ));
+                }
+                project_dir = PathBuf::from(path_arg);
+                positional_set = true;
+            }
+        }
+    }
+
+    Ok(Command::Detect {
+        project_dir,
+        output_format,
+    })
+}
+
+fn has_help_flag(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-h" || arg == "--help")
+}
+
+/// Executes a parsed [`Command`] writing primary output to `stdout` and diagnostics to `stderr`.
+///
+/// In `--json` mode, `stdout` emits only valid JSON and human diagnostics never appear on `stdout`.
+#[must_use]
+pub fn execute(
+    command: &Command,
+    host: HostPlatform,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match command {
+        Command::Help => exit_for_write(&write!(stdout, "{}", usage_text())),
+        Command::Version => exit_for_write(&writeln!(stdout, "xdev {XDEV_VERSION}")),
+        Command::Detect {
+            project_dir,
+            output_format,
+        } => run_detect(project_dir, host, *output_format, stdout, stderr),
+        Command::RunIos(options) => run_stage_gated(
+            "run:ios",
+            &options.project_dir,
+            host,
+            options.output_format,
+            "Stage 1 (Pod/SwiftPM compiler + USB install) implements `xdev run:ios`",
+            stdout,
+            stderr,
+        ),
+        Command::Start(options) => run_stage_gated(
+            "start",
+            &options.project_dir,
+            host,
+            options.output_format,
+            "Stage 2 (Metro + USB/LAN HMR lifecycle) implements `xdev start`",
+            stdout,
+            stderr,
+        ),
+    }
+}
+
+fn exit_for_write(result: &std::io::Result<()>) -> u8 {
+    if result.is_ok() { EXIT_OK } else { EXIT_ERROR }
+}
+
+fn run_detect(
+    project_dir: &Path,
+    host: HostPlatform,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match detect_project(project_dir, host) {
+        Ok(summary) => write_project_summary(&summary, output_format, stdout),
+        Err(err) => emit_error(&err, output_format, stdout, stderr),
+    }
+}
+
+fn run_stage_gated(
+    command_name: &str,
+    project_dir: &Path,
+    host: HostPlatform,
+    output_format: OutputFormat,
+    stage_note: &str,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let summary = match detect_project(project_dir, host) {
+        Ok(summary) => summary,
+        Err(err) => return emit_error(&err, output_format, stdout, stderr),
+    };
+
+    let err = XdevError::new(
+        ErrorCode::StageUnimplemented,
+        format!(
+            "`xdev {command_name}` is not yet implemented in Stage 0 (detected {:?} project for {:?} backend)",
+            summary.kind, summary.recommended_backend
+        ),
+    )
+    .with_hint(stage_note);
+    emit_error(&err, output_format, stdout, stderr)
+}
+
+fn write_project_summary(
+    summary: &ProjectSummary,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+) -> u8 {
+    match output_format {
+        OutputFormat::Json => match serde_json::to_string_pretty(summary) {
+            Ok(json) => exit_for_write(&writeln!(stdout, "{json}")),
+            Err(_) => EXIT_ERROR,
+        },
+        OutputFormat::Human => exit_for_write(&write_human_summary(summary, stdout)),
+    }
+}
+
+fn write_human_summary(summary: &ProjectSummary, stdout: &mut dyn Write) -> std::io::Result<()> {
+    writeln!(stdout, "project_dir: {}", summary.project_dir.display())?;
+    writeln!(stdout, "kind: {:?}", summary.kind)?;
+    writeln!(stdout, "backend: {:?}", summary.recommended_backend)?;
+    if let Some(name) = &summary.package_name {
+        writeln!(stdout, "package: {name}")?;
+    }
+    if let Some(expo) = &summary.expo_version {
+        writeln!(stdout, "expo: {expo}")?;
+    }
+    if let Some(rn) = &summary.react_native_version {
+        writeln!(stdout, "react_native: {rn}")?;
+    }
+    Ok(())
+}
+
+/// Formats and emits an [`XdevError`] according to output format discipline.
+#[must_use]
+pub fn emit_error(
+    err: &XdevError,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match output_format {
+        OutputFormat::Json => {
+            #[derive(serde::Serialize)]
+            struct ErrorPayload<'a> {
+                ok: bool,
+                code: ErrorCode,
+                message: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                hint: Option<&'a str>,
+            }
+            let payload = ErrorPayload {
+                ok: false,
+                code: err.code(),
+                message: err.message(),
+                hint: err.hint(),
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&payload)
+                && writeln!(stdout, "{json}").is_err()
+            {
+                return EXIT_ERROR;
+            }
+        }
+        OutputFormat::Human => {
+            if writeln!(stderr, "error: {err}").is_err() {
+                return EXIT_ERROR;
+            }
+        }
+    }
+    EXIT_ERROR
+}
+
+/// Returns the static top-level help text for `xdev`.
+#[must_use]
+pub const fn usage_text() -> &'static str {
+    "xdev — Build, install, and live-reload iOS apps on Linux (macOS passthrough)\n\
+\n\
+USAGE:\n\
+  xdev detect [dir] [--json]\n\
+  xdev run:ios [dir] [options]\n\
+  xdev start [dir] [options]\n\
+  xdev --help | --version\n\
+\n\
+RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path):\n\
+  -d, --device [name|generic]   Target device/simulator or generic build\n\
+      --configuration <cfg>     Debug (default) or Release\n\
+  -p, --port <port>             Metro bundler port (default: 8081)\n\
+      --scheme [scheme]         Xcode scheme name\n\
+      --binary <path>           Prebuilt .app/.ipa to install\n\
+  -o, --output <path>           Output path for build artifact\n\
+      --dev-client <ipa>        Install prebuilt Dev Client IPA and start Metro\n\
+      --no-build-cache          Bypass cached native build artifacts\n\
+      --no-install              Build without installing to a device\n\
+      --no-bundler              Skip starting the Metro bundler\n\
+      --unstable-rebundle       Re-embed JS without rebuilding native targets\n\
+      --json                    Emit machine-readable JSON on stdout\n\
+\n\
+START OPTIONS (matches `expo start`):\n\
+  -a, --android | -i, --ios | -w, --web   Open target platform\n\
+  -d, --dev-client | -g, --go             Target Dev Client or Expo Go\n\
+  -c, --clear, --reset-cache              Clear bundler caches\n\
+  -m, --host <lan|tunnel|localhost>       Host reachability mode\n\
+      --lan | --tunnel [provider] | --localhost\n\
+      --no-dev | --minify | --offline | --https\n\
+      --max-workers <n> | --scheme <name> | -p, --port <port>\n\
+      --private-key-path <path> | --json\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::model::{
+        BuildCachePolicy, BuildConfiguration, BundleMode, BundlerPolicy, CacheResetPolicy,
+        DeviceSelector, InstallPolicy, MetroHostMode, MinifyPolicy, NetworkMode,
+        StartRuntimeTarget, TransportScheme,
+    };
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parses_run_ios_flags_matching_expo_cli() {
+        let parsed = parse_command(
+            &args(&[
+                "run:ios",
+                "apps/mobile",
+                "--configuration",
+                "Release",
+                "-d",
+                "My iPad",
+                "-p",
+                "8082",
+                "--scheme",
+                "MedMate",
+                "--dev-client",
+                "dev.ipa",
+                "--no-build-cache",
+                "--no-install",
+                "--no-bundler",
+                "--json",
+            ]),
+            Path::new("/workspace"),
+        )
+        .unwrap();
+
+        let Command::RunIos(opts) = parsed else {
+            panic!("expected RunIos command");
+        };
+        assert_eq!(opts.project_dir, PathBuf::from("apps/mobile"));
+        assert_eq!(opts.configuration, BuildConfiguration::Release);
+        assert_eq!(opts.device, DeviceSelector::Named("My iPad".to_owned()));
+        assert_eq!(opts.port, 8082);
+        assert_eq!(opts.scheme.as_deref(), Some("MedMate"));
+        assert_eq!(opts.dev_client_ipa, Some(PathBuf::from("dev.ipa")));
+        assert_eq!(opts.build_cache, BuildCachePolicy::Bypass);
+        assert_eq!(opts.install, InstallPolicy::SkipInstall);
+        assert_eq!(opts.bundler, BundlerPolicy::Skip);
+        assert_eq!(opts.output_format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn parses_run_ios_generic_device_and_space_alias() {
+        let parsed = parse_command(
+            &args(&["run", "ios", "--device", "generic"]),
+            Path::new("/app"),
+        )
+        .unwrap();
+        let Command::RunIos(opts) = parsed else {
+            panic!("expected RunIos command");
+        };
+        assert_eq!(opts.project_dir, PathBuf::from("/app"));
+        assert_eq!(opts.device, DeviceSelector::GenericBuildOnly);
+    }
+
+    #[test]
+    fn parses_start_flags_matching_expo_cli() {
+        let parsed = parse_command(
+            &args(&[
+                "start",
+                "-i",
+                "--dev-client",
+                "--clear",
+                "--localhost",
+                "--no-dev",
+                "--minify",
+                "--offline",
+                "--https",
+                "--max-workers",
+                "4",
+                "-p",
+                "8090",
+                "--scheme",
+                "medmate",
+            ]),
+            Path::new("/app"),
+        )
+        .unwrap();
+
+        let Command::Start(opts) = parsed else {
+            panic!("expected Start command");
+        };
+        assert!(opts.platforms.ios);
+        assert!(!opts.platforms.android);
+        assert_eq!(opts.runtime_target, StartRuntimeTarget::DevClient);
+        assert_eq!(opts.cache_reset, CacheResetPolicy::Clear);
+        assert_eq!(opts.host_mode, MetroHostMode::Localhost);
+        assert_eq!(opts.bundle_mode, BundleMode::Production);
+        assert_eq!(opts.minify, MinifyPolicy::Minify);
+        assert_eq!(opts.network_mode, NetworkMode::Offline);
+        assert_eq!(opts.transport, TransportScheme::Https);
+        assert_eq!(opts.max_workers, Some(4));
+        assert_eq!(opts.port, 8090);
+        assert_eq!(opts.scheme.as_deref(), Some("medmate"));
+    }
+
+    #[test]
+    fn rejects_invalid_flags_and_negative_space_inputs() {
+        assert_eq!(
+            parse_command(&args(&["run:ios", "-p", "0"]), Path::new("/a"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            parse_command(
+                &args(&["run:ios", "--configuration", "Beta"]),
+                Path::new("/a")
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            parse_command(&args(&["start", "--dev-client", "--go"]), Path::new("/a"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            parse_command(&args(&["start", "--lan", "--localhost"]), Path::new("/a"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            parse_command(&args(&["start", "--max-workers", "0"]), Path::new("/a"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            parse_command(&args(&["unknown-cmd"]), Path::new("/a"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+
+        let too_many: Vec<String> = (0..=ARGS_COUNT_MAX).map(|_| "--json".to_owned()).collect();
+        assert_eq!(
+            parse_command(&too_many, Path::new("/a"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn execute_detect_json_emits_valid_json_only_on_stdout() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "demo", "dependencies": {"expo": "~58.0.26"}}"#,
+        )
+        .unwrap();
+
+        let cmd = Command::Detect {
+            project_dir: dir.path().to_path_buf(),
+            output_format: OutputFormat::Json,
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = execute(&cmd, HostPlatform::Linux, &mut stdout, &mut stderr);
+        assert_eq!(code, EXIT_OK);
+        assert_eq!(stderr, [] as [u8; 0]);
+
+        let parsed: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["kind"], "expo");
+        assert_eq!(parsed["recommended_backend"], "linux_native");
+    }
+
+    #[test]
+    fn execute_stage_gated_run_ios_reports_clean_json_error() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "demo", "dependencies": {"expo": "~58.0.26"}}"#,
+        )
+        .unwrap();
+
+        let cmd = parse_command(
+            &args(&["run:ios", dir.path().to_str().unwrap(), "--json"]),
+            dir.path(),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = execute(&cmd, HostPlatform::Linux, &mut stdout, &mut stderr);
+        assert_eq!(code, EXIT_ERROR);
+        assert_eq!(stderr, [] as [u8; 0]);
+
+        let parsed: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["code"], "stage_unimplemented");
+    }
+}
