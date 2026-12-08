@@ -7,9 +7,9 @@
 
 Compiling real Expo/React Native apps on Linux requires turning ~40–60 heterogeneous
 iOS native libraries into an arm64 Darwin `.app` bundle without `xcodebuild`,
-CocoaPods, or macOS. Empirical builds of two real applications — `music-app` (Expo
+CocoaPods, or macOS. Empirical builds of two real applications, `music-app` (Expo
 `57.0.18`, RN `0.86.2`, 16 native packages including Nitro Modules) and MedMate (Expo
-`58.0.26`, RN `0.88.1`, 39 Expo modules / 40 Expo pods + 14 RN autolinked pods) —
+`58.0.26`, RN `0.88.1`, 39 Expo modules / 40 Expo pods + 14 RN autolinked pods),
 revealed critical ground truth:
 
 1. **Expo SDK 58+ is actively migrating to SwiftPM:** 31 of MedMate's 40 Expo pods
@@ -59,7 +59,7 @@ zero GNUstep runtime**:
    - For **NitroUI** projects (`ProjectKind::NitroUi`), invoke `nitro-ui prepare` (or
      read `nitro.json` specs directly) and consume the generated `.nitro/` SwiftPM
      wrapper manifests (`Package.swift`) directly alongside the permanent
-     `ios/*.xcodeproj` metadata — requiring zero CocoaPods and zero Ruby evaluation.
+     `ios/*.xcodeproj` metadata, requiring zero CocoaPods and zero Ruby evaluation.
 2. **Minimal Ruby `Pod::Spec` JSON stub fallback:** For pods without `spm.config.json`,
    evaluate the `.podspec` using a tiny, sandboxed ~120-line Ruby `Pod::Spec` DSL stub
    (invoked with system `ruby` and emitting normalized JSON to stdout) rather than

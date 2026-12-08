@@ -1,10 +1,10 @@
 # xdev
 
-**Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux — with transparent macOS passthrough.**
+**Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux, with transparent macOS passthrough.**
 
 `xdev` is StackFlip's single-binary Rust CLI (MIT-licensed, managed by `xtoolbox` in Stage 4) that replaces the macOS-only iOS native build-and-run step (`expo run:ios`, `react-native run-ios`, `nitro-ui` iOS runs) on Linux while consuming upstream frameworks unchanged.
 
-- **Multi-framework iOS runner:** works with **Expo**, **bare React Native** (including Nitro Modules), **NitroUI** (`nitro-ui-renderer` / `nitro-ui-cli` / `.nitro/` SwiftPM packages), and native SwiftPM packages — detected automatically via `xdev detect`.
+- **Multi-framework iOS runner:** works with **Expo**, **bare React Native** (including Nitro Modules), **NitroUI** (`nitro-ui-renderer` / `nitro-ui-cli` / `.nitro/` SwiftPM packages), and native SwiftPM packages, detected automatically via `xdev detect`.
 - **Zero framework forks:** upstream `expo`, `@expo/cli`, `react-native`, Metro, and `nitro-ui-*` (`create-nitro-ui`, `nitro-ui-cli`, `nitro-ui-renderer`, Rolldown, Hermes) stay untouched in the app's `node_modules/`.
 - **Transparent macOS passthrough:** on macOS, `xdev` delegates straight to real `expo run:ios`, `react-native run-ios`, or `nitro-ui` + Xcode so teams share one command across Linux and macOS (ADR-001).
 - **Hard boundary with `xsim`:** `xdev` never couples to `xsim` internals, container runtimes, or host storage layouts. When simulator execution arrives in Stage 4, `xdev` talks strictly to Apple's `simctl` CLI interface (`xtoolbox simctl`).

@@ -43,7 +43,7 @@ broken_intra_doc_links = "deny"
 unescaped_backticks = "warn"
 
 [workspace.lints.clippy]
-# Base groups (`all` covers correctness, suspicious, complexity, perf, and style —
+# Base groups (`all` covers correctness, suspicious, complexity, perf, and style,
 # including disallowed_methods, disallowed_macros, disallowed_types, missing_safety_doc,
 # and excessive_nesting). Wholesale `restriction`, `nursery`, and `cargo` are intentionally omitted.
 all = { level = "deny", priority = -1 }

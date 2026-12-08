@@ -52,7 +52,7 @@ Several architectural forks in the road had to be resolved before writing Stage 
 ### Positive
 
 - **Zero upstream maintenance tax:** upgrading an app from Expo SDK 57 to SDK 58 or
-  React Native 0.86 to 0.88 requires no forked npm releases — users bump `package.json`
+  React Native 0.86 to 0.88 requires no forked npm releases; users bump `package.json`
   normally.
 - **Single command for mixed-OS teams:** CI scripts and developer docs run `xdev run:ios`
   and `xdev start` identically on Linux and macOS.

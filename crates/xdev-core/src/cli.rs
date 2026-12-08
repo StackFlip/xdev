@@ -298,7 +298,7 @@ pub fn emit_error(
 /// Returns the static top-level help text for `xdev`.
 #[must_use]
 pub const fn usage_text() -> &'static str {
-    "xdev — Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux (macOS passthrough)\n\
+    "xdev: Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux (macOS passthrough)\n\
 \n\
 USAGE:\n\
   xdev detect [dir] [--json]\n\

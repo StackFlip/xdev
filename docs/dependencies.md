@@ -12,7 +12,7 @@ replaced by `std` without undue risk or complexity.
 | `serde_json` | `=1.0.154` | Workspace | Standards-compliant JSON parser/emitter for `package.json`, Expo autolinking outputs, and clean `--json` stdout formatting. |
 | `tempfile` | `=3.27.0` | Dev-only (`[dev-dependencies]`) | Hermetic temporary directories with guaranteed cleanup for offline unit and CLI integration tests. |
 
-## Deferred candidates (not yet added — require Stage PR approval)
+## Deferred candidates (not yet added; require Stage PR approval)
 
 The following crates are anticipated for Stages 1–3 and will be reviewed and added to
 `Cargo.toml` only when their stage starts:

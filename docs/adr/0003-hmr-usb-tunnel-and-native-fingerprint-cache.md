@@ -8,7 +8,7 @@
 Empirical builds of MedMate on Linux show that a clean native compile of 54 pods takes
 ~11 minutes, and an incremental SwiftPM rebuild still takes several minutes. Yet 95%+
 of day-to-day React Native and Expo iteration touches only TypeScript/JavaScript, styles,
-and JS assets — zero native code changes.
+and JS assets, with zero native code changes.
 
 Furthermore, embedding a development JS bundle without a live **Metro Bundler** crashes
 Expo SDK 57+ at launch because the devtools WebSocket expects a reachable server. On
@@ -22,8 +22,8 @@ iteration loop through three coordinated mechanisms:
 
 1. **USB Reverse Tunnel + auto-LAN dev-server HMR lifecycle (`xdev start` and `xdev run:ios`):**
    - Spawn the **Application Project**'s own dev server (**Metro Bundler** via
-     `expo start` / `metro` for Expo and bare React Native — resolving the entry point
-     to an absolute path for pnpm/yarn/npm monorepos — or the **NitroUI** Rolldown dev
+     `expo start` / `metro` for Expo and bare React Native, resolving the entry point
+     to an absolute path for pnpm/yarn/npm monorepos, or the **NitroUI** Rolldown dev
      server via `nitro-ui` for `ProjectKind::NitroUi`).
    - When targeting a USB-connected device with `--localhost` (or as automatic fallback
      when LAN reachability fails), establish a pure-Rust **USB Reverse Tunnel** over
@@ -38,7 +38,7 @@ iteration loop through three coordinated mechanisms:
      **Dev Client** `.ipa` directly.
    - `xdev` verifies the archive, re-signs and installs it onto the USB-connected device
      via `xtool`, starts Metro + the **USB Reverse Tunnel**, and opens the app directly
-     into **Fast Refresh** — skipping native compilation completely on day one.
+     into **Fast Refresh**, skipping native compilation completely on day one.
 3. **Content-hashed **Native Fingerprint** cache (Stage 3):**
    - Compute a deterministic SHA-256 **Native Fingerprint** across all native-affecting
      inputs: resolved Expo/RN/NitroUI/pod versions, `spm.config.json`, `nitro.json`,

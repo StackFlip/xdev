@@ -58,8 +58,8 @@ capping at fixed small stdout buffers).
 ## Errors
 
 - Every error is handled. `unwrap`, `expect`, and `panic!` are denied outside tests.
-- External failures — missing tools, invalid flags, malformed JSON, flaky Maven Central
-  downloads, expired Apple sessions, unsigned entitlements, missing devices — are normal
+- External failures (missing tools, invalid flags, malformed JSON, flaky Maven Central
+  downloads, expired Apple sessions, unsigned entitlements, missing devices) are normal
   runtime errors surfaced as structured [`XdevError`] values with actionable hints.
 - Unchecked slice indexing and string slicing are denied; use `.get(...)` or explicit
   bounds checks.

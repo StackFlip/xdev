@@ -4,10 +4,10 @@ Ground-truth native dependency surface audited on **2026-12-08** against two rea
 production/prototype Expo apps on Linux:
 
 1. **MedMate** (`Expo 58.0.26`, `React Native 0.88.1`, `deploymentTarget: 16.4`,
-   `newArchEnabled: true`, pnpm monorepo under `apps/mobile`) — **40 Expo pods** (39
+   `newArchEnabled: true`, pnpm monorepo under `apps/mobile`): **40 Expo pods** (39
    packages; `expo-modules-core` exports 2 pods) + **14 React Native autolinked pods**
    (71 Fabric UI components linked in the empirical Linux `MedMate.app` build).
-2. **`music-app`** (`Expo 57.0.18`, `React Native 0.86.2`, Nitro Modules + MMKV v4) —
+2. **`music-app`** (`Expo 57.0.18`, `React Native 0.86.2`, Nitro Modules + MMKV v4):
    **17 Expo pods** + **7 React Native autolinked pods**.
 
 This inventory drives Stage 1's **Build Graph** compiler (ADR-002) and regression
@@ -26,7 +26,7 @@ fixture coverage.
 | Android-only Expo packages skipped on iOS | 2 (`expo-intent-launcher`, `expo-navigation-bar`) | 0 |
 | Nitro Modules (`react-native-nitro-modules`) | No (`mmkv` v3 C++/ObjC++) | Yes (`mmkv` v4 `NitroMmkv`) |
 
-## MedMate — Expo autolinked pods (40)
+## MedMate: Expo autolinked pods (40)
 
 Resolved via `expo-modules-autolinking resolve --json --platform ios`:
 
@@ -73,7 +73,7 @@ Resolved via `expo-modules-autolinking resolve --json --platform ios`:
 | `expo-dev-menu` | `expo-dev-menu` | `58.0.13` | No | No | No | `.m`, `.swift` | `debugOnly: true`; Stage 2 Dev Client |
 | `expo-dev-menu-interface` | `expo-dev-menu-interface` | `58.0.2` | Yes | No | Yes | `.swift` | SPM config |
 
-## MedMate — React Native autolinked pods (14)
+## MedMate: React Native autolinked pods (14)
 
 Resolved via `expo-modules-autolinking react-native-config --json --platform ios` (all
 14 currently lack `spm.config.json` and use the Stage 1 Ruby `Pod::Spec` JSON stub):
@@ -134,7 +134,7 @@ Every invariant below was proven directly on MedMate (`Expo 58.0.26` / `RN 0.88.
 6. **Post-link **Link Verification Gate**:**
    - Walk Mach-O `@rpath` dependencies across the main executable and all embedded
      frameworks to ensure every required framework (e.g. `expo-image`'s 5 prebuilt
-     frameworks including `SDWebImage.framework`) is embedded before install — preventing
+     frameworks including `SDWebImage.framework`) is embedded before install, preventing
      `dyld` launch crashes.
    - Stream symbol table inspection (without small fixed stdout buffers; MedMate's
      symbol dump exceeds 1 MiB) to confirm all 71 Fabric components exist in the binary.
