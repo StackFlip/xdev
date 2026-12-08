@@ -4,19 +4,21 @@ Every crate dependency in `xdev` is pinned to an exact version in the root
 [Cargo.toml](../Cargo.toml) and requires an entry here justifying why it cannot be
 replaced by `std` without undue risk or complexity.
 
-## Approved dependencies (Stage 0)
+## Approved dependencies
 
 | Crate | Version | Scope | Why it is needed |
 | :--- | :--- | :--- | :--- |
-| `serde` | `=1.0.229` | Workspace (`derive`) | Typed, zero-boilerplate serialization for `--json` CLI output and deserialization of `package.json`, `spm.config.json`, autolinking JSON, and `Pod::Spec` JSON. |
-| `serde_json` | `=1.0.154` | Workspace | Standards-compliant JSON parser/emitter for `package.json`, Expo autolinking outputs, and clean `--json` stdout formatting. |
+| `flate2` | `=1.1.11` | `xdev-runtime` (`rust_backend`) | Pure-Rust streaming gzip decompression for Maven XCFramework and Expo prebuild `.tar.gz` archives without system C zlib coupling. |
+| `plist` | `=1.10.5` | Workspace (`serde`) | Spec-compliant XML/binary plist parsing and emission for `Info.plist`, `Expo.plist`, bundle metadata, XCFrameworks, and `usbmuxd` framing. |
+| `rustix` | `=1.1.6` | `xdev-runtime` (`fs`, `std`) | Safe advisory `flock` locking for concurrent artifact downloads and cache writes without `unsafe`. |
+| `semver` | `=1.0.28` | Workspace | Exact version comparison for toolchain floor checks (`xtool >= 1.24.0`), React Native minor parsing, and Swift versions. |
+| `serde` | `=1.0.229` | Workspace (`derive`) | Typed serialization for `--json` CLI output and deserialization of `package.json`, `spm.config.json`, autolinking JSON, and `Pod::Spec` JSON. |
+| `serde_json` | `=1.0.154` | Workspace | Standards-compliant JSON parser/emitter for manifests, autolinking outputs, and clean `--json` stdout formatting. |
+| `sha2` | `=0.10.9` | Workspace | Streaming SHA-256 verification of downloaded archives and deterministic Stage 3 Native Fingerprint hashing. |
+| `tar` | `=0.4.46` | `xdev-runtime` | Streaming `.tar` archive extraction with explicit path-traversal and symlink containment validation. |
 | `tempfile` | `=3.27.0` | Dev-only (`[dev-dependencies]`) | Hermetic temporary directories with guaranteed cleanup for offline unit and CLI integration tests. |
+| `ureq` | `=3.4.0` | `xdev-runtime` (`rustls`, `gzip`) | Minimal, synchronous, pure-Rust TLS HTTPS client for resumable Maven Central artifact downloads. |
 
 ## Deferred candidates (not yet added; require Stage PR approval)
 
-The following crates are anticipated for Stages 1–3 and will be reviewed and added to
-`Cargo.toml` only when their stage starts:
-
-- **Stage 1:** `sha2` (artifact/download verification), `plist` (recursive `Info.plist` / `Expo.plist` reading & substitution), `flate2` + `tar` (streaming extraction of Maven XCFramework archives), `ureq` (resumable, bounded HTTPS downloads of React Native / Hermes artifacts), `rustix` (safe advisory `flock` without `unsafe`).
-- **Stage 2:** `usbmuxd` TCP framing (prefer pure Rust over Unix socket `/var/run/usbmuxd` with zero C dependencies unless a vetted crate is justified).
-- **Stage 3:** `blake3` or `sha2` (reuse `sha2` for **Native Fingerprint** hashing unless profiling proves a bottleneck).
+- None currently; Stage 2 `usbmuxd` framing uses `std::os::unix::net::UnixStream` + `plist`, and Stage 3 fingerprinting reuses `sha2`.

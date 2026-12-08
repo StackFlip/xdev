@@ -10,6 +10,8 @@ pub mod detect;
 pub mod error;
 pub mod glob;
 pub mod model;
+pub mod overlay;
 pub mod pbxproj;
+pub mod plist_util;
 pub mod podspec;
 pub mod spm_config;

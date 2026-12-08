@@ -40,6 +40,7 @@ doc-valid-idents = [
     "TigerStyle",
     "UIKit",
     "XCFramework",
+    "XCFrameworks",
     "Xcode",
     "iOS",
     "iPadOS",
