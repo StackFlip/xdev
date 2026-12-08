@@ -59,6 +59,43 @@ fn detect_json_succeeds_for_hermetic_expo_fixture() {
 }
 
 #[test]
+fn detect_json_succeeds_for_hermetic_nitro_ui_fixture() {
+    let dir = TempDir::new().unwrap();
+    fs::write(
+        dir.path().join("package.json"),
+        r#"{
+            "name": "nitro-ui-fixture",
+            "dependencies": {
+                "nitro-ui-renderer": "0.2.0",
+                "nitro-ui-core": "0.2.0"
+            },
+            "devDependencies": {
+                "nitro-ui-cli": "0.2.0"
+            }
+        }"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("app.json"), r#"{"name": "NitroFixture"}"#).unwrap();
+    fs::create_dir(dir.path().join("ios")).unwrap();
+    fs::create_dir(dir.path().join(".nitro")).unwrap();
+
+    let out = Command::new(xdev_bin())
+        .args(["detect", dir.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stderr, [] as [u8; 0]);
+
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["kind"], "nitro_ui");
+    assert_eq!(parsed["package_name"], "nitro-ui-fixture");
+    assert_eq!(parsed["nitro_ui_version"], "0.2.0");
+    assert_eq!(parsed["layout"]["has_ios_dir"], true);
+    assert_eq!(parsed["layout"]["has_podfile"], false);
+    assert_eq!(parsed["has_nitro_dir"], true);
+}
+
+#[test]
 fn invalid_flag_writes_human_error_to_stderr_only() {
     let out = Command::new(xdev_bin())
         .args(["run:ios", "--nonexistent-flag"])

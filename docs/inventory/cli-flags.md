@@ -62,6 +62,16 @@ Also accepts the two-word alias `xdev run ios [dir] [options]`.
 
 | Command | Stage | Purpose |
 | :--- | :---: | :--- |
-| `xdev detect [dir] [--json]` | **Stage 0 (implemented)** | Classify **Application Project** (`expo`, `bare_react_native`, `swift_package`), inspect `ios/`/`Podfile`/`app.config.*`/capabilities, and print selected **Execution Backend**. |
+| `xdev detect [dir] [--json]` | **Stage 0 (implemented)** | Classify **Application Project** (`expo`, `bare_react_native`, `nitro_ui`, `swift_package`), inspect `ios/`/`Podfile`/`app.config.*`/`.nitro/`/capabilities, and print selected **Execution Backend**. |
 | `xdev --version` / `-V` | **Stage 0 (implemented)** | Print `xdev <version>` on stdout. |
 | `xdev --help` / `-h` | **Stage 0 (implemented)** | Print usage summary on stdout. |
+
+## NitroUI CLI mapping (`nitro-ui-cli`)
+
+For `ProjectKind::NitroUi` projects (`create-nitro-ui` / `nitro-ui-renderer` /
+`nitro-ui-cli`), `xdev` maps the same unified commands cleanly:
+
+| `xdev` command | Upstream `nitro-ui` equivalent | Linux backend behavior |
+| :--- | :--- | :--- |
+| `xdev run:ios [dir] [-d <device>]` | `nitro-ui prepare` + `bun run ios --device <udid>` | Runs `nitro-ui prepare`, builds `.nitro/` SwiftPM wrappers + `ios/*.xcodeproj` against Darwin SDK, verifies Mach-O `@rpath`, installs over USB |
+| `xdev start [dir] [-p <port>]` | `bun run start` (`nitro-ui` Rolldown dev server) | Starts `nitro-ui` dev server and opens USB Reverse Tunnel / LAN reachability |

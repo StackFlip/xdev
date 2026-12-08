@@ -1,12 +1,12 @@
 # xdev
 
-**Build, install, and live-reload Expo and React Native iOS apps on Linux — with transparent macOS passthrough.**
+**Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux — with transparent macOS passthrough.**
 
-`xdev` is StackFlip's single-binary Rust CLI (MIT-licensed, managed by `xtoolbox` in Stage 4) that replaces the macOS-only `expo run:ios` / `react-native run-ios` native build-and-run step on Linux while consuming upstream Expo and React Native packages unchanged.
+`xdev` is StackFlip's single-binary Rust CLI (MIT-licensed, managed by `xtoolbox` in Stage 4) that replaces the macOS-only iOS native build-and-run step (`expo run:ios`, `react-native run-ios`, `nitro-ui` iOS runs) on Linux while consuming upstream frameworks unchanged.
 
-- **Same workflow as `expo run:ios` and `expo start`:** run `xdev run:ios` or `xdev start` inside an existing Expo, bare React Native, or Nitro Modules project.
-- **Zero Expo fork:** upstream `expo`, `@expo/cli`, `expo-modules-autolinking`, `react-native`, and Metro stay untouched in the app's `node_modules/`.
-- **Transparent macOS passthrough:** on macOS, `xdev` delegates straight to real `expo run:ios` / `react-native run-ios` and Xcode so teams share one command across Linux and macOS (ADR-001).
+- **Multi-framework iOS runner:** works with **Expo**, **bare React Native** (including Nitro Modules), **NitroUI** (`nitro-ui-renderer` / `nitro-ui-cli` / `.nitro/` SwiftPM packages), and native SwiftPM packages — detected automatically via `xdev detect`.
+- **Zero framework forks:** upstream `expo`, `@expo/cli`, `react-native`, Metro, and `nitro-ui-*` (`create-nitro-ui`, `nitro-ui-cli`, `nitro-ui-renderer`, Rolldown, Hermes) stay untouched in the app's `node_modules/`.
+- **Transparent macOS passthrough:** on macOS, `xdev` delegates straight to real `expo run:ios`, `react-native run-ios`, or `nitro-ui` + Xcode so teams share one command across Linux and macOS (ADR-001).
 - **Hard boundary with `xsim`:** `xdev` never couples to `xsim` internals, container runtimes, or host storage layouts. When simulator execution arrives in Stage 4, `xdev` talks strictly to Apple's `simctl` CLI interface (`xtoolbox simctl`).
 
 ## Workspace layout
@@ -33,9 +33,9 @@ xdev/
 | Stage | Goal | Status |
 | :--- | :--- | :--- |
 | **Stage 0** | Repo bootstrap, Rust `1.100.1` + TigerStyle parity, ADRs `0001`–`0003`, Stage 0 CLI + project detector, MedMate & Expo CLI inventory | **In progress** |
-| **Stage 1** | Pure-Rust build graph (`spm.config.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, `@rpath` + Fabric link verification gates, USB install | Planned |
-| **Stage 2** | Metro bundler + `usbmuxd` USB reverse tunnel & LAN Fast Refresh, `--dev-client <ipa>` fast-path, `xdev start` | Planned |
-| **Stage 3** | Content-hashed Native Fingerprint cache, `nitro` / `nitrogen` integration, monorepo & bare RN parity | Planned |
+| **Stage 1** | Pure-Rust build graph (`spm.config.json` + NitroUI `.nitro/` / `nitro.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, `@rpath` + Fabric link verification gates, USB install | Planned |
+| **Stage 2** | Dev server (Metro / NitroUI Rolldown) + `usbmuxd` USB reverse tunnel & LAN Fast Refresh, `--dev-client <ipa>` fast-path, `xdev start` | Planned |
+| **Stage 3** | Content-hashed Native Fingerprint cache, first-class **NitroUI** (`nitro-ui prepare` + Static Hermes + SwiftPM), Nitro Modules (`nitrogen`), monorepo & bare RN parity | Planned |
 | **Stage 4** | `xtoolbox` managed component integration + Apple `simctl` simulator target support (`xtoolbox simctl`) | Planned |
 
 See [docs/roadmap.md](docs/roadmap.md) for milestone exit criteria.

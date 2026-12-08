@@ -20,9 +20,10 @@ reflect verified ground truth from both real projects.
 
 - **1.1 Project & Autolinking ingestion:** Invoke upstream `expo-modules-autolinking`
   (plus direct Linux `@expo/modules-macros-linux-x64` module scanning on SDK 58+ where
-  Expo's JS gate checks `darwin`), consume `spm.config.json` + `prebuilds/` first-class,
-  evaluate legacy `.podspec` files via a minimal Ruby `Pod::Spec` JSON stub, and read
-  app target metadata from `.xcodeproj/project.pbxproj` in pure Rust.
+  Expo's JS gate checks `darwin`), consume Expo's `spm.config.json` + `prebuilds/` and
+  **NitroUI**'s `nitro-ui prepare` / `.nitro/` SwiftPM wrappers (`nitro.json`)
+  first-class, evaluate legacy `.podspec` files via a minimal Ruby `Pod::Spec` JSON
+  stub, and read app target metadata from `.xcodeproj/project.pbxproj` in pure Rust.
 - **1.2 Artifact fetcher & Header Overlays:** Parallel, resumable, file-locked,
   SHA-256-verified Maven Central fetcher for `ReactNative`, `ReactNativeDependencies`,
   and `Hermes` XCFrameworks (handling both RN 0.86 VFS overlays and RN 0.88+
@@ -37,16 +38,17 @@ reflect verified ground truth from both real projects.
   retry on first-time personal-team device registration and explicit free-team
   entitlement diagnostics).
 - **1.4 macOS passthrough:** Delegate `xdev run:ios` and `xdev start` on macOS directly
-  to real `expo` / `react-native` with untouched stdout/exit codes.
+  to real `expo`, `react-native`, or `nitro-ui` CLI with untouched stdout/exit codes.
 
 **Exit gate:** `xdev run:ios` compiles, verifies, signs, installs, and launches both
 `music-app` (Expo 57 / RN 0.86 / Nitro) and MedMate (Expo 58 / RN 0.88 / 39 Expo + 14
 RN pods) on a real USB-connected iOS/iPadOS device from Linux.
 
-## Stage 2 — Live Reload (Metro, USB Reverse Tunnel & Dev Client Fast-Path)
+## Stage 2 — Live Reload (Metro / NitroUI Dev Server, USB Reverse Tunnel & Dev Client Fast-Path)
 
-- **2.1 Metro Bundler & USB Reverse Tunnel:** Spawn the project's own Metro server
-  (with monorepo absolute-entry resolution), establish a pure-Rust `usbmuxd` reverse
+- **2.1 Dev Server & USB Reverse Tunnel:** Spawn the project's own dev server (Metro
+  for Expo / bare React Native with monorepo absolute-entry resolution; `nitro-ui`
+  Rolldown dev server for **NitroUI**), establish a pure-Rust `usbmuxd` reverse
   loopback tunnel on `--localhost` or auto-advertised LAN IP on `--lan`, and stream
   device logs.
 - **2.2 `expo-dev-client` & `--dev-client <ipa>` fast-path:** Enable Dev Client builds
@@ -58,17 +60,22 @@ RN pods) on a real USB-connected iOS/iPadOS device from Linux.
 **Exit gate:** Editing a React screen in MedMate on Linux triggers sub-second **Fast
 Refresh** over USB on a real device with zero native rebuild.
 
-## Stage 3 — Native Fingerprint Cache, Bare RN & Nitro Modules
+## Stage 3 — Native Fingerprint Cache, NitroUI, Bare RN & Nitro Modules
 
 - **3.1 Content-hashed Native Fingerprint cache:** Hash all native inputs (lockfile
-  native packages, pod/SPM manifests, native source trees, config plugin outputs,
-  toolchain identity) so JS-only runs skip SwiftPM compilation automatically (ADR-003).
-- **3.2 Bare React Native & Nitro Modules:** First-class support for bare RN projects
-  without Expo (`react-native run-ios` semantics) and `react-native-nitro-modules`
-  (including Swift 6.4 `__OBJC__` header-guard handling proven on `music-app`).
+  native packages, pod/SPM/`nitro.json` manifests, native source trees, config plugin
+  outputs, toolchain identity) so JS-only runs skip SwiftPM compilation automatically
+  (ADR-003).
+- **3.2 First-class NitroUI, Bare React Native & Nitro Modules:** End-to-end Linux
+  build, USB install, and live reload for **NitroUI** (`create-nitro-ui` /
+  `nitro-ui-cli` / `nitro-ui-renderer` / `.nitro/` SwiftPM wrappers + Static Hermes +
+  Rolldown), bare React Native without Expo (`react-native run-ios` semantics), and
+  `react-native-nitro-modules` (including Swift 6.4 `__OBJC__` header-guard handling
+  proven on `music-app`).
 
-**Exit gate:** Repeat `xdev run:ios` after JS edits takes `< 5 s`; bare RN + Nitro
-fixture builds and launches cleanly.
+**Exit gate:** Repeat `xdev run:ios` after JS edits takes `< 5 s`; a `create-nitro-ui`
+fixture and a bare RN + Nitro fixture both build, install, and live-reload cleanly on
+Linux.
 
 ## Stage 4 — `xtoolbox` Integration & Simulator Support (`simctl`)
 

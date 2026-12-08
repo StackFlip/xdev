@@ -7,9 +7,10 @@ must not appear in new code or docs.
 ## Application Project
 
 A mobile application workspace targeted by `xdev`. An **Application Project** is
-classified as one of three kinds: an Expo project (`expo` dependency or Expo app
-config), a bare React Native project (`react-native` without `expo`), or a native
-Swift Package (`Package.swift`).
+classified as one of four kinds: an Expo project (`expo` dependency or Expo app
+config), a bare React Native project (`react-native` without `expo`), a **NitroUI**
+project (`nitro-ui-renderer`, `nitro-ui-cli`, or `nitro-ui-core`), or a native Swift
+Package (`Package.swift`).
 
 _Avoid:_ repo, workspace (when meaning the specific app package inside a monorepo),
 template.
@@ -42,8 +43,8 @@ _Avoid:_ Expo Go clone, debug shell, dev wrapper.
 
 The platform-specific execution path selected for the active **Host Platform**:
 `linux_native` (local SwiftPM cross-compilation, Mach-O verification, and USB/LAN
-delivery) or `macos_passthrough` (direct delegation to upstream `expo` /
-`react-native` and Xcode).
+delivery) or `macos_passthrough` (direct delegation to upstream `expo`,
+`react-native`, or `nitro-ui` and Xcode).
 
 _Avoid:_ driver, runner mode, platform shim.
 
@@ -101,9 +102,19 @@ _Avoid:_ build checksum, cache key, pod hash.
 
 A third-party or first-party iOS native library linked into an **Application Project**,
 supplied via Expo Modules (`@ExpoModule`), React Native TurboModules/Fabric, Nitro
-Modules (`react-native-nitro-modules`), or a pure Swift package.
+Modules (`react-native-nitro-modules`), **NitroUI** packages (`nitro.json` / `.nitro/`
+SwiftPM wrappers), or a pure Swift package.
 
 _Avoid:_ plugin (ambiguous with Expo config plugins), extension, native addon.
+
+## NitroUI
+
+Callstack and Margelo's UI-thread React framework (`nitro-ui-renderer`,
+`nitro-ui-cli`, `nitro-ui-core`) that renders native UIKit views synchronously via
+Nitro C++/Swift JSI bindings without React Native's shadow tree or CocoaPods, linking
+iOS dependencies natively through SwiftPM `.nitro/` package wrappers and `nitro.json`.
+
+_Avoid:_ Nitro React Native (NitroUI is distinct from React Native with Nitro Modules).
 
 ## Pod Specification
 

@@ -49,12 +49,17 @@ revealed critical ground truth:
 against the user's local Darwin SDK (`xtool` SDK layout), using **zero CocoaPods and
 zero GNUstep runtime**:
 
-1. **SPM-first ingestion:** For any **Native Module** shipping `spm.config.json` and/or
-   `prebuilds/output/<flavor>/xcframeworks` (matching Expo's SwiftPM contract in
-   `packages/expo/scripts/spm/`), consume its **SPM Config** and **Precompiled
-   Frameworks** directly (honoring `autolinkWhen` switches, `buildFromSource`, and
-   `manifestPatches`), except `ExpoModulesJSI` which is built against the app's exact
-   React Native headers.
+1. **SPM-first ingestion (Expo & NitroUI):**
+   - For **Expo** modules shipping `spm.config.json` and/or
+     `prebuilds/output/<flavor>/xcframeworks` (matching Expo's SwiftPM contract in
+     `packages/expo/scripts/spm/`), consume their **SPM Config** and **Precompiled
+     Frameworks** directly (honoring `autolinkWhen` switches, `buildFromSource`, and
+     `manifestPatches`), except `ExpoModulesJSI` which is built against the app's exact
+     React Native headers.
+   - For **NitroUI** projects (`ProjectKind::NitroUi`), invoke `nitro-ui prepare` (or
+     read `nitro.json` specs directly) and consume the generated `.nitro/` SwiftPM
+     wrapper manifests (`Package.swift`) directly alongside the permanent
+     `ios/*.xcodeproj` metadata — requiring zero CocoaPods and zero Ruby evaluation.
 2. **Minimal Ruby `Pod::Spec` JSON stub fallback:** For pods without `spm.config.json`,
    evaluate the `.podspec` using a tiny, sandboxed ~120-line Ruby `Pod::Spec` DSL stub
    (invoked with system `ruby` and emitting normalized JSON to stdout) rather than
@@ -97,9 +102,9 @@ zero GNUstep runtime**:
 
 ### Negative / Trade-offs
 
-- **Requires system `ruby` for legacy `.podspec` evaluation:** acceptable on Linux
+- **Requires system `ruby` only for legacy `.podspec` evaluation:** acceptable on Linux
   (standard lightweight runtime) until all community RN pods publish `spm.config.json`
-  or `Package.swift`; pure-SPM projects need no Ruby at all.
+  or `Package.swift`; **NitroUI** and pure-SPM projects need no Ruby at all.
 - **No Linux `ibtool` / Storyboard compiler:** launch screens fall back to
   `UILaunchScreen` dictionary keys in `Info.plist`, and `.metal` shaders (e.g.
   `react-native-svg`) require prebuilt `.metallib` or conditional exclusion where

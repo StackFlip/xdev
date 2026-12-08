@@ -5,10 +5,11 @@
 
 ## Context
 
-Expo and React Native developers on Linux currently cannot run `expo run:ios` or
-`react-native run-ios`: upstream `@expo/cli` hard-gates iOS native compilation on
-macOS (`xcodebuild`, CocoaPods, `xcrun simctl`). Meanwhile, StackFlip already maintains
-two sibling repositories with distinct responsibilities:
+Expo, React Native, and **NitroUI** developers on Linux currently cannot run iOS native
+builds (`expo run:ios`, `react-native run-ios`, `nitro-ui` iOS runs): upstream CLIs
+hard-gate iOS native compilation on macOS (`xcodebuild`, CocoaPods, `xcrun simctl`).
+Meanwhile, StackFlip already maintains two sibling repositories with distinct
+responsibilities:
 
 - `xtoolbox`: single-binary toolchain manager (Swift, `xtool`, Apple Artifact Store,
   App Store Connect upload, `simctl` shim).
@@ -29,16 +30,18 @@ Several architectural forks in the road had to be resolved before writing Stage 
    shared with `xsim` and `xtoolbox`. In Stage 4, `xtoolbox` ships `xdev` as a
    versioned, rollbackable managed component rather than merging the build engine into
    `xtoolbox`.
-2. **Consume upstream Expo and React Native unchanged.** `xdev` never forks `expo`,
-   `@expo/cli`, `expo-modules-autolinking`, `react-native`, or Metro. It reads the
-   project's installed `node_modules/` read-only, invokes upstream autolinking and
-   Metro scripts where they work on Linux, and fills only the Darwin-gated gaps (such
-   as invoking `@expo/modules-macros-linux-x64` directly when SDK 58's JS autolinking
-   checks `process.platform === 'darwin'`).
+2. **Consume upstream Expo, React Native, and NitroUI unchanged.** `xdev` never forks
+   `expo`, `@expo/cli`, `expo-modules-autolinking`, `react-native`, Metro, or
+   `nitro-ui-*` (`nitro-ui-cli`, `nitro-ui-renderer`, `nitro-ui-core`). It reads the
+   project's installed `node_modules/` read-only, invokes upstream autolinking,
+   `nitro-ui prepare`, and dev servers where they work on Linux, and fills only the
+   Darwin-gated gaps (such as invoking `@expo/modules-macros-linux-x64` directly when
+   SDK 58's JS autolinking checks `process.platform === 'darwin'`).
 3. **Transparent macOS passthrough.** On `HostPlatform::MacOs`, `xdev run:ios` and
-   `xdev start` delegate directly to the project's upstream `expo` / `react-native`
-   CLI and Xcode, leaving stdout and exit codes untouched. On `HostPlatform::Linux`,
-   `xdev` executes its native SwiftPM + Darwin SDK backend (`ExecutionBackend::LinuxNative`).
+   `xdev start` delegate directly to the project's upstream `expo`, `react-native`, or
+   `nitro-ui` CLI and Xcode according to the detected `ProjectKind`, leaving stdout and
+   exit codes untouched. On `HostPlatform::Linux`, `xdev` executes its native SwiftPM +
+   Darwin SDK backend (`ExecutionBackend::LinuxNative`).
 4. **Hard boundary with `xsim`.** `xdev` never imports, references, or inspects `xsim`
    containers, Darling prefixes, or `/mnt/DATA`. When simulator targeting unlocks in
    Stage 4, `xdev` interacts strictly through Apple's **Simulator Interface**

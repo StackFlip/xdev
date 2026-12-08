@@ -49,7 +49,7 @@ impl HostPlatform {
 pub enum ExecutionBackend {
     /// Native Linux SwiftPM/Darwin-SDK build and USB/LAN runtime backend.
     LinuxNative,
-    /// Direct passthrough to upstream `expo` / `react-native` and Xcode on macOS.
+    /// Direct passthrough to upstream `expo`, `react-native`, or `nitro-ui` and Xcode on macOS.
     MacOsPassthrough,
     /// Host OS is not supported by `xdev`.
     Unsupported,
@@ -59,10 +59,12 @@ pub enum ExecutionBackend {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectKind {
-    /// Managed or prebuilt Expo application (`expo` dependency or `app.config.*`).
+    /// Managed or prebuilt Expo application (`expo` dependency or Expo `app.config.*`).
     Expo,
     /// Bare React Native application (`react-native` dependency without `expo`).
     BareReactNative,
+    /// NitroUI application (`nitro-ui-renderer`, `nitro-ui-cli`, or `nitro-ui-core`).
+    NitroUi,
     /// Native Swift Package (`Package.swift` without a JavaScript mobile app manifest).
     SwiftPackage,
 }
@@ -325,12 +327,16 @@ pub struct ProjectSummary {
     pub expo_version: Option<String>,
     /// Declared `react-native` version specifier, when present.
     pub react_native_version: Option<String>,
+    /// Declared NitroUI (`nitro-ui-renderer` / `nitro-ui-cli` / `nitro-ui-core`) version, when present.
+    pub nitro_ui_version: Option<String>,
     /// Filesystem layout flags.
     pub layout: ProjectLayout,
     /// Native capability flags.
     pub capabilities: NativeCapabilities,
     /// Whether a root `Package.swift` manifest is present.
     pub has_package_swift: bool,
+    /// Whether a NitroUI `.nitro/` SwiftPM wrapper directory is present.
+    pub has_nitro_dir: bool,
     /// Execution backend selected for the active host platform.
     pub recommended_backend: ExecutionBackend,
 }

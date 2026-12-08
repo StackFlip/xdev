@@ -1,8 +1,8 @@
 # xdev: agent operating rules
 
 `xdev` is StackFlip's single-binary Rust CLI (MIT) for building, installing, and
-live-reloading Expo and React Native iOS apps on Linux, with transparent macOS
-passthrough to upstream `expo` / `react-native` and Xcode.
+live-reloading Expo, React Native, and NitroUI iOS apps on Linux, with transparent
+macOS passthrough to upstream `expo`, `react-native`, or `nitro-ui` and Xcode.
 
 ## Read first
 
@@ -16,9 +16,10 @@ passthrough to upstream `expo` / `react-native` and Xcode.
 
 ## Hard rules
 
-1. **Never fork Expo or React Native.** Consume upstream npm packages unchanged.
-   `xdev` adapts around Expo's official `spm.config.json`, `prebuilds/`, autolinking
-   JSON, and `Pod::Spec` metadata rather than maintaining forked JS packages (ADR-001).
+1. **Never fork Expo, React Native, or NitroUI.** Consume upstream npm packages
+   unchanged. `xdev` adapts around Expo's official `spm.config.json` and `prebuilds/`,
+   NitroUI's `nitro.json` and `.nitro/` SwiftPM wrappers, autolinking JSON, and
+   `Pod::Spec` metadata rather than maintaining forked JS packages (ADR-001).
 2. **Never mutate `node_modules/`.** Build generation writes strictly inside `xdev`'s
    isolated build root (for example `.xdev/build/`). Canonicalize and reject any output
    write that traverses a symlink outside the build root (ADR-002).
@@ -38,8 +39,8 @@ passthrough to upstream `expo` / `react-native` and Xcode.
 7. **Protect credentials and secrets.** Never log, print in `--json`, or commit Apple ID
    credentials, 2FA codes, signing private keys, provisioning profiles, or session tokens.
 8. **Keep stdout clean.** In `--json` mode, stdout emits only valid JSON. In macOS
-   passthrough mode, stdout belongs to the wrapped `expo` / `react-native` tool; `xdev`
-   diagnostics go to stderr.
+   passthrough mode, stdout belongs to the wrapped `expo` / `react-native` / `nitro-ui`
+   tool; `xdev` diagnostics go to stderr.
 9. **Scope discipline.** Keep work scoped to the active stage in [docs/roadmap.md](docs/roadmap.md).
    Do not jump ahead into unapproved stages or speculative features.
 

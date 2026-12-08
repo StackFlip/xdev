@@ -20,10 +20,11 @@ block phone-to-laptop LAN connections, making USB loopback forwarding essential.
 `xdev` separates the slow native compilation path from the sub-second JavaScript
 iteration loop through three coordinated mechanisms:
 
-1. **USB Reverse Tunnel + auto-LAN Metro HMR lifecycle (`xdev start` and `xdev run:ios`):**
-   - Spawn the **Application Project**'s own **Metro Bundler** (`expo start` / `metro`),
-     resolving the entry point to an absolute path so pnpm/yarn/npm monorepos (like
-     MedMate's `apps/mobile`) bundle reliably from the workspace root.
+1. **USB Reverse Tunnel + auto-LAN dev-server HMR lifecycle (`xdev start` and `xdev run:ios`):**
+   - Spawn the **Application Project**'s own dev server (**Metro Bundler** via
+     `expo start` / `metro` for Expo and bare React Native — resolving the entry point
+     to an absolute path for pnpm/yarn/npm monorepos — or the **NitroUI** Rolldown dev
+     server via `nitro-ui` for `ProjectKind::NitroUi`).
    - When targeting a USB-connected device with `--localhost` (or as automatic fallback
      when LAN reachability fails), establish a pure-Rust **USB Reverse Tunnel** over
      `/var/run/usbmuxd` forwarding the device loopback port to the host Metro port
@@ -40,9 +41,10 @@ iteration loop through three coordinated mechanisms:
      into **Fast Refresh** — skipping native compilation completely on day one.
 3. **Content-hashed **Native Fingerprint** cache (Stage 3):**
    - Compute a deterministic SHA-256 **Native Fingerprint** across all native-affecting
-     inputs: resolved Expo/RN/pod versions, `spm.config.json` and `.podspec` contents,
-     native source trees (`ios/`), config-plugin outputs (`Info.plist`, `Expo.plist`,
-     entitlements), `BuildConfiguration`, and Swift/Darwin SDK identity.
+     inputs: resolved Expo/RN/NitroUI/pod versions, `spm.config.json`, `nitro.json`,
+     `.nitro/` wrapper manifests, and `.podspec` contents, native source trees (`ios/`),
+     config-plugin outputs (`Info.plist`, `Expo.plist`, entitlements),
+     `BuildConfiguration`, and Swift/Darwin SDK identity.
    - On subsequent `xdev run:ios` invocations, if the **Native Fingerprint** matches a
      verified cached `.app` (and `--no-build-cache` is not set), skip SwiftPM
      compilation completely and proceed straight to install/launch and Metro attach.

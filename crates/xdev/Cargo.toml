@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Build, install, and live-reload Expo and React Native iOS apps on Linux"
+description = "Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux"
 
 [[bin]]
 name = "xdev"

@@ -1,4 +1,4 @@
-//! Pure filesystem project detection for Expo, bare React Native, and SwiftPM projects.
+//! Pure filesystem project detection for Expo, bare React Native, NitroUI, and SwiftPM projects.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -11,7 +11,7 @@ use crate::model::{HostPlatform, NativeCapabilities, ProjectKind, ProjectLayout,
 /// Upper bound for reading `package.json` (1 MiB) so malformed inputs cannot exhaust memory.
 pub const PACKAGE_JSON_BYTES_MAX: u64 = 1_048_576;
 
-/// Known Expo app configuration filenames scanned inside a project root.
+/// Known Expo and NitroUI app configuration filenames scanned inside a project root.
 const APP_CONFIG_FILES: [&str; 5] = [
     "app.json",
     "app.config.js",
@@ -19,6 +19,9 @@ const APP_CONFIG_FILES: [&str; 5] = [
     "app.config.cjs",
     "app.config.mjs",
 ];
+
+/// Canonical NitroUI npm packages ordered by preference when extracting the framework version.
+const NITRO_UI_PACKAGES: [&str; 3] = ["nitro-ui-renderer", "nitro-ui-cli", "nitro-ui-core"];
 
 #[derive(Debug, serde::Deserialize)]
 struct PackageManifest {
@@ -53,7 +56,7 @@ pub fn detect_project(project_dir: &Path, host: HostPlatform) -> Result<ProjectS
                 project_dir.display()
             ),
         )
-        .with_hint("pass an existing Expo, React Native, or SwiftPM project directory"));
+        .with_hint("pass an existing Expo, React Native, NitroUI, or SwiftPM project directory"));
     }
     if !project_dir.is_dir() {
         return Err(XdevError::new(
@@ -64,11 +67,19 @@ pub fn detect_project(project_dir: &Path, host: HostPlatform) -> Result<ProjectS
 
     let layout = inspect_layout(project_dir);
     let has_package_swift = project_dir.join("Package.swift").is_file();
+    let has_nitro_dir = project_dir.join(".nitro").is_dir();
     let package_json_path = project_dir.join("package.json");
 
     if package_json_path.is_file() {
         let manifest = read_package_manifest(&package_json_path)?;
-        return summarize_js_project(project_dir, &manifest, layout, has_package_swift, host);
+        return summarize_js_project(
+            project_dir,
+            &manifest,
+            layout,
+            has_package_swift,
+            has_nitro_dir,
+            host,
+        );
     }
 
     if has_package_swift {
@@ -78,6 +89,7 @@ pub fn detect_project(project_dir: &Path, host: HostPlatform) -> Result<ProjectS
             package_name: None,
             expo_version: None,
             react_native_version: None,
+            nitro_ui_version: None,
             layout,
             capabilities: NativeCapabilities {
                 has_expo_dev_client: false,
@@ -85,6 +97,7 @@ pub fn detect_project(project_dir: &Path, host: HostPlatform) -> Result<ProjectS
                 has_nitro_modules: false,
             },
             has_package_swift: true,
+            has_nitro_dir,
             recommended_backend: host.recommended_backend(),
         });
     }
@@ -92,11 +105,11 @@ pub fn detect_project(project_dir: &Path, host: HostPlatform) -> Result<ProjectS
     Err(XdevError::new(
         ErrorCode::ProjectNotFound,
         format!(
-            "no Expo, React Native, or SwiftPM project found in {}",
+            "no Expo, React Native, NitroUI, or SwiftPM project found in {}",
             project_dir.display()
         ),
     )
-    .with_hint("expected package.json (with expo or react-native) or Package.swift"))
+    .with_hint("expected package.json (expo, react-native, or nitro-ui-*) or Package.swift"))
 }
 
 fn inspect_layout(project_dir: &Path) -> ProjectLayout {
@@ -159,14 +172,22 @@ fn summarize_js_project(
     manifest: &PackageManifest,
     layout: ProjectLayout,
     has_package_swift: bool,
+    has_nitro_dir: bool,
     host: HostPlatform,
 ) -> Result<ProjectSummary, XdevError> {
     let expo_version = manifest.dependency_version("expo").map(str::to_owned);
     let react_native_version = manifest
         .dependency_version("react-native")
         .map(str::to_owned);
+    let nitro_ui_version = NITRO_UI_PACKAGES
+        .iter()
+        .find_map(|pkg| manifest.dependency_version(pkg))
+        .map(str::to_owned);
 
-    let kind = if expo_version.is_some() || layout.has_app_config {
+    // Check NitroUI before `has_app_config` because NitroUI projects also ship `app.json`.
+    let kind = if nitro_ui_version.is_some() {
+        ProjectKind::NitroUi
+    } else if expo_version.is_some() || layout.has_app_config {
         ProjectKind::Expo
     } else if react_native_version.is_some() {
         ProjectKind::BareReactNative
@@ -176,11 +197,11 @@ fn summarize_js_project(
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
             format!(
-                "package.json in {} does not declare expo or react-native",
+                "package.json in {} does not declare expo, react-native, or nitro-ui",
                 project_dir.display()
             ),
         )
-        .with_hint("run inside an Expo or React Native app package directory"));
+        .with_hint("run inside an Expo, React Native, or NitroUI app package directory"));
     };
 
     let capabilities = NativeCapabilities {
@@ -197,9 +218,11 @@ fn summarize_js_project(
         package_name: manifest.name.clone(),
         expo_version,
         react_native_version,
+        nitro_ui_version,
         layout,
         capabilities,
         has_package_swift,
+        has_nitro_dir,
         recommended_backend: host.recommended_backend(),
     })
 }
@@ -269,6 +292,40 @@ mod tests {
             summary.recommended_backend,
             ExecutionBackend::MacOsPassthrough
         );
+    }
+
+    #[test]
+    fn detects_nitro_ui_project_even_when_app_json_is_present() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{
+                "name": "my-nitro-ui-app",
+                "dependencies": {
+                    "react": "19.0.0",
+                    "nitro-ui-renderer": "0.1.0",
+                    "nitro-ui-core": "0.1.0"
+                },
+                "devDependencies": {
+                    "nitro-ui-cli": "0.1.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("app.json"), r#"{"name": "MyNitroApp"}"#).unwrap();
+        fs::create_dir(dir.path().join("ios")).unwrap();
+        fs::create_dir(dir.path().join(".nitro")).unwrap();
+
+        let summary = detect_project(dir.path(), HostPlatform::Linux).unwrap();
+        assert_eq!(summary.kind, ProjectKind::NitroUi);
+        assert_eq!(summary.nitro_ui_version.as_deref(), Some("0.1.0"));
+        assert_eq!(summary.expo_version, None);
+        assert_eq!(summary.react_native_version, None);
+        assert!(summary.layout.has_ios_dir);
+        assert!(summary.layout.has_app_config);
+        assert!(!summary.layout.has_podfile);
+        assert!(summary.has_nitro_dir);
+        assert_eq!(summary.recommended_backend, ExecutionBackend::LinuxNative);
     }
 
     #[test]

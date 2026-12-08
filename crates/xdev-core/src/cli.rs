@@ -250,6 +250,9 @@ fn write_human_summary(summary: &ProjectSummary, stdout: &mut dyn Write) -> std:
     if let Some(rn) = &summary.react_native_version {
         writeln!(stdout, "react_native: {rn}")?;
     }
+    if let Some(nitro_ui) = &summary.nitro_ui_version {
+        writeln!(stdout, "nitro_ui: {nitro_ui}")?;
+    }
     Ok(())
 }
 
@@ -295,7 +298,7 @@ pub fn emit_error(
 /// Returns the static top-level help text for `xdev`.
 #[must_use]
 pub const fn usage_text() -> &'static str {
-    "xdev — Build, install, and live-reload iOS apps on Linux (macOS passthrough)\n\
+    "xdev — Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux (macOS passthrough)\n\
 \n\
 USAGE:\n\
   xdev detect [dir] [--json]\n\
