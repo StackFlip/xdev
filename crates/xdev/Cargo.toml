@@ -12,7 +12,9 @@ name = "xdev"
 path = "src/main.rs"
 
 [dependencies]
+serde_json = { workspace = true }
 xdev-core = { path = "../xdev-core" }
+xdev-runtime = { path = "../xdev-runtime" }
 
 [dev-dependencies]
 serde_json = { workspace = true }

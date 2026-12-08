@@ -9,6 +9,7 @@ mod cli_start;
 pub mod detect;
 pub mod error;
 pub mod glob;
+pub mod macho;
 pub mod model;
 pub mod overlay;
 pub mod pbxproj;

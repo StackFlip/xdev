@@ -1,0 +1,687 @@
+//! Pure-Rust, zero-`unsafe` Mach-O 64-bit / Universal binary inspector for Link Verification Gates.
+//!
+//! Reads only headers, load commands (`LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`,
+//! `LC_RPATH`), and `LC_SYMTAB` symbol tables via bounded seeks so multi-hundred-megabyte `.app`
+//! executables are verified in milliseconds with zero external `llvm-objdump` or `llvm-nm` tools.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use crate::error::{ErrorCode, XdevError};
+
+const MH_MAGIC_64: u32 = 0xfeed_facf;
+const FAT_MAGIC_BE: u32 = 0xcafe_babe;
+const FAT_CIGAM_LE: u32 = 0xbeba_feca;
+const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+const LC_SYMTAB: u32 = 0x0000_0002;
+const LC_LOAD_DYLIB: u32 = 0x0000_000c;
+const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
+const LC_RPATH: u32 = 0x8000_001c;
+const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
+
+const N_EXT: u8 = 0x01;
+const N_STAB: u8 = 0xe0;
+const N_TYPE: u8 = 0x0e;
+const N_UNDF: u8 = 0x00;
+
+/// Maximum load-commands table bytes read from a Mach-O header (8 MiB).
+const LOAD_COMMANDS_BYTES_MAX: usize = 8 * 1024 * 1024;
+
+/// Maximum fat archive slice entries scanned.
+const FAT_ARCHS_MAX: usize = 32;
+
+/// Maximum `nlist_64` symbols inspected from a single Mach-O binary (4 million).
+const SYMBOLS_COUNT_MAX: usize = 4_000_000;
+
+/// Maximum string table bytes read from `LC_SYMTAB` (128 MiB).
+const STR_TABLE_BYTES_MAX: usize = 128 * 1024 * 1024;
+
+/// Parsed Mach-O load-command dependencies and symbol summary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MachOInspection {
+    /// Dynamic libraries required by `LC_LOAD_DYLIB` and `LC_REEXPORT_DYLIB`.
+    pub required_dylibs: Vec<String>,
+    /// Weakly linked dynamic libraries (`LC_LOAD_WEAK_DYLIB`).
+    pub weak_dylibs: Vec<String>,
+    /// Search paths declared via `LC_RPATH`.
+    pub rpaths: Vec<String>,
+    /// Defined external symbol names (`N_EXT` set, `N_TYPE != N_UNDF`).
+    pub defined_external_symbols: BTreeSet<String>,
+    /// Undefined external symbol names (`N_EXT` set, `N_TYPE == N_UNDF`).
+    pub undefined_symbols: BTreeSet<String>,
+}
+
+/// Output of the `@rpath` embedded-framework Link Verification Gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RpathAuditReport {
+    /// Number of Mach-O binaries inspected (app executable + embedded frameworks).
+    pub binaries_checked: usize,
+    /// Missing `@rpath/...` dependencies that would abort in `dyld` at launch.
+    pub missing_libraries: Vec<String>,
+}
+
+/// Output of the React Native Fabric component class Link Verification Gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct FabricAuditReport {
+    /// Total Fabric component classes referenced by `RCTThirdPartyComponentsProvider.mm`.
+    pub classes_checked: usize,
+    /// Component class names missing `_OBJC_CLASS_$_<Name>` in the linked executable.
+    pub missing_classes: Vec<String>,
+}
+
+/// Output of the `ExpoModulesCore` -> `ExpoModulesJSI` ABI verification gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExpoJsiAbiReport {
+    /// Undefined `14ExpoModulesJSI` symbols required by prebuilt `ExpoModulesCore`.
+    pub imports_checked: usize,
+    /// Total defined external symbols exported by `ExpoModulesJSI`.
+    pub exports_found: usize,
+    /// Any required symbols absent from `ExpoModulesJSI`.
+    pub missing_symbols: Vec<String>,
+}
+
+/// Inspects a Mach-O 64-bit or Universal/Fat binary file on disk without loading its full body.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the file cannot be read, is not a valid 64-bit Mach-O / fat archive,
+/// or violates header bounds.
+pub fn inspect_macho_file(
+    path: &Path,
+    include_symbols: bool,
+) -> Result<MachOInspection, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| XdevError::io(path, &err))?
+        .len();
+    let slice_offset = locate_arm64_slice_offset(&mut file, file_len, path)?;
+    parse_macho_slice(&mut file, slice_offset, file_len, include_symbols, path)
+}
+
+/// Verifies every `@rpath/...` required dylib across the main `.app` binary and all embedded
+/// `.framework` binaries inside `<app_bundle>/Frameworks/`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if the app executable is missing or unreadable, or if any Mach-O binary
+/// cannot be parsed.
+pub fn verify_app_rpath_dependencies(
+    app_bundle_dir: &Path,
+    executable_name: &str,
+) -> Result<RpathAuditReport, XdevError> {
+    let main_bin = app_bundle_dir.join(executable_name);
+    if !main_bin.is_file() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("app executable missing: {}", main_bin.display()),
+        ));
+    }
+
+    let mut binaries = vec![(executable_name.to_owned(), main_bin)];
+    let frameworks_dir = app_bundle_dir.join("Frameworks");
+    if frameworks_dir.is_dir() {
+        let entries =
+            fs::read_dir(&frameworks_dir).map_err(|err| XdevError::io(&frameworks_dir, &err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| XdevError::io(&frameworks_dir, &err))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".framework") {
+                let fw_bin = entry.path().join(stem);
+                if fw_bin.is_file() {
+                    binaries.push((format!("Frameworks/{name}/{stem}"), fw_bin));
+                }
+            }
+        }
+    }
+
+    let mut missing = Vec::new();
+    for (label, bin_path) in &binaries {
+        let info = inspect_macho_file(bin_path, false)?;
+        for dylib in &info.required_dylibs {
+            if let Some(rel) = dylib.strip_prefix("@rpath/")
+                && !frameworks_dir.join(rel).exists()
+            {
+                missing.push(format!("{dylib} (needed by {label})"));
+            }
+        }
+    }
+
+    Ok(RpathAuditReport {
+        binaries_checked: binaries.len(),
+        missing_libraries: missing,
+    })
+}
+
+/// Extracts every `NSClassFromString(@"<Class>")` entry from `RCTThirdPartyComponentsProvider.mm`
+/// and verifies each corresponding `_OBJC_CLASS_$_<Class>` symbol is defined in `binary_path`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `binary_path` cannot be inspected as a valid Mach-O binary.
+pub fn verify_fabric_components(
+    binary_path: &Path,
+    provider_mm_source: &str,
+) -> Result<FabricAuditReport, XdevError> {
+    let classes = extract_registered_fabric_classes(provider_mm_source);
+    let info = inspect_macho_file(binary_path, true)?;
+    let mut missing_classes = Vec::new();
+    for class_name in &classes {
+        let symbol = format!("_OBJC_CLASS_$_{class_name}");
+        if !info.defined_external_symbols.contains(&symbol) {
+            missing_classes.push(class_name.clone());
+        }
+    }
+    Ok(FabricAuditReport {
+        classes_checked: classes.len(),
+        missing_classes,
+    })
+}
+
+/// Verifies every undefined `14ExpoModulesJSI` symbol referenced by prebuilt `ExpoModulesCore`
+/// is defined and exported by `ExpoModulesJSI`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if either Mach-O binary cannot be inspected.
+pub fn verify_expo_jsi_abi(
+    expo_core_binary: &Path,
+    expo_jsi_binary: &Path,
+) -> Result<ExpoJsiAbiReport, XdevError> {
+    let core_info = inspect_macho_file(expo_core_binary, true)?;
+    let jsi_info = inspect_macho_file(expo_jsi_binary, true)?;
+
+    let imports: Vec<&String> = core_info
+        .undefined_symbols
+        .iter()
+        .filter(|sym| sym.contains("14ExpoModulesJSI"))
+        .collect();
+    let mut missing_symbols = Vec::new();
+    for sym in &imports {
+        if !jsi_info.defined_external_symbols.contains(*sym) {
+            missing_symbols.push((*sym).clone());
+        }
+    }
+    Ok(ExpoJsiAbiReport {
+        imports_checked: imports.len(),
+        exports_found: jsi_info.defined_external_symbols.len(),
+        missing_symbols,
+    })
+}
+
+/// Extracts unique class names from `NSClassFromString(@"...")` calls in Objective-C++ source.
+#[must_use]
+pub fn extract_registered_fabric_classes(source: &str) -> Vec<String> {
+    const NEEDLE: &str = "NSClassFromString(@\"";
+    let mut classes = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut rest = source;
+
+    while let Some(pos) = rest.find(NEEDLE) {
+        let Some(after) = rest.get(pos + NEEDLE.len()..) else {
+            break;
+        };
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        if let Some(name) = after.get(..end)
+            && !name.is_empty()
+            && seen.insert(name.to_owned())
+        {
+            classes.push(name.to_owned());
+        }
+        rest = after.get(end + 1..).unwrap_or("");
+    }
+    classes
+}
+
+fn locate_arm64_slice_offset(
+    file: &mut File,
+    file_len: u64,
+    path: &Path,
+) -> Result<u64, XdevError> {
+    let mut magic_buf = [0u8; 4];
+    file.read_exact(&mut magic_buf)
+        .map_err(|err| XdevError::io(path, &err))?;
+    let little_endian_magic = u32::from_le_bytes(magic_buf);
+    if little_endian_magic == MH_MAGIC_64 {
+        return Ok(0);
+    }
+
+    let big_endian_magic = u32::from_be_bytes(magic_buf);
+    if big_endian_magic != FAT_MAGIC_BE && little_endian_magic != FAT_CIGAM_LE {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "unsupported or non-Mach-O binary header in {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut count_buf = [0u8; 4];
+    file.read_exact(&mut count_buf)
+        .map_err(|err| XdevError::io(path, &err))?;
+    let arch_count = usize::try_from(u32::from_be_bytes(count_buf)).unwrap_or(0);
+    if arch_count == 0 || arch_count > FAT_ARCHS_MAX {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "invalid universal Mach-O slice count ({arch_count}) in {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let mut fallback: Option<u64> = None;
+    for _ in 0..arch_count {
+        let mut entry = [0u8; 20];
+        file.read_exact(&mut entry)
+            .map_err(|err| XdevError::io(path, &err))?;
+        let cpu = read_be_u32(&entry, 0)?;
+        let offset = u64::from(read_be_u32(&entry, 8)?);
+        if offset >= file_len {
+            continue;
+        }
+        if cpu == CPU_TYPE_ARM64 {
+            return Ok(offset);
+        }
+        if fallback.is_none() {
+            fallback = Some(offset);
+        }
+    }
+
+    fallback.ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "no usable slice found in universal Mach-O {}",
+                path.display()
+            ),
+        )
+    })
+}
+
+fn parse_macho_slice(
+    file: &mut File,
+    slice_offset: u64,
+    file_len: u64,
+    include_symbols: bool,
+    path: &Path,
+) -> Result<MachOInspection, XdevError> {
+    file.seek(SeekFrom::Start(slice_offset))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut header = [0u8; 32];
+    file.read_exact(&mut header)
+        .map_err(|err| XdevError::io(path, &err))?;
+    if read_le_u32(&header, 0)? != MH_MAGIC_64 {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "Mach-O slice is not 64-bit little-endian: {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let ncmds = usize::try_from(read_le_u32(&header, 16)?).unwrap_or(0);
+    let sizeofcmds = usize::try_from(read_le_u32(&header, 20)?).unwrap_or(0);
+    if sizeofcmds > LOAD_COMMANDS_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("Mach-O load commands exceed {LOAD_COMMANDS_BYTES_MAX} bytes"),
+        ));
+    }
+
+    let mut cmds_buf = vec![0u8; sizeofcmds];
+    file.read_exact(&mut cmds_buf)
+        .map_err(|err| XdevError::io(path, &err))?;
+
+    let mut inspection = MachOInspection::default();
+    let mut symtab_cmd: Option<(u32, u32, u32, u32)> = None;
+    parse_load_commands(&cmds_buf, ncmds, &mut inspection, &mut symtab_cmd)?;
+
+    if include_symbols && let Some((symoff, nsyms, stroff, strsize)) = symtab_cmd {
+        read_symtab(
+            file,
+            slice_offset,
+            file_len,
+            (symoff, nsyms, stroff, strsize),
+            &mut inspection,
+            path,
+        )?;
+    }
+
+    Ok(inspection)
+}
+
+fn parse_load_commands(
+    cmds_buf: &[u8],
+    ncmds: usize,
+    inspection: &mut MachOInspection,
+    symtab_cmd: &mut Option<(u32, u32, u32, u32)>,
+) -> Result<(), XdevError> {
+    let mut cursor: usize = 0;
+    for _ in 0..ncmds {
+        if cursor.saturating_add(8) > cmds_buf.len() {
+            break;
+        }
+        let cmd = read_le_u32(cmds_buf, cursor)?;
+        let cmdsize = usize::try_from(read_le_u32(cmds_buf, cursor + 4)?).unwrap_or(0);
+        if cmdsize < 8 || cursor.saturating_add(cmdsize) > cmds_buf.len() {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "truncated or malformed Mach-O load command",
+            ));
+        }
+        let cmd_slice = cmds_buf.get(cursor..cursor + cmdsize).unwrap_or(&[]);
+        match cmd {
+            LC_LOAD_DYLIB | LC_REEXPORT_DYLIB => {
+                if let Some(name) = read_lc_string(cmd_slice, 8) {
+                    inspection.required_dylibs.push(name);
+                }
+            }
+            LC_LOAD_WEAK_DYLIB => {
+                if let Some(name) = read_lc_string(cmd_slice, 8) {
+                    inspection.weak_dylibs.push(name);
+                }
+            }
+            LC_RPATH => {
+                if let Some(rpath) = read_lc_string(cmd_slice, 8) {
+                    inspection.rpaths.push(rpath);
+                }
+            }
+            LC_SYMTAB if cmd_slice.len() >= 24 => {
+                *symtab_cmd = Some((
+                    read_le_u32(cmd_slice, 8)?,
+                    read_le_u32(cmd_slice, 12)?,
+                    read_le_u32(cmd_slice, 16)?,
+                    read_le_u32(cmd_slice, 20)?,
+                ));
+            }
+            _ => {}
+        }
+        cursor = cursor.saturating_add(cmdsize);
+    }
+    Ok(())
+}
+
+fn read_symtab(
+    file: &mut File,
+    slice_offset: u64,
+    file_len: u64,
+    params: (u32, u32, u32, u32),
+    inspection: &mut MachOInspection,
+    path: &Path,
+) -> Result<(), XdevError> {
+    let (symoff, nsyms_u32, stroff, strsize_u32) = params;
+    let nsyms = usize::try_from(nsyms_u32).unwrap_or(0);
+    let strsize = usize::try_from(strsize_u32).unwrap_or(0);
+    if nsyms > SYMBOLS_COUNT_MAX || strsize > STR_TABLE_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!(
+                "Mach-O symbol table exceeds safety bounds in {}",
+                path.display()
+            ),
+        ));
+    }
+
+    let sym_bytes_len = nsyms.saturating_mul(16);
+    let sym_start = slice_offset.saturating_add(u64::from(symoff));
+    let str_start = slice_offset.saturating_add(u64::from(stroff));
+    if sym_start.saturating_add(u64::try_from(sym_bytes_len).unwrap_or(u64::MAX)) > file_len
+        || str_start.saturating_add(u64::from(strsize_u32)) > file_len
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("Mach-O LC_SYMTAB extends past EOF in {}", path.display()),
+        ));
+    }
+
+    let mut str_buf = vec![0u8; strsize];
+    file.seek(SeekFrom::Start(str_start))
+        .map_err(|err| XdevError::io(path, &err))?;
+    file.read_exact(&mut str_buf)
+        .map_err(|err| XdevError::io(path, &err))?;
+
+    let mut sym_buf = vec![0u8; sym_bytes_len];
+    file.seek(SeekFrom::Start(sym_start))
+        .map_err(|err| XdevError::io(path, &err))?;
+    file.read_exact(&mut sym_buf)
+        .map_err(|err| XdevError::io(path, &err))?;
+
+    for idx in 0..nsyms {
+        let off = idx.saturating_mul(16);
+        let n_strx = usize::try_from(read_le_u32(&sym_buf, off)?).unwrap_or(usize::MAX);
+        let n_type = sym_buf.get(off + 4).copied().unwrap_or(0);
+        if (n_type & N_STAB) != 0 || (n_type & N_EXT) == 0 {
+            continue;
+        }
+        let Some(name) = read_c_string(&str_buf, n_strx) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if (n_type & N_TYPE) == N_UNDF {
+            inspection.undefined_symbols.insert(name);
+        } else {
+            inspection.defined_external_symbols.insert(name);
+        }
+    }
+
+    Ok(())
+}
+
+fn read_lc_string(cmd_slice: &[u8], offset_field_pos: usize) -> Option<String> {
+    let str_off = usize::try_from(read_le_u32(cmd_slice, offset_field_pos).ok()?).ok()?;
+    read_c_string(cmd_slice, str_off)
+}
+
+fn read_c_string(buf: &[u8], start: usize) -> Option<String> {
+    let tail = buf.get(start..)?;
+    let nul_pos = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    let slice = tail.get(..nul_pos)?;
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn read_le_u32(buf: &[u8], offset: usize) -> Result<u32, XdevError> {
+    let bytes: [u8; 4] = buf
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                "unexpected EOF reading Mach-O u32",
+            )
+        })?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_be_u32(buf: &[u8], offset: usize) -> Result<u32, XdevError> {
+    let bytes: [u8; 4] = buf
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| {
+            XdevError::new(ErrorCode::InvalidManifest, "unexpected EOF reading fat u32")
+        })?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Synthesizes a minimal valid 64-bit little-endian Mach-O binary with dylibs & symbols.
+    fn build_synthetic_macho(dylibs: &[&str], defined: &[&str], undefined: &[&str]) -> Vec<u8> {
+        let mut load_cmds = Vec::new();
+        for dylib in dylibs {
+            let mut cmd = Vec::new();
+            cmd.extend_from_slice(&LC_LOAD_DYLIB.to_le_bytes());
+            let str_off: u32 = 24;
+            let mut str_bytes = dylib.as_bytes().to_vec();
+            str_bytes.push(0);
+            while (24 + str_bytes.len()) % 8 != 0 {
+                str_bytes.push(0);
+            }
+            let cmdsize = u32::try_from(24 + str_bytes.len()).unwrap();
+            cmd.extend_from_slice(&cmdsize.to_le_bytes());
+            cmd.extend_from_slice(&str_off.to_le_bytes());
+            cmd.extend_from_slice(&[0u8; 12]);
+            cmd.extend_from_slice(&str_bytes);
+            load_cmds.extend_from_slice(&cmd);
+        }
+
+        let mut strtab = vec![0u8];
+        let mut nlists = Vec::new();
+        for sym in defined {
+            let off = u32::try_from(strtab.len()).unwrap();
+            strtab.extend_from_slice(sym.as_bytes());
+            strtab.push(0);
+            nlists.extend_from_slice(&off.to_le_bytes());
+            nlists.push(0x0f); // N_EXT | N_SECT
+            nlists.push(1);
+            nlists.extend_from_slice(&0u16.to_le_bytes());
+            nlists.extend_from_slice(&0u64.to_le_bytes());
+        }
+        for sym in undefined {
+            let off = u32::try_from(strtab.len()).unwrap();
+            strtab.extend_from_slice(sym.as_bytes());
+            strtab.push(0);
+            nlists.extend_from_slice(&off.to_le_bytes());
+            nlists.push(0x01); // N_EXT | N_UNDF
+            nlists.push(0);
+            nlists.extend_from_slice(&0u16.to_le_bytes());
+            nlists.extend_from_slice(&0u64.to_le_bytes());
+        }
+
+        let ncmds = u32::try_from(dylibs.len() + 1).unwrap();
+        let symtab_cmd_size: u32 = 24;
+        let sizeofcmds = u32::try_from(load_cmds.len()).unwrap() + symtab_cmd_size;
+        let symoff = 32 + sizeofcmds;
+        let nsyms = u32::try_from(defined.len() + undefined.len()).unwrap();
+        let stroff = symoff + u32::try_from(nlists.len()).unwrap();
+        let strsize = u32::try_from(strtab.len()).unwrap();
+
+        let mut symtab_cmd = Vec::new();
+        symtab_cmd.extend_from_slice(&LC_SYMTAB.to_le_bytes());
+        symtab_cmd.extend_from_slice(&symtab_cmd_size.to_le_bytes());
+        symtab_cmd.extend_from_slice(&symoff.to_le_bytes());
+        symtab_cmd.extend_from_slice(&nsyms.to_le_bytes());
+        symtab_cmd.extend_from_slice(&stroff.to_le_bytes());
+        symtab_cmd.extend_from_slice(&strsize.to_le_bytes());
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+        out.extend_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        out.extend_from_slice(&ncmds.to_le_bytes());
+        out.extend_from_slice(&sizeofcmds.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&load_cmds);
+        out.extend_from_slice(&symtab_cmd);
+        out.extend_from_slice(&nlists);
+        out.extend_from_slice(&strtab);
+        out
+    }
+
+    #[test]
+    fn catches_missing_embedded_rpath_framework_and_passes_when_present() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("MedMate.app");
+        let fws = app.join("Frameworks");
+        fs::create_dir_all(&fws).unwrap();
+
+        let app_bytes = build_synthetic_macho(
+            &[
+                "@rpath/ExpoImage.framework/ExpoImage",
+                "/usr/lib/libSystem.B.dylib",
+            ],
+            &["_OBJC_CLASS_$_RNSScreen", "_main"],
+            &[],
+        );
+        fs::write(app.join("MedMate"), app_bytes).unwrap();
+
+        let expo_image_dir = fws.join("ExpoImage.framework");
+        fs::create_dir_all(&expo_image_dir).unwrap();
+        let expo_image_bytes =
+            build_synthetic_macho(&["@rpath/SDWebImage.framework/SDWebImage"], &[], &[]);
+        fs::write(expo_image_dir.join("ExpoImage"), expo_image_bytes).unwrap();
+
+        let report_missing = verify_app_rpath_dependencies(&app, "MedMate").unwrap();
+        assert_eq!(report_missing.binaries_checked, 2);
+        assert_eq!(report_missing.missing_libraries.len(), 1);
+        assert!(report_missing.missing_libraries[0].contains("SDWebImage.framework"));
+
+        let sd_dir = fws.join("SDWebImage.framework");
+        fs::create_dir_all(&sd_dir).unwrap();
+        fs::write(
+            sd_dir.join("SDWebImage"),
+            build_synthetic_macho(&[], &[], &[]),
+        )
+        .unwrap();
+
+        let report_ok = verify_app_rpath_dependencies(&app, "MedMate").unwrap();
+        assert_eq!(report_ok.binaries_checked, 3);
+        assert_eq!(report_ok.missing_libraries, Vec::<String>::new());
+    }
+
+    #[test]
+    fn verifies_fabric_component_symbols_and_expo_jsi_abi() {
+        let dir = TempDir::new().unwrap();
+        let app_bin = dir.path().join("App");
+        fs::write(
+            &app_bin,
+            build_synthetic_macho(
+                &[],
+                &["_OBJC_CLASS_$_RNSVGPath", "_OBJC_CLASS_$_RNSScreen"],
+                &[],
+            ),
+        )
+        .unwrap();
+
+        let provider = r#"
+          @"RNSVGPath": NSClassFromString(@"RNSVGPath"),
+          @"MissingView": NSClassFromString(@"MissingView"),
+        "#;
+        let fabric = verify_fabric_components(&app_bin, provider).unwrap();
+        assert_eq!(fabric.classes_checked, 2);
+        assert_eq!(fabric.missing_classes, vec!["MissingView"]);
+
+        let core_bin = dir.path().join("ExpoModulesCore");
+        let jsi_bin = dir.path().join("ExpoModulesJSI");
+        fs::write(
+            &core_bin,
+            build_synthetic_macho(&[], &[], &["_$s14ExpoModulesJSI9JavaScriptV"]),
+        )
+        .unwrap();
+        fs::write(
+            &jsi_bin,
+            build_synthetic_macho(&[], &["_$s14ExpoModulesJSI9JavaScriptV"], &[]),
+        )
+        .unwrap();
+
+        let abi = verify_expo_jsi_abi(&core_bin, &jsi_bin).unwrap();
+        assert_eq!(abi.imports_checked, 1);
+        assert_eq!(abi.missing_symbols, Vec::<String>::new());
+    }
+
+    #[test]
+    fn rejects_non_macho_file() {
+        let dir = TempDir::new().unwrap();
+        let bogus = dir.path().join("not-a-binary");
+        fs::write(&bogus, b"hello world not mach-o").unwrap();
+        assert_eq!(
+            inspect_macho_file(&bogus, false).unwrap_err().code(),
+            ErrorCode::InvalidManifest
+        );
+    }
+}

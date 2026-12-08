@@ -691,6 +691,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "xdev-core",
+ "xdev-runtime",
 ]
 
 [[package]]

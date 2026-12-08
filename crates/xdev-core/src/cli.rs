@@ -35,6 +35,22 @@ pub enum Command {
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
+    /// Probe host Swift, Darwin SDK, `xtool`, Ruby, Node, Bun, and `usbmuxd` prerequisites.
+    Doctor {
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Run pure-Rust Mach-O `@rpath` and Fabric component Link Verification Gates on a `.app`.
+    VerifyBundle {
+        /// Path to the `.app` bundle directory.
+        app_bundle: PathBuf,
+        /// Main executable name inside the `.app` bundle.
+        executable_name: String,
+        /// Optional path to `RCTThirdPartyComponentsProvider.mm`.
+        provider_mm: Option<PathBuf>,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
     /// Build, install, and launch an iOS app (`expo run:ios` drop-in).
     RunIos(RunIosOptions),
     /// Start the Metro bundler and HMR lifecycle (`expo start` drop-in).
@@ -64,6 +80,8 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "detect" => parse_detect_args(rest, default_dir),
+        "doctor" => parse_doctor_args(rest),
+        "verify-bundle" => parse_verify_bundle_args(rest),
         "run:ios" => {
             if has_help_flag(rest) {
                 return Ok(Command::Help);
@@ -81,8 +99,101 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
             ErrorCode::InvalidArgument,
             format!("unknown command '{unknown}'"),
         )
-        .with_hint("expected one of: detect, run:ios, start, --help, --version")),
+        .with_hint(
+            "expected one of: detect, doctor, verify-bundle, run:ios, start, --help, --version",
+        )),
     }
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<Command, XdevError> {
+    let mut output_format = OutputFormat::Human;
+    for token in args {
+        match token.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--json" => output_format = OutputFormat::Json,
+            other => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("unknown flag for doctor: '{other}'"),
+                ));
+            }
+        }
+    }
+    Ok(Command::Doctor { output_format })
+}
+
+fn parse_verify_bundle_args(args: &[String]) -> Result<Command, XdevError> {
+    let mut app_bundle: Option<PathBuf> = None;
+    let mut executable_name: Option<String> = None;
+    let mut provider_mm: Option<PathBuf> = None;
+    let mut output_format = OutputFormat::Human;
+    let mut idx: usize = 0;
+
+    while idx < args.len() {
+        let Some(token) = args.get(idx) else {
+            break;
+        };
+        match token.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--json" => {
+                output_format = OutputFormat::Json;
+                idx += 1;
+            }
+            "--provider" => {
+                let Some(val) = args.get(idx + 1) else {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        "missing path after --provider",
+                    ));
+                };
+                provider_mm = Some(PathBuf::from(val));
+                idx += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("unknown flag for verify-bundle: '{other}'"),
+                ));
+            }
+            pos => {
+                if app_bundle.is_none() {
+                    app_bundle = Some(PathBuf::from(pos));
+                } else if executable_name.is_none() {
+                    executable_name = Some(pos.to_owned());
+                } else {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("unexpected argument for verify-bundle: '{pos}'"),
+                    ));
+                }
+                idx += 1;
+            }
+        }
+    }
+
+    let Some(bundle) = app_bundle else {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "verify-bundle requires <app_bundle_path> [executable_name]",
+        ));
+    };
+    let exec = executable_name.unwrap_or_else(|| {
+        bundle
+            .file_stem()
+            .map_or_default(|s| s.to_string_lossy().into_owned())
+    });
+    if exec.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "could not infer executable name from app bundle path; pass it explicitly",
+        ));
+    }
+    Ok(Command::VerifyBundle {
+        app_bundle: bundle,
+        executable_name: exec,
+        provider_mm,
+        output_format,
+    })
 }
 
 fn parse_run_subcommand(args: &[String], default_dir: &Path) -> Result<Command, XdevError> {
@@ -160,6 +271,28 @@ pub fn execute(
             project_dir,
             output_format,
         } => run_detect(project_dir, host, *output_format, stdout, stderr),
+        Command::Doctor { output_format } => emit_error(
+            &XdevError::new(
+                ErrorCode::StageUnimplemented,
+                "`doctor` requires the xdev runtime binary",
+            ),
+            *output_format,
+            stdout,
+            stderr,
+        ),
+        Command::VerifyBundle {
+            app_bundle,
+            executable_name,
+            provider_mm,
+            output_format,
+        } => run_verify_bundle(
+            app_bundle,
+            executable_name,
+            provider_mm.as_deref(),
+            *output_format,
+            stdout,
+            stderr,
+        ),
         Command::RunIos(options) => run_stage_gated(
             "run:ios",
             &options.project_dir,
@@ -196,6 +329,104 @@ fn run_detect(
         Ok(summary) => write_project_summary(&summary, output_format, stdout),
         Err(err) => emit_error(&err, output_format, stdout, stderr),
     }
+}
+
+#[derive(serde::Serialize)]
+struct VerifyPayload {
+    ok: bool,
+    rpath: crate::macho::RpathAuditReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fabric: Option<crate::macho::FabricAuditReport>,
+}
+
+fn run_verify_bundle(
+    app_bundle: &Path,
+    executable_name: &str,
+    provider_mm: Option<&Path>,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let rpath = match crate::macho::verify_app_rpath_dependencies(app_bundle, executable_name) {
+        Ok(report) => report,
+        Err(err) => return emit_error(&err, output_format, stdout, stderr),
+    };
+    let fabric = if let Some(provider_path) = provider_mm {
+        let src = match std::fs::read_to_string(provider_path) {
+            Ok(text) => text,
+            Err(err) => {
+                return emit_error(
+                    &XdevError::io(provider_path, &err),
+                    output_format,
+                    stdout,
+                    stderr,
+                );
+            }
+        };
+        match crate::macho::verify_fabric_components(&app_bundle.join(executable_name), &src) {
+            Ok(report) => Some(report),
+            Err(err) => return emit_error(&err, output_format, stdout, stderr),
+        }
+    } else {
+        None
+    };
+
+    let passed = rpath.missing_libraries.is_empty()
+        && fabric
+            .as_ref()
+            .is_none_or(|rep| rep.missing_classes.is_empty());
+
+    let payload = VerifyPayload {
+        ok: passed,
+        rpath,
+        fabric,
+    };
+
+    match output_format {
+        OutputFormat::Json => match serde_json::to_string_pretty(&payload) {
+            Ok(json) => {
+                let written = exit_for_write(&writeln!(stdout, "{json}"));
+                if passed { written } else { EXIT_ERROR }
+            }
+            Err(_) => EXIT_ERROR,
+        },
+        OutputFormat::Human => {
+            let written = exit_for_write(&write_human_verify(
+                &payload.rpath,
+                payload.fabric.as_ref(),
+                stdout,
+            ));
+            if passed { written } else { EXIT_ERROR }
+        }
+    }
+}
+
+fn write_human_verify(
+    rpath: &crate::macho::RpathAuditReport,
+    fabric: Option<&crate::macho::FabricAuditReport>,
+    stdout: &mut dyn Write,
+) -> std::io::Result<()> {
+    writeln!(
+        stdout,
+        "rpath: checked {} binaries, {} missing",
+        rpath.binaries_checked,
+        rpath.missing_libraries.len()
+    )?;
+    for missing in &rpath.missing_libraries {
+        writeln!(stdout, "  missing: {missing}")?;
+    }
+    if let Some(rep) = fabric {
+        writeln!(
+            stdout,
+            "fabric: checked {} classes, {} missing",
+            rep.classes_checked,
+            rep.missing_classes.len()
+        )?;
+        for missing in &rep.missing_classes {
+            writeln!(stdout, "  missing class: {missing}")?;
+        }
+    }
+    Ok(())
 }
 
 fn run_stage_gated(
@@ -302,6 +533,8 @@ pub const fn usage_text() -> &'static str {
 \n\
 USAGE:\n\
   xdev detect [dir] [--json]\n\
+  xdev doctor [--json]\n\
+  xdev verify-bundle <app.app> [executable] [--provider <mm>] [--json]\n\
   xdev run:ios [dir] [options]\n\
   xdev start [dir] [options]\n\
   xdev --help | --version\n\
