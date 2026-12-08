@@ -5,7 +5,7 @@ ship end-to-end Expo builds, USB install, and Metro Fast Refresh first), followe
 **NitroUI**, bare React Native, and Native Fingerprint caching in Stage 3. Each stage
 has concrete exit criteria and stays offline-testable via `just check`.
 
-## Stage 0: Repo Bootstrap, Architecture & Empirical Inventory (Active)
+## Stage 0: Repo Bootstrap, Architecture & Empirical Inventory (Complete)
 
 - **0.1 Repo bootstrap & TigerStyle parity:** MIT repo at `/home/sal/dev/stackflip/xdev`,
   Rust `1.100.1` workspace matching `xsim` and `xtoolbox` lints/profiles, `GLOSSARY.md`,
@@ -18,7 +18,7 @@ has concrete exit criteria and stays offline-testable via `just check`.
 **Exit gate:** `just check` passes 100% offline with zero warnings; ADRs and inventories
 reflect verified ground truth from both real projects.
 
-## Stage 1: Native iOS Build Engine & USB Install
+## Stage 1: Native iOS Build Engine & USB Install (Complete)
 
 - **1.1 Project & Autolinking ingestion (Expo-first):** Invoke upstream
   `expo-modules-autolinking` (plus direct Linux `@expo/modules-macros-linux-x64` module
@@ -46,7 +46,7 @@ reflect verified ground truth from both real projects.
 `music-app` (Expo 57 / RN 0.86 / Nitro) and MedMate (Expo 58 / RN 0.88 / 39 Expo + 14
 RN pods) on a real USB-connected iOS/iPadOS device from Linux.
 
-## Stage 2: Live Reload (Metro / NitroUI Dev Server, USB Reverse Tunnel & Dev Client Fast-Path)
+## Stage 2: Live Reload (Metro / NitroUI Dev Server, USB Reverse Tunnel & Dev Client Fast-Path) (Complete)
 
 - **2.1 Dev Server & USB Reverse Tunnel:** Spawn the project's own dev server (Metro
   for Expo / bare React Native with monorepo absolute-entry resolution; `nitro-ui`
@@ -62,7 +62,7 @@ RN pods) on a real USB-connected iOS/iPadOS device from Linux.
 **Exit gate:** Editing a React screen in MedMate on Linux triggers sub-second **Fast
 Refresh** over USB on a real device with zero native rebuild.
 
-## Stage 3: Native Fingerprint Cache, NitroUI, Bare RN & Nitro Modules
+## Stage 3: Native Fingerprint Cache, NitroUI, Bare RN & Nitro Modules (Complete)
 
 - **3.1 Content-hashed Native Fingerprint cache:** Hash all native inputs (lockfile
   native packages, pod/SPM/`nitro.json` manifests, native source trees, config plugin
@@ -79,7 +79,7 @@ Refresh** over USB on a real device with zero native rebuild.
 fixture and a bare RN + Nitro fixture both build, install, and live-reload cleanly on
 Linux.
 
-## Stage 4: `xtoolbox` Integration & Simulator Support (`simctl`)
+## Stage 4: `xtoolbox` Integration & Simulator Support (`simctl`) (Gated on `xsim`)
 
 - **4.1 Managed `xtoolbox` component:** Package static `xdev` Linux musl + macOS
   binaries for `xtoolbox` manifest distribution and rollback.

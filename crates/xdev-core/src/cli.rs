@@ -7,7 +7,9 @@ use crate::cli_run_ios::parse_run_ios_args;
 use crate::cli_start::parse_start_args;
 use crate::detect::detect_project;
 use crate::error::{ErrorCode, XdevError};
-use crate::model::{HostPlatform, OutputFormat, ProjectSummary, RunIosOptions, StartOptions};
+use crate::model::{
+    BuildConfiguration, HostPlatform, OutputFormat, ProjectSummary, RunIosOptions, StartOptions,
+};
 
 /// Upper bound on accepted CLI argument tokens to prevent pathological invocations.
 pub const ARGS_COUNT_MAX: usize = 256;
@@ -42,6 +44,15 @@ pub enum Command {
     },
     /// List USB-attached iOS devices directly from `usbmuxd`.
     Devices {
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Compute the deterministic Native Fingerprint and check build-cache hit status.
+    Fingerprint {
+        /// Project root path.
+        project_dir: PathBuf,
+        /// Target build configuration (`Debug` or `Release`).
+        configuration: BuildConfiguration,
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
@@ -87,6 +98,7 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         "detect" => parse_detect_args(rest, default_dir),
         "doctor" => parse_format_only_args("doctor", rest, |fmt| Command::Doctor { output_format: fmt }),
         "devices" => parse_format_only_args("devices", rest, |fmt| Command::Devices { output_format: fmt }),
+        "fingerprint" => parse_fingerprint_args(rest, default_dir),
         "verify-bundle" => parse_verify_bundle_args(rest),
         "run:ios" => {
             if has_help_flag(rest) {
@@ -106,9 +118,72 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, verify-bundle, run:ios, start, --help, --version",
+            "expected one of: detect, doctor, devices, fingerprint, verify-bundle, run:ios, start, --help, --version",
         )),
     }
+}
+
+fn parse_fingerprint_args(args: &[String], default_dir: &Path) -> Result<Command, XdevError> {
+    let mut project_dir = default_dir.to_path_buf();
+    let mut positional_set = false;
+    let mut configuration = BuildConfiguration::Debug;
+    let mut output_format = OutputFormat::Human;
+    let mut idx: usize = 0;
+
+    while idx < args.len() {
+        let Some(token) = args.get(idx) else {
+            break;
+        };
+        match token.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--json" => {
+                output_format = OutputFormat::Json;
+                idx += 1;
+            }
+            "--configuration" => {
+                let Some(raw) = args.get(idx + 1) else {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        "missing value for --configuration",
+                    ));
+                };
+                configuration = if raw.eq_ignore_ascii_case("release") {
+                    BuildConfiguration::Release
+                } else if raw.eq_ignore_ascii_case("debug") {
+                    BuildConfiguration::Debug
+                } else {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("invalid --configuration '{raw}' (expected Debug or Release)"),
+                    ));
+                };
+                idx += 2;
+            }
+            other if other.starts_with('-') => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("unknown flag for fingerprint: '{other}'"),
+                ));
+            }
+            pos => {
+                if positional_set {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("unexpected positional argument for fingerprint: '{pos}'"),
+                    ));
+                }
+                project_dir = PathBuf::from(pos);
+                positional_set = true;
+                idx += 1;
+            }
+        }
+    }
+
+    Ok(Command::Fingerprint {
+        project_dir,
+        configuration,
+        output_format,
+    })
 }
 
 fn parse_format_only_args(
@@ -299,6 +374,18 @@ pub fn execute(
             stdout,
             stderr,
         ),
+        Command::Fingerprint {
+            project_dir,
+            configuration,
+            output_format,
+        } => run_fingerprint_core(
+            project_dir,
+            host,
+            *configuration,
+            *output_format,
+            stdout,
+            stderr,
+        ),
         Command::VerifyBundle {
             app_bundle,
             executable_name,
@@ -347,6 +434,64 @@ fn run_detect(
     match detect_project(project_dir, host) {
         Ok(summary) => write_project_summary(&summary, output_format, stdout),
         Err(err) => emit_error(&err, output_format, stdout, stderr),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct FingerprintPayload {
+    sha256: String,
+    files_hashed: usize,
+    kind: crate::model::ProjectKind,
+    configuration: BuildConfiguration,
+    cache_hit: bool,
+}
+
+fn run_fingerprint_core(
+    project_dir: &Path,
+    host: HostPlatform,
+    configuration: BuildConfiguration,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let summary = match detect_project(project_dir, host) {
+        Ok(s) => s,
+        Err(err) => return emit_error(&err, output_format, stdout, stderr),
+    };
+    let ctx = crate::fingerprint::FingerprintContext {
+        kind: summary.kind,
+        configuration,
+        swift_version: None,
+        darwin_sdk_version: None,
+        excluded_modules: Vec::new(),
+        extra_native_dirs: Vec::new(),
+    };
+    let fp = match crate::fingerprint::compute_native_fingerprint(project_dir, &ctx) {
+        Ok(val) => val,
+        Err(err) => return emit_error(&err, output_format, stdout, stderr),
+    };
+    let cache_path = project_dir.join(".xdev/build/fingerprint-cache.json");
+    let cache_hit = crate::fingerprint::NativeBuildCache::load_or_empty(&cache_path)
+        .is_ok_and(|cache| cache.lookup_valid(&fp.sha256).is_some());
+
+    let payload = FingerprintPayload {
+        sha256: fp.sha256,
+        files_hashed: fp.files_hashed,
+        kind: fp.kind,
+        configuration: fp.configuration,
+        cache_hit,
+    };
+
+    match output_format {
+        OutputFormat::Json => match serde_json::to_string_pretty(&payload) {
+            Ok(json) => exit_for_write(&writeln!(stdout, "{json}")),
+            Err(_) => EXIT_ERROR,
+        },
+        OutputFormat::Human => exit_for_write(&writeln!(
+            stdout,
+            "fingerprint: {} (files: {}, kind: {:?}, cache_hit: {})",
+            payload.sha256, payload.files_hashed, payload.kind, payload.cache_hit
+        )),
     }
 }
 
@@ -554,6 +699,7 @@ USAGE:\n\
   xdev detect [dir] [--json]\n\
   xdev doctor [--json]\n\
   xdev devices [--json]\n\
+  xdev fingerprint [dir] [--configuration Debug|Release] [--json]\n\
   xdev verify-bundle <app.app> [executable] [--provider <mm>] [--json]\n\
   xdev run:ios [dir] [options]\n\
   xdev start [dir] [options]\n\
@@ -592,9 +738,9 @@ mod tests {
 
     use super::*;
     use crate::model::{
-        BuildCachePolicy, BuildConfiguration, BundleMode, BundlerPolicy, CacheResetPolicy,
-        DeviceSelector, InstallPolicy, MetroHostMode, MinifyPolicy, NetworkMode,
-        StartRuntimeTarget, TransportScheme,
+        BuildCachePolicy, BundleMode, BundlerPolicy, CacheResetPolicy, DeviceSelector,
+        InstallPolicy, MetroHostMode, MinifyPolicy, NetworkMode, StartRuntimeTarget,
+        TransportScheme,
     };
 
     fn args(items: &[&str]) -> Vec<String> {

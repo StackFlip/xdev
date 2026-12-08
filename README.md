@@ -37,10 +37,10 @@ build on the same SwiftPM + Darwin SDK core in Stage 3.
 | Stage | Goal | Status |
 | :--- | :--- | :--- |
 | **Stage 0** | Repo bootstrap, Rust `1.100.1` + TigerStyle parity, ADRs `0001` to `0003`, Stage 0 CLI + project detector, MedMate / Expo CLI / NitroUI inventories | **Complete** |
-| **Stage 1** | **Expo-first** pure-Rust build graph (`spm.config.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, `@rpath` + Fabric link verification gates, USB install, macOS passthrough | Next |
-| **Stage 2** | **Expo-first** Metro bundler + `usbmuxd` USB reverse tunnel & LAN Fast Refresh, `--dev-client <ipa>` fast-path, `xdev start` | Planned |
-| **Stage 3** | Content-hashed Native Fingerprint cache, first-class **NitroUI** (`nitro-ui prepare` + `.nitro/app/Package.swift` + `nitro-ui-bundler`), Nitro Modules (`nitrogen`), monorepo & bare RN parity | Planned |
-| **Stage 4** | `xtoolbox` managed component integration + Apple `simctl` simulator target support (`xtoolbox simctl`) | Planned |
+| **Stage 1** | **Expo-first** pure-Rust build graph (`spm.config.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, pure-Rust Mach-O `@rpath` + Fabric link verification gates, `xdev doctor`, `xdev verify-bundle`, USB install, macOS passthrough | **Complete** |
+| **Stage 2** | Pure-Rust `usbmuxd` USB reverse tunnel & `xdev devices`, LAN IPv4 discovery, Metro / NitroUI dev server (`xdev start`), `--dev-client <ipa>` ZIP/IPA fast-path | **Complete** |
+| **Stage 3** | Content-hashed Native Fingerprint cache (`xdev fingerprint`), first-class **NitroUI** Linux builder (`.nitro/app/Package.swift` + SwiftPM wrapper), Nitro Modules (`nitrogen`) Swift 6.4 `__OBJC__` interop helpers | **Complete** |
+| **Stage 4** | `xtoolbox` managed component integration + Apple `simctl` simulator target support (`xtoolbox simctl`, gated on `xsim` Metal Step 2+) | Planned |
 
 See [docs/roadmap.md](docs/roadmap.md) for milestone exit criteria.
 

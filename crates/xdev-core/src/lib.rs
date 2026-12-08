@@ -8,6 +8,7 @@ mod cli_run_ios;
 mod cli_start;
 pub mod detect;
 pub mod error;
+pub mod fingerprint;
 pub mod glob;
 pub mod macho;
 pub mod model;

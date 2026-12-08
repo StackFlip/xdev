@@ -1,0 +1,469 @@
+//! Content-hashed Native Fingerprint engine and atomic build-cache index (ADR-003).
+//!
+//! Hashes all native-affecting inputs (manifests, lockfiles, `ios/` sources, `.nitro/app/`,
+//! configuration, and toolchain identity) while ignoring pure JS/TS application screens so
+//! JavaScript-only edits hit cache and skip SwiftPM recompilation automatically.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use crate::error::{ErrorCode, XdevError};
+use crate::model::{BuildConfiguration, ProjectKind};
+
+/// Maximum number of native files hashed into one fingerprint.
+pub const FINGERPRINT_FILES_MAX: usize = 32_768;
+
+/// Maximum cache index JSON file size (4 MiB).
+const CACHE_INDEX_BYTES_MAX: u64 = 4 * 1024 * 1024;
+
+/// Fixed streaming read buffer for hashing files (32 KiB, heap-allocated).
+const HASH_BUFFER_BYTES: usize = 32 * 1024;
+
+/// Root-level manifest and lockfile names that affect native iOS builds.
+const ROOT_NATIVE_FILES: [&str; 13] = [
+    "package.json",
+    "app.json",
+    "app.config.js",
+    "app.config.ts",
+    "app.config.cjs",
+    "app.config.mjs",
+    "eas.json",
+    "nitro.json",
+    "Package.swift",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "bun.lock",
+];
+
+/// Lockfile names checked in parent workspace directories for monorepo projects.
+const WORKSPACE_LOCKFILES: [&str; 4] = [
+    "pnpm-lock.yaml",
+    "bun.lock",
+    "yarn.lock",
+    "package-lock.json",
+];
+
+/// Maximum parent directories traversed upward when searching for a monorepo lockfile.
+const WORKSPACE_PARENT_DEPTH_MAX: usize = 3;
+
+/// Directories skipped inside native trees (generated caches or CocoaPods artifacts).
+const SKIPPED_NATIVE_DIRS: [&str; 5] = ["Pods", "build", ".build", "DerivedData", "xcuserdata"];
+
+/// Non-file inputs folded into a [`NativeFingerprint`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FingerprintContext {
+    /// Detected project kind (`expo`, `bare_react_native`, `nitro_ui`, `swift_package`).
+    pub kind: ProjectKind,
+    /// Active build configuration (`Debug` or `Release`).
+    pub configuration: BuildConfiguration,
+    /// Optional Swift compiler version banner.
+    pub swift_version: Option<String>,
+    /// Optional Darwin SDK version string.
+    pub darwin_sdk_version: Option<String>,
+    /// Sorted excluded module names (for example standalone dev-client exclusions).
+    pub excluded_modules: Vec<String>,
+    /// Additional project-relative native directories to hash (for example NitroUI root `.xcodeproj`).
+    pub extra_native_dirs: Vec<PathBuf>,
+}
+
+/// Deterministic content-hash output for an Application Project's native inputs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NativeFingerprint {
+    /// Lowercase 64-character SHA-256 hex digest.
+    pub sha256: String,
+    /// Number of native files included in the digest.
+    pub files_hashed: usize,
+    /// Build configuration covered by this fingerprint.
+    pub configuration: BuildConfiguration,
+    /// Project kind covered by this fingerprint.
+    pub kind: ProjectKind,
+}
+
+/// Cached build product record keyed by [`NativeFingerprint::sha256`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct CachedBuildEntry {
+    /// Matching 64-character SHA-256 fingerprint.
+    pub fingerprint: String,
+    /// App target name (for example `MedMate`).
+    pub app_name: String,
+    /// App bundle identifier.
+    pub bundle_identifier: String,
+    /// Path to the verified `.app` bundle on disk.
+    pub app_bundle_path: PathBuf,
+}
+
+/// Persistent cache index stored at `<project_dir>/.xdev/build/fingerprint-cache.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct NativeBuildCache {
+    /// Cached build entries keyed by fingerprint hex string.
+    pub entries: std::collections::BTreeMap<String, CachedBuildEntry>,
+}
+
+impl NativeBuildCache {
+    /// Loads the cache index from `path`, returning an empty cache if the file does not yet exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] when an existing cache file exceeds bounds or contains invalid JSON.
+    pub fn load_or_empty(path: &Path) -> Result<Self, XdevError> {
+        if !path.is_file() {
+            return Ok(Self::default());
+        }
+        let file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+        let len = file
+            .metadata()
+            .map_err(|err| XdevError::io(path, &err))?
+            .len();
+        if len > CACHE_INDEX_BYTES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                format!("fingerprint cache exceeds {CACHE_INDEX_BYTES_MAX} bytes"),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(CACHE_INDEX_BYTES_MAX.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|err| XdevError::io(path, &err))?;
+        serde_json::from_slice(&bytes).map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "invalid fingerprint cache JSON at {}: {err}",
+                    path.display()
+                ),
+            )
+        })
+    }
+
+    /// Returns a verified cache hit only if the recorded `.app` directory still exists on disk.
+    #[must_use]
+    pub fn lookup_valid(&self, fingerprint_sha256: &str) -> Option<&CachedBuildEntry> {
+        let entry = self.entries.get(fingerprint_sha256)?;
+        if entry.app_bundle_path.is_dir() && entry.app_bundle_path.join("Info.plist").is_file() {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    /// Atomically persists the cache index to `path` (write sibling temp, `sync_all`, rename).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] on serialization or filesystem failure.
+    pub fn save_atomic(&self, path: &Path) -> Result<(), XdevError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
+        }
+        let json = serde_json::to_vec_pretty(self).map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("failed serializing fingerprint cache: {err}"),
+            )
+        })?;
+        let tmp_path = path.with_extension("json.tmp");
+        let mut tmp = File::create(&tmp_path).map_err(|err| XdevError::io(&tmp_path, &err))?;
+        tmp.write_all(&json)
+            .map_err(|err| XdevError::io(&tmp_path, &err))?;
+        tmp.sync_all()
+            .map_err(|err| XdevError::io(&tmp_path, &err))?;
+        drop(tmp);
+        fs::rename(&tmp_path, path).map_err(|err| XdevError::io(path, &err))?;
+        Ok(())
+    }
+}
+
+/// Computes the deterministic SHA-256 [`NativeFingerprint`] for `project_dir`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `project_dir` is unreadable or a native file cannot be read.
+pub fn compute_native_fingerprint(
+    project_dir: &Path,
+    ctx: &FingerprintContext,
+) -> Result<NativeFingerprint, XdevError> {
+    if !project_dir.is_dir() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "project directory does not exist: {}",
+                project_dir.display()
+            ),
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    hash_context_header(&mut hasher, ctx);
+
+    let files = collect_native_input_files(project_dir, &ctx.extra_native_dirs)?;
+    let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
+    for (rel_key, abs_path) in &files {
+        hash_tagged_str(&mut hasher, "file", rel_key);
+        hash_file_contents(&mut hasher, abs_path, &mut buf)?;
+    }
+
+    Ok(NativeFingerprint {
+        sha256: hex_lower(&hasher.finalize()),
+        files_hashed: files.len(),
+        configuration: ctx.configuration,
+        kind: ctx.kind,
+    })
+}
+
+fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
+    hash_tagged_str(hasher, "schema", "xdev-native-fingerprint-v1");
+    hash_tagged_str(hasher, "kind", &format!("{:?}", ctx.kind));
+    hash_tagged_str(hasher, "config", &format!("{:?}", ctx.configuration));
+    hash_tagged_str(
+        hasher,
+        "swift",
+        ctx.swift_version.as_deref().unwrap_or("none"),
+    );
+    hash_tagged_str(
+        hasher,
+        "sdk",
+        ctx.darwin_sdk_version.as_deref().unwrap_or("none"),
+    );
+    let mut sorted_ex = ctx.excluded_modules.clone();
+    sorted_ex.sort();
+    for item in &sorted_ex {
+        hash_tagged_str(hasher, "exclude", item);
+    }
+}
+
+fn collect_native_input_files(
+    project_dir: &Path,
+    extra_dirs: &[PathBuf],
+) -> Result<Vec<(String, PathBuf)>, XdevError> {
+    let mut files = Vec::new();
+    let mut has_local_lockfile = false;
+    for name in ROOT_NATIVE_FILES {
+        let p = project_dir.join(name);
+        if p.is_file() {
+            if WORKSPACE_LOCKFILES.contains(&name) {
+                has_local_lockfile = true;
+            }
+            files.push((name.to_owned(), p));
+        }
+    }
+    if !has_local_lockfile {
+        collect_parent_workspace_lockfile(project_dir, &mut files);
+    }
+
+    let mut scan_roots = vec![project_dir.join("ios"), project_dir.join(".nitro/app")];
+    discover_root_xcode_native_dirs(project_dir, &mut scan_roots)?;
+    for extra in extra_dirs {
+        let abs = if extra.is_absolute() {
+            extra.clone()
+        } else {
+            project_dir.join(extra)
+        };
+        scan_roots.push(abs);
+    }
+
+    for root in scan_roots {
+        if root.is_dir() {
+            walk_native_dir(project_dir, &root, &mut files)?;
+        }
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+    Ok(files)
+}
+
+fn collect_parent_workspace_lockfile(project_dir: &Path, files: &mut Vec<(String, PathBuf)>) {
+    let mut cursor = project_dir.parent();
+    for depth in 1..=WORKSPACE_PARENT_DEPTH_MAX {
+        let Some(dir) = cursor else {
+            break;
+        };
+        for lock_name in WORKSPACE_LOCKFILES {
+            let candidate = dir.join(lock_name);
+            if candidate.is_file() {
+                files.push((format!("workspace-up-{depth}/{lock_name}"), candidate));
+                return;
+            }
+        }
+        cursor = dir.parent();
+    }
+}
+
+fn discover_root_xcode_native_dirs(
+    project_dir: &Path,
+    scan_roots: &mut Vec<PathBuf>,
+) -> Result<(), XdevError> {
+    let entries = fs::read_dir(project_dir).map_err(|err| XdevError::io(project_dir, &err))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| XdevError::io(project_dir, &err))?;
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("xcodeproj"))
+        {
+            if let Some(stem) = path.file_stem() {
+                let sibling_src = project_dir.join(stem);
+                if sibling_src.is_dir() {
+                    scan_roots.push(sibling_src);
+                }
+            }
+            scan_roots.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn walk_native_dir(
+    project_dir: &Path,
+    start_dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), XdevError> {
+    let mut stack = vec![start_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| XdevError::io(&dir, &err))?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if SKIPPED_NATIVE_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            let path = entry.path();
+            let ft = entry
+                .file_type()
+                .map_err(|err| XdevError::io(&path, &err))?;
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(project_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, path));
+                if out.len() >= FINGERPRINT_FILES_MAX {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn hash_tagged_str(hasher: &mut Sha256, tag: &str, value: &str) {
+    hasher.update(tag.as_bytes());
+    hasher.update([0u8]);
+    let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(value.as_bytes());
+    hasher.update([0xffu8]);
+}
+
+fn hash_file_contents(hasher: &mut Sha256, path: &Path, buf: &mut [u8]) -> Result<(), XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let len = file
+        .metadata()
+        .map_err(|err| XdevError::io(path, &err))?
+        .len();
+    hasher.update(len.to_le_bytes());
+    loop {
+        let read = file.read(buf).map_err(|err| XdevError::io(path, &err))?;
+        if read == 0 {
+            break;
+        }
+        if let Some(slice) = buf.get(..read) {
+            hasher.update(slice);
+        }
+    }
+    Ok(())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(c1));
+            out.push(char::from(c2));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn js_screen_edits_preserve_fingerprint_while_native_edits_invalidate_it() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("ios/Demo")).unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "demo", "dependencies": {"expo": "58.0.26"}}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v1\n").unwrap();
+        fs::write(dir.path().join("src/App.tsx"), "export default () => 1;\n").unwrap();
+
+        let ctx = FingerprintContext {
+            kind: ProjectKind::Expo,
+            configuration: BuildConfiguration::Debug,
+            swift_version: Some("6.4".to_owned()),
+            darwin_sdk_version: Some("27.0".to_owned()),
+            excluded_modules: Vec::new(),
+            extra_native_dirs: Vec::new(),
+        };
+
+        let fp1 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_eq!(fp1.sha256.len(), 64);
+
+        // Pure JS screen edit: fingerprint MUST NOT change.
+        fs::write(dir.path().join("src/App.tsx"), "export default () => 2;\n").unwrap();
+        let fp2 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_eq!(fp1.sha256, fp2.sha256);
+
+        // Native Swift edit: fingerprint MUST change.
+        fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v2\n").unwrap();
+        let fp3 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_ne!(fp1.sha256, fp3.sha256);
+    }
+
+    #[test]
+    fn cache_roundtrip_verifies_app_bundle_existence() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("Info.plist"), "<plist/>").unwrap();
+
+        let cache_path = dir.path().join("fingerprint-cache.json");
+        let mut cache = NativeBuildCache::default();
+        cache.entries.insert(
+            "abc123".to_owned(),
+            CachedBuildEntry {
+                fingerprint: "abc123".to_owned(),
+                app_name: "Demo".to_owned(),
+                bundle_identifier: "dev.demo".to_owned(),
+                app_bundle_path: app_dir.clone(),
+            },
+        );
+        cache.save_atomic(&cache_path).unwrap();
+
+        let loaded = NativeBuildCache::load_or_empty(&cache_path).unwrap();
+        assert!(loaded.lookup_valid("abc123").is_some());
+
+        // Removing Info.plist invalidates the cache hit automatically.
+        fs::remove_file(app_dir.join("Info.plist")).unwrap();
+        assert!(loaded.lookup_valid("abc123").is_none());
+    }
+}

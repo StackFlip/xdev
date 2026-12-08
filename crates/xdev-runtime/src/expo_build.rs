@@ -15,12 +15,16 @@ use xdev_core::autolinking::{
     parse_expo_autolinking, parse_rn_autolinking,
 };
 use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::fingerprint::{
+    CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
+};
 use xdev_core::macho::{
     ExpoJsiAbiReport, FabricAuditReport, RpathAuditReport, verify_app_rpath_dependencies,
     verify_expo_jsi_abi, verify_fabric_components,
 };
 use xdev_core::model::{
-    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, RunIosOptions,
+    BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy,
+    ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge, render_app_package_swift,
@@ -60,6 +64,10 @@ pub struct LinuxExpoBuildReport {
     pub bundle_identifier: String,
     /// Path to the built `.app` bundle.
     pub app_bundle_path: PathBuf,
+    /// Deterministic Native Fingerprint SHA-256 hex digest.
+    pub fingerprint: String,
+    /// True when the cached native `.app` was reused without running SwiftPM.
+    pub cache_hit: bool,
     /// Verified `@rpath` Link Verification Gate report.
     pub rpath_audit: RpathAuditReport,
     /// Verified Fabric component class Link Verification Gate report.
@@ -85,6 +93,16 @@ pub fn run_linux_expo_build(
     let build_root = SafeOutputRoot::open_or_create(&options.project_dir.join(".xdev/build"))?;
     let cache_dir = build_root.path().join("cache");
     let frameworks_dir = build_root.path().join("frameworks");
+    let fp_cache_path = build_root.path().join("fingerprint-cache.json");
+    let excludes = compute_excluded_expo_modules(options, env);
+    let fingerprint = compute_expo_fingerprint(&options.project_dir, options, probe, &excludes)?;
+    let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
+
+    if options.build_cache == BuildCachePolicy::Reuse
+        && let Some(hit) = fp_cache.lookup_valid(&fingerprint)
+    {
+        return reuse_cached_expo_build(options, hit, xtool_bin, swift_bin, env);
+    }
 
     let (expo_root, rn_root, autolinking_root) =
         resolve_expo_and_rn_roots(node_bin, &options.project_dir)?;
@@ -123,7 +141,7 @@ pub fn run_linux_expo_build(
         ..base_fw
     };
 
-    assemble_and_compile_app(
+    let mut report = assemble_and_compile_app(
         options,
         &build_root,
         &frameworks_dir,
@@ -143,7 +161,73 @@ pub fn run_linux_expo_build(
         &rn_minor,
         jsi_abi,
         env,
-    )
+    )?;
+    record_expo_fingerprint(&mut fp_cache, &fp_cache_path, &fingerprint, &mut report)?;
+    Ok(report)
+}
+
+fn record_expo_fingerprint(
+    fp_cache: &mut NativeBuildCache,
+    fp_cache_path: &Path,
+    fingerprint: &str,
+    report: &mut LinuxExpoBuildReport,
+) -> Result<(), XdevError> {
+    fingerprint.clone_into(&mut report.fingerprint);
+    fp_cache.entries.insert(
+        fingerprint.to_owned(),
+        CachedBuildEntry {
+            fingerprint: fingerprint.to_owned(),
+            app_name: report.app_name.clone(),
+            bundle_identifier: report.bundle_identifier.clone(),
+            app_bundle_path: report.app_bundle_path.clone(),
+        },
+    );
+    fp_cache.save_atomic(fp_cache_path)
+}
+
+fn compute_expo_fingerprint(
+    project_dir: &Path,
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    excludes: &[String],
+) -> Result<String, XdevError> {
+    let ctx = FingerprintContext {
+        kind: ProjectKind::Expo,
+        configuration: options.configuration,
+        swift_version: probe.swift_version.clone(),
+        darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
+        excluded_modules: excludes.to_vec(),
+        extra_native_dirs: Vec::new(),
+    };
+    Ok(compute_native_fingerprint(project_dir, &ctx)?.sha256)
+}
+
+fn reuse_cached_expo_build(
+    options: &RunIosOptions,
+    hit: &CachedBuildEntry,
+    xtool_bin: &Path,
+    swift_bin: &Path,
+    env: &EnvSnapshot,
+) -> Result<LinuxExpoBuildReport, XdevError> {
+    let rpath_audit = verify_app_rpath_dependencies(&hit.app_bundle_path, &hit.app_name)?;
+    let should_install = options.install == InstallPolicy::Install
+        && options.device != DeviceSelector::GenericBuildOnly;
+    if should_install && let Some(app_pkg_dir) = hit.app_bundle_path.parent().and_then(Path::parent)
+    {
+        let swift_path = prepend_swift_to_path(swift_bin, &env.path);
+        install_via_xtool_with_retry(xtool_bin, app_pkg_dir, &swift_path)?;
+    }
+    Ok(LinuxExpoBuildReport {
+        app_name: hit.app_name.clone(),
+        bundle_identifier: hit.bundle_identifier.clone(),
+        app_bundle_path: hit.app_bundle_path.clone(),
+        fingerprint: hit.fingerprint.clone(),
+        cache_hit: true,
+        rpath_audit,
+        fabric_audit: None,
+        expo_jsi_abi: None,
+        installed: should_install,
+    })
 }
 
 fn prepare_js_and_codegen(
@@ -458,6 +542,8 @@ fn verify_and_install_built_app(
         app_name: app_name.to_owned(),
         bundle_identifier: bundle_id.to_owned(),
         app_bundle_path,
+        fingerprint: String::new(),
+        cache_hit: false,
         rpath_audit,
         fabric_audit,
         expo_jsi_abi: jsi_abi,

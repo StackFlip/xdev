@@ -20,6 +20,7 @@ use xdev_core::model::{
 };
 use xdev_runtime::expo_build::run_linux_expo_build;
 use xdev_runtime::metro::{run_dev_client_fast_path, run_linux_start};
+use xdev_runtime::nitro_ui::run_linux_nitro_ui_build;
 use xdev_runtime::passthrough::{
     execute_passthrough, plan_run_ios_passthrough, plan_start_passthrough,
 };
@@ -185,22 +186,51 @@ fn run_ios_command(
         };
     }
 
-    if summary.kind != ProjectKind::Expo {
-        let err = XdevError::new(
-            ErrorCode::StageUnimplemented,
-            format!(
-                "Linux `run:ios` for {:?} projects lands in Stage 3 (Expo is Priority #1 in Stage 1)",
-                summary.kind
-            ),
-        );
-        return emit_error(&err, options.output_format, stdout, stderr);
-    }
-
     let probe = probe_toolchain(host, env);
-    match run_linux_expo_build(options, &probe, env) {
-        Ok(report) => emit_json_or_human_build(&report, options.output_format, stdout),
-        Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+    match summary.kind {
+        ProjectKind::Expo => match run_linux_expo_build(options, &probe, env) {
+            Ok(report) => emit_json_or_human_build(&report, options.output_format, stdout),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        ProjectKind::NitroUi => match run_linux_nitro_ui_build(options, &probe, env) {
+            Ok(report) => emit_json_or_human_nitro_build(&report, options.output_format, stdout),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        ProjectKind::BareReactNative | ProjectKind::SwiftPackage => {
+            let err = XdevError::new(
+                ErrorCode::StageUnimplemented,
+                format!(
+                    "Linux `run:ios` for {:?} projects requires an Expo or NitroUI app workspace",
+                    summary.kind
+                ),
+            );
+            emit_error(&err, options.output_format, stdout, stderr)
+        }
     }
+}
+
+fn emit_json_or_human_nitro_build(
+    report: &xdev_runtime::nitro_ui::NitroUiBuildReport,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+) -> u8 {
+    let res = match output_format {
+        OutputFormat::Json => serde_json::to_string_pretty(report).map_or_else(
+            |_| Err(io::Error::other("json error")),
+            |json| writeln!(stdout, "{json}"),
+        ),
+        OutputFormat::Human => writeln!(
+            stdout,
+            "built NitroUI {} ({}) at {} [fingerprint: {}, cache_hit: {}, installed: {}]",
+            report.app_name,
+            report.bundle_identifier,
+            report.app_bundle_path.display(),
+            report.fingerprint,
+            report.cache_hit,
+            report.installed
+        ),
+    };
+    if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }
 
 fn run_dev_client_cli(
