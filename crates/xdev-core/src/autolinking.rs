@@ -62,6 +62,23 @@ pub struct ExpoAutolinkingManifest {
     pub modules: Vec<ExpoModuleEntry>,
 }
 
+/// Swift module class entry supporting both Expo SDK <= 57 strings and SDK 58+ `{ name, class }`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum ExpoModuleClassRef {
+    /// Legacy Expo SDK <= 57 plain class name string.
+    Name(String),
+    /// Expo SDK 58+ structured class entry.
+    Structured {
+        /// Optional explicit JS module name.
+        #[serde(default)]
+        name: Option<String>,
+        /// Swift class name.
+        #[serde(rename = "class")]
+        class_name: String,
+    },
+}
+
 /// Single resolved Expo module entry.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,18 +90,21 @@ pub struct ExpoModuleEntry {
     /// CocoaPods specs belonging to this package.
     #[serde(default)]
     pub pods: Vec<ExpoPodEntry>,
+    /// Swift module names exported by this package.
+    #[serde(default)]
+    pub swift_module_names: Vec<String>,
     /// True for debug-only modules such as `expo-dev-launcher` and `expo-dev-menu`.
     #[serde(default)]
     pub debug_only: bool,
-    /// Discovered Swift module class names.
+    /// Discovered Swift module class references (SDK <= 57 strings or SDK 58+ objects).
     #[serde(default)]
-    pub modules: Vec<String>,
-    /// AppDelegate subscriber class names.
+    pub modules: Vec<ExpoModuleClassRef>,
+    /// AppDelegate subscriber entries.
     #[serde(default)]
-    pub app_delegate_subscribers: Vec<String>,
-    /// `ReactDelegate` handler class names.
+    pub app_delegate_subscribers: Vec<ExpoModuleClassRef>,
+    /// `ReactDelegate` handler entries.
     #[serde(default)]
-    pub react_delegate_handlers: Vec<String>,
+    pub react_delegate_handlers: Vec<ExpoModuleClassRef>,
 }
 
 /// Pod descriptor inside an [`ExpoModuleEntry`].
@@ -188,13 +208,15 @@ mod tests {
                 "packageName": "expo-image",
                 "packageVersion": "58.0.18",
                 "pods": [{"podName": "ExpoImage", "podspecDir": "/app/node_modules/expo-image/ios"}],
+                "swiftModuleNames": ["ExpoImage"],
                 "debugOnly": false,
-                "modules": ["ImageModule"]
+                "modules": [{"name": null, "class": "ImageModule"}, "LegacyModule"]
             }]
         }"#;
         let expo = parse_expo_autolinking(expo_json).unwrap();
         assert_eq!(expo.modules.len(), 1);
         assert_eq!(expo.modules[0].pods[0].pod_name, "ExpoImage");
+        assert_eq!(expo.modules[0].modules.len(), 2);
 
         let rn_json = br#"{
             "dependencies": {

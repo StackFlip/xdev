@@ -42,7 +42,7 @@ use crate::expo_targets::{
     prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
     prepare_rn_library_targets,
 };
-use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
+use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe, child_stderr_stdio};
 
 /// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.
 const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
@@ -270,7 +270,8 @@ fn prepare_js_and_codegen(
     let excludes = compute_excluded_expo_modules(options, env);
     let expo_manifest =
         run_expo_autolinking_resolve(node_bin, &options.project_dir, expo_root, &excludes)?;
-    let rn_manifest = run_rn_autolinking_config(node_bin, &options.project_dir, expo_root)?;
+    let (rn_manifest, rn_manifest_raw) =
+        run_rn_autolinking_config(node_bin, &options.project_dir, expo_root)?;
 
     let codegen_dir = build_root.path().join("codegen");
     run_rn_codegen(
@@ -278,7 +279,7 @@ fn prepare_js_and_codegen(
         &options.project_dir,
         rn_root,
         &codegen_dir,
-        &rn_manifest,
+        &rn_manifest_raw,
     )?;
     run_linux_expo_provider_gen(node_bin, &options.project_dir, &codegen_dir, &expo_manifest)?;
 
@@ -1302,6 +1303,25 @@ fn read_package_version(pkg_dir: &Path) -> Result<String, XdevError> {
         })
 }
 
+fn invoke_expo_cli_args(
+    node_bin: &Path,
+    project_dir: &Path,
+    expo_root: &Path,
+    sub_args: &[&str],
+) -> (PathBuf, Vec<String>) {
+    let local_bin = project_dir.join("node_modules/.bin/expo");
+    if local_bin.is_file() {
+        return (
+            local_bin,
+            sub_args.iter().map(|s| (*s).to_owned()).collect(),
+        );
+    }
+    let expo_cli = expo_root.join("bin/cli");
+    let mut args = vec![expo_cli.to_string_lossy().into_owned()];
+    args.extend(sub_args.iter().map(|s| (*s).to_owned()));
+    (node_bin.to_path_buf(), args)
+}
+
 fn ensure_ios_prebuild(
     node_bin: &Path,
     project_dir: &Path,
@@ -1310,11 +1330,11 @@ fn ensure_ios_prebuild(
     if project_dir.join("ios").is_dir() {
         return Ok(());
     }
-    let expo_cli = expo_root.join("bin/cli");
-    run_checked_cmd(
+    let (prog, args) = invoke_expo_cli_args(
         node_bin,
+        project_dir,
+        expo_root,
         &[
-            &expo_cli.to_string_lossy(),
             "prebuild",
             "--platform",
             "ios",
@@ -1323,9 +1343,9 @@ fn ensure_ios_prebuild(
             "--skip-dependency-update",
             "react,react-native",
         ],
-        project_dir,
-        &[],
-    )
+    );
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_checked_cmd(&prog, &refs, project_dir, &[])
 }
 
 fn compute_excluded_expo_modules(options: &RunIosOptions, env: &EnvSnapshot) -> Vec<String> {
@@ -1377,7 +1397,7 @@ fn run_rn_autolinking_config(
     node_bin: &Path,
     project_dir: &Path,
     expo_root: &Path,
-) -> Result<RnAutolinkingManifest, XdevError> {
+) -> Result<(RnAutolinkingManifest, Vec<u8>), XdevError> {
     let autolinking_bin =
         resolve_node_pkg_from_base(node_bin, expo_root, "expo-modules-autolinking/package.json")?
             .join("bin/expo-modules-autolinking.js");
@@ -1392,7 +1412,8 @@ fn run_rn_autolinking_config(
         ],
         project_dir,
     )?;
-    parse_rn_autolinking(&stdout)
+    let parsed = parse_rn_autolinking(&stdout)?;
+    Ok((parsed, stdout))
 }
 
 fn run_rn_codegen(
@@ -1400,17 +1421,11 @@ fn run_rn_codegen(
     project_dir: &Path,
     rn_root: &Path,
     codegen_dir: &Path,
-    rn_manifest: &RnAutolinkingManifest,
+    rn_manifest_raw: &[u8],
 ) -> Result<(), XdevError> {
     let al_dir = codegen_dir.join("build/generated/autolinking");
     fs::create_dir_all(&al_dir).map_err(|err| XdevError::io(&al_dir, &err))?;
-    let al_json = serde_json::to_vec_pretty(rn_manifest).map_err(|err| {
-        XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!("serialize autolinking: {err}"),
-        )
-    })?;
-    fs::write(al_dir.join("autolinking.json"), al_json)
+    fs::write(al_dir.join("autolinking.json"), rn_manifest_raw)
         .map_err(|err| XdevError::io(&al_dir, &err))?;
     let script = rn_root.join("scripts/generate-codegen-artifacts.js");
     run_checked_cmd(
@@ -1465,19 +1480,14 @@ fn read_expo_public_config(
     project_dir: &Path,
     expo_root: &Path,
 ) -> Option<serde_json::Value> {
-    let expo_cli = expo_root.join("bin/cli");
-    let out = capture_checked_cmd(
+    let (prog, args) = invoke_expo_cli_args(
         node_bin,
-        &[
-            &expo_cli.to_string_lossy(),
-            "config",
-            "--type",
-            "public",
-            "--json",
-        ],
         project_dir,
-    )
-    .ok()?;
+        expo_root,
+        &["config", "--type", "public", "--json"],
+    );
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = capture_checked_cmd(&prog, &refs, project_dir).ok()?;
     serde_json::from_slice(&out).ok()
 }
 
@@ -1490,7 +1500,6 @@ fn export_js_bundle_if_needed(
     bundle_out: &Path,
     assets_dir: &Path,
 ) -> Result<(), XdevError> {
-    let expo_cli = expo_root.join("bin/cli");
     let dev_flag = if options.bundler == BundlerPolicy::Skip
         || options.configuration == BuildConfiguration::Release
     {
@@ -1498,26 +1507,29 @@ fn export_js_bundle_if_needed(
     } else {
         "true"
     };
-    let mut args = vec![
-        expo_cli.to_string_lossy().into_owned(),
-        "export:embed".to_owned(),
-        "--platform".to_owned(),
-        "ios".to_owned(),
-        "--dev".to_owned(),
-        dev_flag.to_owned(),
-        "--bundle-output".to_owned(),
-        bundle_out.to_string_lossy().into_owned(),
-        "--assets-dest".to_owned(),
-        assets_dir.to_string_lossy().into_owned(),
-        "--max-workers".to_owned(),
-        "2".to_owned(),
+    let bundle_str = bundle_out.to_string_lossy().into_owned();
+    let assets_str = assets_dir.to_string_lossy().into_owned();
+    let entry_str = js_entry.map(|p| p.to_string_lossy().into_owned());
+    let mut sub_args = vec![
+        "export:embed",
+        "--platform",
+        "ios",
+        "--dev",
+        dev_flag,
+        "--bundle-output",
+        bundle_str.as_str(),
+        "--assets-dest",
+        assets_str.as_str(),
+        "--max-workers",
+        "2",
     ];
-    if let Some(entry) = js_entry {
-        args.push("--entry-file".to_owned());
-        args.push(entry.to_string_lossy().into_owned());
+    if let Some(entry) = entry_str.as_deref() {
+        sub_args.push("--entry-file");
+        sub_args.push(entry);
     }
+    let (prog, args) = invoke_expo_cli_args(node_bin, project_dir, expo_root, &sub_args);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run_checked_cmd(node_bin, &refs, project_dir, &[])
+    run_checked_cmd(&prog, &refs, project_dir, &[])
 }
 
 fn discover_app_target(
@@ -1674,7 +1686,7 @@ fn run_checked_cmd(
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
+        .stdout(child_stderr_stdio())
         .stderr(Stdio::inherit());
     for (k, v) in extra_env {
         cmd.env(k, v);

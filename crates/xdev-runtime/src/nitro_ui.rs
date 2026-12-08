@@ -21,7 +21,7 @@ use xdev_core::overlay::{SafeOutputRoot, render_xtool_yml};
 use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
-use crate::toolchain::{EnvSnapshot, ToolchainProbe};
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
 
 /// Parsed `app.json` subset matching `packages/nitro-ui-cli/src/appConfig.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -322,7 +322,7 @@ fn run_nitro_prepare(bun_bin: &Path, project_dir: &Path) -> Result<(), XdevError
         .args(["run", "nitro-ui", "prepare"])
         .current_dir(project_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
+        .stdout(child_stderr_stdio())
         .stderr(Stdio::inherit())
         .status()
         .map_err(|err| {
@@ -431,7 +431,7 @@ fn run_xtool_step(
         .current_dir(cwd)
         .env("PATH", path_env)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
+        .stdout(child_stderr_stdio())
         .stderr(Stdio::inherit())
         .status()
         .map_err(|err| {

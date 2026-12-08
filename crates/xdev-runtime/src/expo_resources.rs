@@ -14,6 +14,8 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::{build_bundle_info_plist, prepare_ios_info_plist};
 
+use crate::toolchain::child_stderr_stdio;
+
 /// Staged app resources plus resolved `xtool.yml` icon path.
 #[derive(Debug, Clone, Default)]
 pub struct StagedResources {
@@ -207,7 +209,7 @@ fn stage_ex_updates_bundle(
         ])
         .current_dir(req.project_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
+        .stdout(child_stderr_stdio())
         .stderr(Stdio::inherit())
         .status()
         .map_err(|err| {

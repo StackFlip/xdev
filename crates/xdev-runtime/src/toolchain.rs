@@ -12,6 +12,20 @@ use semver::Version;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::HostPlatform;
 
+/// Routes subprocess stdout onto parent `stderr` (like `cargo` does) so `xdev`'s `stdout` stays
+/// strictly reserved for final structured output (and valid JSON under `--json`).
+#[must_use]
+pub(crate) fn child_stderr_stdio() -> Stdio {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        if let Ok(fd) = std::io::stderr().as_fd().try_clone_to_owned() {
+            return Stdio::from(fd);
+        }
+    }
+    Stdio::null()
+}
+
 /// Minimum recommended `xtool` version (fixes Apple GSA 503 sign-in regressions).
 pub const MIN_XTOOL_VERSION: (u64, u64, u64) = (1, 24, 0);
 

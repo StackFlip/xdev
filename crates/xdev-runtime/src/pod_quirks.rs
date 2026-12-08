@@ -61,7 +61,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             codegen_name: None,
             autolink_when: None,
             spm_packages: Vec::new(),
-            targets: vec![target_swift(pod_name, "ios", Some("*.swift"))],
+            targets: vec![target_swift(pod_name, "ios", Some("**/*.swift"))],
         }),
         "expo-router" => Some(SpmProduct {
             name: pod_name.to_owned(),
