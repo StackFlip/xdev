@@ -1,0 +1,208 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release SemVer version (optional; defaults to Cargo.toml workspace version)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Validate Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      enforce_version: ${{ steps.meta.outputs.enforce_version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag and Cargo.toml version
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          github_ref = os.environ.get("GITHUB_REF", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+
+          repo_root = pathlib.Path.cwd().resolve()
+          with open(repo_root / "Cargo.toml", "rb") as fh:
+              cargo_toml = tomllib.load(fh)
+          workspace_version = cargo_toml["workspace"]["package"]["version"]
+
+          if event_name == "workflow_dispatch":
+              raw_version = os.environ.get("INPUT_VERSION", "").strip()
+              version = raw_version if raw_version else workspace_version
+              enforce_version = "true" if version == workspace_version else "false"
+          else:
+              if not github_ref.startswith("refs/tags/v"):
+                  sys.exit(f"unexpected ref for release workflow: {github_ref!r}")
+              version = ref_name[1:] if ref_name.startswith("v") else ref_name
+              if version != workspace_version:
+                  sys.exit(
+                      f"tag version '{version}' does not match Cargo.toml "
+                      f"[workspace.package].version '{workspace_version}'"
+                  )
+              enforce_version = "true"
+
+          semver_re = re.compile(r"\A[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?\Z")
+          if (
+              any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in version)
+              or not semver_re.match(version)
+          ):
+              sys.exit(f"invalid release version (expected single-line SemVer): {version!r}")
+
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"enforce_version={enforce_version}\n")
+          PY
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            asset_key: linux-x86_64
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            asset_key: linux-aarch64
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            asset_key: macos-x86_64
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            asset_key: macos-aarch64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux musl build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+
+      - name: Install Rust toolchain and target
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - name: Build and package release tarball
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
+          TARGET: ${{ matrix.target }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          ENFORCE_VERSION: ${{ needs.prepare.outputs.enforce_version }}
+        run: |
+          set -eu
+          if [ "${ENFORCE_VERSION}" = "true" ]; then
+            ./scripts/build-release.sh \
+              --target "${TARGET}" \
+              --out-dir dist \
+              --expected-version "${RELEASE_VERSION}"
+          else
+            ./scripts/build-release.sh \
+              --target "${TARGET}" \
+              --out-dir dist
+          fi
+
+      - name: Upload target tarball and metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_key }}
+          path: |
+            dist/xdev-${{ matrix.asset_key }}.tar.gz
+            dist/xdev-${{ matrix.asset_key }}.json
+          if-no-files-found: error
+
+  assemble:
+    name: Assemble Release Bundle & Metadata
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-out
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS and merged xdev-release-assets.json
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          python3 - "release-out" "${RELEASE_VERSION}" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+          version = sys.argv[2]
+          assets = {}
+          sums_lines = []
+          for asset_key in ("linux-x86_64", "linux-aarch64", "macos-x86_64", "macos-aarch64"):
+              tar_name = f"xdev-{asset_key}.tar.gz"
+              tar_path = out_dir / tar_name
+              if not tar_path.is_file():
+                  sys.exit(f"missing release tarball: {tar_path}")
+              raw = tar_path.read_bytes()
+              digest = hashlib.sha256(raw).hexdigest()
+              sums_lines.append(f"{digest}  {tar_name}\n")
+              assets[asset_key] = {
+                  "url": f"https://releases.stackflip.dev/xdev/{version}/{tar_name}",
+                  "sha256": digest,
+                  "bytes": len(raw),
+              }
+
+          (out_dir / "SHA256SUMS").write_text("".join(sorted(sums_lines)), encoding="utf-8")
+          (out_dir / "xdev-release-assets.json").write_text(
+              json.dumps({"version": version, "status": "stable", "assets": assets}, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload combined release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xdev-release-bundle
+          path: |
+            release-out/xdev-*.tar.gz
+            release-out/xdev-*.json
+            release-out/SHA256SUMS
+          if-no-files-found: error

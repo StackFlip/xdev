@@ -20,9 +20,13 @@ xdev/
 ├── docs/
 │   ├── STYLE.md       # TigerStyle rules enforced by rustc, Clippy, and CI
 │   ├── dependencies.md
+│   ├── releasing.md   # Reproducible Stage 4.1 tarball release runbook
 │   ├── roadmap.md
 │   ├── adr/           # Architecture Decision Records (0001–0003)
 │   └── inventory/     # Empirical pod matrices & upstream Expo CLI flag contracts
+├── .github/workflows/ # Offline/Linux+macOS CI & signed musl/Darwin release workflows
+├── scripts/
+│   └── build-release.sh # Reproducible static musl / Darwin release archive packager
 ├── GLOSSARY.md        # Canonical domain vocabulary
 ├── CLAUDE.md          # Agent operating rules (AGENTS.md symlink)
 ├── justfile           # Offline verification suite (`just check`)
@@ -40,8 +44,8 @@ build on the same SwiftPM + Darwin SDK core in Stage 3.
 | **Stage 0** | Repo bootstrap, Rust `1.100.1` + TigerStyle parity, ADRs `0001` to `0003`, Stage 0 CLI + project detector, MedMate / Expo CLI / NitroUI inventories | **Complete** |
 | **Stage 1** | **Expo-first** pure-Rust build graph (`spm.config.json` + Ruby `Pod::Spec` JSON stub + `.pbxproj`), SwiftPM + Darwin SDK compiler, pure-Rust Mach-O `@rpath` + Fabric link verification gates, `xdev doctor`, `xdev verify-bundle`, USB install, macOS passthrough | **Complete** |
 | **Stage 2** | Pure-Rust `usbmuxd` USB reverse tunnel & `xdev devices`, LAN IPv4 discovery, Metro / NitroUI dev server (`xdev start`), `--dev-client <ipa>` ZIP/IPA fast-path | **Complete** |
-| **Stage 3** | Content-hashed Native Fingerprint cache (`xdev fingerprint`), read-only Build Graph inspector (`xdev plan`), first-class **NitroUI** Linux builder (`.nitro/app/Package.swift` + SwiftPM wrapper), bare React Native + Nitro Modules (`nitrogen`) Linux builder & Swift 6.4 `__OBJC__` interop | **Complete** |
-| **Stage 4** | `xtoolbox` managed component integration + Apple `simctl` simulator target support (`xtoolbox simctl`, gated on `xsim` Metal Step 2+) | Planned |
+| **Stage 3** | Content-hashed Native Fingerprint cache (`xdev fingerprint`), read-only Build Graph inspector (`xdev plan`), first-class **NitroUI** Linux builder (`.nitro/app/Package.swift` + SwiftPM wrapper), bare React Native + Nitro Modules (`nitrogen`) Linux builder, Expo 57 / RN 0.86 + Expo 58 / RN 0.88 parity, and R1/R2 security/interop hardening | **Complete** |
+| **Stage 4** | **4.1 Complete:** reproducible release packaging (`scripts/build-release.sh`, `.github/workflows/release.yml`, `docs/releasing.md`), `xtoolbox` Stage 4.1 sibling manifest pin & isolated loopback rehearsal (`xtoolbox install xdev`, `xtoolbox xdev`); **4.2 Gated:** Apple `simctl` simulator target support (`xtoolbox simctl`, gated on `xsim` Stages B to D) | **4.1 Complete · 4.2 Gated** |
 
 See [docs/roadmap.md](docs/roadmap.md) for milestone exit criteria.
 

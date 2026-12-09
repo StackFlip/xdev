@@ -14,5 +14,9 @@ rust-check:
 hygiene-check:
     ! grep -rn '#\[allow(' crates/
 
+# Verify release and helper POSIX shell scripts
+scripts-check:
+    sh -n scripts/build-release.sh
+
 # Run full offline verification suite
-check: rust-check hygiene-check
+check: rust-check hygiene-check scripts-check

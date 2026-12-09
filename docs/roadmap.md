@@ -67,26 +67,40 @@ Refresh** over USB on a real device with zero native rebuild.
 - **3.1 Content-hashed Native Fingerprint cache:** Hash all native inputs (lockfile
   native packages, pod/SPM/`nitro.json` manifests, native source trees, config plugin
   outputs, toolchain identity) so JS-only runs skip SwiftPM compilation automatically
+  and re-bundle JS assets on cache hits across Expo, bare React Native, and NitroUI
   (ADR-003).
 - **3.2 First-class NitroUI, Bare React Native & Nitro Modules:** End-to-end Linux
   build, USB install, and live reload for **NitroUI** (`nitro-ui prepare`, `.nitro/app/Package.swift`
   + `.nitro/native/*`, `nitro-ui-bundler`, `-NitroUIDevServerURL`, verified in
   [docs/inventory/nitro-ui.md](inventory/nitro-ui.md)), bare React Native without Expo
-  (`react-native run-ios` semantics), and `react-native-nitro-modules` (including Swift
-  6.4 `__OBJC__` header-guard handling proven on `music-app`).
+  (`react-native run-ios` semantics), and `react-native-nitro-modules` / `react-native-mmkv`
+  (including Swift 6.4 C++20 `objcxx` interop, `module.modulemap` generation, shell-style
+  `s.compiler_flags` tokenization, `MMKVCore` remote SPM mapping, Expo 57 `moduleScanner.js`
+  + `EXConstants` handling, RN 0.86 internal archive hardlinks, and stale package
+  `ReactCodegen` filtering).
+- **R1/R2 Audit & Live USB iPad E2E:** Hardened Tier-3 declarative podspec string parsing,
+  versioned `ExpoModulesJSI` cache isolation, unsigned build cache separation, `Headers/`
+  alias symlinks, Maven version validation, `usbmuxd` connection caps, and `XTOOLBOX_HOME`
+  sibling env forwarding; verified clean live USB iPad builds & installs on both `MedMate`
+  (Expo 58 / RN 0.88.1) and `music-app` (Expo 57 / RN 0.86.2 / `NitroMmkv` / `UITextView`).
 
-**Exit gate:** Repeat `xdev run:ios` after JS edits takes `< 5 s`; a `create-nitro-ui`
-fixture and a bare RN + Nitro fixture both build, install, and live-reload cleanly on
-Linux.
+**Exit gate:** `just check` passes 100% offline (`100` tests: `8` CLI integration, `53`
+`xdev-core`, `39` `xdev-runtime`), repeat `xdev run:ios` after JS edits takes `< 5 s`,
+and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
 
-## Stage 4: `xtoolbox` Integration & Simulator Support (`simctl`) (Gated on `xsim`)
+## Stage 4: `xtoolbox` Integration (4.1 Complete) & Simulator Support (`4.2` Gated on `xsim`)
 
-- **4.1 Managed `xtoolbox` component:** Package static `xdev` Linux musl + macOS
-  binaries for `xtoolbox` manifest distribution and rollback.
-- **4.2 Apple `simctl` target backend:** Talk strictly through Apple's `simctl` CLI
-  contract (`xtoolbox simctl` on Linux once `xsim` locks its Stage 3 contract; `xcrun
+- **4.1 Managed `xtoolbox` component (`Complete`):** Added deterministic Stage 4.1 release
+  packaging (`scripts/build-release.sh`, `.github/workflows/release.yml`,
+  [docs/releasing.md](releasing.md)), pinned reproducible `xdev-linux-x86_64.tar.gz` in
+  `xtoolbox/release/components.template.json`, and verified end to end in an isolated
+  `XTOOLBOX_HOME` loopback rehearsal (`xtoolbox-release build-manifest` + `verify-release`,
+  `xtoolbox install xdev`, `xtoolbox which xdev --json`, `xtoolbox xdev --version`,
+  `xtoolbox xdev doctor`, and `xtoolbox xdev plan`).
+- **4.2 Apple `simctl` target backend (`Gated`):** Talk strictly through Apple's `simctl` CLI
+  contract (`xtoolbox simctl` on Linux once `xsim` Stages B to D complete; `xcrun
   simctl` on macOS) to support `-d/--device` simulator boot, install, launch, and log
   streaming with zero coupling to `xsim` internals (ADR-001).
 
-**Exit gate:** `xdev run:ios` targets a local simulator via `simctl` identically on
+**Exit gate (4.2):** `xdev run:ios` targets a local simulator via `simctl` identically on
 macOS and Linux.
