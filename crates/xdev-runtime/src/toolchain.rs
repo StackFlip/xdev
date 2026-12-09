@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 
 use semver::Version;
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::model::HostPlatform;
+use xdev_core::model::{HostPlatform, ProjectKind};
 
 /// Routes subprocess stdout onto parent `stderr` (like `cargo` does) so `xdev`'s `stdout` stays
 /// strictly reserved for final structured output (and valid JSON under `--json`).
@@ -31,6 +31,8 @@ pub const MIN_XTOOL_VERSION: (u64, u64, u64) = (1, 24, 0);
 
 /// Default Linux `usbmuxd` UNIX domain socket path.
 pub const DEFAULT_USBMUXD_SOCKET: &str = "/var/run/usbmuxd";
+/// Alternate Linux `usbmuxd` runtime socket path (tmpfiles/systemd setups).
+pub const ALT_USBMUXD_SOCKET: &str = "/run/usbmuxd";
 
 /// Immutable snapshot of relevant process environment variables passed explicitly to runtime code.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,6 +43,26 @@ pub struct EnvSnapshot {
     pub home: Option<PathBuf>,
     /// Optional `XTOOLBOX_HOME` override.
     pub xtoolbox_home: Option<PathBuf>,
+    /// Optional explicit `XTOOLBOX_XTOOL` executable path injected by `xtoolbox xdev`.
+    pub xtoolbox_xtool: Option<PathBuf>,
+    /// Optional explicit `XTOOLBOX_SWIFT` executable path injected by `xtoolbox xdev`.
+    pub xtoolbox_swift: Option<PathBuf>,
+    /// Optional explicit `XTOOLBOX_DARWIN_SDK` bundle path injected by `xtoolbox xdev`.
+    pub xtoolbox_darwin_sdk: Option<PathBuf>,
+    /// Optional explicit `XTOOLBOX_CACHE_DIR` root injected by `xtoolbox xdev`.
+    pub xtoolbox_cache_dir: Option<PathBuf>,
+    /// Optional explicit `XTOOLBOX_SIMCTL` binary path injected by `xtoolbox xdev`.
+    pub xtoolbox_simctl: Option<PathBuf>,
+    /// Optional `XDG_DATA_HOME` override.
+    pub xdg_data_home: Option<PathBuf>,
+    /// Optional `XDG_CACHE_HOME` override.
+    pub xdg_cache_home: Option<PathBuf>,
+    /// Optional `USBMUXD_SOCKET_ADDRESS` override.
+    pub usbmuxd_socket_address: Option<String>,
+    /// Optional `XDEV_MAVEN_BASE_URL` mirror override.
+    pub xdev_maven_base_url: Option<String>,
+    /// Optional `XDEV_OFFLINE` offline-only artifact cache flag.
+    pub xdev_offline: bool,
     /// Optional `REACT_NATIVE_PACKAGER_HOSTNAME` override.
     pub packager_hostname: Option<String>,
     /// Optional `XDEV_EXCLUDE_EXPO` comma-separated exclusion override.
@@ -49,6 +71,35 @@ pub struct EnvSnapshot {
     pub xdev_build_dir: Option<PathBuf>,
     /// Optional `XDEV_CACHE_DIR` override for shared Maven / framework downloads.
     pub xdev_cache_dir: Option<PathBuf>,
+}
+
+/// Target execution environment selected for native builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildTarget {
+    /// Physical iOS/iPadOS device (`arm64-apple-ios`).
+    IosDevice,
+    /// iOS Simulator (`simctl` / macOS or future Stage 4 Linux xsim).
+    IosSimulator,
+}
+
+/// JavaScript runtime family required by a mobile framework project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JsRuntimeKind {
+    /// Node.js (required for Expo and Bare React Native).
+    Node,
+    /// Bun (required for NitroUI).
+    Bun,
+}
+
+/// Resolved project-specific JavaScript runtime binary.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct JsRuntime {
+    /// Runtime family (`Node` or `Bun`).
+    pub kind: JsRuntimeKind,
+    /// Executable path on disk.
+    pub binary: PathBuf,
 }
 
 /// Discovered Darwin SDK metadata parsed from `darwin.artifactbundle/swift-sdk.json`.
@@ -89,31 +140,126 @@ pub struct ToolchainProbe {
     pub xtool_version: Option<String>,
     /// Whether `xtool` satisfies `>= 1.24.0`.
     pub xtool_meets_floor: bool,
+    /// Optional `simctl` binary resolved from `XTOOLBOX_SIMCTL`, `xtoolbox which simctl`, or PATH.
+    pub simctl_bin: Option<PathBuf>,
     /// Discovered Darwin SDK bundle details.
     pub darwin_sdk: Option<DarwinSdkInfo>,
-    /// System `ruby` binary path (used only for legacy `.podspec` pods).
+    /// Optional system `ruby` binary path (Tier-4 fallback only for uncached dynamic `.podspec`s).
     pub ruby_bin: Option<PathBuf>,
-    /// Node.js binary path.
+    /// Node.js binary path (required for Expo & Bare React Native).
     pub node_bin: Option<PathBuf>,
-    /// Bun binary path (used by NitroUI in Stage 3).
+    /// Bun binary path (required for NitroUI).
     pub bun_bin: Option<PathBuf>,
-    /// Whether `/var/run/usbmuxd` exists for USB device access and reverse tunneling.
+    /// Resolved `usbmuxd` socket path.
+    pub usbmuxd_socket: PathBuf,
+    /// Whether the resolved `usbmuxd` socket exists for USB device access.
     pub usbmuxd_available: bool,
     /// Actionable diagnostic warnings or blockers.
     pub issues: Vec<String>,
 }
 
 impl ToolchainProbe {
-    /// Returns `true` when all Linux Expo build prerequisites are present with zero blockers.
+    /// Returns `true` when all core Linux iOS build prerequisites (`swift`, `swift/bridging`,
+    /// `xtool`, and Darwin SDK) are present. Ruby and JS runtimes are checked per project.
     #[must_use]
     pub fn ready_for_linux_build(&self) -> bool {
         self.swift_bin.is_some()
             && self.swift_cpp_include.is_some()
             && self.xtool_bin.is_some()
             && self.darwin_sdk.is_some()
-            && self.ruby_bin.is_some()
-            && self.node_bin.is_some()
     }
+
+    /// Returns `true` when prerequisites for building `kind` on Linux are satisfied, including
+    /// project-specific JS runtime (`node` vs `bun`) and `ruby` only when uncached dynamic
+    /// podspecs require it.
+    #[must_use]
+    pub fn ready_for_project_linux_build(&self, kind: ProjectKind, needs_ruby: bool) -> bool {
+        if !self.ready_for_linux_build() {
+            return false;
+        }
+        let js_ok = match kind {
+            ProjectKind::SwiftPackage => true,
+            ProjectKind::Expo | ProjectKind::BareReactNative | ProjectKind::NitroUi => {
+                resolve_js_runtime(kind, self).is_ok()
+            }
+        };
+        let ruby_ok = !needs_ruby || self.ruby_bin.is_some();
+        js_ok && ruby_ok
+    }
+}
+
+/// Resolves the required JavaScript runtime binary for a given mobile `kind`.
+///
+/// Expo and Bare React Native require Node.js; NitroUI requires Bun.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the required runtime is missing or `kind` does not use JS.
+pub fn resolve_js_runtime(
+    kind: ProjectKind,
+    probe: &ToolchainProbe,
+) -> Result<JsRuntime, XdevError> {
+    match kind {
+        ProjectKind::Expo | ProjectKind::BareReactNative => probe
+            .node_bin
+            .clone()
+            .map(|binary| JsRuntime {
+                kind: JsRuntimeKind::Node,
+                binary,
+            })
+            .ok_or_else(|| {
+                XdevError::new(
+                    ErrorCode::ProjectNotFound,
+                    "node not found on PATH (required for Expo and Bare React Native)",
+                )
+                .with_hint("install Node.js 20+ (managed by user/system package manager)")
+            }),
+        ProjectKind::NitroUi => probe
+            .bun_bin
+            .clone()
+            .map(|binary| JsRuntime {
+                kind: JsRuntimeKind::Bun,
+                binary,
+            })
+            .ok_or_else(|| {
+                XdevError::new(
+                    ErrorCode::ProjectNotFound,
+                    "bun not found on PATH (required for NitroUI projects)",
+                )
+                .with_hint("install Bun (https://bun.sh)")
+            }),
+        ProjectKind::SwiftPackage => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "SwiftPackage project does not use a JavaScript runtime",
+        )),
+    }
+}
+
+/// Resolves the `usbmuxd` UNIX socket path from `USBMUXD_SOCKET_ADDRESS`, `/var/run/usbmuxd`,
+/// or `/run/usbmuxd`.
+#[must_use]
+pub fn resolve_usbmuxd_socket(env: &EnvSnapshot) -> PathBuf {
+    if let Some(raw) = env
+        .usbmuxd_socket_address
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cleaned = raw
+            .strip_prefix("UNIX:")
+            .or_else(|| raw.strip_prefix("unix:"))
+            .unwrap_or(raw);
+        return PathBuf::from(cleaned);
+    }
+    let default_sock = Path::new(DEFAULT_USBMUXD_SOCKET);
+    if default_sock.exists() {
+        return default_sock.to_path_buf();
+    }
+    let alt_sock = Path::new(ALT_USBMUXD_SOCKET);
+    if alt_sock.exists() {
+        return alt_sock.to_path_buf();
+    }
+    default_sock.to_path_buf()
 }
 
 /// Probes the local toolchain using only the supplied [`EnvSnapshot`] (no ambient env reads).
@@ -121,37 +267,51 @@ impl ToolchainProbe {
 pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe {
     let mut issues = Vec::new();
     let search_dirs = build_search_dirs(env);
+    let xtoolbox_bin = find_in_dirs(&search_dirs, "xtoolbox");
 
-    let swift_bin = find_swift_binary(&search_dirs, env.home.as_deref());
+    let swift_bin = resolve_managed_binary(
+        env.xtoolbox_swift.as_deref(),
+        xtoolbox_bin.as_deref(),
+        "swift",
+    )
+    .or_else(|| find_swift_binary(&search_dirs, env.home.as_deref()));
+
     let (swift_version, swift_cpp_include) = if let Some(bin) = &swift_bin {
         inspect_swift_toolchain(bin, &mut issues)
     } else {
         if host == HostPlatform::Linux {
             issues.push(
-                "swift toolchain not found on PATH or mise; install Swift 6.4+ (e.g. via xtoolbox)"
-                    .to_owned(),
+                "swift toolchain not found via XTOOLBOX_SWIFT, xtoolbox, PATH, or mise".to_owned(),
             );
         }
         (None, None)
     };
 
-    let xtool_bin = find_in_dirs(&search_dirs, "xtool");
+    let xtool_bin = resolve_managed_binary(
+        env.xtoolbox_xtool.as_deref(),
+        xtoolbox_bin.as_deref(),
+        "xtool",
+    )
+    .or_else(|| find_in_dirs(&search_dirs, "xtool"));
     let (xtool_version, xtool_meets_floor) = inspect_xtool(xtool_bin.as_deref(), host, &mut issues);
+
+    let simctl_bin = resolve_managed_binary(
+        env.xtoolbox_simctl.as_deref(),
+        xtoolbox_bin.as_deref(),
+        "simctl",
+    )
+    .or_else(|| find_in_dirs(&search_dirs, "simctl"))
+    .or_else(|| {
+        (host == HostPlatform::MacOs && Path::new("/usr/bin/xcrun").is_file())
+            .then(|| PathBuf::from("/usr/bin/xcrun"))
+    });
 
     let darwin_sdk = locate_darwin_sdk(env, &mut issues, host);
     let ruby_bin = find_in_dirs(&search_dirs, "ruby");
-    if ruby_bin.is_none() && host == HostPlatform::Linux {
-        issues.push(
-            "system ruby not found (required for legacy .podspec pods without spm.config.json)"
-                .to_owned(),
-        );
-    }
     let node_bin = find_in_dirs(&search_dirs, "node");
-    if node_bin.is_none() {
-        issues.push("node not found on PATH (required for Expo autolinking and Metro)".to_owned());
-    }
     let bun_bin = find_in_dirs(&search_dirs, "bun");
-    let usbmuxd_available = Path::new(DEFAULT_USBMUXD_SOCKET).exists();
+    let usbmuxd_socket = resolve_usbmuxd_socket(env);
+    let usbmuxd_available = usbmuxd_socket.exists();
 
     ToolchainProbe {
         host,
@@ -161,13 +321,44 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
         xtool_bin,
         xtool_version,
         xtool_meets_floor,
+        simctl_bin,
         darwin_sdk,
         ruby_bin,
         node_bin,
         bun_bin,
+        usbmuxd_socket,
         usbmuxd_available,
         issues,
     }
+}
+
+fn resolve_managed_binary(
+    override_path: Option<&Path>,
+    xtoolbox_bin: Option<&Path>,
+    tool: &str,
+) -> Option<PathBuf> {
+    if let Some(explicit) = override_path
+        && explicit.is_file()
+    {
+        return Some(explicit.to_path_buf());
+    }
+    xtoolbox_bin.and_then(|bin| query_xtoolbox_which(bin, tool))
+}
+
+fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str) -> Option<PathBuf> {
+    let out = Command::new(xtoolbox_bin)
+        .args(["which", tool, "--json"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let path_str = val.get("path")?.as_str()?;
+    let resolved = PathBuf::from(path_str);
+    resolved.is_file().then_some(resolved)
 }
 
 /// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0` floor.
@@ -414,11 +605,18 @@ fn locate_darwin_sdk(
     host: HostPlatform,
 ) -> Option<DarwinSdkInfo> {
     let mut candidates = Vec::new();
-    if let Some(home) = &env.home {
-        candidates.push(home.join(".swiftpm/swift-sdks/darwin.artifactbundle"));
+    if let Some(explicit) = &env.xtoolbox_darwin_sdk {
+        candidates.push(explicit.clone());
     }
     if let Some(tb) = &env.xtoolbox_home {
         candidates.push(tb.join("sdks/darwin.artifactbundle"));
+    }
+    if let Some(xdg) = &env.xdg_data_home {
+        candidates.push(xdg.join("xtoolbox/sdks/darwin.artifactbundle"));
+    }
+    if let Some(home) = &env.home {
+        candidates.push(home.join(".local/share/xtoolbox/sdks/darwin.artifactbundle"));
+        candidates.push(home.join(".swiftpm/swift-sdks/darwin.artifactbundle"));
     }
     for path in candidates {
         if path.is_dir() {
@@ -429,7 +627,7 @@ fn locate_darwin_sdk(
         }
     }
     if host == HostPlatform::Linux {
-        issues.push("Darwin SDK bundle (~/.swiftpm/swift-sdks/darwin.artifactbundle) not found; run `xtool setup`".to_owned());
+        issues.push("Darwin SDK bundle (XTOOLBOX_DARWIN_SDK, xtoolbox sdks, or ~/.swiftpm/swift-sdks/darwin.artifactbundle) not found; run `xtool setup`".to_owned());
     }
     None
 }
@@ -504,5 +702,70 @@ mod tests {
         let info = inspect_darwin_sdk_bundle(&bundle).unwrap();
         assert_eq!(info.sdk_version, "18.2");
         assert_eq!(info.clang_rt_ios, clang_rt);
+    }
+
+    #[test]
+    fn resolves_managed_sibling_overrides_js_runtime_and_usbmuxd_socket() {
+        let dir = TempDir::new().unwrap();
+        let fake_swift = dir.path().join("swift");
+        let fake_xtool = dir.path().join("xtool");
+        let fake_node = dir.path().join("node");
+        let fake_bun = dir.path().join("bun");
+        for bin in [&fake_swift, &fake_xtool, &fake_node, &fake_bun] {
+            fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+        }
+
+        let custom_sock = dir.path().join("custom.sock");
+        let env = EnvSnapshot {
+            xtoolbox_xtool: Some(fake_xtool.clone()),
+            xtoolbox_swift: Some(fake_swift.clone()),
+            usbmuxd_socket_address: Some(format!("UNIX:{}", custom_sock.display())),
+            ..EnvSnapshot::default()
+        };
+        assert_eq!(resolve_usbmuxd_socket(&env), custom_sock);
+
+        let mut probe = ToolchainProbe {
+            host: HostPlatform::Linux,
+            swift_bin: Some(fake_swift),
+            swift_version: Some("6.4".to_owned()),
+            swift_cpp_include: Some(dir.path().to_path_buf()),
+            xtool_bin: Some(fake_xtool),
+            xtool_version: Some("1.24.0".to_owned()),
+            xtool_meets_floor: true,
+            simctl_bin: None,
+            darwin_sdk: None,
+            ruby_bin: None,
+            node_bin: None,
+            bun_bin: Some(fake_bun),
+            usbmuxd_socket: custom_sock,
+            usbmuxd_available: false,
+            issues: Vec::new(),
+        };
+        assert_eq!(
+            resolve_js_runtime(ProjectKind::NitroUi, &probe)
+                .unwrap()
+                .kind,
+            JsRuntimeKind::Bun
+        );
+        assert!(resolve_js_runtime(ProjectKind::Expo, &probe).is_err());
+
+        // ready_for_linux_build stays false while darwin_sdk is None, then succeeds for NitroUI without ruby/node.
+        assert!(!probe.ready_for_linux_build());
+        probe.darwin_sdk = Some(DarwinSdkInfo {
+            bundle_root: dir.path().to_path_buf(),
+            toolset_swb_json: dir.path().join("t.json"),
+            ld64_lld: dir.path().join("ld"),
+            sdk_root: dir.path().join("sdk"),
+            swift_resources: dir.path().join("res"),
+            sdk_version: "18.2".to_owned(),
+            clang_rt_ios: dir.path().join("rt.a"),
+            library_search_paths: Vec::new(),
+        });
+        assert!(probe.ready_for_linux_build());
+        assert!(probe.ready_for_project_linux_build(ProjectKind::NitroUi, false));
+        assert!(!probe.ready_for_project_linux_build(ProjectKind::Expo, false));
+        assert!(!probe.ready_for_project_linux_build(ProjectKind::NitroUi, true));
+        probe.node_bin = Some(fake_node);
+        assert!(probe.ready_for_project_linux_build(ProjectKind::Expo, false));
     }
 }

@@ -588,10 +588,12 @@ mod tests {
             xtool_bin: None,
             xtool_version: None,
             xtool_meets_floor: false,
+            simctl_bin: None,
             darwin_sdk: None,
             ruby_bin: None,
             node_bin: None,
             bun_bin: None,
+            usbmuxd_socket: PathBuf::from("/var/run/usbmuxd"),
             usbmuxd_available: false,
             issues: Vec::new(),
         };

@@ -1,14 +1,16 @@
-//! Pure-Rust, zero-`unsafe` Apple `usbmuxd` v1 client, USB Reverse Tunnel, and LAN IP discovery.
+//! Pure-Rust, zero-`unsafe` Apple `usbmuxd` v1 client, host-to-device TCP forwarder, and LAN IP discovery.
 //!
 //! Speaks Apple's binary-framed XML plist protocol directly over `/var/run/usbmuxd` (or any UNIX
 //! socket path for hermetic testing) without linking `libusbmuxd` or calling Python tools.
+//! Note: `usbmuxd` forwards host-initiated TCP connections to a port listening on the iOS device;
+//! device-to-host Metro live reload uses LAN/Wi-Fi (`--lan`).
 
 use std::io::{Cursor, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -22,7 +24,10 @@ const USBMUX_HEADER_BYTES: usize = 16;
 /// Maximum `usbmuxd` packet payload accepted (1 MiB).
 pub const USBMUX_PACKET_BYTES_MAX: usize = 1024 * 1024;
 
-/// Maximum concurrent forwarded connections accepted by one tunnel handle before backpressure.
+/// Maximum concurrent forwarded TCP <-> `usbmuxd` connections per forwarder handle.
+pub const MAX_FORWARD_CONNS: usize = 64;
+
+/// Listener polling cadence while awaiting stop signal.
 const TUNNEL_POLL_MS: u64 = 50;
 
 /// Metadata for a USB-attached iOS/iPadOS device reported by `usbmuxd`.
@@ -38,11 +43,12 @@ pub struct UsbDevice {
     pub product_id: Option<u32>,
 }
 
-/// Active loopback TCP <-> `usbmuxd` forwarder with clean shutdown semantics.
+/// Active loopback TCP -> `usbmuxd` host-to-device forwarder with clean shutdown semantics.
 #[derive(Debug)]
 pub struct UsbPortForwarder {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -53,11 +59,17 @@ impl UsbPortForwarder {
         self.local_addr
     }
 
+    /// Returns the current number of active forwarded connections.
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.active_conns.load(Ordering::Acquire)
+    }
+
     /// Signals the forwarding listener loop to exit cleanly.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(handle) = self.worker.take() {
-            drop(handle.join());
+            let _ = handle.join().ok();
         }
     }
 }
@@ -178,8 +190,12 @@ pub fn connect_device_port(
     Ok(stream)
 }
 
-/// Starts a background loopback TCP forwarder bridging `127.0.0.1:<local_port>` to `device_port`
-/// on `device_id` via `usbmuxd`.
+/// Starts a background loopback TCP forwarder bridging host `127.0.0.1:<local_port>` to
+/// `device_port` on `device_id` via `usbmuxd` (host-to-device forwarding, capped at
+/// [`MAX_FORWARD_CONNS`] concurrent streams).
+///
+/// Physical iOS device-to-host Metro connections require LAN/Wi-Fi (`--lan`), as `usbmuxd`
+/// only supports host-initiated TCP connections toward the device.
 ///
 /// # Errors
 ///
@@ -193,24 +209,26 @@ pub fn start_usb_port_forwarder(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, local_port)).map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
-            format!("failed binding USB tunnel listener on 127.0.0.1:{local_port}: {err}"),
+            format!("failed binding USB forwarder listener on 127.0.0.1:{local_port}: {err}"),
         )
     })?;
     let local_addr = listener.local_addr().map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
-            format!("failed reading tunnel address: {err}"),
+            format!("failed reading USB forwarder address: {err}"),
         )
     })?;
     listener.set_nonblocking(true).map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
-            format!("failed configuring tunnel socket: {err}"),
+            format!("failed configuring USB forwarder socket: {err}"),
         )
     })?;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let worker_stop = Arc::clone(&stop);
+    let worker_conns = Arc::clone(&active_conns);
     let worker = thread::spawn(move || {
         run_forward_accept_loop(
             &listener,
@@ -218,12 +236,14 @@ pub fn start_usb_port_forwarder(
             device_id,
             device_port,
             &worker_stop,
+            &worker_conns,
         );
     });
 
     Ok(UsbPortForwarder {
         local_addr,
         stop,
+        active_conns,
         worker: Some(worker),
     })
 }
@@ -362,18 +382,37 @@ fn parse_device_list(value: &Value) -> Result<Vec<UsbDevice>, XdevError> {
     Ok(devices)
 }
 
+struct ActiveConnGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn run_forward_accept_loop(
     listener: &TcpListener,
     socket_path: &Path,
     device_id: u32,
     device_port: u16,
     stop: &AtomicBool,
+    active_conns: &Arc<AtomicUsize>,
 ) {
     while !stop.load(Ordering::Relaxed) {
+        if active_conns.load(Ordering::Acquire) >= MAX_FORWARD_CONNS {
+            thread::sleep(Duration::from_millis(TUNNEL_POLL_MS));
+            continue;
+        }
         match listener.accept() {
             Ok((client, _)) => {
                 if let Ok(upstream) = connect_device_port(socket_path, device_id, device_port) {
-                    spawn_bidirectional_proxy(client, upstream);
+                    active_conns.fetch_add(1, Ordering::AcqRel);
+                    let guard = Arc::new(ActiveConnGuard {
+                        counter: Arc::clone(active_conns),
+                    });
+                    spawn_bidirectional_proxy(client, upstream, guard);
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -384,18 +423,27 @@ fn run_forward_accept_loop(
     }
 }
 
-fn spawn_bidirectional_proxy(mut tcp_rx: TcpStream, mut unix_tx: UnixStream) {
+fn spawn_bidirectional_proxy(
+    mut tcp_rx: TcpStream,
+    mut unix_tx: UnixStream,
+    guard: Arc<ActiveConnGuard>,
+) {
     let Ok(mut tcp_tx) = tcp_rx.try_clone() else {
         return;
     };
     let Ok(mut unix_rx) = unix_tx.try_clone() else {
         return;
     };
+    let guard_up = Arc::clone(&guard);
     thread::spawn(move || {
-        drop(std::io::copy(&mut tcp_rx, &mut unix_tx));
+        let _keep = guard_up;
+        let _ = std::io::copy(&mut tcp_rx, &mut unix_tx).ok();
+        let _ = unix_tx.shutdown(Shutdown::Write).ok();
     });
     thread::spawn(move || {
-        drop(std::io::copy(&mut unix_rx, &mut tcp_tx));
+        let _keep = guard;
+        let _ = std::io::copy(&mut unix_rx, &mut tcp_tx).ok();
+        let _ = tcp_tx.shutdown(Shutdown::Write).ok();
     });
 }
 
@@ -482,5 +530,45 @@ mod tests {
         let err = connect_device_port(&sock_path, 1, 8081).unwrap_err();
         assert_eq!(err.code(), ErrorCode::IoError);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn forwards_and_half_closes_bidirectional_proxy_with_conn_tracking() {
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.path().join("usbmuxd-fwd.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_usbmux_plist(&mut stream, Path::new("mock")).unwrap();
+            let mut resp = Dictionary::new();
+            resp.insert("Number".to_owned(), Value::Integer(0i64.into()));
+            write_usbmux_plist(&mut stream, 2, &resp, Path::new("mock")).unwrap();
+
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).unwrap();
+            assert_eq!(&buf, b"PING");
+            stream.write_all(b"PONG").unwrap();
+            let _ = stream.shutdown(Shutdown::Write).ok();
+        });
+
+        let mut fwd = start_usb_port_forwarder(sock_path, 1, 0, 8081).unwrap();
+        let mut client = TcpStream::connect(fwd.local_addr()).unwrap();
+        client.write_all(b"PING").unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(&reply, b"PONG");
+        drop(client);
+
+        server.join().unwrap();
+        for _ in 0..40 {
+            if fwd.active_connections() == 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fwd.active_connections(), 0);
+        fwd.stop();
     }
 }

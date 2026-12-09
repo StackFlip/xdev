@@ -27,7 +27,7 @@ use xdev_runtime::passthrough::{
 };
 use xdev_runtime::plan::plan_project_build;
 use xdev_runtime::toolchain::{
-    DEFAULT_USBMUXD_SOCKET, EnvSnapshot, ToolchainProbe, probe_toolchain,
+    EnvSnapshot, ToolchainProbe, probe_toolchain, resolve_usbmuxd_socket,
 };
 use xdev_runtime::usbmux::list_usb_devices;
 
@@ -45,6 +45,19 @@ fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot) {
         path: std::env::var("PATH").unwrap_or_default(),
         home: std::env::var_os("HOME").map(PathBuf::from),
         xtoolbox_home: std::env::var_os("XTOOLBOX_HOME").map(PathBuf::from),
+        xtoolbox_xtool: std::env::var_os("XTOOLBOX_XTOOL").map(PathBuf::from),
+        xtoolbox_swift: std::env::var_os("XTOOLBOX_SWIFT").map(PathBuf::from),
+        xtoolbox_darwin_sdk: std::env::var_os("XTOOLBOX_DARWIN_SDK").map(PathBuf::from),
+        xtoolbox_cache_dir: std::env::var_os("XTOOLBOX_CACHE_DIR").map(PathBuf::from),
+        xtoolbox_simctl: std::env::var_os("XTOOLBOX_SIMCTL").map(PathBuf::from),
+        xdg_data_home: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        usbmuxd_socket_address: std::env::var("USBMUXD_SOCKET_ADDRESS").ok(),
+        xdev_maven_base_url: std::env::var("XDEV_MAVEN_BASE_URL").ok(),
+        xdev_offline: matches!(
+            std::env::var("XDEV_OFFLINE").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "yes")
+        ),
         packager_hostname: std::env::var("REACT_NATIVE_PACKAGER_HOSTNAME").ok(),
         exclude_expo: std::env::var("XDEV_EXCLUDE_EXPO").ok(),
         xdev_build_dir: std::env::var_os("XDEV_BUILD_DIR").map(PathBuf::from),
@@ -69,7 +82,9 @@ fn main() -> ExitCode {
         Ok(Command::Doctor { output_format: fmt }) => {
             run_doctor(host, &env, fmt, &mut stdout, &mut stderr)
         }
-        Ok(Command::Devices { output_format: fmt }) => run_devices(fmt, &mut stdout, &mut stderr),
+        Ok(Command::Devices { output_format: fmt }) => {
+            run_devices(&env, fmt, &mut stdout, &mut stderr)
+        }
         Ok(Command::Plan {
             project_dir,
             configuration,
@@ -146,8 +161,14 @@ fn write_human_doctor(probe: &ToolchainProbe, stdout: &mut dyn Write) -> io::Res
     Ok(())
 }
 
-fn run_devices(output_format: OutputFormat, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
-    let devices = match list_usb_devices(std::path::Path::new(DEFAULT_USBMUXD_SOCKET)) {
+fn run_devices(
+    env: &EnvSnapshot,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let sock_path = resolve_usbmuxd_socket(env);
+    let devices = match list_usb_devices(&sock_path) {
         Ok(list) => list,
         Err(err) => return emit_error(&err, output_format, stdout, stderr),
     };
