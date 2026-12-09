@@ -12,11 +12,11 @@ use std::process::{Command, Stdio};
 use xdev_core::autolinking::{parse_expo_autolinking, parse_rn_autolinking};
 use xdev_core::detect::detect_project;
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::fingerprint::{
-    FingerprintContext, NativeBuildCache, NativeFingerprint, compute_native_fingerprint,
-};
+use xdev_core::fingerprint::{NativeBuildCache, NativeFingerprint, compute_native_fingerprint};
 use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
 use xdev_core::pbxproj::read_pbxproj;
+
+use crate::build_common::default_fingerprint_context;
 
 pub use crate::expo_targets::{ModuleResolutionStrategy, PlannedModule};
 use crate::expo_targets::{classify_expo_module, classify_rn_dependency, read_podfile_properties};
@@ -63,20 +63,7 @@ pub fn plan_project_build(
     env: &EnvSnapshot,
 ) -> Result<BuildPlanReport, XdevError> {
     let project = detect_project(project_dir, host)?;
-    let fp_ctx = FingerprintContext {
-        kind: project.kind,
-        configuration,
-        scheme: None,
-        metro_port: None,
-        packager_host: None,
-        bundler_policy: None,
-        swift_version: probe.swift_version.clone(),
-        darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
-        xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        xtool_version: probe.xtool_version.clone(),
-        excluded_modules: Vec::new(),
-        extra_native_dirs: Vec::new(),
-    };
+    let fp_ctx = default_fingerprint_context(project_dir, project.kind, configuration, probe, env);
     let fingerprint = compute_native_fingerprint(project_dir, &fp_ctx)?;
     let build_dir = env
         .xdev_build_dir
@@ -379,5 +366,16 @@ mod tests {
         assert_eq!(report.app_name.as_deref(), Some("DemoNitro"));
         assert_eq!(report.pending_packages, Vec::<String>::new());
         assert!(!dir.path().join(".xdev").exists());
+
+        // plan_project_build uses the exact same default fingerprint context as build runners.
+        let expected_ctx = default_fingerprint_context(
+            dir.path(),
+            ProjectKind::NitroUi,
+            BuildConfiguration::Debug,
+            &probe,
+            &EnvSnapshot::default(),
+        );
+        let expected_fp = compute_native_fingerprint(dir.path(), &expected_ctx).unwrap();
+        assert_eq!(report.fingerprint.sha256, expected_fp.sha256);
     }
 }

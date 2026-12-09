@@ -22,8 +22,7 @@ use xdev_core::macho::{
     FabricAuditReport, RpathAuditReport, verify_app_rpath_dependencies, verify_fabric_components,
 };
 use xdev_core::model::{
-    BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy,
-    MetroHostMode, ProjectKind, RunIosOptions,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, prepare_react_header_bridge, relative_path, render_app_package_swift,
@@ -37,15 +36,15 @@ use crate::artifacts::{
     resolve_maven_base_url,
 };
 use crate::build_common::{
-    artifact_fetch_policy, capture_checked_cmd, copy_app_bundle_to, install_and_launch_app,
-    prepend_swift_path, resolve_build_root, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build, run_xtool_dev_run,
+    artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
+    install_and_launch_app, prepend_swift_path, resolve_build_root, resolve_default_packager_host,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build,
+    run_xtool_dev_run,
 };
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
     prepare_codegen_targets, prepare_rn_library_targets,
 };
-use crate::metro::resolve_advertise_host;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
 /// Structured report emitted after a Stage 3 bare React Native Linux build.
@@ -154,7 +153,7 @@ pub fn run_linux_bare_rn_build(
     let frameworks_dir = resolve_shared_frameworks_dir(env, build_root.path());
     let fp_cache_path = build_root.path().join("fingerprint-cache.json");
 
-    let packager_host = resolve_bare_rn_packager_host(options, env);
+    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
     let fingerprint =
         compute_bare_rn_fingerprint(&options.project_dir, options, probe, packager_host.clone())?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
@@ -162,8 +161,8 @@ pub fn run_linux_bare_rn_build(
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
 
-    if options.build_cache == BuildCachePolicy::Reuse
-        && let Some(hit) = fp_cache.lookup_valid(&fingerprint)
+    if can_reuse_native_build_cache(options)
+        && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, should_install)
     {
         return reuse_cached_bare_rn_build(options, hit, xtool_bin, &swift_path, should_install);
     }
@@ -267,15 +266,6 @@ fn build_and_record_bare_rn(
     Ok(report)
 }
 
-fn resolve_bare_rn_packager_host(options: &RunIosOptions, env: &EnvSnapshot) -> Option<String> {
-    if options.configuration == BuildConfiguration::Release
-        || options.bundler == BundlerPolicy::Skip
-    {
-        return env.packager_hostname.clone();
-    }
-    Some(resolve_advertise_host(MetroHostMode::Lan, env))
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "assembles bare RN SwiftPM package, runs xtool build, and verifies Mach-O gates"
@@ -299,7 +289,7 @@ fn assemble_and_build_bare_rn(
     packager_host: Option<&str>,
     should_install: bool,
 ) -> Result<BareRnBuildReport, XdevError> {
-    let app_root = SafeOutputRoot::open_or_create(&build_root.path().join("app"))?;
+    let app_root = build_root.open_subdir(Path::new("app"))?;
     let project_ios = options.project_dir.join("ios");
     let (app_name, app_ios_src, bundle_id, deployment_target) =
         discover_bare_rn_target(&project_ios, options.scheme.as_deref())?;
@@ -515,6 +505,15 @@ fn reuse_cached_bare_rn_build(
     should_install: bool,
 ) -> Result<BareRnBuildReport, XdevError> {
     let rpath_audit = verify_app_rpath_dependencies(&hit.app_bundle_path, &hit.app_name)?;
+    if !rpath_audit.missing_libraries.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "bare RN Link Verification Gate failed: missing @rpath libraries: {}",
+                rpath_audit.missing_libraries.join(", ")
+            ),
+        ));
+    }
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
     }

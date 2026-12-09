@@ -16,19 +16,19 @@ use std::time::Duration;
 use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, emit_error, execute, parse_command};
 use xdev_core::detect::detect_project;
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::fingerprint::{FingerprintContext, NativeBuildCache, compute_native_fingerprint};
+use xdev_core::fingerprint::{NativeBuildCache, compute_native_fingerprint};
 use xdev_core::model::{
-    BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform, InstallPolicy, MetroHostMode,
-    OutputFormat, ProjectKind, RunIosOptions, StartOptions,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform, InstallPolicy, OutputFormat,
+    ProjectKind, RunIosOptions, StartOptions,
 };
 use xdev_core::podspec::podspec_needs_ruby;
 use xdev_runtime::bare_rn::run_linux_bare_rn_build;
-use xdev_runtime::build_common::{install_prebuilt_binary, resolve_build_root};
-use xdev_runtime::expo_build::run_linux_expo_build;
-use xdev_runtime::metro::{
-    resolve_advertise_host, run_dev_client_fast_path, run_linux_start, start_options_from_run_ios,
+use xdev_runtime::build_common::{
+    default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
 };
-use xdev_runtime::nitro_ui::{read_nitro_ui_app_config, run_linux_nitro_ui_build};
+use xdev_runtime::expo_build::run_linux_expo_build;
+use xdev_runtime::metro::{run_dev_client_fast_path, run_linux_start, start_options_from_run_ios};
+use xdev_runtime::nitro_ui::run_linux_nitro_ui_build;
 use xdev_runtime::passthrough::{
     execute_passthrough, plan_run_ios_passthrough, plan_start_passthrough,
 };
@@ -52,6 +52,7 @@ fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot) {
         path: std::env::var("PATH").unwrap_or_default(),
         home: std::env::var_os("HOME").map(PathBuf::from),
         xtoolbox_home: std::env::var_os("XTOOLBOX_HOME").map(PathBuf::from),
+        xtoolbox_data_dir: std::env::var_os("XTOOLBOX_DATA_DIR").map(PathBuf::from),
         xtoolbox_xtool: std::env::var_os("XTOOLBOX_XTOOL").map(PathBuf::from),
         xtoolbox_swift: std::env::var_os("XTOOLBOX_SWIFT").map(PathBuf::from),
         xtoolbox_darwin_sdk: std::env::var_os("XTOOLBOX_DARWIN_SDK").map(PathBuf::from),
@@ -390,40 +391,9 @@ fn build_cli_fingerprint_context(
     configuration: BuildConfiguration,
     host: HostPlatform,
     env: &EnvSnapshot,
-) -> FingerprintContext {
+) -> xdev_core::fingerprint::FingerprintContext {
     let probe = probe_toolchain(host, env);
-    let excluded_modules = env.exclude_expo.as_deref().map_or_default(|raw| {
-        raw.split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect()
-    });
-    let extra_native_dirs = if kind == ProjectKind::NitroUi {
-        read_nitro_ui_app_config(project_dir)
-            .map_or_default(|cfg| vec![PathBuf::from(cfg.ios.project)])
-    } else {
-        Vec::new()
-    };
-    let packager_host = if configuration == BuildConfiguration::Release {
-        env.packager_hostname.clone()
-    } else {
-        Some(resolve_advertise_host(MetroHostMode::Lan, env))
-    };
-    FingerprintContext {
-        kind,
-        configuration,
-        scheme: None,
-        metro_port: Some(8081),
-        packager_host,
-        bundler_policy: Some(BundlerPolicy::Start),
-        swift_version: probe.swift_version,
-        darwin_sdk_version: probe.darwin_sdk.map(|s| s.sdk_version),
-        xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        xtool_version: probe.xtool_version,
-        excluded_modules,
-        extra_native_dirs,
-    }
+    default_fingerprint_context(project_dir, kind, configuration, &probe, env)
 }
 
 fn run_devices(

@@ -227,6 +227,7 @@ pub fn start_usb_port_forwarder(
 
     let stop = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let rx_stop = Arc::clone(&stop);
     let worker_stop = Arc::clone(&stop);
     let worker_conns = Arc::clone(&active_conns);
     let worker = thread::spawn(move || {
@@ -236,6 +237,7 @@ pub fn start_usb_port_forwarder(
             device_id,
             device_port,
             &worker_stop,
+            &rx_stop,
             &worker_conns,
         );
     });
@@ -398,6 +400,7 @@ fn run_forward_accept_loop(
     device_id: u32,
     device_port: u16,
     stop: &AtomicBool,
+    worker_stop: &Arc<AtomicBool>,
     active_conns: &Arc<AtomicUsize>,
 ) {
     while !stop.load(Ordering::Relaxed) {
@@ -407,13 +410,18 @@ fn run_forward_accept_loop(
         }
         match listener.accept() {
             Ok((client, _)) => {
-                if let Ok(upstream) = connect_device_port(socket_path, device_id, device_port) {
-                    active_conns.fetch_add(1, Ordering::AcqRel);
-                    let guard = Arc::new(ActiveConnGuard {
-                        counter: Arc::clone(active_conns),
-                    });
-                    spawn_bidirectional_proxy(client, upstream, guard);
-                }
+                active_conns.fetch_add(1, Ordering::AcqRel);
+                let guard = Arc::new(ActiveConnGuard {
+                    counter: Arc::clone(active_conns),
+                });
+                let sock = socket_path.to_path_buf();
+                let stop_flag = Arc::clone(worker_stop);
+                thread::spawn(move || {
+                    let _slot = Arc::clone(&guard);
+                    if let Ok(upstream) = connect_device_port(&sock, device_id, device_port) {
+                        spawn_bidirectional_proxy(client, upstream, guard, stop_flag);
+                    }
+                });
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(TUNNEL_POLL_MS));
@@ -427,7 +435,14 @@ fn spawn_bidirectional_proxy(
     mut tcp_rx: TcpStream,
     mut unix_tx: UnixStream,
     guard: Arc<ActiveConnGuard>,
+    stop: Arc<AtomicBool>,
 ) {
+    let _ = tcp_rx
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .ok();
+    let _ = unix_tx
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .ok();
     let Ok(mut tcp_tx) = tcp_rx.try_clone() else {
         return;
     };
@@ -435,16 +450,40 @@ fn spawn_bidirectional_proxy(
         return;
     };
     let guard_up = Arc::clone(&guard);
+    let stop_up = Arc::clone(&stop);
     thread::spawn(move || {
         let _keep = guard_up;
-        let _ = std::io::copy(&mut tcp_rx, &mut unix_tx).ok();
+        relay_stream(&mut tcp_rx, &mut unix_tx, &stop_up);
         let _ = unix_tx.shutdown(Shutdown::Write).ok();
     });
     thread::spawn(move || {
         let _keep = guard;
-        let _ = std::io::copy(&mut unix_rx, &mut tcp_tx).ok();
+        relay_stream(&mut unix_rx, &mut tcp_tx, &stop);
         let _ = tcp_tx.shutdown(Shutdown::Write).ok();
     });
+}
+
+fn relay_stream<R: Read, W: Write>(reader: &mut R, writer: &mut W, stop: &AtomicBool) {
+    let mut buf = [0u8; 8192];
+    while !stop.load(Ordering::Acquire) {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let Some(chunk) = buf.get(..n) else {
+                    break;
+                };
+                if writer.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => break,
+        }
+    }
 }
 
 #[cfg(test)]

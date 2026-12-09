@@ -373,17 +373,28 @@ fn collect_product_remotes(
     podfile_props: &BTreeMap<String, String>,
     remotes: &mut BTreeSet<String>,
 ) {
+    if let Some(when) = &product.autolink_when
+        && !when.is_enabled(podfile_props).unwrap_or(false)
+    {
+        return;
+    }
+    let mut disabled_products = BTreeSet::new();
     for pkg in &product.spm_packages {
         let enabled = pkg
             .autolink_when
             .as_ref()
-            .is_none_or(|w| w.is_enabled(podfile_props).unwrap_or(true));
+            .is_none_or(|w| w.is_enabled(podfile_props).unwrap_or(false));
         if enabled {
             remotes.insert(render_spm_package_clause(pkg));
+        } else {
+            disabled_products.insert(pkg.product_name.as_str());
         }
     }
     for target in &product.targets {
         for prod in &target.products {
+            if disabled_products.contains(prod.as_str()) {
+                continue;
+            }
             if let Some(remote) = lookup_remote_spm_product(prod) {
                 remotes.insert(remote.package_clause.to_owned());
             }
@@ -675,7 +686,15 @@ pub fn prepare_expo_module_targets(
             continue;
         }
 
-        let podspec_path = pod.podspec_dir.join(format!("{}.podspec", pod.pod_name));
+        let podspec_path = {
+            let primary = pod.podspec_dir.join(format!("{}.podspec", pod.pod_name));
+            if primary.is_file() {
+                primary
+            } else {
+                pod.podspec_dir
+                    .join(format!("{}.podspec.json", pod.pod_name))
+            }
+        };
         let swift_v6 = detect_podspec_swift_v6(&podspec_path);
 
         if let Some(prod) = load_expo_spm_or_quirk(&module.package_name, &pod.pod_name, &pkg_root)?
@@ -846,15 +865,17 @@ fn emit_spm_product_targets(
     {
         return Ok(false);
     }
-    let mut spm_pkg_map = BTreeMap::new();
+    let mut spm_pkg_map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for pkg in &product.spm_packages {
         if pkg
             .autolink_when
             .as_ref()
-            .is_none_or(|w| w.is_enabled(&podfile_props).unwrap_or(true))
+            .is_none_or(|w| w.is_enabled(&podfile_props).unwrap_or(false))
         {
             out.remote_packages.insert(render_spm_package_clause(pkg));
-            spm_pkg_map.insert(pkg.product_name.clone(), spm_package_slug(&pkg.url));
+            spm_pkg_map.insert(pkg.product_name.clone(), Some(spm_package_slug(&pkg.url)));
+        } else {
+            spm_pkg_map.insert(pkg.product_name.clone(), None);
         }
     }
 
@@ -955,7 +976,7 @@ fn emit_single_spm_target(
     product_name: &str,
     target: &SpmTarget,
     local_names: &BTreeSet<&str>,
-    spm_pkg_map: &BTreeMap<String, String>,
+    spm_pkg_map: &BTreeMap<String, Option<String>>,
     vars: &BTreeMap<String, String>,
     headers_dir: &Path,
     shared_header_dirs: &[PathBuf],
@@ -989,6 +1010,12 @@ fn emit_single_spm_target(
         is_expo_module,
         out,
     );
+    let enabled_products: Vec<String> = target
+        .products
+        .iter()
+        .filter(|prod| !matches!(spm_pkg_map.get(prod.as_str()), Some(None)))
+        .cloned()
+        .collect();
     if target.kind == "swift" {
         return emit_swift_spm_target(
             ctx,
@@ -998,6 +1025,7 @@ fn emit_single_spm_target(
             &files,
             &deps,
             &local_deps,
+            &enabled_products,
             &remote_clauses,
             headers_dir,
             is_expo_module,
@@ -1133,6 +1161,7 @@ fn emit_swift_spm_target(
     files: &[PathBuf],
     deps: &[String],
     local_deps: &[String],
+    enabled_products: &[String],
     remote_clauses: &[String],
     headers_dir: &Path,
     is_expo_module: bool,
@@ -1172,7 +1201,7 @@ fn emit_swift_spm_target(
     {
         imports.push(bridge);
     }
-    for prod in &target.products {
+    for prod in enabled_products {
         imports.push(prod.clone());
     }
     let mut prefix = String::new();
@@ -2044,7 +2073,7 @@ fn resolve_target_dependencies(
     raw_deps: &[String],
     raw_products: &[String],
     local_names: &BTreeSet<&str>,
-    spm_pkg_map: &BTreeMap<String, String>,
+    spm_pkg_map: &BTreeMap<String, Option<String>>,
     ctx: &BuildContext<'_>,
     is_expo_module: bool,
     out: &mut GeneratedTargetSet,
@@ -2071,11 +2100,17 @@ fn resolve_target_dependencies(
     }
     let mut remote_clauses = Vec::new();
     for prod in raw_products {
-        if let Some(pkg_slug) = spm_pkg_map.get(prod) {
-            remote_clauses.push(format!(".product(name: {prod:?}, package: {pkg_slug:?})"));
-        } else if let Some(remote) = lookup_remote_spm_product(prod) {
-            out.remote_packages.insert(remote.package_clause.to_owned());
-            remote_clauses.push(remote.product_clause.to_owned());
+        match spm_pkg_map.get(prod) {
+            Some(Some(pkg_slug)) => {
+                remote_clauses.push(format!(".product(name: {prod:?}, package: {pkg_slug:?})"));
+            }
+            Some(None) => {}
+            None => {
+                if let Some(remote) = lookup_remote_spm_product(prod) {
+                    out.remote_packages.insert(remote.package_clause.to_owned());
+                    remote_clauses.push(remote.product_clause.to_owned());
+                }
+            }
         }
     }
     (deps.into_iter().collect(), local_deps, remote_clauses)
@@ -2523,5 +2558,101 @@ mod tests {
         );
         assert!(pkg_swift.contains("name: \"MusicApp\""));
         assert!(pkg_swift.contains("\"NitroMmkvRegistration\""));
+    }
+
+    fn sample_opt_autolink_product(root: &Path) -> (PathBuf, SpmProduct) {
+        let pkg_root = root.join("mod");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::write(
+            pkg_root.join("ios/DemoMod.swift"),
+            "public struct Demo {}\n",
+        )
+        .unwrap();
+        let cfg_raw = r#"{
+            "name": "DemoMod",
+            "spmPackages": [{
+                "url": "https://example.com/Opt.git",
+                "from": "1.0.0",
+                "productName": "OptProduct",
+                "autolinkWhen": { "podfileProperty": "enableOpt", "equals": "true" }
+            }],
+            "targets": [{
+                "type": "swift",
+                "name": "DemoMod",
+                "path": "ios",
+                "products": ["OptProduct"]
+            }]
+        }"#;
+        (pkg_root, serde_json::from_str(cfg_raw).unwrap())
+    }
+
+    #[test]
+    fn disabled_autolink_when_omits_remote_clause_and_swift_import() {
+        let dir = TempDir::new().unwrap();
+        let fix = setup_nitro_mmkv_fixture(dir.path());
+        let (pkg_root, product) = sample_opt_autolink_product(dir.path());
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&app_root, &fix.react_xcfw).unwrap();
+        let swift_cpp = dir.path().join("swift-cpp");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_frameworks = CoreFrameworkPaths {
+            react: fix.react_xcfw,
+            react_dependencies: fix.deps_xcfw,
+            hermes: fix.hermes_xcfw,
+            expo_jsi: None,
+            expo_core: None,
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let installed = BTreeSet::new();
+        let ctx = BuildContext {
+            project_dir: &fix.project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_frameworks,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "88",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: Some(&fix.ios_dir),
+            ruby_bin: None,
+            installed_rn_packages: &installed,
+        };
+        let mut out = GeneratedTargetSet::default();
+        assert!(
+            emit_spm_product_targets(&ctx, &pkg_root, "1.0.0", &product, false, false, &mut out)
+                .unwrap()
+        );
+        assert!(out.remote_packages.is_empty());
+        assert!(out.targets.iter().all(|t| !t.contains("OptProduct")));
+        let swift_src =
+            fs::read_to_string(app_root.path().join("Sources/DemoMod/DemoMod.swift")).unwrap();
+        assert!(!swift_src.contains("import OptProduct"));
+
+        fs::write(
+            fix.ios_dir.join("Podfile.properties.json"),
+            r#"{"enableOpt":"true"}"#,
+        )
+        .unwrap();
+        let mut out_enabled = GeneratedTargetSet::default();
+        assert!(
+            emit_spm_product_targets(
+                &ctx,
+                &pkg_root,
+                "1.0.0",
+                &product,
+                false,
+                false,
+                &mut out_enabled
+            )
+            .unwrap()
+        );
+        assert_eq!(out_enabled.remote_packages.len(), 1);
+        assert!(out_enabled.targets.iter().any(|t| t.contains("OptProduct")));
+        let swift_enabled =
+            fs::read_to_string(app_root.path().join("Sources/DemoMod/DemoMod.swift")).unwrap();
+        assert!(swift_enabled.contains("import OptProduct"));
     }
 }

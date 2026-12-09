@@ -282,6 +282,7 @@ pub fn ensure_artifact_extracted_with_policy(
     config: BuildConfiguration,
     policy: &ArtifactFetchPolicy,
 ) -> Result<(PathBuf, String), XdevError> {
+    validate_artifact_spec(spec)?;
     fs::create_dir_all(cache_dir).map_err(|err| XdevError::io(cache_dir, &err))?;
     fs::create_dir_all(frameworks_dir).map_err(|err| XdevError::io(frameworks_dir, &err))?;
 
@@ -289,9 +290,10 @@ pub fn ensure_artifact_extracted_with_policy(
         BuildConfiguration::Debug => "debug",
         BuildConfiguration::Release => "release",
     };
-    let archive_path = cache_dir.join(format!("{}-{}-{flavor}.tar.gz", spec.name, spec.version));
+    let stem = cache_archive_stem(spec, flavor, policy);
+    let archive_path = cache_dir.join(format!("{stem}.tar.gz"));
     let sha_sidecar = append_suffix(&archive_path, ".sha256");
-    let lock_path = cache_dir.join(format!("{}-{}-{flavor}.lock", spec.name, spec.version));
+    let lock_path = cache_dir.join(format!("{stem}.lock"));
     let lock_file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -340,23 +342,7 @@ fn ensure_artifact_locked(
         download_and_verify(&spec.url, archive_path)?;
     }
 
-    let sha256_hex = hash_file_streaming(archive_path)?;
-    if sha_sidecar.is_file() {
-        let recorded =
-            fs::read_to_string(sha_sidecar).map_err(|err| XdevError::io(sha_sidecar, &err))?;
-        let trimmed = recorded.trim();
-        if !trimmed.is_empty() && trimmed != sha256_hex {
-            let path_display = archive_path.display();
-            return Err(XdevError::new(
-                ErrorCode::InvalidManifest,
-                format!(
-                    "cached archive checksum mismatch for {path_display} (expected {trimmed}, got {sha256_hex})"
-                ),
-            ));
-        }
-    } else if fs::write(sha_sidecar, format!("{sha256_hex}\n")).is_err() {
-        // Sidecar write failure is non-fatal when cache archive is already present on read-only FS.
-    }
+    let sha256_hex = verify_cached_or_upstream_archive(spec, archive_path, sha_sidecar, policy)?;
 
     let short_sha = sha256_hex.get(..16).unwrap_or(&sha256_hex);
     let extract_root = frameworks_dir.join(format!(
@@ -469,26 +455,33 @@ fn unpack_validated_entry<R: Read>(
         ));
     }
 
+    if entry_type.is_dir() {
+        let real_dir = ensure_real_dir_chain(canonical_dest, &rel_path)?;
+        return ensure_within_staging(canonical_dest, &real_dir, &rel_path);
+    }
+
+    let real_parent = match rel_path.parent() {
+        Some(parent_rel) if !parent_rel.as_os_str().is_empty() => {
+            ensure_real_dir_chain(canonical_dest, parent_rel)?
+        }
+        _ => canonical_dest.to_path_buf(),
+    };
+    ensure_within_staging(canonical_dest, &real_parent, &rel_path)?;
+
     if let Some(link_target) = entry
         .link_name()
         .map_err(|err| XdevError::io(archive_path, &err))?
     {
-        validate_symlink_target(canonical_dest, &rel_path, &link_target)?;
+        validate_symlink_target(canonical_dest, &real_parent, &rel_path, &link_target)?;
     }
 
-    let target_path = canonical_dest.join(&rel_path);
-    if entry_type.is_dir() {
-        fs::create_dir_all(&target_path).map_err(|err| XdevError::io(&target_path, &err))?;
-        let real_dir =
-            fs::canonicalize(&target_path).map_err(|err| XdevError::io(&target_path, &err))?;
-        return ensure_within_staging(canonical_dest, &real_dir, &rel_path);
-    }
-
-    if let Some(parent) = target_path.parent() {
-        fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-        let real_parent = fs::canonicalize(parent).map_err(|err| XdevError::io(parent, &err))?;
-        ensure_within_staging(canonical_dest, &real_parent, &rel_path)?;
-    }
+    let file_name = rel_path.file_name().ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("archive entry missing file name: {}", rel_path.display()),
+        )
+    })?;
+    let target_path = real_parent.join(file_name);
     if fs::symlink_metadata(&target_path).is_ok() {
         let _ = fs::remove_file(&target_path).ok();
     }
@@ -496,6 +489,123 @@ fn unpack_validated_entry<R: Read>(
         .unpack(&target_path)
         .map_err(|err| XdevError::io(&target_path, &err))?;
     Ok(())
+}
+
+fn validate_artifact_spec(spec: &MavenArtifactSpec) -> Result<(), XdevError> {
+    let valid_token = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('.')
+            && !s.contains("..")
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+    };
+    if !valid_token(&spec.name) || !valid_token(&spec.version) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "invalid Maven artifact name/version token: {}/{}",
+                spec.name, spec.version
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn cache_archive_stem(
+    spec: &MavenArtifactSpec,
+    flavor: &str,
+    policy: &ArtifactFetchPolicy,
+) -> String {
+    if let Some(base) = policy.maven_base_url.as_deref() {
+        let mut hasher = Sha256::new();
+        hasher.update(base.trim_end_matches('/').as_bytes());
+        let hex = hex_lower(&hasher.finalize());
+        let tag = hex.get(..8).unwrap_or(&hex);
+        format!("{}-{}-{flavor}-{tag}", spec.name, spec.version)
+    } else {
+        format!("{}-{}-{flavor}", spec.name, spec.version)
+    }
+}
+
+fn verify_cached_or_upstream_archive(
+    spec: &MavenArtifactSpec,
+    archive_path: &Path,
+    sha_sidecar: &Path,
+    policy: &ArtifactFetchPolicy,
+) -> Result<String, XdevError> {
+    let sha256_hex = hash_file_streaming(archive_path)?;
+    let sidecar_val = if sha_sidecar.is_file() {
+        let raw =
+            fs::read_to_string(sha_sidecar).map_err(|err| XdevError::io(sha_sidecar, &err))?;
+        let trimmed = raw.trim().to_owned();
+        (!trimmed.is_empty()).then_some(trimmed)
+    } else {
+        None
+    };
+
+    if let Some(recorded) = sidecar_val {
+        if recorded != sha256_hex {
+            let path_display = archive_path.display();
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "cached archive checksum mismatch for {path_display} (expected {recorded}, got {sha256_hex})"
+                ),
+            ));
+        }
+        return Ok(sha256_hex);
+    }
+
+    if policy.offline {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "cached archive missing verified .sha256 sidecar in offline mode: {}",
+                archive_path.display()
+            ),
+        ));
+    }
+    let agent = build_http_agent();
+    let expected = fetch_expected_digest(&agent, &spec.url)?;
+    verify_digest_or_cleanup(archive_path, &expected)?;
+    let _ = fs::write(sha_sidecar, format!("{sha256_hex}\n")).ok();
+    Ok(sha256_hex)
+}
+
+fn ensure_real_dir_chain(canonical_dest: &Path, rel_dir: &Path) -> Result<PathBuf, XdevError> {
+    let mut cur = canonical_dest.to_path_buf();
+    for comp in rel_dir.components() {
+        let Component::Normal(seg) = comp else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("unsafe tar directory component in {}", rel_dir.display()),
+            ));
+        };
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!(
+                        "archive path traverses symlinked directory: {}",
+                        rel_dir.display()
+                    ),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!(
+                        "archive parent component is not a directory: {}",
+                        rel_dir.display()
+                    ),
+                ));
+            }
+        } else {
+            fs::create_dir(&cur).map_err(|err| XdevError::io(&cur, &err))?;
+        }
+    }
+    fs::canonicalize(&cur).map_err(|err| XdevError::io(&cur, &err))
 }
 
 fn is_disallowed_entry_type(kind: EntryType) -> bool {
@@ -750,27 +860,22 @@ fn download_once(
         ));
     }
 
-    let resuming = status == 206 && existing_bytes > 0;
-    if resuming {
-        let range_ok = response
-            .headers()
-            .get("Content-Range")
-            .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_start)
-            == Some(existing_bytes);
-        if !range_ok {
-            return DownloadOutcome::Fatal(XdevError::new(
-                ErrorCode::InvalidManifest,
-                format!("server HTTP 206 returned missing or mismatched Content-Range for {url}"),
-            ));
-        }
-    }
-
-    let expected_len = response
+    let header_len = response
         .headers()
         .get("Content-Length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
+    let content_range = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|v| v.to_str().ok());
+    let resuming = status == 206 && existing_bytes > 0;
+    let expected_len =
+        match resolve_download_expected_len(status, existing_bytes, header_len, content_range, url)
+        {
+            Ok(len) => len,
+            Err(outcome) => return outcome,
+        };
     match stream_response_body(response, part_path, existing_bytes, resuming, expected_len) {
         Ok(()) => DownloadOutcome::Complete,
         Err(err) if err.code() == ErrorCode::ManifestTooLarge => DownloadOutcome::Fatal(err),
@@ -778,10 +883,44 @@ fn download_once(
     }
 }
 
-fn parse_content_range_start(header: &str) -> Option<u64> {
+fn resolve_download_expected_len(
+    status: u16,
+    existing_bytes: u64,
+    header_len: Option<u64>,
+    content_range: Option<&str>,
+    url: &str,
+) -> Result<Option<u64>, DownloadOutcome> {
+    if status != 206 {
+        return Ok(header_len);
+    }
+    let Some((start, end, total)) = content_range.and_then(parse_content_range) else {
+        return Err(DownloadOutcome::Fatal(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("server HTTP 206 returned invalid Content-Range for {url}"),
+        )));
+    };
+    let range_len = end.saturating_sub(start).saturating_add(1);
+    let range_ok = start == existing_bytes
+        && (existing_bytes > 0 || end.saturating_add(1) == total)
+        && header_len.is_none_or(|cl| cl == range_len);
+    if !range_ok {
+        return Err(DownloadOutcome::Fatal(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("server HTTP 206 returned mismatched Content-Range for {url}"),
+        )));
+    }
+    Ok(Some(range_len))
+}
+
+fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
     let rest = header.trim().strip_prefix("bytes ")?;
-    let start_str = rest.split('-').next()?.trim();
-    start_str.parse::<u64>().ok()
+    let (range_part, total_part) = rest.split_once('/')?;
+    let total = total_part.trim().parse::<u64>().ok()?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    (start <= end && end < total && total <= ARTIFACT_ARCHIVE_BYTES_MAX)
+        .then_some((start, end, total))
 }
 
 fn stream_response_body(
@@ -985,6 +1124,7 @@ fn validate_relative_archive_path(rel: &Path) -> Result<(), XdevError> {
 
 fn validate_symlink_target(
     canonical_dest: &Path,
+    real_parent: &Path,
     entry_rel: &Path,
     link_target: &Path,
 ) -> Result<(), XdevError> {
@@ -998,8 +1138,16 @@ fn validate_symlink_target(
             ),
         ));
     }
-    let parent = entry_rel.parent().unwrap_or_else(|| Path::new(""));
-    let joined = parent.join(link_target);
+    let parent_rel = real_parent.strip_prefix(canonical_dest).map_err(|_| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "archive parent escapes staging root: {}",
+                entry_rel.display()
+            ),
+        )
+    })?;
+    let joined = parent_rel.join(link_target);
     let mut depth: i32 = 0;
     for comp in joined.components() {
         match comp {
@@ -1142,12 +1290,70 @@ mod tests {
         assert_eq!(
             validate_symlink_target(
                 Path::new("/tmp/out"),
+                Path::new("/tmp/out/a"),
                 Path::new("a/link"),
                 Path::new("../../outside")
             )
             .unwrap_err()
             .code(),
             ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn blocks_chained_tar_symlink_while_allowing_framework_internal_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let chained = dir.path().join("chained.tar.gz");
+        {
+            let file = File::create(&chained).unwrap();
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(EntryType::Symlink);
+            h1.set_size(0);
+            h1.set_mode(0o777);
+            h1.set_link_name("..").unwrap();
+            h1.set_cksum();
+            builder.append_data(&mut h1, "a/b", &b""[..]).unwrap();
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(EntryType::Symlink);
+            h2.set_size(0);
+            h2.set_mode(0o777);
+            h2.set_link_name("..").unwrap();
+            h2.set_cksum();
+            builder
+                .append_data(&mut h2, "a/b/escape", &b""[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        assert_eq!(
+            extract_tar_gz_safely(&chained, &dir.path().join("out_chained"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidManifest
+        );
+
+        let fw_sym = dir.path().join("hermes.tar.gz");
+        {
+            let file = File::create(&fw_sym).unwrap();
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            h.set_link_name("1").unwrap();
+            h.set_cksum();
+            builder
+                .append_data(&mut h, "hermesvm.framework/Versions/Current", &b""[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let ok_out = dir.path().join("out_ok");
+        extract_tar_gz_safely(&fw_sym, &ok_out).unwrap();
+        assert_eq!(
+            fs::read_link(ok_out.join("hermesvm.framework/Versions/Current")).unwrap(),
+            PathBuf::from("1")
         );
     }
 
@@ -1405,5 +1611,60 @@ mod tests {
         .unwrap_err();
         srv_404.join().unwrap();
         assert_eq!(err_404.code(), ErrorCode::IoError);
+    }
+
+    #[test]
+    fn enforces_sidecars_validates_tokens_and_separates_mirror_caches() {
+        let dir = TempDir::new().unwrap();
+        let src_tar = dir.path().join("src.tar.gz");
+        build_tar_gz(&src_tar, &[("React.xcframework/Info.plist", b"<plist/>")]);
+        let cache = dir.path().join("cache");
+        let fws = dir.path().join("fws");
+        fs::create_dir_all(&cache).unwrap();
+
+        let mut bad_spec =
+            maven_artifact_urls("0.88.1", "1.0.0", BuildConfiguration::Debug).react_core;
+        bad_spec.version = "../evil".to_owned();
+        assert_eq!(
+            ensure_artifact_extracted(&bad_spec, &cache, &fws, BuildConfiguration::Debug)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+
+        let good = maven_artifact_urls("0.88.1", "1.0.0", BuildConfiguration::Debug).react_core;
+        fs::copy(
+            &src_tar,
+            cache.join("react-native-core-0.88.1-debug.tar.gz"),
+        )
+        .unwrap();
+        let err_no_sidecar = ensure_artifact_extracted_with_policy(
+            &good,
+            &cache,
+            &fws,
+            BuildConfiguration::Debug,
+            &ArtifactFetchPolicy {
+                maven_base_url: None,
+                offline: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_no_sidecar.code(), ErrorCode::InvalidManifest);
+
+        let policy_a = ArtifactFetchPolicy {
+            maven_base_url: Some("https://mirror-a.example/maven2".to_owned()),
+            offline: false,
+        };
+        let policy_b = ArtifactFetchPolicy {
+            maven_base_url: Some("https://mirror-b.example/maven2".to_owned()),
+            offline: false,
+        };
+        assert_ne!(
+            cache_archive_stem(&good, "debug", &policy_a),
+            cache_archive_stem(&good, "debug", &policy_b)
+        );
+        assert!(parse_content_range("bytes 0-9/10").is_some());
+        assert!(parse_content_range("bytes 5-4/10").is_none());
+        assert!(parse_content_range("bytes 0-9/*").is_none());
     }
 }

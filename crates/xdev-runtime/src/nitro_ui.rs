@@ -15,18 +15,17 @@ use xdev_core::fingerprint::{
 };
 use xdev_core::macho::{RpathAuditReport, verify_app_rpath_dependencies};
 use xdev_core::model::{
-    BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy,
-    MetroHostMode, ProjectKind, RunIosOptions,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{SafeOutputRoot, render_xtool_yml};
 use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
 use crate::build_common::{
-    copy_app_bundle_to, install_and_launch_app, prepend_swift_path, resolve_build_root,
-    run_checked_cmd, run_xtool_build, run_xtool_build_signed, run_xtool_dev_run,
+    can_reuse_native_build_cache, copy_app_bundle_to, install_and_launch_app, prepend_swift_path,
+    resolve_build_root, resolve_default_packager_host, run_checked_cmd, run_xtool_build,
+    run_xtool_build_signed, run_xtool_dev_run,
 };
-use crate::metro::resolve_advertise_host;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
 /// Parsed `app.json` subset matching `packages/nitro-ui-cli/src/appConfig.ts`.
@@ -239,7 +238,7 @@ pub fn run_linux_nitro_ui_build(
     let build_dir = resolve_build_root(&options.project_dir, env);
     let wrapper_dir = build_dir.join("nitro-ui");
     let cache_path = build_dir.join("fingerprint-cache.json");
-    let packager_host = resolve_nitro_packager_host(options, env);
+    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
     let fingerprint = compute_nitro_fingerprint(options, probe, &app_cfg, packager_host.clone())?;
     let mut cache = NativeBuildCache::load_or_empty(&cache_path)?;
     let swift_path = prepend_swift_path(swift_bin, &env.path);
@@ -247,8 +246,8 @@ pub fn run_linux_nitro_ui_build(
         && options.device != DeviceSelector::GenericBuildOnly;
     let dev_server_url = nitro_dev_server_url(options, packager_host.as_deref());
 
-    if options.build_cache == BuildCachePolicy::Reuse
-        && let Some(hit) = cache.lookup_valid(&fingerprint)
+    if can_reuse_native_build_cache(options)
+        && let Some(hit) = cache.lookup_valid_for(&fingerprint, should_install)
     {
         return reuse_cached_nitro_build(
             options,
@@ -261,6 +260,7 @@ pub fn run_linux_nitro_ui_build(
     }
 
     let wrapper_root = SafeOutputRoot::open_or_create(&wrapper_dir)?;
+
     let resource_entries = prepare_nitro_runtime_resources(options, &wrapper_root, &bun_bin)?;
     stage_nitro_wrapper_package(
         &wrapper_root,
@@ -319,15 +319,6 @@ fn require_nitro_tools(probe: &ToolchainProbe) -> Result<(PathBuf, &Path, &Path)
     Ok((js_rt.binary, swift_bin, xtool_bin))
 }
 
-fn resolve_nitro_packager_host(options: &RunIosOptions, env: &EnvSnapshot) -> Option<String> {
-    if options.configuration == BuildConfiguration::Release
-        || options.bundler == BundlerPolicy::Skip
-    {
-        return env.packager_hostname.clone();
-    }
-    Some(resolve_advertise_host(MetroHostMode::Lan, env))
-}
-
 fn nitro_dev_server_url(options: &RunIosOptions, packager_host: Option<&str>) -> Option<String> {
     if options.configuration == BuildConfiguration::Debug && options.bundler == BundlerPolicy::Start
     {
@@ -347,9 +338,8 @@ fn prepare_nitro_runtime_resources(
     {
         return Ok(Vec::new());
     }
-    let res_dir = wrapper_root.path().join("Resources");
-    fs::create_dir_all(&res_dir).map_err(|err| XdevError::io(&res_dir, &err))?;
-    let bundle_out = res_dir.join("main.hbc");
+    let res_root = wrapper_root.open_subdir(Path::new("Resources"))?;
+    let bundle_out = res_root.assert_contained(Path::new("main.hbc"))?;
     let out_str = bundle_out.to_string_lossy().into_owned();
     let mut args = vec![
         "run",

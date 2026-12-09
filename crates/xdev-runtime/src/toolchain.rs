@@ -43,6 +43,8 @@ pub struct EnvSnapshot {
     pub home: Option<PathBuf>,
     /// Optional `XTOOLBOX_HOME` override.
     pub xtoolbox_home: Option<PathBuf>,
+    /// Optional explicit `XTOOLBOX_DATA_DIR` root injected by `xtoolbox xdev`.
+    pub xtoolbox_data_dir: Option<PathBuf>,
     /// Optional explicit `XTOOLBOX_XTOOL` executable path injected by `xtoolbox xdev`.
     pub xtoolbox_xtool: Option<PathBuf>,
     /// Optional explicit `XTOOLBOX_SWIFT` executable path injected by `xtoolbox xdev`.
@@ -273,6 +275,7 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
         env.xtoolbox_swift.as_deref(),
         xtoolbox_bin.as_deref(),
         "swift",
+        env,
     )
     .or_else(|| find_swift_binary(&search_dirs, env.home.as_deref()));
 
@@ -291,6 +294,7 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
         env.xtoolbox_xtool.as_deref(),
         xtoolbox_bin.as_deref(),
         "xtool",
+        env,
     )
     .or_else(|| find_in_dirs(&search_dirs, "xtool"));
     let (xtool_version, xtool_meets_floor) = inspect_xtool(xtool_bin.as_deref(), host, &mut issues);
@@ -299,6 +303,7 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
         env.xtoolbox_simctl.as_deref(),
         xtoolbox_bin.as_deref(),
         "simctl",
+        env,
     )
     .or_else(|| find_in_dirs(&search_dirs, "simctl"))
     .or_else(|| {
@@ -336,22 +341,31 @@ fn resolve_managed_binary(
     override_path: Option<&Path>,
     xtoolbox_bin: Option<&Path>,
     tool: &str,
+    env: &EnvSnapshot,
 ) -> Option<PathBuf> {
     if let Some(explicit) = override_path
         && explicit.is_file()
     {
         return Some(explicit.to_path_buf());
     }
-    xtoolbox_bin.and_then(|bin| query_xtoolbox_which(bin, tool))
+    xtoolbox_bin.and_then(|bin| query_xtoolbox_which(bin, tool, env))
 }
 
-fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str) -> Option<PathBuf> {
-    let out = Command::new(xtoolbox_bin)
-        .args(["which", tool, "--json"])
+fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str, env: &EnvSnapshot) -> Option<PathBuf> {
+    let mut cmd = Command::new(xtoolbox_bin);
+    cmd.args(["which", tool, "--json"])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+        .stderr(Stdio::null());
+    if let Some(home) = &env.xtoolbox_home {
+        cmd.env("XTOOLBOX_HOME", home);
+    }
+    if let Some(data_dir) = &env.xtoolbox_data_dir {
+        cmd.env("XTOOLBOX_DATA_DIR", data_dir);
+    }
+    if let Some(cache_dir) = &env.xtoolbox_cache_dir {
+        cmd.env("XTOOLBOX_CACHE_DIR", cache_dir);
+    }
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -608,8 +622,11 @@ fn locate_darwin_sdk(
     if let Some(explicit) = &env.xtoolbox_darwin_sdk {
         candidates.push(explicit.clone());
     }
+    if let Some(data_dir) = &env.xtoolbox_data_dir {
+        candidates.push(data_dir.join("sdks/darwin.artifactbundle"));
+    }
     if let Some(tb) = &env.xtoolbox_home {
-        candidates.push(tb.join("sdks/darwin.artifactbundle"));
+        candidates.push(tb.join("data/sdks/darwin.artifactbundle"));
     }
     if let Some(xdg) = &env.xdg_data_home {
         candidates.push(xdg.join("xtoolbox/sdks/darwin.artifactbundle"));
@@ -767,5 +784,44 @@ mod tests {
         assert!(!probe.ready_for_project_linux_build(ProjectKind::NitroUi, true));
         probe.node_bin = Some(fake_node);
         assert!(probe.ready_for_project_linux_build(ProjectKind::Expo, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwards_xtoolbox_home_and_discovers_sdk_under_data_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let tb_home = dir.path().join("tb-home");
+        let sdk = tb_home.join("data/sdks/darwin.artifactbundle");
+        fs::create_dir_all(&sdk).unwrap();
+        fs::write(sdk.join("swift-sdk.json"), "{}").unwrap();
+
+        let fake_tb = dir.path().join("xtoolbox");
+        let fake_tool = dir.path().join("real-tool");
+        fs::write(&fake_tool, "#!/bin/sh\n").unwrap();
+        fs::write(
+            &fake_tb,
+            format!(
+                "#!/bin/sh\nif [ \"$XTOOLBOX_HOME\" = \"{}\" ]; then printf '{{\"path\":\"{}\"}}\\n'; else exit 1; fi\n",
+                tb_home.display(),
+                fake_tool.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_tb, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env = EnvSnapshot {
+            xtoolbox_home: Some(tb_home.clone()),
+            xtoolbox_data_dir: Some(tb_home.join("data")),
+            ..EnvSnapshot::default()
+        };
+        assert_eq!(
+            query_xtoolbox_which(&fake_tb, "xtool", &env),
+            Some(fake_tool)
+        );
+        let mut issues = Vec::new();
+        assert!(locate_darwin_sdk(&env, &mut issues, HostPlatform::Linux).is_none());
+        assert_ne!(issues, Vec::<String>::new());
     }
 }

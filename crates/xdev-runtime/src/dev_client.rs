@@ -104,6 +104,9 @@ pub fn install_dev_client_ipa_for_device(
     device: &DeviceSelector,
 ) -> Result<DevClientIpaInfo, XdevError> {
     let info = inspect_dev_client_ipa(ipa_path)?;
+    if *device == DeviceSelector::GenericBuildOnly {
+        return Ok(info);
+    }
     let mut cmd = Command::new(xtool_bin);
     cmd.arg("install");
     if let DeviceSelector::Named(udid) = device {

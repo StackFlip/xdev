@@ -10,11 +10,100 @@ use std::process::{Command, Stdio};
 
 use plist::Value;
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::model::{BuildConfiguration, DeviceSelector, HostPlatform, RunIosOptions};
+use xdev_core::fingerprint::FingerprintContext;
+use xdev_core::model::{
+    BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
+    MetroHostMode, ProjectKind, RebundlePolicy, RunIosOptions,
+};
 
 use crate::artifacts::ArtifactFetchPolicy;
 use crate::dev_client::inspect_dev_client_ipa;
+use crate::metro::resolve_advertise_host;
+use crate::nitro_ui::read_nitro_ui_app_config;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
+
+/// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.
+pub const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
+    "expo-dev-client",
+    "expo-dev-launcher",
+    "expo-dev-menu",
+    "expo-dev-menu-interface",
+];
+
+/// Resolves excluded Expo modules for Release / `--no-bundler` builds unless overridden.
+#[must_use]
+pub fn resolve_excluded_expo_modules(
+    configuration: BuildConfiguration,
+    bundler: BundlerPolicy,
+    env: &EnvSnapshot,
+) -> Vec<String> {
+    if let Some(raw) = &env.exclude_expo {
+        return raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    if bundler == BundlerPolicy::Skip || configuration == BuildConfiguration::Release {
+        return DEFAULT_STANDALONE_EXCLUDES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+    }
+    Vec::new()
+}
+
+/// Resolves the advertised Metro host embedded into Debug dev-client builds cleanly.
+#[must_use]
+pub fn resolve_default_packager_host(
+    configuration: BuildConfiguration,
+    bundler: BundlerPolicy,
+    env: &EnvSnapshot,
+) -> Option<String> {
+    if configuration == BuildConfiguration::Release || bundler == BundlerPolicy::Skip {
+        return env.packager_hostname.clone();
+    }
+    Some(resolve_advertise_host(MetroHostMode::Lan, env))
+}
+
+/// Constructs a canonical default [`FingerprintContext`] shared by `xdev plan`,
+/// `xdev fingerprint`, and the default `xdev run:ios` build pipeline.
+#[must_use]
+pub fn default_fingerprint_context(
+    project_dir: &Path,
+    kind: ProjectKind,
+    configuration: BuildConfiguration,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+) -> FingerprintContext {
+    let excluded_modules = if kind == ProjectKind::Expo {
+        resolve_excluded_expo_modules(configuration, BundlerPolicy::Start, env)
+    } else {
+        Vec::new()
+    };
+    let extra_native_dirs = if kind == ProjectKind::NitroUi {
+        read_nitro_ui_app_config(project_dir)
+            .map_or_default(|cfg| vec![PathBuf::from(cfg.ios.project)])
+    } else {
+        Vec::new()
+    };
+    let packager_host = resolve_default_packager_host(configuration, BundlerPolicy::Start, env);
+    FingerprintContext {
+        kind,
+        configuration,
+        scheme: None,
+        metro_port: Some(8081),
+        packager_host,
+        bundler_policy: Some(BundlerPolicy::Start),
+        swift_version: probe.swift_version.clone(),
+        darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
+        xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        xtool_version: probe.xtool_version.clone(),
+        excluded_modules,
+        extra_native_dirs,
+    }
+}
 
 /// Number of attempts for transient USB `xtool install` calls.
 const INSTALL_RETRIES_MAX: u32 = 2;
@@ -177,7 +266,7 @@ pub fn run_xtool_build_signed(
     )
 }
 
-/// Runs `xtool dev run --configuration <cfg>` inside `pkg_dir` with bounded retries.
+/// Runs `xtool dev run --configuration <cfg>` inside `pkg_dir`.
 ///
 /// # Errors
 ///
@@ -202,14 +291,7 @@ pub fn run_xtool_dev_run(
         DeviceSelector::GenericBuildOnly => return Ok(()),
     }
 
-    let mut last_err = None;
-    for _ in 0..INSTALL_RETRIES_MAX {
-        match run_checked_cmd(xtool_bin, &args, pkg_dir, &[("PATH", swift_path)]) {
-            Ok(()) => return Ok(()),
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| XdevError::new(ErrorCode::IoError, "xtool dev run failed")))
+    run_checked_cmd(xtool_bin, &args, pkg_dir, &[("PATH", swift_path)])
 }
 
 /// Runs `xtool dev build --configuration <debug|release>` inside `pkg_dir`.
@@ -243,8 +325,9 @@ pub fn run_xtool_install(
     device: &DeviceSelector,
     swift_path: &str,
 ) -> Result<(), XdevError> {
-    let art_str = artifact_path.to_string_lossy().into_owned();
-    let cwd = artifact_path.parent().unwrap_or_else(|| Path::new("."));
+    let resolved = resolve_install_artifact_path(artifact_path, None);
+    let art_str = resolved.to_string_lossy().into_owned();
+    let cwd = resolved.parent().unwrap_or_else(|| Path::new("."));
     let mut args = vec!["install"];
     let udid_buf;
     match device {
@@ -280,7 +363,8 @@ pub fn run_xtool_launch(
             args.push("--udid");
             args.push(&udid_buf);
         }
-        DeviceSelector::Auto | DeviceSelector::GenericBuildOnly => {}
+        DeviceSelector::Auto => {}
+        DeviceSelector::GenericBuildOnly => return Ok(()),
     }
     if !extra_args.is_empty() {
         args.push("--");
@@ -303,6 +387,9 @@ pub fn install_and_launch_app(
     swift_path: &str,
     launch_args: &[&str],
 ) -> Result<(), XdevError> {
+    if *device == DeviceSelector::GenericBuildOnly {
+        return Ok(());
+    }
     let mut last_err = None;
     for _ in 0..INSTALL_RETRIES_MAX {
         match run_xtool_install(xtool_bin, artifact_path, device, swift_path) {
@@ -332,6 +419,12 @@ pub fn install_prebuilt_binary(
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<(String, String), XdevError> {
+    let (app_name, bundle_id) = read_prebuilt_bundle_metadata(binary_path)?;
+    if options.install == xdev_core::model::InstallPolicy::SkipInstall
+        || options.device == DeviceSelector::GenericBuildOnly
+    {
+        return Ok((app_name, bundle_id));
+    }
     let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
         XdevError::new(ErrorCode::ProjectNotFound, "xtool not found")
             .with_hint("install xtool >= 1.24.0")
@@ -341,7 +434,6 @@ pub fn install_prebuilt_binary(
         |bin| prepend_swift_path(bin, &env.path),
     );
 
-    let (app_name, bundle_id) = read_prebuilt_bundle_metadata(binary_path)?;
     install_and_launch_app(
         xtool_bin,
         binary_path,
@@ -401,6 +493,34 @@ fn read_prebuilt_bundle_metadata(binary_path: &Path) -> Result<(String, String),
             binary_path.display()
         ),
     ))
+}
+
+/// Returns `true` when `options` can safely reuse a cached `.app` bundle via the native
+/// fingerprint shortcut without re-embedding and re-signing an updated JavaScript bundle.
+#[must_use]
+pub fn can_reuse_native_build_cache(options: &RunIosOptions) -> bool {
+    options.build_cache == BuildCachePolicy::Reuse
+        && options.configuration == BuildConfiguration::Debug
+        && options.bundler == BundlerPolicy::Start
+        && options.rebundle == RebundlePolicy::Default
+}
+
+/// Resolves an `.app` / `.ipa` artifact path to an absolute path (when possible) before invoking `xtool`.
+#[must_use]
+pub fn resolve_install_artifact_path(
+    artifact_path: &Path,
+    fallback_base: Option<&Path>,
+) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(artifact_path) {
+        return canonical;
+    }
+    if artifact_path.is_absolute() {
+        return artifact_path.to_path_buf();
+    }
+    fallback_base.map_or_else(
+        || artifact_path.to_path_buf(),
+        |base| base.join(artifact_path),
+    )
 }
 
 /// Copies an entire `.app` bundle directory cleanly to `dst_app`.
@@ -465,4 +585,117 @@ fn copy_symlink_entry(src_path: &Path, dst_path: &Path) -> Result<(), XdevError>
 #[must_use]
 pub const fn supports_linux_device_install(host: HostPlatform, device: &DeviceSelector) -> bool {
     matches!(host, HostPlatform::Linux) && !matches!(device, DeviceSelector::GenericBuildOnly)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+    use xdev_core::model::{InstallPolicy, OutputFormat};
+
+    use super::*;
+
+    #[test]
+    fn generic_device_and_no_install_skip_prebuilt_install_and_launch() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Demo</string>
+<key>CFBundleIdentifier</key><string>dev.demo.app</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let fake_probe = ToolchainProbe {
+            host: HostPlatform::Linux,
+            swift_bin: None,
+            swift_version: None,
+            swift_cpp_include: None,
+            xtool_bin: Some(dir.path().join("nonexistent-xtool")),
+            xtool_version: None,
+            xtool_meets_floor: false,
+            simctl_bin: None,
+            darwin_sdk: None,
+            ruby_bin: None,
+            node_bin: None,
+            bun_bin: None,
+            usbmuxd_socket: PathBuf::from("/var/run/usbmuxd"),
+            usbmuxd_available: false,
+            issues: Vec::new(),
+        };
+        let mut opts = RunIosOptions {
+            project_dir: dir.path().to_path_buf(),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: 8081,
+            scheme: None,
+            binary: Some(app_dir.clone()),
+            output: None,
+            dev_client_ipa: None,
+            build_cache: BuildCachePolicy::Reuse,
+            install: InstallPolicy::SkipInstall,
+            bundler: BundlerPolicy::Start,
+            rebundle: RebundlePolicy::Default,
+            output_format: OutputFormat::Human,
+        };
+        assert_eq!(
+            install_prebuilt_binary(&app_dir, &opts, &fake_probe, &EnvSnapshot::default()).unwrap(),
+            ("Demo".to_owned(), "dev.demo.app".to_owned())
+        );
+
+        opts.install = InstallPolicy::Install;
+        opts.device = DeviceSelector::GenericBuildOnly;
+        assert_eq!(
+            install_prebuilt_binary(&app_dir, &opts, &fake_probe, &EnvSnapshot::default()).unwrap(),
+            ("Demo".to_owned(), "dev.demo.app".to_owned())
+        );
+        run_xtool_launch(
+            &dir.path().join("nonexistent-xtool"),
+            "dev.demo.app",
+            &DeviceSelector::GenericBuildOnly,
+            "",
+            &["-Arg"],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cache_reuse_gate_and_relative_install_path_resolution() {
+        let mut opts = RunIosOptions {
+            project_dir: PathBuf::from("/tmp/proj"),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: 8081,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Start,
+            rebundle: RebundlePolicy::Default,
+            output_format: OutputFormat::Human,
+        };
+        assert!(can_reuse_native_build_cache(&opts));
+
+        opts.configuration = BuildConfiguration::Release;
+        assert!(!can_reuse_native_build_cache(&opts));
+        opts.configuration = BuildConfiguration::Debug;
+        opts.bundler = BundlerPolicy::Skip;
+        assert!(!can_reuse_native_build_cache(&opts));
+        opts.bundler = BundlerPolicy::Start;
+        opts.rebundle = RebundlePolicy::UnstableRebundle;
+        assert!(!can_reuse_native_build_cache(&opts));
+        opts.rebundle = RebundlePolicy::Default;
+        opts.build_cache = BuildCachePolicy::Bypass;
+        assert!(!can_reuse_native_build_cache(&opts));
+
+        assert!(resolve_install_artifact_path(Path::new("Cargo.toml"), None).is_absolute());
+        let joined =
+            resolve_install_artifact_path(Path::new("dist/Missing.app"), Some(Path::new("/work")));
+        assert_eq!(joined, PathBuf::from("/work/dist/Missing.app"));
+    }
 }
