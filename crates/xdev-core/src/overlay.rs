@@ -163,7 +163,7 @@ impl SafeOutputRoot {
     pub fn link_readonly(&self, source: &Path, target: &Path) -> Result<PathBuf, XdevError> {
         use std::os::unix::fs::symlink;
 
-        let dest = self.assert_contained(target)?;
+        let dest = self.assert_symlink_slot_contained(target)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
         }
@@ -182,6 +182,57 @@ impl SafeOutputRoot {
         }
         symlink(source, &dest).map_err(|err| XdevError::io(&dest, &err))?;
         Ok(dest)
+    }
+
+    #[cfg(unix)]
+    fn assert_symlink_slot_contained(&self, target: &Path) -> Result<PathBuf, XdevError> {
+        let raw = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            self.canonical_root.join(target)
+        };
+
+        let mut normalized = PathBuf::new();
+        for comp in raw.components() {
+            match comp {
+                Component::ParentDir => {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "refusing parent-traversal path outside build root: {}",
+                            target.display()
+                        ),
+                    ));
+                }
+                Component::CurDir => {}
+                other => normalized.push(other.as_os_str()),
+            }
+        }
+
+        if !normalized.starts_with(&self.canonical_root) || normalized == self.canonical_root {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "refusing invalid symlink slot at or outside build root ({}): {}",
+                    self.canonical_root.display(),
+                    target.display()
+                ),
+            ));
+        }
+
+        let Some(parent) = normalized.parent() else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "symlink target has no parent directory: {}",
+                    target.display()
+                ),
+            ));
+        };
+        if parent != self.canonical_root {
+            let _ = self.assert_contained(parent)?;
+        }
+        Ok(normalized)
     }
 }
 
@@ -641,5 +692,48 @@ mod tests {
                 .code(),
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_readonly_refreshes_external_dir_symlink_and_blocks_escapes() {
+        let dir = TempDir::new().unwrap();
+        let outside_a = dir.path().join("outside_a");
+        let outside_b = dir.path().join("outside_b");
+        let build = dir.path().join("build");
+        fs::create_dir_all(&outside_a).unwrap();
+        fs::create_dir_all(&outside_b).unwrap();
+        fs::write(outside_a.join("Header.h"), b"a").unwrap();
+        fs::write(outside_b.join("Header.h"), b"b").unwrap();
+
+        let root = SafeOutputRoot::open_or_create(&build).unwrap();
+        let slot = Path::new("Headers/safeareacontext");
+
+        // Initial creation + idempotent refresh + retargeting of a directory symlink succeed.
+        let linked = root.link_readonly(&outside_a, slot).unwrap();
+        assert_eq!(fs::read_link(&linked).unwrap(), outside_a);
+        root.link_readonly(&outside_a, slot).unwrap();
+        root.link_readonly(&outside_b, slot).unwrap();
+        assert_eq!(fs::read_link(&linked).unwrap(), outside_b);
+        assert_eq!(fs::read(outside_a.join("Header.h")).unwrap(), b"a");
+
+        // Top-level symlink directly under build root succeeds.
+        root.link_readonly(&outside_a, Path::new("top_link"))
+            .unwrap();
+
+        // Attempting to symlink inside an existing external directory symlink is blocked.
+        assert_eq!(
+            root.link_readonly(&outside_a, Path::new("Headers/safeareacontext/nested"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        // Root overwrite and parent traversal are blocked.
+        for bad in [Path::new("."), Path::new("../escape")] {
+            assert_eq!(
+                root.link_readonly(&outside_a, bad).unwrap_err().code(),
+                ErrorCode::InvalidArgument
+            );
+        }
     }
 }
