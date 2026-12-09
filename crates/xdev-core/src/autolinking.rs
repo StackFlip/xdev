@@ -1,7 +1,9 @@
 //! Autolinking manifest schemas for Expo Modules and React Native (`expo-modules-autolinking`).
 //!
-//! Includes the embedded SDK 58+ Linux `@ExpoModule` provider generator script, which invokes
-//! `@expo/modules-macros-linux-x64` directly on Linux where upstream Expo skips scanning off macOS.
+//! Includes the embedded Linux `ExpoModulesProvider.swift` generator script:
+//! on Expo SDK 58+ (`platforms/apple/moduleScanner.js`), it invokes `@expo/modules-macros`
+//! directly on Linux where upstream skips scanning off macOS; on Expo SDK <= 57, it resolves
+//! module configs directly without requiring `moduleScanner`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -11,10 +13,12 @@ use crate::error::{ErrorCode, XdevError};
 /// Maximum JSON byte size accepted from an autolinking subprocess (16 MiB).
 pub const AUTOLINKING_JSON_BYTES_MAX: usize = 16 * 1024 * 1024;
 
-/// Embedded Node `CommonJS` helper invoking Expo's Linux `@ExpoModule` macro scanner directly.
+/// Embedded Node `CommonJS` helper generating `ExpoModulesProvider.swift` on Linux for both
+/// Expo SDK <= 57 and SDK 58+ (macro scanner when `platforms/apple/moduleScanner.js` exists).
 ///
 /// Usage: `node -e <script> <projectRoot> <targetFile> <package...>`
 pub const EXPO_LINUX_PROVIDER_SCRIPT: &str = r"
+const { existsSync } = require('node:fs');
 const { dirname, join } = require('node:path');
 const [projectRoot, targetPath, ...packages] = process.argv.slice(1);
 const expoRoot = dirname(require.resolve('expo/package.json', { paths: [projectRoot] }));
@@ -24,19 +28,22 @@ const { createAutolinkingOptionsLoader } = load('commands/autolinkingOptions');
 const { findModulesAsync } = load('autolinking/findModules');
 const { generateModulesProviderAsync } = load('autolinking/generatePackageList');
 const apple = load('platforms/apple/apple');
-const scanner = load('platforms/apple/moduleScanner');
+const scannerPath = join(autolinking, 'build', 'platforms/apple/moduleScanner.js');
 (async () => {
   const loader = createAutolinkingOptionsLoader({ projectRoot, searchPaths: [] });
   const options = await loader.getPlatformOptions('apple');
   const searchResults = await findModulesAsync({ autolinkingOptions: options, appRoot: projectRoot });
   const core = searchResults['expo-modules-core'];
-  const macros = core && scanner.loadModulesScanner(core.path);
-  if (!macros) throw new Error('expo-modules-macros scanner is not installed.');
-  const roots = scanner.collectPackageRoots(searchResults);
-  const output = await scanner.scanExpoModulesAsync(macros, roots);
-  if (!output) throw new Error('The @ExpoModule scan failed.');
-  const scannedModules = scanner.groupScannedModules(output, roots, 'ios');
-  const extraOutput = { flags: options.flags, scannedModules };
+  const extraOutput = { flags: options.flags };
+  if (existsSync(scannerPath)) {
+    const scanner = load('platforms/apple/moduleScanner');
+    const macros = core && scanner.loadModulesScanner(core.path);
+    if (!macros) throw new Error('expo-modules-macros scanner is not installed.');
+    const roots = scanner.collectPackageRoots(searchResults);
+    const output = await scanner.scanExpoModulesAsync(macros, roots);
+    if (!output) throw new Error('The @ExpoModule scan failed.');
+    extraOutput.scannedModules = scanner.groupScannedModules(output, roots, 'ios');
+  }
   const include = new Set(packages);
   const modules = [];
   for (const [packageName, revision] of Object.entries(searchResults)) {
@@ -48,7 +55,7 @@ const scanner = load('platforms/apple/moduleScanner');
   await generateModulesProviderAsync(modules, {
     platform: 'apple', targetPath, targetName: undefined, entitlementPath: null,
     watchedDirectories: [], inlineModulesTargets: { targets: [] }, appRoot: projectRoot,
-    corePath: core.path,
+    corePath: core ? core.path : undefined,
   });
 })().catch((err) => { console.error(err.stack ?? err); process.exit(1); });
 ";
@@ -247,5 +254,11 @@ mod tests {
             parse_rn_autolinking(b"{").unwrap_err().code(),
             ErrorCode::InvalidManifest
         );
+    }
+
+    #[test]
+    fn provider_script_probes_module_scanner_before_loading() {
+        assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("existsSync(scannerPath)"));
+        assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("platforms/apple/moduleScanner.js"));
     }
 }

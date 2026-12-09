@@ -468,13 +468,6 @@ fn unpack_validated_entry<R: Read>(
     };
     ensure_within_staging(canonical_dest, &real_parent, &rel_path)?;
 
-    if let Some(link_target) = entry
-        .link_name()
-        .map_err(|err| XdevError::io(archive_path, &err))?
-    {
-        validate_symlink_target(canonical_dest, &real_parent, &rel_path, &link_target)?;
-    }
-
     let file_name = rel_path.file_name().ok_or_else(|| {
         XdevError::new(
             ErrorCode::InvalidManifest,
@@ -482,6 +475,30 @@ fn unpack_validated_entry<R: Read>(
         )
     })?;
     let target_path = real_parent.join(file_name);
+    let link_opt = entry
+        .link_name()
+        .map_err(|err| XdevError::io(archive_path, &err))?
+        .map(std::borrow::Cow::into_owned);
+
+    if entry_type.is_hard_link() {
+        let Some(link_target) = link_opt else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("archive hardlink missing target: {}", rel_path.display()),
+            ));
+        };
+        return materialize_internal_hardlink(
+            canonical_dest,
+            &rel_path,
+            &link_target,
+            &target_path,
+            total_bytes,
+        );
+    }
+
+    if let Some(link_target) = link_opt {
+        validate_symlink_target(canonical_dest, &real_parent, &rel_path, &link_target)?;
+    }
     if fs::symlink_metadata(&target_path).is_ok() {
         let _ = fs::remove_file(&target_path).ok();
     }
@@ -575,11 +592,15 @@ fn verify_cached_or_upstream_archive(
 fn ensure_real_dir_chain(canonical_dest: &Path, rel_dir: &Path) -> Result<PathBuf, XdevError> {
     let mut cur = canonical_dest.to_path_buf();
     for comp in rel_dir.components() {
-        let Component::Normal(seg) = comp else {
-            return Err(XdevError::new(
-                ErrorCode::InvalidManifest,
-                format!("unsafe tar directory component in {}", rel_dir.display()),
-            ));
+        let seg = match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => seg,
+            _ => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!("unsafe tar directory component in {}", rel_dir.display()),
+                ));
+            }
         };
         cur.push(seg);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
@@ -609,7 +630,92 @@ fn ensure_real_dir_chain(canonical_dest: &Path, rel_dir: &Path) -> Result<PathBu
 }
 
 fn is_disallowed_entry_type(kind: EntryType) -> bool {
-    kind.is_hard_link() || kind.is_block_special() || kind.is_character_special() || kind.is_fifo()
+    kind.is_block_special() || kind.is_character_special() || kind.is_fifo()
+}
+
+fn materialize_internal_hardlink(
+    canonical_dest: &Path,
+    rel_path: &Path,
+    link_target: &Path,
+    target_path: &Path,
+    total_bytes: &mut u64,
+) -> Result<(), XdevError> {
+    validate_relative_archive_path(link_target)?;
+    let real_target = resolve_real_regular_target(canonical_dest, rel_path, link_target)?;
+    let meta =
+        fs::symlink_metadata(&real_target).map_err(|err| XdevError::io(&real_target, &err))?;
+    *total_bytes = total_bytes.saturating_add(meta.len());
+    if *total_bytes > ARTIFACT_EXTRACT_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("archive uncompressed bytes exceed {ARTIFACT_EXTRACT_BYTES_MAX}"),
+        ));
+    }
+    if fs::symlink_metadata(target_path).is_ok() {
+        let _ = fs::remove_file(target_path).ok();
+    }
+    fs::copy(&real_target, target_path).map_err(|err| XdevError::io(target_path, &err))?;
+    Ok(())
+}
+
+fn resolve_real_regular_target(
+    canonical_dest: &Path,
+    rel_path: &Path,
+    link_target: &Path,
+) -> Result<PathBuf, XdevError> {
+    let mut cur = canonical_dest.to_path_buf();
+    let mut comps = link_target.components().peekable();
+    let mut saw_normal = false;
+    while let Some(comp) = comps.next() {
+        let seg = match comp {
+            Component::CurDir => continue,
+            Component::Normal(seg) => {
+                saw_normal = true;
+                seg
+            }
+            _ => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!("unsafe tar hardlink target: {}", link_target.display()),
+                ));
+            }
+        };
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur).map_err(|_| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "archive hardlink {} points to missing target {}",
+                    rel_path.display(),
+                    link_target.display()
+                ),
+            )
+        })?;
+        let ok = if comps.peek().is_some() {
+            meta.is_dir() && !meta.file_type().is_symlink()
+        } else {
+            meta.file_type().is_file()
+        };
+        if !ok {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "archive hardlink {} traverses non-dir or non-regular target {}",
+                    rel_path.display(),
+                    link_target.display()
+                ),
+            ));
+        }
+    }
+    if !saw_normal {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("archive hardlink {} has empty target", rel_path.display()),
+        ));
+    }
+    let real_target = fs::canonicalize(&cur).map_err(|err| XdevError::io(&cur, &err))?;
+    ensure_within_staging(canonical_dest, &real_target, rel_path)?;
+    Ok(real_target)
 }
 
 fn ensure_within_staging(
@@ -1380,6 +1486,74 @@ mod tests {
             ErrorCode::InvalidManifest
         );
         assert!(!out.exists());
+
+        let missing = dir.path().join("hardlink_missing.tar.gz");
+        {
+            let file = File::create(&missing).unwrap();
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(EntryType::Link);
+            h.set_size(0);
+            h.set_mode(0o644);
+            h.set_link_name("../outside").unwrap();
+            h.set_cksum();
+            builder.append_data(&mut h, "evil", &b""[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        assert_eq!(
+            extract_tar_gz_safely(&missing, &dir.path().join("out_missing"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn materializes_internal_archive_root_hardlink_to_regular_file() {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("rn-core.tar.gz");
+        {
+            let file = File::create(&archive).unwrap();
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let body = b"module React {}\n";
+            let mut h1 = tar::Header::new_gnu();
+            h1.set_entry_type(EntryType::Regular);
+            h1.set_size(body.len() as u64);
+            h1.set_mode(0o644);
+            h1.set_cksum();
+            builder
+                .append_data(
+                    &mut h1,
+                    "React.xcframework/Modules/module.modulemap",
+                    &body[..],
+                )
+                .unwrap();
+
+            let mut h2 = tar::Header::new_gnu();
+            h2.set_entry_type(EntryType::Link);
+            h2.set_size(0);
+            h2.set_mode(0o644);
+            h2.set_link_name("React.xcframework/Modules/module.modulemap")
+                .unwrap();
+            h2.set_cksum();
+            builder
+                .append_data(
+                    &mut h2,
+                    "React.xcframework/ios-arm64/React.framework/Modules/module.modulemap",
+                    &b""[..],
+                )
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let out = dir.path().join("extracted_ok");
+        extract_tar_gz_safely(&archive, &out).unwrap();
+        let copy = fs::read_to_string(
+            out.join("React.xcframework/ios-arm64/React.framework/Modules/module.modulemap"),
+        )
+        .unwrap();
+        assert_eq!(copy, "module React {}\n");
     }
 
     fn handle_mock_http_conn(

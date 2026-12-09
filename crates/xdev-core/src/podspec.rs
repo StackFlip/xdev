@@ -514,6 +514,8 @@ pub fn parse_podspec_json(bytes: &[u8]) -> Result<PodSpec, XdevError> {
 /// Explicit inputs for 4-tier podspec evaluation and lockfile caching.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PodspecResolveContext<'a> {
+    /// Optional writable cache directory storing `podspecs.lock.json` (`build_root` when set).
+    pub cache_dir: Option<&'a Path>,
     /// Optional app project root containing `.xdev/podspecs.lock.json`.
     pub project_dir: Option<&'a Path>,
     /// Optional `ios/` directory containing `Podfile`.
@@ -567,9 +569,7 @@ pub fn resolve_podspec(
     let key = cache_key_for_podspec(podspec_path, ctx.project_dir);
     let (spec_hash, comp_hash) =
         hash_podspec_and_companions(podspec_path, ctx.ios_dir, ctx.env_fingerprint)?;
-    if let Some(proj) = ctx.project_dir
-        && let Some(cached) = lookup_podspec_lock(proj, &key, &spec_hash, &comp_hash)?
-    {
+    if let Some(cached) = lookup_podspec_lock_in_ctx(ctx, &key, &spec_hash, &comp_hash)? {
         return Ok(cached);
     }
 
@@ -577,9 +577,7 @@ pub fn resolve_podspec(
         fs::read_to_string(podspec_path).map_err(|err| XdevError::io(podspec_path, &err))?;
     let pkg_ver = read_sibling_package_version(podspec_path);
     if let Some(parsed) = try_parse_declarative_podspec(&source, pkg_ver.as_deref()) {
-        if let Some(proj) = ctx.project_dir {
-            store_podspec_lock(proj, &key, &spec_hash, &comp_hash, &parsed)?;
-        }
+        store_podspec_lock_in_ctx(ctx, &key, &spec_hash, &comp_hash, &parsed)?;
         return Ok(parsed);
     }
 
@@ -596,9 +594,7 @@ pub fn resolve_podspec(
         ));
     };
     let evaluated = evaluate_podspec_with_ruby(ruby_bin, podspec_path, ctx.ios_dir)?;
-    if let Some(proj) = ctx.project_dir {
-        store_podspec_lock(proj, &key, &spec_hash, &comp_hash, &evaluated)?;
-    }
+    store_podspec_lock_in_ctx(ctx, &key, &spec_hash, &comp_hash, &evaluated)?;
     Ok(evaluated)
 }
 
@@ -618,7 +614,12 @@ pub fn podspec_needs_ruby(
     {
         let key = cache_key_for_podspec(podspec_path, Some(proj));
         if matches!(
-            lookup_podspec_lock(proj, &key, &spec_hash, &comp_hash),
+            lookup_podspec_lock(
+                &proj.join(".xdev/podspecs.lock.json"),
+                &key,
+                &spec_hash,
+                &comp_hash
+            ),
             Ok(Some(_))
         ) {
             return false;
@@ -754,17 +755,54 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn lookup_podspec_lock(
-    project_dir: &Path,
+fn lookup_podspec_lock_in_ctx(
+    ctx: &PodspecResolveContext<'_>,
     key: &str,
     spec_sha: &str,
     comp_sha: &str,
 ) -> Result<Option<PodSpec>, XdevError> {
-    let lock_path = project_dir.join(".xdev/podspecs.lock.json");
+    if let Some(dir) = ctx.cache_dir
+        && let Some(hit) =
+            lookup_podspec_lock(&dir.join("podspecs.lock.json"), key, spec_sha, comp_sha)?
+    {
+        return Ok(Some(hit));
+    }
+    if let Some(proj) = ctx.project_dir {
+        return lookup_podspec_lock(
+            &proj.join(".xdev/podspecs.lock.json"),
+            key,
+            spec_sha,
+            comp_sha,
+        );
+    }
+    Ok(None)
+}
+
+fn store_podspec_lock_in_ctx(
+    ctx: &PodspecResolveContext<'_>,
+    key: &str,
+    spec_sha: &str,
+    comp_sha: &str,
+    spec: &PodSpec,
+) -> Result<(), XdevError> {
+    let lock_path = match (ctx.cache_dir, ctx.project_dir) {
+        (Some(dir), _) => dir.join("podspecs.lock.json"),
+        (None, Some(proj)) => proj.join(".xdev/podspecs.lock.json"),
+        (None, None) => return Ok(()),
+    };
+    store_podspec_lock(&lock_path, key, spec_sha, comp_sha, spec)
+}
+
+fn lookup_podspec_lock(
+    lock_path: &Path,
+    key: &str,
+    spec_sha: &str,
+    comp_sha: &str,
+) -> Result<Option<PodSpec>, XdevError> {
     if !lock_path.is_file() {
         return Ok(None);
     }
-    let bytes = read_bounded_bytes(&lock_path, PODSPEC_CACHE_BYTES_MAX)?;
+    let bytes = read_bounded_bytes(lock_path, PODSPEC_CACHE_BYTES_MAX)?;
     let Ok(lock) = serde_json::from_slice::<PodspecLockFile>(&bytes) else {
         return Ok(None);
     };
@@ -782,17 +820,21 @@ fn lookup_podspec_lock(
 }
 
 fn store_podspec_lock(
-    project_dir: &Path,
+    lock_path: &Path,
     key: &str,
     spec_sha: &str,
     comp_sha: &str,
     spec: &PodSpec,
 ) -> Result<(), XdevError> {
-    let xdev_dir = project_dir.join(".xdev");
-    fs::create_dir_all(&xdev_dir).map_err(|err| XdevError::io(&xdev_dir, &err))?;
-    let lock_path = xdev_dir.join("podspecs.lock.json");
+    let parent = lock_path.parent().ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("podspec lock path missing parent: {}", lock_path.display()),
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
     let mut lock = if lock_path.is_file() {
-        let bytes = read_bounded_bytes(&lock_path, PODSPEC_CACHE_BYTES_MAX)?;
+        let bytes = read_bounded_bytes(lock_path, PODSPEC_CACHE_BYTES_MAX)?;
         serde_json::from_slice::<PodspecLockFile>(&bytes).unwrap_or_default()
     } else {
         PodspecLockFile::default()
@@ -812,9 +854,9 @@ fn store_podspec_lock(
             format!("failed encoding podspec lockfile: {err}"),
         )
     })?;
-    let tmp_path = xdev_dir.join(format!("podspecs.lock.json.tmp.{}", std::process::id()));
+    let tmp_path = parent.join(format!("podspecs.lock.json.tmp.{}", std::process::id()));
     fs::write(&tmp_path, json).map_err(|err| XdevError::io(&tmp_path, &err))?;
-    fs::rename(&tmp_path, &lock_path).map_err(|err| XdevError::io(&lock_path, &err))
+    fs::rename(&tmp_path, lock_path).map_err(|err| XdevError::io(lock_path, &err))
 }
 
 fn read_sibling_package_version(podspec_path: &Path) -> Option<String> {
@@ -1749,6 +1791,7 @@ end
         .unwrap();
 
         let ctx = PodspecResolveContext {
+            cache_dir: None,
             project_dir: Some(&proj),
             ios_dir: None,
             ruby_bin: Some(Path::new("ruby")),
@@ -1828,5 +1871,29 @@ end
             parse_podspec_json(br#"{"name": ""}"#).unwrap_err().code(),
             ErrorCode::InvalidManifest
         );
+    }
+
+    #[test]
+    fn cache_dir_prevents_writing_lockfile_inside_project_dir() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let cache = dir.path().join("build_cache");
+        let pod_dir = proj.join("node_modules/demo");
+        fs::create_dir_all(&pod_dir).unwrap();
+        let spec_path = pod_dir.join("Demo.podspec");
+        fs::write(&spec_path, "Pod::Spec.new do |s|\n  s.name = 'Demo'\nend\n").unwrap();
+
+        let resolved = resolve_podspec(
+            &spec_path,
+            &PodspecResolveContext {
+                cache_dir: Some(&cache),
+                project_dir: Some(&proj),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved.name, "Demo");
+        assert!(cache.join("podspecs.lock.json").is_file());
+        assert!(!proj.join(".xdev").exists());
     }
 }

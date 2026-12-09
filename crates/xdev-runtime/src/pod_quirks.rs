@@ -32,6 +32,10 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             package_clause: ".package(url: \"https://github.com/ashleymills/Reachability.swift\", from: \"5.2.4\")",
             product_clause: ".product(name: \"Reachability\", package: \"Reachability.swift\")",
         }),
+        "MMKVCore" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/Tencent/MMKV.git\", from: \"2.4.0\")",
+            product_clause: ".product(name: \"MMKVCore\", package: \"MMKV\")",
+        }),
         _ => None,
     }
 }
@@ -54,6 +58,19 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
                 SpmTarget {
                     dependencies: vec!["EXConstants_ObjC".to_owned()],
                     ..target_swift(pod_name, "ios/EXConstants", Some("**/*.swift"))
+                },
+            ],
+        }),
+        "expo-constants" if pkg_root.join("ios").is_dir() => Some(SpmProduct {
+            name: pod_name.to_owned(),
+            codegen_name: None,
+            autolink_when: None,
+            spm_packages: Vec::new(),
+            targets: vec![
+                target_objc("EXConstants_ObjC", "ios", Some("**/*.m")),
+                SpmTarget {
+                    dependencies: vec!["EXConstants_ObjC".to_owned()],
+                    ..target_swift(pod_name, "ios", Some("**/*.swift"))
                 },
             ],
         }),
@@ -394,5 +411,21 @@ mod tests {
                 .unwrap();
         assert_eq!(rngh_wl.targets[0].dependencies, vec!["RNWorklets"]);
         assert!(rngh_wl.targets[0].compiler_flags.is_some());
+    }
+
+    #[test]
+    fn matches_expo_constants_v57_and_v58_layouts() {
+        let dir = TempDir::new().unwrap();
+        assert!(lookup_expo_quirk("expo-constants", "EXConstants", dir.path()).is_none());
+
+        std::fs::create_dir_all(dir.path().join("ios")).unwrap();
+        let v57 = lookup_expo_quirk("expo-constants", "EXConstants", dir.path()).unwrap();
+        assert_eq!(v57.targets[0].path.as_deref(), Some("ios"));
+        assert_eq!(v57.targets[1].path.as_deref(), Some("ios"));
+
+        std::fs::create_dir_all(dir.path().join("ios/EXConstantsObjC")).unwrap();
+        let v58 = lookup_expo_quirk("expo-constants", "EXConstants", dir.path()).unwrap();
+        assert_eq!(v58.targets[0].path.as_deref(), Some("ios/EXConstantsObjC"));
+        assert_eq!(v58.targets[1].path.as_deref(), Some("ios/EXConstants"));
     }
 }
