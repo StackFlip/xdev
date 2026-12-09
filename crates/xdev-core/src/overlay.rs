@@ -109,6 +109,23 @@ impl SafeOutputRoot {
             ));
         }
 
+        // Reject symlinked directory targets that point outside the build root.
+        if candidate.is_dir() {
+            let real_dir =
+                fs::canonicalize(&candidate).map_err(|err| XdevError::io(&candidate, &err))?;
+            if !real_dir.starts_with(&self.canonical_root) {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "refusing to write into symlinked directory outside build root ({}): {} resolves via {}",
+                        self.canonical_root.display(),
+                        target.display(),
+                        real_dir.display()
+                    ),
+                ));
+            }
+        }
+
         Ok(candidate)
     }
 
@@ -598,6 +615,31 @@ mod tests {
         assert_eq!(
             relative_path(Path::new("/tmp/a"), Path::new("/tmp/a/sub/file.txt")),
             PathBuf::from("sub/file.txt")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_directory_escape() {
+        let dir = TempDir::new().unwrap();
+        let outside = dir.path().join("outside");
+        let build = dir.path().join("build");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&build).unwrap();
+        std::os::unix::fs::symlink(&outside, build.join("escape_dir")).unwrap();
+
+        let root = SafeOutputRoot::open_or_create(&build).unwrap();
+        assert_eq!(
+            root.assert_contained(Path::new("escape_dir"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            root.write_if_changed(Path::new("escape_dir/pwn.txt"), b"x")
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
         );
     }
 }

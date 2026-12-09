@@ -21,6 +21,7 @@ const LC_LOAD_DYLIB: u32 = 0x0000_000c;
 const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
 const LC_RPATH: u32 = 0x8000_001c;
 const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
+const LC_BUILD_VERSION: u32 = 0x0000_0032;
 
 const N_EXT: u8 = 0x01;
 const N_STAB: u8 = 0xe0;
@@ -42,6 +43,8 @@ const STR_TABLE_BYTES_MAX: usize = 128 * 1024 * 1024;
 /// Parsed Mach-O load-command dependencies and symbol summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct MachOInspection {
+    /// Target platform encoded by `LC_BUILD_VERSION` (`ios_device`, `ios_simulator`, `macos`).
+    pub platform: Option<String>,
     /// Dynamic libraries required by `LC_LOAD_DYLIB` and `LC_REEXPORT_DYLIB`.
     pub required_dylibs: Vec<String>,
     /// Weakly linked dynamic libraries (`LC_LOAD_WEAK_DYLIB`).
@@ -57,9 +60,11 @@ pub struct MachOInspection {
 /// Output of the `@rpath` embedded-framework Link Verification Gate.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RpathAuditReport {
+    /// Platform reported by the main app binary's `LC_BUILD_VERSION`.
+    pub platform: Option<String>,
     /// Number of Mach-O binaries inspected (app executable + embedded frameworks).
     pub binaries_checked: usize,
-    /// Missing `@rpath/...` dependencies that would abort in `dyld` at launch.
+    /// Missing `@rpath/...` dependencies or missing `LC_RPATH` entries that would abort in `dyld`.
     pub missing_libraries: Vec<String>,
 }
 
@@ -138,19 +143,34 @@ pub fn verify_app_rpath_dependencies(
         }
     }
 
+    let mut platform = None;
     let mut missing = Vec::new();
-    for (label, bin_path) in &binaries {
+    for (idx, (label, bin_path)) in binaries.iter().enumerate() {
         let info = inspect_macho_file(bin_path, false)?;
+        if idx == 0 {
+            platform.clone_from(&info.platform);
+        }
+        let has_usable_rpath = info
+            .rpaths
+            .iter()
+            .any(|r| r.contains("@executable_path/Frameworks") || r.contains("@loader_path"));
         for dylib in &info.required_dylibs {
             if let Some(rel) = dylib.strip_prefix("@rpath/")
-                && !frameworks_dir.join(rel).exists()
+                && !rel.starts_with("libswift")
             {
-                missing.push(format!("{dylib} (needed by {label})"));
+                if !frameworks_dir.join(rel).exists() {
+                    missing.push(format!("{dylib} (needed by {label})"));
+                } else if !has_usable_rpath {
+                    missing.push(format!(
+                        "missing LC_RPATH (@executable_path/Frameworks or @loader_path) in {label} for {dylib}"
+                    ));
+                }
             }
         }
     }
 
     Ok(RpathAuditReport {
+        platform,
         binaries_checked: binaries.len(),
         missing_libraries: missing,
     })
@@ -394,6 +414,15 @@ fn parse_load_commands(
                     inspection.rpaths.push(rpath);
                 }
             }
+            LC_BUILD_VERSION if cmd_slice.len() >= 12 => {
+                let plat = read_le_u32(cmd_slice, 8)?;
+                inspection.platform = Some(match plat {
+                    2 => "ios_device".to_owned(),
+                    7 => "ios_simulator".to_owned(),
+                    1 => "macos".to_owned(),
+                    other => format!("platform_{other}"),
+                });
+            }
             LC_SYMTAB if cmd_slice.len() >= 24 => {
                 *symtab_cmd = Some((
                     read_le_u32(cmd_slice, 8)?,
@@ -520,11 +549,65 @@ mod tests {
 
     /// Synthesizes a minimal valid 64-bit little-endian Mach-O binary with dylibs & symbols.
     fn build_synthetic_macho(dylibs: &[&str], defined: &[&str], undefined: &[&str]) -> Vec<u8> {
+        build_synthetic_macho_with_opts(
+            dylibs,
+            defined,
+            undefined,
+            Some(2),
+            Some("@executable_path/Frameworks"),
+        )
+    }
+
+    fn build_synthetic_macho_with_opts(
+        dylibs: &[&str],
+        defined: &[&str],
+        undefined: &[&str],
+        platform: Option<u32>,
+        rpath: Option<&str>,
+    ) -> Vec<u8> {
+        let (load_cmds, load_count) = encode_test_load_commands(dylibs, platform, rpath);
+        let symtab_cmd_size: u32 = 24;
+        let sizeofcmds = u32::try_from(load_cmds.len()).unwrap() + symtab_cmd_size;
+        let symoff = 32 + sizeofcmds;
+        let (nlists, strtab, nsyms) = encode_test_symtab(defined, undefined);
+        let stroff = symoff + u32::try_from(nlists.len()).unwrap();
+        let strsize = u32::try_from(strtab.len()).unwrap();
+
+        let mut symtab_cmd = Vec::new();
+        symtab_cmd.extend_from_slice(&LC_SYMTAB.to_le_bytes());
+        symtab_cmd.extend_from_slice(&symtab_cmd_size.to_le_bytes());
+        symtab_cmd.extend_from_slice(&symoff.to_le_bytes());
+        symtab_cmd.extend_from_slice(&nsyms.to_le_bytes());
+        symtab_cmd.extend_from_slice(&stroff.to_le_bytes());
+        symtab_cmd.extend_from_slice(&strsize.to_le_bytes());
+
+        let ncmds = u32::try_from(load_count + 1).unwrap();
+        let mut out = Vec::new();
+        out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+        out.extend_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        out.extend_from_slice(&ncmds.to_le_bytes());
+        out.extend_from_slice(&sizeofcmds.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&load_cmds);
+        out.extend_from_slice(&symtab_cmd);
+        out.extend_from_slice(&nlists);
+        out.extend_from_slice(&strtab);
+        out
+    }
+
+    fn encode_test_load_commands(
+        dylibs: &[&str],
+        platform: Option<u32>,
+        rpath: Option<&str>,
+    ) -> (Vec<u8>, usize) {
         let mut load_cmds = Vec::new();
+        let mut count = dylibs.len();
         for dylib in dylibs {
             let mut cmd = Vec::new();
             cmd.extend_from_slice(&LC_LOAD_DYLIB.to_le_bytes());
-            let str_off: u32 = 24;
             let mut str_bytes = dylib.as_bytes().to_vec();
             str_bytes.push(0);
             while (24 + str_bytes.len()) % 8 != 0 {
@@ -532,12 +615,37 @@ mod tests {
             }
             let cmdsize = u32::try_from(24 + str_bytes.len()).unwrap();
             cmd.extend_from_slice(&cmdsize.to_le_bytes());
-            cmd.extend_from_slice(&str_off.to_le_bytes());
+            cmd.extend_from_slice(&24u32.to_le_bytes());
             cmd.extend_from_slice(&[0u8; 12]);
             cmd.extend_from_slice(&str_bytes);
             load_cmds.extend_from_slice(&cmd);
         }
+        if let Some(rp) = rpath {
+            count += 1;
+            let mut cmd = Vec::new();
+            cmd.extend_from_slice(&LC_RPATH.to_le_bytes());
+            let mut str_bytes = rp.as_bytes().to_vec();
+            str_bytes.push(0);
+            while (12 + str_bytes.len()) % 8 != 0 {
+                str_bytes.push(0);
+            }
+            let cmdsize = u32::try_from(12 + str_bytes.len()).unwrap();
+            cmd.extend_from_slice(&cmdsize.to_le_bytes());
+            cmd.extend_from_slice(&12u32.to_le_bytes());
+            cmd.extend_from_slice(&str_bytes);
+            load_cmds.extend_from_slice(&cmd);
+        }
+        if let Some(plat) = platform {
+            count += 1;
+            load_cmds.extend_from_slice(&LC_BUILD_VERSION.to_le_bytes());
+            load_cmds.extend_from_slice(&24u32.to_le_bytes());
+            load_cmds.extend_from_slice(&plat.to_le_bytes());
+            load_cmds.extend_from_slice(&[0u8; 12]);
+        }
+        (load_cmds, count)
+    }
 
+    fn encode_test_symtab(defined: &[&str], undefined: &[&str]) -> (Vec<u8>, Vec<u8>, u32) {
         let mut strtab = vec![0u8];
         let mut nlists = Vec::new();
         for sym in defined {
@@ -560,37 +668,8 @@ mod tests {
             nlists.extend_from_slice(&0u16.to_le_bytes());
             nlists.extend_from_slice(&0u64.to_le_bytes());
         }
-
-        let ncmds = u32::try_from(dylibs.len() + 1).unwrap();
-        let symtab_cmd_size: u32 = 24;
-        let sizeofcmds = u32::try_from(load_cmds.len()).unwrap() + symtab_cmd_size;
-        let symoff = 32 + sizeofcmds;
         let nsyms = u32::try_from(defined.len() + undefined.len()).unwrap();
-        let stroff = symoff + u32::try_from(nlists.len()).unwrap();
-        let strsize = u32::try_from(strtab.len()).unwrap();
-
-        let mut symtab_cmd = Vec::new();
-        symtab_cmd.extend_from_slice(&LC_SYMTAB.to_le_bytes());
-        symtab_cmd.extend_from_slice(&symtab_cmd_size.to_le_bytes());
-        symtab_cmd.extend_from_slice(&symoff.to_le_bytes());
-        symtab_cmd.extend_from_slice(&nsyms.to_le_bytes());
-        symtab_cmd.extend_from_slice(&stroff.to_le_bytes());
-        symtab_cmd.extend_from_slice(&strsize.to_le_bytes());
-
-        let mut out = Vec::new();
-        out.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
-        out.extend_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
-        out.extend_from_slice(&ncmds.to_le_bytes());
-        out.extend_from_slice(&sizeofcmds.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&load_cmds);
-        out.extend_from_slice(&symtab_cmd);
-        out.extend_from_slice(&nlists);
-        out.extend_from_slice(&strtab);
-        out
+        (nlists, strtab, nsyms)
     }
 
     #[test]
@@ -630,8 +709,24 @@ mod tests {
         .unwrap();
 
         let report_ok = verify_app_rpath_dependencies(&app, "MedMate").unwrap();
+        assert_eq!(report_ok.platform.as_deref(), Some("ios_device"));
         assert_eq!(report_ok.binaries_checked, 3);
         assert_eq!(report_ok.missing_libraries, Vec::<String>::new());
+
+        // Simulator binary without LC_RPATH reports ios_simulator and catches missing LC_RPATH
+        let sim_app = dir.path().join("SimApp.app");
+        let sim_fws = sim_app.join("Frameworks/Foo.framework");
+        fs::create_dir_all(&sim_fws).unwrap();
+        fs::write(sim_fws.join("Foo"), build_synthetic_macho(&[], &[], &[])).unwrap();
+        fs::write(
+            sim_app.join("SimApp"),
+            build_synthetic_macho_with_opts(&["@rpath/Foo.framework/Foo"], &[], &[], Some(7), None),
+        )
+        .unwrap();
+        let sim_report = verify_app_rpath_dependencies(&sim_app, "SimApp").unwrap();
+        assert_eq!(sim_report.platform.as_deref(), Some("ios_simulator"));
+        assert_eq!(sim_report.missing_libraries.len(), 1);
+        assert!(sim_report.missing_libraries[0].contains("missing LC_RPATH"));
     }
 
     #[test]

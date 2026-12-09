@@ -11,9 +11,8 @@ use crate::model::{HostPlatform, NativeCapabilities, ProjectKind, ProjectLayout,
 /// Upper bound for reading `package.json` (1 MiB) so malformed inputs cannot exhaust memory.
 pub const PACKAGE_JSON_BYTES_MAX: u64 = 1_048_576;
 
-/// Known Expo and NitroUI app configuration filenames scanned inside a project root.
-const APP_CONFIG_FILES: [&str; 5] = [
-    "app.json",
+/// Explicit Expo dynamic/TypeScript config filenames.
+const EXPO_DYNAMIC_CONFIG_FILES: [&str; 4] = [
     "app.config.js",
     "app.config.ts",
     "app.config.cjs",
@@ -116,18 +115,38 @@ fn inspect_layout(project_dir: &Path) -> ProjectLayout {
     let ios_dir = project_dir.join("ios");
     let has_ios_dir = ios_dir.is_dir();
     let has_podfile = ios_dir.join("Podfile").is_file();
-    let mut has_app_config = false;
-    for filename in APP_CONFIG_FILES {
-        if project_dir.join(filename).is_file() {
-            has_app_config = true;
-            break;
-        }
-    }
+    let has_app_config = project_dir.join("app.json").is_file()
+        || EXPO_DYNAMIC_CONFIG_FILES
+            .iter()
+            .any(|name| project_dir.join(name).is_file());
     ProjectLayout {
         has_ios_dir,
         has_podfile,
         has_app_config,
     }
+}
+
+fn has_expo_app_config(project_dir: &Path) -> bool {
+    if EXPO_DYNAMIC_CONFIG_FILES
+        .iter()
+        .any(|name| project_dir.join(name).is_file())
+    {
+        return true;
+    }
+    let app_json = project_dir.join("app.json");
+    let Ok(file) = File::open(&app_json) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(PACKAGE_JSON_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .is_ok_and(|val| val.as_object().is_some_and(|obj| obj.contains_key("expo")))
 }
 
 fn read_package_manifest(path: &Path) -> Result<PackageManifest, XdevError> {
@@ -184,10 +203,10 @@ fn summarize_js_project(
         .find_map(|pkg| manifest.dependency_version(pkg))
         .map(str::to_owned);
 
-    // Check NitroUI before `has_app_config` because NitroUI projects also ship `app.json`.
+    // Check NitroUI before Expo because NitroUI projects also ship `app.json`.
     let kind = if nitro_ui_version.is_some() {
         ProjectKind::NitroUi
-    } else if expo_version.is_some() || layout.has_app_config {
+    } else if expo_version.is_some() || has_expo_app_config(project_dir) {
         ProjectKind::Expo
     } else if react_native_version.is_some() {
         ProjectKind::BareReactNative
@@ -292,6 +311,31 @@ mod tests {
             summary.recommended_backend,
             ExecutionBackend::MacOsPassthrough
         );
+    }
+
+    #[test]
+    fn detects_bare_react_native_even_with_stock_app_json() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{
+                "name": "stock-bare-rn",
+                "dependencies": {
+                    "react-native": "0.88.1"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("app.json"),
+            r#"{"name": "StockBareApp", "displayName": "StockBareApp"}"#,
+        )
+        .unwrap();
+        fs::create_dir(dir.path().join("ios")).unwrap();
+
+        let summary = detect_project(dir.path(), HostPlatform::Linux).unwrap();
+        assert_eq!(summary.kind, ProjectKind::BareReactNative);
+        assert!(summary.layout.has_app_config);
     }
 
     #[test]

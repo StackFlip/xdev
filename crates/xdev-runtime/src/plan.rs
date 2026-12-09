@@ -103,8 +103,14 @@ pub fn plan_project_build(
     let fp_ctx = FingerprintContext {
         kind: project.kind,
         configuration,
+        scheme: None,
+        metro_port: None,
+        packager_host: None,
+        bundler_policy: None,
         swift_version: probe.swift_version.clone(),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
+        xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        xtool_version: probe.xtool_version.clone(),
         excluded_modules: Vec::new(),
         extra_native_dirs: Vec::new(),
     };

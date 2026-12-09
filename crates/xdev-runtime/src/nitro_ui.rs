@@ -251,8 +251,14 @@ fn compute_nitro_fingerprint(
     let fp_ctx = FingerprintContext {
         kind: ProjectKind::NitroUi,
         configuration: options.configuration,
+        scheme: options.scheme.clone(),
+        metro_port: Some(options.port),
+        packager_host: None,
+        bundler_policy: Some(options.bundler),
         swift_version: probe.swift_version.clone(),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
+        xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        xtool_version: probe.xtool_version.clone(),
         excluded_modules: Vec::new(),
         extra_native_dirs: vec![PathBuf::from(&app_cfg.ios.project)],
     };

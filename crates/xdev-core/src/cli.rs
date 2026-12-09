@@ -502,8 +502,14 @@ fn run_fingerprint_core(
     let ctx = crate::fingerprint::FingerprintContext {
         kind: summary.kind,
         configuration,
+        scheme: None,
+        metro_port: None,
+        packager_host: None,
+        bundler_policy: None,
         swift_version: None,
         darwin_sdk_version: None,
+        xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        xtool_version: None,
         excluded_modules: Vec::new(),
         extra_native_dirs: Vec::new(),
     };

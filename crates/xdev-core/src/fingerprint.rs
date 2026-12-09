@@ -4,6 +4,7 @@
 //! configuration, and toolchain identity) while ignoring pure JS/TS application screens so
 //! JavaScript-only edits hit cache and skip SwiftPM recompilation automatically.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorCode, XdevError};
-use crate::model::{BuildConfiguration, ProjectKind};
+use crate::model::{BuildConfiguration, BundlerPolicy, ProjectKind};
 
 /// Maximum number of native files hashed into one fingerprint.
 pub const FINGERPRINT_FILES_MAX: usize = 32_768;
@@ -19,12 +20,29 @@ pub const FINGERPRINT_FILES_MAX: usize = 32_768;
 /// Maximum cache index JSON file size (4 MiB).
 const CACHE_INDEX_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
+/// Maximum `package.json` size read for canonical native-subset hashing (4 MiB).
+const PACKAGE_JSON_BYTES_MAX: u64 = 4 * 1024 * 1024;
+
 /// Fixed streaming read buffer for hashing files (32 KiB, heap-allocated).
 const HASH_BUFFER_BYTES: usize = 32 * 1024;
 
+/// Native-affecting keys extracted canonically from `package.json`.
+const NATIVE_PACKAGE_JSON_KEYS: [&str; 11] = [
+    "dependencies",
+    "devDependencies",
+    "expo",
+    "name",
+    "optionalDependencies",
+    "overrides",
+    "peerDependencies",
+    "pnpm",
+    "react-native",
+    "resolutions",
+    "version",
+];
+
 /// Root-level manifest and lockfile names that affect native iOS builds.
-const ROOT_NATIVE_FILES: [&str; 13] = [
-    "package.json",
+const ROOT_NATIVE_FILES: [&str; 12] = [
     "app.json",
     "app.config.js",
     "app.config.ts",
@@ -60,14 +78,33 @@ pub struct FingerprintContext {
     pub kind: ProjectKind,
     /// Active build configuration (`Debug` or `Release`).
     pub configuration: BuildConfiguration,
+    /// Optional Xcode scheme override.
+    pub scheme: Option<String>,
+    /// Optional Metro dev server port baked into dev builds.
+    pub metro_port: Option<u16>,
+    /// Optional advertised packager host override.
+    pub packager_host: Option<String>,
+    /// Optional bundler lifecycle policy (`Start` / `Skip`).
+    pub bundler_policy: Option<BundlerPolicy>,
     /// Optional Swift compiler version banner.
     pub swift_version: Option<String>,
     /// Optional Darwin SDK version string.
     pub darwin_sdk_version: Option<String>,
+    /// Optional `xdev` binary version.
+    pub xdev_version: Option<String>,
+    /// Optional `xtool` binary version.
+    pub xtool_version: Option<String>,
     /// Sorted excluded module names (for example standalone dev-client exclusions).
     pub excluded_modules: Vec<String>,
     /// Additional project-relative native directories to hash (for example NitroUI root `.xcodeproj`).
     pub extra_native_dirs: Vec<PathBuf>,
+}
+
+/// Returns the isolated per-fingerprint `.app` artifact directory under `build_root`.
+#[must_use]
+pub fn fingerprint_app_dir(build_root: &Path, fingerprint_sha256: &str) -> PathBuf {
+    let short_fp = fingerprint_sha256.get(..16).unwrap_or(fingerprint_sha256);
+    build_root.join("apps").join(short_fp)
 }
 
 /// Deterministic content-hash output for an Application Project's native inputs.
@@ -100,7 +137,7 @@ pub struct CachedBuildEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct NativeBuildCache {
     /// Cached build entries keyed by fingerprint hex string.
-    pub entries: std::collections::BTreeMap<String, CachedBuildEntry>,
+    pub entries: BTreeMap<String, CachedBuildEntry>,
 }
 
 impl NativeBuildCache {
@@ -201,23 +238,44 @@ pub fn compute_native_fingerprint(
 
     let files = collect_native_input_files(project_dir, &ctx.extra_native_dirs)?;
     let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
+    let mut files_hashed = 0usize;
+    let pkg_json = project_dir.join("package.json");
+    if pkg_json.is_file() {
+        hash_package_json_native_subset(&mut hasher, &pkg_json, &mut buf)?;
+        files_hashed = files_hashed.saturating_add(1);
+    }
     for (rel_key, abs_path) in &files {
         hash_tagged_str(&mut hasher, "file", rel_key);
         hash_file_contents(&mut hasher, abs_path, &mut buf)?;
+        files_hashed = files_hashed.saturating_add(1);
     }
 
     Ok(NativeFingerprint {
         sha256: hex_lower(&hasher.finalize()),
-        files_hashed: files.len(),
+        files_hashed,
         configuration: ctx.configuration,
         kind: ctx.kind,
     })
 }
 
 fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
-    hash_tagged_str(hasher, "schema", "xdev-native-fingerprint-v1");
+    hash_tagged_str(hasher, "schema", "xdev-native-fingerprint-v2");
     hash_tagged_str(hasher, "kind", &format!("{:?}", ctx.kind));
     hash_tagged_str(hasher, "config", &format!("{:?}", ctx.configuration));
+    hash_tagged_str(hasher, "scheme", ctx.scheme.as_deref().unwrap_or("none"));
+    let port_str = ctx
+        .metro_port
+        .map_or_else(|| "none".to_owned(), |p| p.to_string());
+    hash_tagged_str(hasher, "metro_port", &port_str);
+    hash_tagged_str(
+        hasher,
+        "packager_host",
+        ctx.packager_host.as_deref().unwrap_or("none"),
+    );
+    let bundler_str = ctx
+        .bundler_policy
+        .map_or_else(|| "none".to_owned(), |b| format!("{b:?}"));
+    hash_tagged_str(hasher, "bundler_policy", &bundler_str);
     hash_tagged_str(
         hasher,
         "swift",
@@ -228,10 +286,70 @@ fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
         "sdk",
         ctx.darwin_sdk_version.as_deref().unwrap_or("none"),
     );
+    hash_tagged_str(
+        hasher,
+        "xdev_version",
+        ctx.xdev_version.as_deref().unwrap_or("none"),
+    );
+    hash_tagged_str(
+        hasher,
+        "xtool_version",
+        ctx.xtool_version.as_deref().unwrap_or("none"),
+    );
     let mut sorted_ex = ctx.excluded_modules.clone();
     sorted_ex.sort();
     for item in &sorted_ex {
         hash_tagged_str(hasher, "exclude", item);
+    }
+}
+
+fn hash_package_json_native_subset(
+    hasher: &mut Sha256,
+    path: &Path,
+    buf: &mut [u8],
+) -> Result<(), XdevError> {
+    let file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let mut raw = Vec::new();
+    file.take(PACKAGE_JSON_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| XdevError::io(path, &err))?;
+    if raw.len() as u64 <= PACKAGE_JSON_BYTES_MAX
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(&raw)
+    {
+        let mut subset = BTreeMap::new();
+        for key in NATIVE_PACKAGE_JSON_KEYS {
+            if let Some(val) = map.get(key) {
+                subset.insert(key, canonicalize_json(val));
+            }
+        }
+        let encoded = serde_json::to_vec(&subset).unwrap_or(raw);
+        hash_tagged_str(
+            hasher,
+            "package_json_native_subset",
+            &String::from_utf8_lossy(&encoded),
+        );
+        return Ok(());
+    }
+    hash_tagged_str(hasher, "file", "package.json");
+    hash_file_contents(hasher, path, buf)
+}
+
+fn canonicalize_json(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::new();
+            for (k, v) in entries {
+                out.insert(k.clone(), canonicalize_json(v));
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
     }
 }
 
@@ -250,11 +368,13 @@ fn collect_native_input_files(
             files.push((name.to_owned(), p));
         }
     }
-    if !has_local_lockfile {
-        collect_parent_workspace_lockfile(project_dir, &mut files);
-    }
+    collect_parent_workspace_inputs(project_dir, has_local_lockfile, &mut files)?;
 
-    let mut scan_roots = vec![project_dir.join("ios"), project_dir.join(".nitro/app")];
+    let mut scan_roots = vec![
+        project_dir.join("ios"),
+        project_dir.join(".nitro/app"),
+        project_dir.join("patches"),
+    ];
     discover_root_xcode_native_dirs(project_dir, &mut scan_roots)?;
     for extra in extra_dirs {
         let abs = if extra.is_absolute() {
@@ -267,30 +387,52 @@ fn collect_native_input_files(
 
     for root in scan_roots {
         if root.is_dir() {
-            walk_native_dir(project_dir, &root, &mut files)?;
+            walk_native_dir(project_dir, &root, None, &mut files)?;
         }
     }
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
+    if files.len() > FINGERPRINT_FILES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("native fingerprint input count exceeded {FINGERPRINT_FILES_MAX} files"),
+        ));
+    }
     Ok(files)
 }
 
-fn collect_parent_workspace_lockfile(project_dir: &Path, files: &mut Vec<(String, PathBuf)>) {
+fn collect_parent_workspace_inputs(
+    project_dir: &Path,
+    has_local_lockfile: bool,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<(), XdevError> {
+    let mut found_lock = has_local_lockfile;
     let mut cursor = project_dir.parent();
     for depth in 1..=WORKSPACE_PARENT_DEPTH_MAX {
         let Some(dir) = cursor else {
             break;
         };
+        let mut is_workspace = dir.join("pnpm-workspace.yaml").is_file();
         for lock_name in WORKSPACE_LOCKFILES {
             let candidate = dir.join(lock_name);
             if candidate.is_file() {
-                files.push((format!("workspace-up-{depth}/{lock_name}"), candidate));
-                return;
+                is_workspace = true;
+                if !found_lock {
+                    files.push((format!("workspace-up-{depth}/{lock_name}"), candidate));
+                    found_lock = true;
+                }
+                break;
             }
+        }
+        let patches_dir = dir.join("patches");
+        if is_workspace && patches_dir.is_dir() {
+            let prefix = format!("workspace-up-{depth}");
+            walk_native_dir(dir, &patches_dir, Some(&prefix), files)?;
         }
         cursor = dir.parent();
     }
+    Ok(())
 }
 
 fn discover_root_xcode_native_dirs(
@@ -319,8 +461,9 @@ fn discover_root_xcode_native_dirs(
 }
 
 fn walk_native_dir(
-    project_dir: &Path,
+    base_dir: &Path,
     start_dir: &Path,
+    key_prefix: Option<&str>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), XdevError> {
     let mut stack = vec![start_dir.to_path_buf()];
@@ -339,16 +482,28 @@ fn walk_native_dir(
                 .map_err(|err| XdevError::io(&path, &err))?;
             if ft.is_dir() {
                 stack.push(path);
-            } else if ft.is_file() {
-                let rel = path
-                    .strip_prefix(project_dir)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                out.push((rel, path));
-                if out.len() >= FINGERPRINT_FILES_MAX {
-                    return Ok(());
-                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let rel_base = path
+                .strip_prefix(base_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel = match key_prefix {
+                Some(prefix) => format!("{prefix}/{rel_base}"),
+                None => rel_base,
+            };
+            out.push((rel, path));
+            if out.len() > FINGERPRINT_FILES_MAX {
+                return Err(XdevError::new(
+                    ErrorCode::ManifestTooLarge,
+                    format!(
+                        "native fingerprint input count exceeded {FINGERPRINT_FILES_MAX} files"
+                    ),
+                ));
             }
         }
     }
@@ -408,9 +563,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::create_dir_all(dir.path().join("ios/Demo")).unwrap();
+        fs::create_dir_all(dir.path().join("patches")).unwrap();
         fs::write(
             dir.path().join("package.json"),
-            r#"{"name": "demo", "dependencies": {"expo": "58.0.26"}}"#,
+            r#"{"name": "demo", "scripts": {"start": "expo start"}, "dependencies": {"expo": "58.0.26"}}"#,
         )
         .unwrap();
         fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v1\n").unwrap();
@@ -419,8 +575,14 @@ mod tests {
         let ctx = FingerprintContext {
             kind: ProjectKind::Expo,
             configuration: BuildConfiguration::Debug,
+            scheme: None,
+            metro_port: Some(8081),
+            packager_host: None,
+            bundler_policy: Some(BundlerPolicy::Start),
             swift_version: Some("6.4".to_owned()),
             darwin_sdk_version: Some("27.0".to_owned()),
+            xdev_version: Some("0.1.0".to_owned()),
+            xtool_version: Some("1.24.0".to_owned()),
             excluded_modules: Vec::new(),
             extra_native_dirs: Vec::new(),
         };
@@ -428,15 +590,30 @@ mod tests {
         let fp1 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
         assert_eq!(fp1.sha256.len(), 64);
 
-        // Pure JS screen edit: fingerprint MUST NOT change.
+        // Pure JS screen edit AND package.json scripts-only edit: fingerprint MUST NOT change.
         fs::write(dir.path().join("src/App.tsx"), "export default () => 2;\n").unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "demo", "scripts": {"start": "expo start --lan"}, "dependencies": {"expo": "58.0.26"}}"#,
+        )
+        .unwrap();
         let fp2 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
         assert_eq!(fp1.sha256, fp2.sha256);
+
+        // Adding a patch file invalidates fingerprint cleanly.
+        fs::write(dir.path().join("patches/fix.patch"), "diff --git a b\n").unwrap();
+        let fp_patch = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_ne!(fp1.sha256, fp_patch.sha256);
 
         // Native Swift edit: fingerprint MUST change.
         fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v2\n").unwrap();
         let fp3 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
-        assert_ne!(fp1.sha256, fp3.sha256);
+        assert_ne!(fp_patch.sha256, fp3.sha256);
+
+        assert_eq!(
+            fingerprint_app_dir(Path::new("/tmp/build"), "0123456789abcdefdeadbeef"),
+            PathBuf::from("/tmp/build/apps/0123456789abcdef")
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use xdev_core::overlay::{
     write_swift_interop_headers,
 };
 use xdev_core::podspec::{
-    DerivedTargetKind, evaluate_podspec_with_ruby, plan_targets_from_podspec,
+    DerivedTargetKind, PodspecResolveContext, plan_targets_from_podspec, resolve_podspec,
 };
 use xdev_core::spm_config::{
     SpmFileMapping, SpmProduct, SpmTarget, read_spm_config, resolve_compiler_flags,
@@ -1132,7 +1132,12 @@ fn emit_podspec_fallback_targets(
     is_expo_module: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
-    let spec = evaluate_podspec_with_ruby(podspec_path, ctx.project_ios_dir)?;
+    let resolve_ctx = PodspecResolveContext {
+        project_dir: ctx.project_ios_dir.and_then(Path::parent),
+        ios_dir: ctx.project_ios_dir,
+        ruby_bin: Some(Path::new("ruby")),
+    };
+    let spec = resolve_podspec(podspec_path, &resolve_ctx)?;
     let spec_base = podspec_path.parent().unwrap_or(pkg_root);
     let abs_files = walk_package_files(spec_base)?;
     let rel_files: Vec<String> = abs_files
