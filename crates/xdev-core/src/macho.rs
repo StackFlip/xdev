@@ -144,16 +144,20 @@ pub fn verify_app_rpath_dependencies(
     }
 
     let mut platform = None;
+    let mut main_has_frameworks_rpath = false;
     let mut missing = Vec::new();
     for (idx, (label, bin_path)) in binaries.iter().enumerate() {
         let info = inspect_macho_file(bin_path, false)?;
-        if idx == 0 {
+        let is_main = idx == 0;
+        let own_usable_rpath = has_frameworks_rpath(&info.rpaths, is_main);
+        if is_main {
             platform.clone_from(&info.platform);
+            main_has_frameworks_rpath = own_usable_rpath;
         }
-        let has_usable_rpath = info
-            .rpaths
-            .iter()
-            .any(|r| r.contains("@executable_path/Frameworks") || r.contains("@loader_path"));
+        // In dyld, embedded frameworks inherit the main executable's `@executable_path/Frameworks`
+        // (or `@loader_path/Frameworks`) LC_RPATH at process load time. Prebuilt React Native
+        // and Expo frameworks rely on that host rpath and only carry CI build rpaths themselves.
+        let has_usable_rpath = own_usable_rpath || (!is_main && main_has_frameworks_rpath);
         for dylib in &info.required_dylibs {
             if let Some(rel) = dylib.strip_prefix("@rpath/")
                 && !rel.starts_with("libswift")
@@ -173,6 +177,15 @@ pub fn verify_app_rpath_dependencies(
         platform,
         binaries_checked: binaries.len(),
         missing_libraries: missing,
+    })
+}
+
+fn has_frameworks_rpath(rpaths: &[String], is_main: bool) -> bool {
+    rpaths.iter().any(|rpath| {
+        let trimmed = rpath.trim_end_matches('/');
+        trimmed == "@executable_path/Frameworks"
+            || (is_main && trimmed == "@loader_path/Frameworks")
+            || (!is_main && trimmed == "@loader_path/..")
     })
 }
 
@@ -727,6 +740,109 @@ mod tests {
         assert_eq!(sim_report.platform.as_deref(), Some("ios_simulator"));
         assert_eq!(sim_report.missing_libraries.len(), 1);
         assert!(sim_report.missing_libraries[0].contains("missing LC_RPATH"));
+    }
+
+    #[test]
+    fn inherits_host_frameworks_rpath_and_rejects_bare_loader_path() {
+        let dir = TempDir::new().unwrap();
+
+        // Prebuilt embedded frameworks often have empty or CI-only LC_RPATH and inherit
+        // `@executable_path/Frameworks` from the main app executable at runtime.
+        let inherited_app = dir.path().join("InheritedApp.app");
+        let inherited_fws = inherited_app.join("Frameworks");
+        fs::create_dir_all(inherited_fws.join("Parent.framework")).unwrap();
+        fs::create_dir_all(inherited_fws.join("Child.framework")).unwrap();
+        fs::write(
+            inherited_app.join("InheritedApp"),
+            build_synthetic_macho(&["@rpath/Parent.framework/Parent"], &[], &[]),
+        )
+        .unwrap();
+        fs::write(
+            inherited_fws.join("Parent.framework/Parent"),
+            build_synthetic_macho_with_opts(
+                &["@rpath/Child.framework/Child"],
+                &[],
+                &[],
+                Some(2),
+                Some("/Users/ci/DerivedData/PackageFrameworks"),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            inherited_fws.join("Child.framework/Child"),
+            build_synthetic_macho_with_opts(&[], &[], &[], Some(2), None),
+        )
+        .unwrap();
+        let inherited_report =
+            verify_app_rpath_dependencies(&inherited_app, "InheritedApp").unwrap();
+        assert_eq!(inherited_report.missing_libraries, Vec::<String>::new());
+    }
+
+    #[test]
+    fn rejects_bare_loader_path_and_accepts_parent_loader_path() {
+        let dir = TempDir::new().unwrap();
+
+        // Without host `@executable_path/Frameworks`, an embedded framework lacking `@loader_path/..`
+        // fails, and bare `@loader_path` on the main executable does not resolve `Frameworks/`.
+        let broken_app = dir.path().join("BrokenApp.app");
+        let broken_fws = broken_app.join("Frameworks");
+        fs::create_dir_all(broken_fws.join("Parent.framework")).unwrap();
+        fs::create_dir_all(broken_fws.join("Child.framework")).unwrap();
+        fs::write(
+            broken_app.join("BrokenApp"),
+            build_synthetic_macho_with_opts(
+                &["@rpath/Parent.framework/Parent"],
+                &[],
+                &[],
+                Some(2),
+                Some("@loader_path"),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            broken_fws.join("Parent.framework/Parent"),
+            build_synthetic_macho_with_opts(
+                &["@rpath/Child.framework/Child"],
+                &[],
+                &[],
+                Some(2),
+                None,
+            ),
+        )
+        .unwrap();
+        fs::write(
+            broken_fws.join("Child.framework/Child"),
+            build_synthetic_macho_with_opts(&[], &[], &[], Some(2), None),
+        )
+        .unwrap();
+        let broken_report = verify_app_rpath_dependencies(&broken_app, "BrokenApp").unwrap();
+        assert_eq!(broken_report.missing_libraries.len(), 2);
+        assert!(
+            broken_report
+                .missing_libraries
+                .iter()
+                .all(|msg| msg.contains("missing LC_RPATH"))
+        );
+
+        // Framework with `@loader_path/..` passes even when main binary lacks Frameworks rpath.
+        fs::write(
+            broken_app.join("BrokenApp"),
+            build_synthetic_macho_with_opts(&[], &[], &[], Some(2), None),
+        )
+        .unwrap();
+        fs::write(
+            broken_fws.join("Parent.framework/Parent"),
+            build_synthetic_macho_with_opts(
+                &["@rpath/Child.framework/Child"],
+                &[],
+                &[],
+                Some(2),
+                Some("@loader_path/.."),
+            ),
+        )
+        .unwrap();
+        let loader_parent_report = verify_app_rpath_dependencies(&broken_app, "BrokenApp").unwrap();
+        assert_eq!(loader_parent_report.missing_libraries, Vec::<String>::new());
     }
 
     #[test]
