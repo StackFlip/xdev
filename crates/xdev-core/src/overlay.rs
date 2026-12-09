@@ -56,6 +56,31 @@ impl SafeOutputRoot {
         Ok(Self { canonical_root })
     }
 
+    /// Creates and opens a child directory `rel`, verifying it stays canonically inside `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] if `rel` escapes via `..` or an external directory symlink.
+    pub fn open_subdir(&self, rel: &Path) -> Result<Self, XdevError> {
+        let target = self.assert_contained(rel)?;
+        fs::create_dir_all(&target).map_err(|err| XdevError::io(&target, &err))?;
+        let canonical = fs::canonicalize(&target).map_err(|err| XdevError::io(&target, &err))?;
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "refusing subdirectory escaping build root ({}): {} resolves via {}",
+                    self.canonical_root.display(),
+                    target.display(),
+                    canonical.display()
+                ),
+            ));
+        }
+        Ok(Self {
+            canonical_root: canonical,
+        })
+    }
+
     /// Returns the canonical build root path.
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -735,5 +760,16 @@ mod tests {
                 ErrorCode::InvalidArgument
             );
         }
+
+        // open_subdir works on contained subdirs and rejects external symlink dirs.
+        let sub = root.open_subdir(Path::new("nested/dir")).unwrap();
+        assert!(sub.path().starts_with(root.path()));
+        std::os::unix::fs::symlink(&outside_a, build.join("escape_sub")).unwrap();
+        assert_eq!(
+            root.open_subdir(Path::new("escape_sub"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
     }
 }

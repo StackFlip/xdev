@@ -1,5 +1,7 @@
 //! End-to-end CLI integration tests running the compiled `xdev` binary against hermetic fixtures.
 
+#![forbid(unsafe_code)]
+
 use std::fs;
 use std::process::Command;
 

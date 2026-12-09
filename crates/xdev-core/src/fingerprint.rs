@@ -131,6 +131,9 @@ pub struct CachedBuildEntry {
     pub bundle_identifier: String,
     /// Path to the verified `.app` bundle on disk.
     pub app_bundle_path: PathBuf,
+    /// Whether the cached bundle was signed / installed for a real device.
+    #[serde(default)]
+    pub signed: bool,
 }
 
 /// Persistent cache index stored at `<project_dir>/.xdev/build/fingerprint-cache.json`.
@@ -179,7 +182,20 @@ impl NativeBuildCache {
     /// Returns a verified cache hit only if the recorded `.app` directory still exists on disk.
     #[must_use]
     pub fn lookup_valid(&self, fingerprint_sha256: &str) -> Option<&CachedBuildEntry> {
+        self.lookup_valid_for(fingerprint_sha256, false)
+    }
+
+    /// Returns a verified cache hit, requiring a signed entry when `require_signed` is `true`.
+    #[must_use]
+    pub fn lookup_valid_for(
+        &self,
+        fingerprint_sha256: &str,
+        require_signed: bool,
+    ) -> Option<&CachedBuildEntry> {
         let entry = self.entries.get(fingerprint_sha256)?;
+        if require_signed && !entry.signed {
+            return None;
+        }
         if entry.app_bundle_path.is_dir() && entry.app_bundle_path.join("Info.plist").is_file() {
             Some(entry)
         } else {
@@ -373,6 +389,7 @@ fn collect_native_input_files(
     let mut scan_roots = vec![
         project_dir.join("ios"),
         project_dir.join(".nitro/app"),
+        project_dir.join(".nitro/native"),
         project_dir.join("patches"),
     ];
     discover_root_xcode_native_dirs(project_dir, &mut scan_roots)?;
@@ -632,12 +649,38 @@ mod tests {
                 app_name: "Demo".to_owned(),
                 bundle_identifier: "dev.demo".to_owned(),
                 app_bundle_path: app_dir.clone(),
+                signed: false,
             },
         );
         cache.save_atomic(&cache_path).unwrap();
 
         let loaded = NativeBuildCache::load_or_empty(&cache_path).unwrap();
         assert!(loaded.lookup_valid("abc123").is_some());
+        assert!(loaded.lookup_valid_for("abc123", false).is_some());
+        assert!(loaded.lookup_valid_for("abc123", true).is_none());
+
+        // Edits inside `.nitro/native` invalidate NitroUI native fingerprints.
+        let nitro_dir = dir.path().join(".nitro/native/nitro-ui-runtime");
+        fs::create_dir_all(&nitro_dir).unwrap();
+        let nitro_ctx = FingerprintContext {
+            kind: ProjectKind::NitroUi,
+            configuration: BuildConfiguration::Debug,
+            scheme: None,
+            metro_port: Some(8081),
+            packager_host: None,
+            bundler_policy: Some(BundlerPolicy::Start),
+            swift_version: None,
+            darwin_sdk_version: None,
+            xdev_version: None,
+            xtool_version: None,
+            excluded_modules: Vec::new(),
+            extra_native_dirs: Vec::new(),
+        };
+        fs::write(nitro_dir.join("Runtime.swift"), "// v1\n").unwrap();
+        let nfp1 = compute_native_fingerprint(dir.path(), &nitro_ctx).unwrap();
+        fs::write(nitro_dir.join("Runtime.swift"), "// v2\n").unwrap();
+        let nfp2 = compute_native_fingerprint(dir.path(), &nitro_ctx).unwrap();
+        assert_ne!(nfp1.sha256, nfp2.sha256);
 
         // Removing Info.plist invalidates the cache hit automatically.
         fs::remove_file(app_dir.join("Info.plist")).unwrap();

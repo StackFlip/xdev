@@ -292,6 +292,7 @@ pub fn run_linux_nitro_ui_build(
         &app_name,
         &bundle_id,
         &app_bundle_path,
+        should_install,
     )?;
 
     Ok(NitroUiBuildReport {
@@ -514,6 +515,7 @@ fn record_nitro_cache(
     app_name: &str,
     bundle_id: &str,
     app_bundle_path: &Path,
+    signed: bool,
 ) -> Result<(), XdevError> {
     cache.entries.insert(
         fingerprint.to_owned(),
@@ -522,6 +524,7 @@ fn record_nitro_cache(
             app_name: app_name.to_owned(),
             bundle_identifier: bundle_id.to_owned(),
             app_bundle_path: app_bundle_path.to_path_buf(),
+            signed,
         },
     );
     cache.save_atomic(cache_path)

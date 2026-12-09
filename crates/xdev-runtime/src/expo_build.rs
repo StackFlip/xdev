@@ -264,6 +264,7 @@ fn record_expo_fingerprint(
             app_name: report.app_name.clone(),
             bundle_identifier: report.bundle_identifier.clone(),
             app_bundle_path: report.app_bundle_path.clone(),
+            signed: report.installed,
         },
     );
     fp_cache.save_atomic(fp_cache_path)

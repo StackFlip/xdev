@@ -553,6 +553,7 @@ fn record_bare_rn_cache(
             app_name: report.app_name.clone(),
             bundle_identifier: report.bundle_identifier.clone(),
             app_bundle_path: report.app_bundle_path.clone(),
+            signed: report.installed,
         },
     );
     cache.save_atomic(cache_path)

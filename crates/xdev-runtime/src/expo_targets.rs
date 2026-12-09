@@ -1473,6 +1473,7 @@ fn emit_podspec_fallback_targets(
         project_dir: Some(ctx.project_dir),
         ios_dir: ctx.project_ios_dir,
         ruby_bin: ctx.ruby_bin,
+        env_fingerprint: None,
     };
     let spec = resolve_podspec(podspec_path, &resolve_ctx)?;
     let spec_base = podspec_path.parent().unwrap_or(pkg_root);

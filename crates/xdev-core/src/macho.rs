@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{ErrorCode, XdevError};
 
@@ -128,20 +128,12 @@ pub fn verify_app_rpath_dependencies(
 
     let mut binaries = vec![(executable_name.to_owned(), main_bin)];
     let frameworks_dir = app_bundle_dir.join("Frameworks");
-    if frameworks_dir.is_dir() {
-        let entries =
-            fs::read_dir(&frameworks_dir).map_err(|err| XdevError::io(&frameworks_dir, &err))?;
-        for entry in entries {
-            let entry = entry.map_err(|err| XdevError::io(&frameworks_dir, &err))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if let Some(stem) = name.strip_suffix(".framework") {
-                let fw_bin = entry.path().join(stem);
-                if fw_bin.is_file() {
-                    binaries.push((format!("Frameworks/{name}/{stem}"), fw_bin));
-                }
-            }
-        }
-    }
+    let canonical_fws = if frameworks_dir.is_dir() {
+        binaries.extend(collect_framework_binaries(&frameworks_dir)?);
+        fs::canonicalize(&frameworks_dir).ok()
+    } else {
+        None
+    };
 
     let mut platform = None;
     let mut main_has_frameworks_rpath = false;
@@ -153,6 +145,12 @@ pub fn verify_app_rpath_dependencies(
         if is_main {
             platform.clone_from(&info.platform);
             main_has_frameworks_rpath = own_usable_rpath;
+        } else if let (Some(expected), Some(actual)) = (&platform, &info.platform)
+            && actual != expected
+        {
+            missing.push(format!(
+                "platform mismatch in {label}: expected {expected}, got {actual}"
+            ));
         }
         // In dyld, embedded frameworks inherit the main executable's `@executable_path/Frameworks`
         // (or `@loader_path/Frameworks`) LC_RPATH at process load time. Prebuilt React Native
@@ -162,7 +160,7 @@ pub fn verify_app_rpath_dependencies(
             if let Some(rel) = dylib.strip_prefix("@rpath/")
                 && !rel.starts_with("libswift")
             {
-                if !frameworks_dir.join(rel).exists() {
+                if !rpath_target_contained(&frameworks_dir, canonical_fws.as_deref(), rel) {
                     missing.push(format!("{dylib} (needed by {label})"));
                 } else if !has_usable_rpath {
                     missing.push(format!(
@@ -178,6 +176,42 @@ pub fn verify_app_rpath_dependencies(
         binaries_checked: binaries.len(),
         missing_libraries: missing,
     })
+}
+
+fn collect_framework_binaries(frameworks_dir: &Path) -> Result<Vec<(String, PathBuf)>, XdevError> {
+    let entries =
+        fs::read_dir(frameworks_dir).map_err(|err| XdevError::io(frameworks_dir, &err))?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| XdevError::io(frameworks_dir, &err))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = name.strip_suffix(".framework") {
+            let fw_bin = entry.path().join(stem);
+            if fw_bin.is_file() {
+                out.push((format!("Frameworks/{name}/{stem}"), fw_bin));
+            }
+        } else if entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dylib"))
+            && entry.path().is_file()
+        {
+            out.push((format!("Frameworks/{name}"), entry.path()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn rpath_target_contained(frameworks_dir: &Path, canonical_fws: Option<&Path>, rel: &str) -> bool {
+    let candidate = frameworks_dir.join(rel);
+    if !candidate.is_file() {
+        return false;
+    }
+    let Some(root) = canonical_fws else {
+        return false;
+    };
+    fs::canonicalize(&candidate).is_ok_and(|real| real.starts_with(root))
 }
 
 fn has_frameworks_rpath(rpaths: &[String], is_main: bool) -> bool {
@@ -730,7 +764,11 @@ mod tests {
         let sim_app = dir.path().join("SimApp.app");
         let sim_fws = sim_app.join("Frameworks/Foo.framework");
         fs::create_dir_all(&sim_fws).unwrap();
-        fs::write(sim_fws.join("Foo"), build_synthetic_macho(&[], &[], &[])).unwrap();
+        fs::write(
+            sim_fws.join("Foo"),
+            build_synthetic_macho_with_opts(&[], &[], &[], Some(7), None),
+        )
+        .unwrap();
         fs::write(
             sim_app.join("SimApp"),
             build_synthetic_macho_with_opts(&["@rpath/Foo.framework/Foo"], &[], &[], Some(7), None),
@@ -843,6 +881,67 @@ mod tests {
         .unwrap();
         let loader_parent_report = verify_app_rpath_dependencies(&broken_app, "BrokenApp").unwrap();
         assert_eq!(loader_parent_report.missing_libraries, Vec::<String>::new());
+    }
+
+    #[test]
+    fn audits_loose_dylibs_rejects_platform_mismatch_and_out_of_bundle_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("App.app");
+        let fws = app.join("Frameworks");
+        fs::create_dir_all(&fws).unwrap();
+        fs::write(
+            app.join("App"),
+            build_synthetic_macho(&["@rpath/libextra.dylib"], &[], &[]),
+        )
+        .unwrap();
+
+        // Loose dylib missing its own dependency fails.
+        fs::write(
+            fws.join("libextra.dylib"),
+            build_synthetic_macho(&["@rpath/Missing.framework/Missing"], &[], &[]),
+        )
+        .unwrap();
+        let missing_dep = verify_app_rpath_dependencies(&app, "App").unwrap();
+        assert_eq!(missing_dep.binaries_checked, 2);
+        assert!(missing_dep.missing_libraries[0].contains("Missing.framework"));
+
+        // Platform mismatch (ios_simulator framework inside ios_device app) fails.
+        fs::create_dir_all(fws.join("Missing.framework")).unwrap();
+        fs::write(
+            fws.join("Missing.framework/Missing"),
+            build_synthetic_macho_with_opts(&[], &[], &[], Some(7), None),
+        )
+        .unwrap();
+        let mismatch = verify_app_rpath_dependencies(&app, "App").unwrap();
+        assert!(
+            mismatch
+                .missing_libraries
+                .iter()
+                .any(|m| m.contains("platform mismatch"))
+        );
+
+        // Matching platform passes; directory or out-of-bundle symlink at @rpath target fails.
+        fs::write(
+            fws.join("Missing.framework/Missing"),
+            build_synthetic_macho_with_opts(&[], &[], &[], Some(2), None),
+        )
+        .unwrap();
+        assert_eq!(
+            verify_app_rpath_dependencies(&app, "App")
+                .unwrap()
+                .missing_libraries,
+            Vec::<String>::new()
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.dylib");
+            fs::write(&outside, build_synthetic_macho(&[], &[], &[])).unwrap();
+            fs::remove_file(fws.join("libextra.dylib")).unwrap();
+            std::os::unix::fs::symlink(&outside, fws.join("libextra.dylib")).unwrap();
+            let sym_res = verify_app_rpath_dependencies(&app, "App").unwrap();
+            assert_ne!(sym_res.missing_libraries, Vec::<String>::new());
+        }
     }
 
     #[test]

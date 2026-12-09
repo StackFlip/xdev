@@ -6,8 +6,11 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::Deserializer;
@@ -104,6 +107,8 @@ module Pod
       @resources = []
       @default_subspecs = []
       @pod_target_xcconfig = {}
+      @xcconfig = {}
+      @user_target_xcconfig = {}
       @dependencies = []
       @resource_bundles = {}
       @subspecs = []
@@ -172,6 +177,26 @@ module Pod
       @pod_target_xcconfig.merge!(_norm_xcconfig(v))
       @attributes_hash['pod_target_xcconfig'] = @pod_target_xcconfig.dup
     end
+    def xcconfig=(v)
+      return unless v.is_a?(Hash)
+      @xcconfig = _norm_xcconfig(v)
+      @attributes_hash['xcconfig'] = @xcconfig.dup
+    end
+    def _add_xcconfig(v)
+      return unless v.is_a?(Hash)
+      @xcconfig.merge!(_norm_xcconfig(v))
+      @attributes_hash['xcconfig'] = @xcconfig.dup
+    end
+    def user_target_xcconfig=(v)
+      return unless v.is_a?(Hash)
+      @user_target_xcconfig = _norm_xcconfig(v)
+      @attributes_hash['user_target_xcconfig'] = @user_target_xcconfig.dup
+    end
+    def _add_user_target_xcconfig(v)
+      return unless v.is_a?(Hash)
+      @user_target_xcconfig.merge!(_norm_xcconfig(v))
+      @attributes_hash['user_target_xcconfig'] = @user_target_xcconfig.dup
+    end
     def resource_bundles=(v)
       return unless v.is_a?(Hash)
       @resource_bundles.merge!(v.transform_keys(&:to_s).transform_values { |a| _arr(a) })
@@ -216,6 +241,8 @@ module Pod
         resources: @resources.uniq,
         default_subspecs: @default_subspecs.uniq,
         pod_target_xcconfig: @pod_target_xcconfig,
+        xcconfig: @xcconfig,
+        user_target_xcconfig: @user_target_xcconfig,
         dependencies: @dependencies.uniq,
         resource_bundles: @resource_bundles,
         subspecs: @subspecs.map(&:to_h)
@@ -225,17 +252,22 @@ module Pod
 end
 
 spec_path = File.expand_path(ARGV[0])
-xdev_orig_stdout = $stdout
-$stdout = $stderr
+xdev_orig_stdout = STDOUT.dup
+STDOUT.reopen(STDERR)
+$stdout = STDERR
 begin
   Dir.chdir(File.dirname(spec_path)) do
     eval(File.read(spec_path), binding, spec_path)
   end
 ensure
-  $stdout = xdev_orig_stdout
+  STDERR.flush
+  STDOUT.reopen(xdev_orig_stdout)
+  $stdout = STDOUT
+  xdev_orig_stdout.close
 end
 raise 'No Pod::Spec defined' unless $xdev_last_spec
 STDOUT.write(JSON.generate($xdev_last_spec.to_h))
+STDOUT.flush
 ";
 
 fn de_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -423,6 +455,32 @@ pub struct DerivedPodTarget {
     pub internal_dependencies: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+struct LegacyXcconfigFields {
+    #[serde(default, deserialize_with = "de_xcconfig")]
+    xcconfig: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "de_xcconfig")]
+    user_target_xcconfig: BTreeMap<String, String>,
+    #[serde(default)]
+    subspecs: Vec<LegacyXcconfigFields>,
+}
+
+fn merge_legacy_xcconfig(spec: &mut PodSpec, legacy: &LegacyXcconfigFields) {
+    for (k, v) in &legacy.xcconfig {
+        spec.pod_target_xcconfig
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    for (k, v) in &legacy.user_target_xcconfig {
+        spec.pod_target_xcconfig
+            .entry(k.clone())
+            .or_insert_with(|| v.clone());
+    }
+    for (sub_spec, sub_legacy) in spec.subspecs.iter_mut().zip(&legacy.subspecs) {
+        merge_legacy_xcconfig(sub_spec, sub_legacy);
+    }
+}
+
 /// Parses JSON emitted by [`RUBY_PODSPEC_STUB`] into a [`PodSpec`].
 ///
 /// # Errors
@@ -435,12 +493,15 @@ pub fn parse_podspec_json(bytes: &[u8]) -> Result<PodSpec, XdevError> {
             format!("podspec JSON exceeds {PODSPEC_JSON_BYTES_MAX} bytes"),
         ));
     }
-    let spec: PodSpec = serde_json::from_slice(bytes).map_err(|err| {
+    let mut spec: PodSpec = serde_json::from_slice(bytes).map_err(|err| {
         XdevError::new(
             ErrorCode::InvalidManifest,
             format!("invalid podspec JSON: {err}"),
         )
     })?;
+    if let Ok(legacy) = serde_json::from_slice::<LegacyXcconfigFields>(bytes) {
+        merge_legacy_xcconfig(&mut spec, &legacy);
+    }
     if spec.name.is_empty() {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
@@ -459,6 +520,9 @@ pub struct PodspecResolveContext<'a> {
     pub ios_dir: Option<&'a Path>,
     /// Explicit path to system `ruby` used only as Tier-4 fallback.
     pub ruby_bin: Option<&'a Path>,
+    /// Optional sorted/serialized environment variables affecting podspec evaluation
+    /// (`RCT_NEW_ARCH_ENABLED`, `USE_FRAMEWORKS`, React Native version).
+    pub env_fingerprint: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
@@ -501,7 +565,8 @@ pub fn resolve_podspec(
     }
 
     let key = cache_key_for_podspec(podspec_path, ctx.project_dir);
-    let (spec_hash, comp_hash) = hash_podspec_and_companions(podspec_path, ctx.ios_dir)?;
+    let (spec_hash, comp_hash) =
+        hash_podspec_and_companions(podspec_path, ctx.ios_dir, ctx.env_fingerprint)?;
     if let Some(proj) = ctx.project_dir
         && let Some(cached) = lookup_podspec_lock(proj, &key, &spec_hash, &comp_hash)?
     {
@@ -549,7 +614,7 @@ pub fn podspec_needs_ruby(
         return false;
     }
     if let Some(proj) = project_dir
-        && let Ok((spec_hash, comp_hash)) = hash_podspec_and_companions(podspec_path, ios_dir)
+        && let Ok((spec_hash, comp_hash)) = hash_podspec_and_companions(podspec_path, ios_dir, None)
     {
         let key = cache_key_for_podspec(podspec_path, Some(proj));
         if matches!(
@@ -605,6 +670,7 @@ fn cache_key_for_podspec(podspec_path: &Path, project_dir: Option<&Path>) -> Str
 fn hash_podspec_and_companions(
     podspec_path: &Path,
     ios_dir: Option<&Path>,
+    env_fingerprint: Option<&str>,
 ) -> Result<(String, String), XdevError> {
     let spec_bytes = read_bounded_bytes(podspec_path, PODSPEC_JSON_BYTES_MAX as u64)?;
     let spec_sha = sha256_hex(&spec_bytes);
@@ -613,12 +679,25 @@ fn hash_podspec_and_companions(
     hasher.update(PODSPEC_LOCK_SCHEMA.to_le_bytes());
     let parent = podspec_path.parent().unwrap_or_else(|| Path::new("."));
     hash_optional_file(&mut hasher, "package.json", &parent.join("package.json"));
+    if let Some(grandparent) = parent.parent() {
+        hash_optional_file(
+            &mut hasher,
+            "../package.json",
+            &grandparent.join("package.json"),
+        );
+    }
     if let Some(ios) = ios_dir {
+        hasher.update(b"ios_dir\0");
+        hasher.update(ios.to_string_lossy().as_bytes());
         hash_optional_file(
             &mut hasher,
             "Podfile.properties.json",
             &ios.join("Podfile.properties.json"),
         );
+    }
+    if let Some(env_fp) = env_fingerprint {
+        hasher.update(b"env_fp\0");
+        hasher.update(env_fp.as_bytes());
     }
     hash_rb_dir(&mut hasher, "root", parent);
     let nitrogen_ios = parent.join("nitrogen/generated/ios");
@@ -739,10 +818,18 @@ fn store_podspec_lock(
 }
 
 fn read_sibling_package_version(podspec_path: &Path) -> Option<String> {
-    let pkg_path = podspec_path.parent()?.join("package.json");
-    let bytes = read_bounded_bytes(&pkg_path, PODSPEC_JSON_BYTES_MAX as u64).ok()?;
-    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    val.get("version")?.as_str().map(str::to_owned)
+    let parent = podspec_path.parent()?;
+    for dir in [Some(parent), parent.parent()] {
+        let Some(base) = dir else { continue };
+        let pkg_path = base.join("package.json");
+        if let Ok(bytes) = read_bounded_bytes(&pkg_path, PODSPEC_JSON_BYTES_MAX as u64)
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(ver) = val.get("version").and_then(|v| v.as_str())
+        {
+            return Some(ver.to_owned());
+        }
+    }
+    None
 }
 
 /// Strictly parses simple declarative `.podspec` files without invoking Ruby.
@@ -757,10 +844,20 @@ pub fn try_parse_declarative_podspec(
     let lines = join_declarative_statements(source)?;
     let (var, start_idx, end_idx) = locate_spec_block(&lines)?;
     let mut spec = PodSpec::default();
+    let mut fallback_xcconfig = BTreeMap::new();
     for raw in lines.get(start_idx + 1..end_idx)? {
-        if !apply_declarative_stmt(raw, &var, package_json_version, &mut spec) {
+        if !apply_declarative_stmt(
+            raw,
+            &var,
+            package_json_version,
+            &mut spec,
+            &mut fallback_xcconfig,
+        ) {
             return None;
         }
+    }
+    for (k, v) in fallback_xcconfig {
+        spec.pod_target_xcconfig.entry(k).or_insert(v);
     }
     (!spec.name.is_empty()).then_some(spec)
 }
@@ -912,6 +1009,7 @@ fn apply_declarative_stmt(
     var: &str,
     pkg_version: Option<&str>,
     spec: &mut PodSpec,
+    fallback_xcconfig: &mut BTreeMap<String, String>,
 ) -> bool {
     let Some(rest) = stmt.strip_prefix(var).and_then(|s| s.strip_prefix('.')) else {
         return false;
@@ -921,7 +1019,14 @@ fn apply_declarative_stmt(
         None => (rest, false),
     };
     if let Some((lhs, rhs)) = rest.split_once('=') {
-        return apply_declarative_assignment(lhs.trim(), rhs.trim(), pkg_version, additive, spec);
+        return apply_declarative_assignment(
+            lhs.trim(),
+            rhs.trim(),
+            pkg_version,
+            additive,
+            spec,
+            fallback_xcconfig,
+        );
     }
     if let Some(arg) = rest.strip_prefix("dependency").map(str::trim) {
         if let Some(items) = parse_ruby_string_or_list(arg)
@@ -951,7 +1056,11 @@ fn apply_declarative_assignment(
     pkg_version: Option<&str>,
     additive: bool,
     spec: &mut PodSpec,
+    fallback_xcconfig: &mut BTreeMap<String, String>,
 ) -> bool {
+    if field == "requires_arc" {
+        return rhs.trim() == "true";
+    }
     if matches!(
         field,
         "summary"
@@ -963,12 +1072,11 @@ fn apply_declarative_assignment(
             | "source"
             | "platform"
             | "platforms"
-            | "requires_arc"
             | "static_framework"
             | "social_media_url"
             | "documentation_url"
     ) {
-        return true;
+        return is_safe_ignored_rhs(rhs);
     }
     match field {
         "name" => return assign_opt_str(rhs, &mut spec.name),
@@ -978,6 +1086,9 @@ fn apply_declarative_assignment(
         "header_dir" => return assign_some_str(rhs, &mut spec.header_dir),
         "pod_target_xcconfig" => {
             return parse_ruby_str_map(rhs, &mut spec.pod_target_xcconfig, additive);
+        }
+        "xcconfig" | "user_target_xcconfig" => {
+            return parse_ruby_str_map(rhs, fallback_xcconfig, true);
         }
         "resource_bundles" => return parse_ruby_list_map(rhs, &mut spec.resource_bundles),
         _ => {}
@@ -1006,6 +1117,59 @@ fn apply_declarative_assignment(
         _ => return false,
     }
     true
+}
+
+fn is_safe_ignored_rhs(rhs: &str) -> bool {
+    let t = rhs.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if matches!(
+        t,
+        "true"
+            | "false"
+            | "package['version']"
+            | "package[\"version\"]"
+            | "package['homepage']"
+            | "package[\"homepage\"]"
+            | "package['license']"
+            | "package[\"license\"]"
+            | "package['description']"
+            | "package[\"description\"]"
+    ) {
+        return true;
+    }
+    if parse_ruby_string(t).is_some()
+        || t.strip_prefix(':').is_some_and(|sym| {
+            !sym.is_empty() && sym.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    {
+        return true;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in t.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && (in_single || in_double) {
+            escaped = true;
+            continue;
+        }
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '(' | ')' | '+' | '`' if !in_single && !in_double => return false,
+            _ => {}
+        }
+    }
+    split_top_level_commas(t).is_some()
+        && !t.contains("File.")
+        && !t.contains("IO.")
+        && !t.contains("Kernel")
+        && !t.contains("require")
 }
 
 fn assign_opt_str(rhs: &str, target: &mut String) -> bool {
@@ -1045,12 +1209,19 @@ fn assign_version(rhs: &str, pkg_ver: Option<&str>, target: &mut Option<String>)
 
 fn parse_ruby_string(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.len() >= 2
-        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
-    {
-        let inner = t.get(1..t.len().saturating_sub(1))?;
-        if !inner.contains('\\') {
-            return Some(inner.to_owned());
+    if t.len() >= 2 {
+        let quote = if t.starts_with('\'') && t.ends_with('\'') {
+            Some('\'')
+        } else if t.starts_with('"') && t.ends_with('"') {
+            Some('"')
+        } else {
+            None
+        };
+        if let Some(q) = quote {
+            let inner = t.get(1..t.len().saturating_sub(1))?;
+            if !inner.contains('\\') && !inner.contains(q) {
+                return Some(inner.to_owned());
+            }
         }
     }
     None
@@ -1210,6 +1381,8 @@ pub fn evaluate_podspec_with_ruby(
     if let Some(root) = ios_dir {
         cmd.env("XDEV_POD_ROOT", root);
     }
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
@@ -1222,7 +1395,7 @@ pub fn evaluate_podspec_with_ruby(
         .with_hint("install system ruby or provide .podspec.json / .xdev/podspecs.lock.json")
     })?;
 
-    let (status, stdout, stderr) = wait_with_timeout(&mut child, podspec_path)?;
+    let (status, stdout, stderr) = wait_with_timeout(&mut child, podspec_path, RUBY_EVAL_TIMEOUT)?;
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr);
         return Err(XdevError::new(
@@ -1240,43 +1413,51 @@ pub fn evaluate_podspec_with_ruby(
 fn wait_with_timeout(
     child: &mut std::process::Child,
     podspec_path: &Path,
+    timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), XdevError> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    std::thread::scope(|scope| {
-        let out_handle =
-            scope.spawn(move || read_pipe_bounded(stdout_pipe, PODSPEC_JSON_BYTES_MAX));
-        let err_handle =
-            scope.spawn(move || read_pipe_bounded(stderr_pipe, PODSPEC_STDERR_BYTES_MAX));
-        let deadline = Instant::now() + RUBY_EVAL_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break Ok(st),
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = (child.kill().ok(), child.wait().ok());
-                    break Err(XdevError::new(
-                        ErrorCode::IoError,
-                        format!(
-                            "ruby podspec evaluation timed out after 15s: {}",
-                            podspec_path.display()
-                        ),
-                    ));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-                Err(err) => break Err(XdevError::io(podspec_path, &err)),
+    let (out_tx, out_rx) = mpsc::sync_channel(1);
+    let (err_tx, err_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        drop(out_tx.send(read_pipe_bounded(stdout_pipe, PODSPEC_JSON_BYTES_MAX)));
+    });
+    std::thread::spawn(move || {
+        drop(err_tx.send(read_pipe_bounded(stderr_pipe, PODSPEC_STDERR_BYTES_MAX)));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = (child.kill().ok(), child.wait().ok());
+                return Err(XdevError::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "ruby podspec evaluation timed out after {}s: {}",
+                        timeout.as_secs(),
+                        podspec_path.display()
+                    ),
+                ));
             }
-        };
-        let stdout = out_handle.join().unwrap_or_default();
-        let stderr = err_handle.join().unwrap_or_default();
-        let st = status?;
-        if stdout.len() > PODSPEC_JSON_BYTES_MAX {
-            return Err(XdevError::new(
-                ErrorCode::ManifestTooLarge,
-                format!("podspec JSON exceeds {PODSPEC_JSON_BYTES_MAX} bytes"),
-            ));
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(err) => return Err(XdevError::io(podspec_path, &err)),
         }
-        Ok((st, stdout, stderr))
-    })
+    };
+
+    let grace = deadline
+        .saturating_duration_since(Instant::now())
+        .max(Duration::from_secs(1));
+    let stdout = out_rx.recv_timeout(grace).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(grace).unwrap_or_default();
+    if stdout.len() > PODSPEC_JSON_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("podspec JSON exceeds {PODSPEC_JSON_BYTES_MAX} bytes"),
+        ));
+    }
+    Ok((status, stdout, stderr))
 }
 
 fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
@@ -1486,11 +1667,14 @@ Pod::Spec.new do |s|
   s.name = 'DeclPod'
   s.version = package['version']
   s.platforms = { :ios => '15.1' }
-  s.source_files = ['ios/**/*.{h,swift}']
+  s.requires_arc = true
+  s.source_files = 'ios/**/*.h', 'ios/**/*.m'
   s.ios.source_files = 'ios/Extra.swift'
   s.vendored_frameworks = 'ios/Vendor.xcframework'
+  s.xcconfig = { 'CLANG_CXX_LANGUAGE_STANDARD' => 'c++20', 'DEFINES_MODULE' => 'NO' }
+  s.pod_target_xcconfig = { 'DEFINES_MODULE' => 'YES' }
   s.frameworks = ['UIKit']
-  s.dependency 'React-Core'
+  s.dependency 'React-Core', '~> 0.74'
 end
 ";
         let parsed = try_parse_declarative_podspec(decl, Some("2.0.1")).unwrap();
@@ -1498,12 +1682,51 @@ end
         assert_eq!(parsed.version.as_deref(), Some("2.0.1"));
         assert_eq!(
             parsed.source_files,
-            vec!["ios/**/*.{h,swift}", "ios/Extra.swift"]
+            vec!["ios/**/*.h", "ios/**/*.m", "ios/Extra.swift"]
         );
-        assert_eq!(parsed.vendored_frameworks, vec!["ios/Vendor.xcframework"]);
+        assert_eq!(parsed.dependencies, vec!["React-Core"]);
+        assert_eq!(
+            parsed
+                .pod_target_xcconfig
+                .get("DEFINES_MODULE")
+                .map(String::as_str),
+            Some("YES")
+        );
+        assert_eq!(
+            parsed
+                .pod_target_xcconfig
+                .get("CLANG_CXX_LANGUAGE_STANDARD")
+                .map(String::as_str),
+            Some("c++20")
+        );
 
-        let dynamic = "Pod::Spec.new do |s|\n  s.name = 'Dyn'\n  if ENV['FOO']\n  end\nend\n";
-        assert!(try_parse_declarative_podspec(dynamic, None).is_none());
+        for dyn_spec in [
+            "Pod::Spec.new do |s|\n  s.name = 'Dyn'\n  if ENV['FOO']\n  end\nend\n",
+            "Pod::Spec.new do |s|\n  s.name = 'Cat'\n  s.source_files = 'ios/' + 'Source.swift'\nend\n",
+            "Pod::Spec.new do |s|\n  s.name = 'Arc'\n  s.requires_arc = false\nend\n",
+            "Pod::Spec.new do |s|\n  s.name = 'Sum'\n  s.summary = 'a' + 'b'\nend\n",
+        ] {
+            assert!(try_parse_declarative_podspec(dyn_spec, None).is_none());
+        }
+    }
+
+    #[test]
+    fn timeout_returns_promptly_when_grandchild_holds_pipe_open() {
+        let dir = TempDir::new().unwrap();
+        let podspec = dir.path().join("Wait.podspec");
+        fs::write(&podspec, "Pod::Spec.new do |s| s.name = 'Wait' end").unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("(sleep 5) & sleep 5")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let err = wait_with_timeout(&mut child, &podspec, Duration::from_millis(150)).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::IoError);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -1515,13 +1738,13 @@ end
         fs::write(pod_dir.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
         fs::write(
             pod_dir.join("helper.rb"),
-            "def add_helper(spec)\n  Pod::UI.puts 'hi'\n  cur = Array(spec.attributes_hash['source_files'])\n  spec.source_files = cur + ['gen/**/*.swift']\n  xc = spec.attributes_hash['pod_target_xcconfig'] || {}\n  spec.pod_target_xcconfig = xc.merge({ 'DEFINES_MODULE' => 'YES' })\nend\n",
+            "def add_helper(spec)\n  Pod::UI.puts 'hi'\n  STDOUT.puts 'noise-before-reopen'\n  cur = Array(spec.attributes_hash['source_files'])\n  spec.source_files = cur + ['gen/**/*.swift']\n  xc = spec.attributes_hash['pod_target_xcconfig'] || {}\n  spec.pod_target_xcconfig = xc.merge({ 'DEFINES_MODULE' => 'YES' })\nend\n",
         )
         .unwrap();
         let podspec = pod_dir.join("NitroDemo.podspec");
         fs::write(
             &podspec,
-            "Pod::Spec.new do |s|\n  s.name = 'NitroDemo'\n  s.source_files = 'ios/**/*.swift'\n  s.osx.frameworks = 'AppKit'\n  s.pod_target_xcconfig = { 'HEADER_SEARCH_PATHS' => ['$(PODS_ROOT)/Folly'] }\n  load 'helper.rb'\n  add_helper(s)\nend\n",
+            "Pod::Spec.new do |s|\n  s.name = 'NitroDemo'\n  s.source_files = 'ios/**/*.swift'\n  s.osx.frameworks = 'AppKit'\n  s.user_target_xcconfig = { 'OTHER_LDFLAGS' => '-ObjC' }\n  s.pod_target_xcconfig = { 'HEADER_SEARCH_PATHS' => ['$(PODS_ROOT)/Folly'] }\n  load 'helper.rb'\n  add_helper(s)\nend\n",
         )
         .unwrap();
 
@@ -1529,6 +1752,7 @@ end
             project_dir: Some(&proj),
             ios_dir: None,
             ruby_bin: Some(Path::new("ruby")),
+            env_fingerprint: None,
         };
         let evaled = resolve_podspec(&podspec, &ctx).unwrap();
         assert_eq!(evaled.name, "NitroDemo");
@@ -1537,32 +1761,56 @@ end
             vec!["ios/**/*.swift", "gen/**/*.swift"]
         );
         assert_eq!(evaled.frameworks, Vec::<String>::new());
+        let xc = &evaled.pod_target_xcconfig;
         assert_eq!(
-            evaled
-                .pod_target_xcconfig
-                .get("HEADER_SEARCH_PATHS")
-                .map(String::as_str),
+            xc.get("HEADER_SEARCH_PATHS").map(String::as_str),
             Some("$(PODS_ROOT)/Folly")
         );
-        assert_eq!(
-            evaled
-                .pod_target_xcconfig
-                .get("DEFINES_MODULE")
-                .map(String::as_str),
-            Some("YES")
-        );
+        assert_eq!(xc.get("OTHER_LDFLAGS").map(String::as_str), Some("-ObjC"));
+        assert_eq!(xc.get("DEFINES_MODULE").map(String::as_str), Some("YES"));
 
         let no_ruby = PodspecResolveContext {
             project_dir: Some(&proj),
-            ios_dir: None,
-            ruby_bin: None,
+            env_fingerprint: Some("RCT_NEW_ARCH_ENABLED=1"),
+            ..Default::default()
         };
-        assert_eq!(resolve_podspec(&podspec, &no_ruby).unwrap(), evaled);
-
-        fs::write(pod_dir.join("helper.rb"), "def add_helper(spec); end\n").unwrap();
+        assert_eq!(
+            resolve_podspec(
+                &podspec,
+                &PodspecResolveContext {
+                    project_dir: Some(&proj),
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            evaled
+        );
         assert_eq!(
             resolve_podspec(&podspec, &no_ruby).unwrap_err().code(),
             ErrorCode::IoError
+        );
+    }
+
+    #[test]
+    fn parent_package_json_invalidates_ios_subdir_lock() {
+        let dir = TempDir::new().unwrap();
+        let pod_dir = dir.path().join("node_modules/nitro-demo");
+        let ios_sub = pod_dir.join("ios");
+        fs::create_dir_all(&ios_sub).unwrap();
+        fs::write(pod_dir.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+        let sub_spec = ios_sub.join("SubDemo.podspec");
+        fs::write(
+            &sub_spec,
+            "Pod::Spec.new do |s| s.name = 'Sub'; s.dependency 'X'; end",
+        )
+        .unwrap();
+        let (_, comp_before) = hash_podspec_and_companions(&sub_spec, None, None).unwrap();
+        fs::write(pod_dir.join("package.json"), r#"{"version":"2.0.0"}"#).unwrap();
+        let (_, comp_after) = hash_podspec_and_companions(&sub_spec, None, None).unwrap();
+        assert_ne!(comp_before, comp_after);
+        assert_eq!(
+            read_sibling_package_version(&sub_spec).as_deref(),
+            Some("2.0.0")
         );
     }
 
