@@ -1,19 +1,20 @@
-//! Linux Metro and NitroUI dev server orchestration, USB reverse tunnel attachment, and
-//! `--dev-client <ipa>` live-reload fast-path (ADR-003).
+//! Linux Metro and NitroUI dev server orchestration and `--dev-client <ipa>` fast-path (ADR-003).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::{
-    BundleMode, CacheResetPolicy, MetroHostMode, MinifyPolicy, NetworkMode, ProjectKind,
-    StartOptions, StartRuntimeTarget, TransportScheme,
+    BundleMode, BundlerPolicy, CacheResetPolicy, HostPlatform, MetroHostMode, MinifyPolicy,
+    NetworkMode, OutputFormat, ProjectKind, RunIosOptions, StartOptions, StartPlatforms,
+    StartRuntimeTarget, TransportScheme,
 };
 
-use crate::dev_client::{DevClientIpaInfo, install_dev_client_ipa};
-use crate::toolchain::{DEFAULT_USBMUXD_SOCKET, EnvSnapshot, ToolchainProbe};
-use crate::usbmux::{detect_lan_ipv4, list_usb_devices, start_usb_port_forwarder};
+use crate::dev_client::{DevClientIpaInfo, install_dev_client_ipa_for_device};
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_js_runtime};
+use crate::usbmux::detect_lan_ipv4;
 
 /// Concrete dev server subprocess plan generated for Linux `xdev start` / Dev Client runs.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -81,8 +82,9 @@ pub fn resolve_advertise_host(host_mode: MetroHostMode, env: &EnvSnapshot) -> St
     }
 }
 
-/// Starts the project's dev server on Linux, attaching a USB reverse tunnel when `--localhost` is
-/// active and a USB iOS device is present on `/var/run/usbmuxd`.
+/// Starts the project's dev server on Linux, keeping stdout reserved for valid JSON when
+/// `output_format == OutputFormat::Json` and warning on `--localhost` (since `usbmuxd` only
+/// forwards host-to-device TCP, whereas device-to-host Metro reloads use LAN/Wi-Fi).
 ///
 /// # Errors
 ///
@@ -92,33 +94,49 @@ pub fn run_linux_start(
     options: &StartOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
+    stderr: &mut dyn Write,
 ) -> Result<u8, XdevError> {
+    let runtime = resolve_js_runtime(kind, probe)?;
+    let (node_bin, bun_bin) = match runtime.kind {
+        crate::toolchain::JsRuntimeKind::Node => (Some(runtime.binary.as_path()), None),
+        crate::toolchain::JsRuntimeKind::Bun => (None, Some(runtime.binary.as_path())),
+    };
     let advertise_host = resolve_advertise_host(options.host_mode, env);
-    let plan = plan_linux_dev_server(
-        kind,
-        options,
-        probe.node_bin.as_deref(),
-        probe.bun_bin.as_deref(),
-        &advertise_host,
-    )?;
-
-    let mut tunnel = None;
-    let mux_path = Path::new(DEFAULT_USBMUXD_SOCKET);
-    if options.host_mode == MetroHostMode::Localhost
-        && mux_path.exists()
-        && let Ok(devices) = list_usb_devices(mux_path)
-        && let Some(first) = devices.first()
-        && let Ok(fwd) =
-            start_usb_port_forwarder(mux_path.to_path_buf(), first.device_id, 0, options.port)
-    {
-        tunnel = Some(fwd);
+    if probe.host == HostPlatform::Linux && options.host_mode == MetroHostMode::Localhost {
+        let _ = writeln!(
+            stderr,
+            "warning: `--localhost` over Linux USB cannot accept device-to-host Metro connections (usbmuxd only forwards host -> device); use `--lan` or set REACT_NATIVE_PACKAGER_HOSTNAME for device reloads."
+        )
+        .ok();
     }
+    let plan = plan_linux_dev_server(kind, options, node_bin, bun_bin, &advertise_host)?;
+    spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
+}
 
-    let result = spawn_dev_server(&plan);
-    if let Some(mut active) = tunnel {
-        active.stop();
+/// Converts `RunIosOptions` into corresponding [`StartOptions`] for Dev Client or post-build Metro.
+#[must_use]
+pub fn start_options_from_run_ios(options: &RunIosOptions) -> StartOptions {
+    StartOptions {
+        project_dir: options.project_dir.clone(),
+        platforms: StartPlatforms {
+            ios: true,
+            android: false,
+            web: false,
+        },
+        runtime_target: StartRuntimeTarget::DevClient,
+        cache_reset: CacheResetPolicy::Keep,
+        max_workers: None,
+        bundle_mode: BundleMode::Development,
+        minify: MinifyPolicy::Default,
+        host_mode: MetroHostMode::Lan,
+        tunnel_provider: None,
+        network_mode: NetworkMode::Online,
+        transport: TransportScheme::Http,
+        scheme: options.scheme.clone(),
+        port: options.port,
+        private_key_path: None,
+        output_format: options.output_format,
     }
-    result
 }
 
 /// Executes the ADR-003 `--dev-client <ipa>` fast-path: validates the IPA, installs via `xtool`,
@@ -130,10 +148,10 @@ pub fn run_linux_start(
 pub fn run_dev_client_fast_path(
     kind: ProjectKind,
     ipa_path: &Path,
-    start_options: &StartOptions,
-    start_bundler: bool,
+    options: &RunIosOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
+    stderr: &mut dyn Write,
 ) -> Result<(DevClientIpaInfo, u8), XdevError> {
     let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
         XdevError::new(
@@ -142,20 +160,29 @@ pub fn run_dev_client_fast_path(
         )
         .with_hint("install xtool >= 1.24.0")
     })?;
-    let info = install_dev_client_ipa(ipa_path, xtool_bin)?;
-    if !start_bundler {
+    let info = install_dev_client_ipa_for_device(ipa_path, xtool_bin, &options.device)?;
+    if options.bundler != BundlerPolicy::Start {
         return Ok((info, 0));
     }
-    let code = run_linux_start(kind, start_options, probe, env)?;
+    let start_options = start_options_from_run_ios(options);
+    let code = run_linux_start(kind, &start_options, probe, env, stderr)?;
     Ok((info, code))
 }
 
-fn spawn_dev_server(plan: &DevServerPlan) -> Result<u8, XdevError> {
+fn spawn_dev_server(plan: &DevServerPlan, json_mode: bool) -> Result<u8, XdevError> {
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args)
         .current_dir(&plan.cwd)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
+        .stdin(if json_mode {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        })
+        .stdout(if json_mode {
+            child_stderr_stdio()
+        } else {
+            Stdio::inherit()
+        })
         .stderr(Stdio::inherit());
     for (k, v) in &plan.env_overrides {
         cmd.env(k, v);

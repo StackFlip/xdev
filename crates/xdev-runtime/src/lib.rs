@@ -5,6 +5,7 @@
 
 pub mod artifacts;
 pub mod bare_rn;
+pub mod build_common;
 pub mod dev_client;
 pub mod expo_build;
 pub mod expo_resources;

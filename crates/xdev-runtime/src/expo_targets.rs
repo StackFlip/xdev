@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xdev_core::autolinking::{ExpoAutolinkingManifest, RnAutolinkingManifest};
+use xdev_core::autolinking::{
+    ExpoAutolinkingManifest, ExpoModuleEntry, RnAutolinkingManifest, RnDependencyEntry,
+};
 use xdev_core::error::XdevError;
 use xdev_core::glob::matches_glob;
 use xdev_core::model::BuildConfiguration;
@@ -17,14 +19,53 @@ use xdev_core::overlay::{
     write_swift_interop_headers,
 };
 use xdev_core::podspec::{
-    DerivedTargetKind, PodspecResolveContext, plan_targets_from_podspec, resolve_podspec,
+    DerivedPodTarget, DerivedTargetKind, PodSpec, PodspecResolveContext, plan_targets_from_podspec,
+    resolve_podspec,
 };
 use xdev_core::spm_config::{
-    SpmFileMapping, SpmProduct, SpmTarget, read_spm_config, resolve_compiler_flags,
+    SpmFileMapping, SpmPackageDep, SpmProduct, SpmTarget, read_spm_config, resolve_compiler_flags,
 };
 
 use crate::artifacts::extract_tar_gz_safely;
-use crate::pod_quirks::{lookup_expo_quirk, lookup_remote_spm_product, lookup_rn_quirk};
+use crate::bare_rn::{has_nitrogen_generated_ios, is_nitrogen_registration_source};
+use crate::pod_quirks::{
+    lookup_expo_quirk, lookup_remote_spm_product, lookup_rn_quirk_with_packages,
+};
+
+/// Resolution strategy chosen for an autolinked iOS native package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModuleResolutionStrategy {
+    /// Core Expo bootstrap package (`expo`, `expo-modules-core`, `expo-modules-jsi`).
+    CoreBootstrap,
+    /// Prebuilt `.xcframework` tarball shipped inside `prebuilds/output/<flavor>/`.
+    PrebuiltXcframework,
+    /// Upstream `spm.config.json` (in-package or `external-configs/ios/<pkg>/`).
+    SpmConfig,
+    /// Built-in SwiftPM quirk descriptor (`xdev-runtime::pod_quirks`).
+    PodQuirk,
+    /// Nitrogen-backed Nitro Module evaluated via 4-tier podspec + Swift 6.4 `__OBJC__` guard.
+    NitroPodspec,
+    /// CocoaPods-only package resolved via 4-tier podspec pipeline.
+    PodspecFallback,
+    /// Native iOS package with no resolvable build manifest.
+    Pending,
+}
+
+/// Planned resolution details for a single native package shared by `xdev plan` and builds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PlannedModule {
+    /// npm package name.
+    pub package_name: String,
+    /// Primary iOS pod or SwiftPM target name.
+    pub pod_name: String,
+    /// Strategy selected to integrate this package on Linux.
+    pub strategy: ModuleResolutionStrategy,
+    /// Whether Nitrogen generated C++/Swift bridge sources were detected.
+    pub has_nitrogen: bool,
+    /// Extra prebuilt `spm-deps` XCFrameworks bundled beside a prebuilt Expo module.
+    pub prebuilt_spm_deps: Vec<String>,
+}
 
 /// Directories skipped while scanning installed native package source trees.
 const SKIPPED_WALK_DIRS: [&str; 6] = [
@@ -74,6 +115,8 @@ pub struct GeneratedTargetSet {
 /// Shared paths and flags passed into target generators.
 #[derive(Debug, Clone)]
 pub struct BuildContext<'a> {
+    /// Application project root directory (`project_dir`) holding `.xdev/podspecs.lock.json`.
+    pub project_dir: &'a Path,
     /// Safe canonical build root for the app SwiftPM package (`.xdev/build/app`).
     pub app_root: &'a SafeOutputRoot,
     /// Shared frameworks extraction root (`.xdev/build/frameworks`).
@@ -96,8 +139,272 @@ pub struct BuildContext<'a> {
     pub configuration: BuildConfiguration,
     /// Optional project `ios/` directory (passed to Ruby `Pod::Spec` stub).
     pub project_ios_dir: Option<&'a Path>,
+    /// Optional explicit system `ruby` binary for Tier-4 dynamic podspec evaluation.
+    pub ruby_bin: Option<&'a Path>,
     /// Set of installed RN package names (for optional cross-pod deps like `react-native-worklets`).
     pub installed_rn_packages: &'a BTreeSet<String>,
+}
+
+/// Reads `<ios>/Podfile.properties.json` into string key/value switches for `autolinkWhen`.
+#[must_use]
+pub fn read_podfile_properties(project_ios_dir: Option<&Path>) -> BTreeMap<String, String> {
+    let Some(ios_dir) = project_ios_dir else {
+        return BTreeMap::new();
+    };
+    let path = ios_dir.join("Podfile.properties.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return BTreeMap::new();
+    };
+    let mut props = BTreeMap::new();
+    for (k, v) in map {
+        let s = match v {
+            serde_json::Value::String(text) => text,
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        props.insert(k, s);
+    }
+    props
+}
+
+/// Unified Expo module strategy classification consumed by both `xdev plan` and target builders.
+#[must_use]
+pub fn classify_expo_module(
+    module: &ExpoModuleEntry,
+    flavor: &str,
+    podfile_props: &BTreeMap<String, String>,
+    remotes: &mut BTreeSet<String>,
+) -> PlannedModule {
+    let pod_name = module
+        .pods
+        .first()
+        .map_or_else(|| module.package_name.clone(), |p| p.pod_name.clone());
+    if matches!(
+        module.package_name.as_str(),
+        "expo" | "expo-modules-core" | "expo-modules-jsi"
+    ) {
+        return planned_module(
+            &module.package_name,
+            &pod_name,
+            ModuleResolutionStrategy::CoreBootstrap,
+            false,
+            Vec::new(),
+        );
+    }
+    let Some(pod) = module.pods.first() else {
+        return planned_module(
+            &module.package_name,
+            &pod_name,
+            ModuleResolutionStrategy::Pending,
+            false,
+            Vec::new(),
+        );
+    };
+    let Some(pkg_root) = locate_package_root(&pod.podspec_dir) else {
+        return planned_module(
+            &module.package_name,
+            &pod_name,
+            ModuleResolutionStrategy::Pending,
+            false,
+            Vec::new(),
+        );
+    };
+    classify_expo_with_root(
+        &module.package_name,
+        &pod_name,
+        &pod.podspec_dir,
+        &pkg_root,
+        flavor,
+        podfile_props,
+        remotes,
+    )
+}
+
+fn classify_expo_with_root(
+    pkg_name: &str,
+    pod_name: &str,
+    podspec_dir: &Path,
+    pkg_root: &Path,
+    flavor: &str,
+    podfile_props: &BTreeMap<String, String>,
+    remotes: &mut BTreeSet<String>,
+) -> PlannedModule {
+    let prebuilt = pkg_root
+        .join("prebuilds/output")
+        .join(flavor)
+        .join("xcframeworks")
+        .join(format!("{pod_name}.tar.gz"));
+    if prebuilt.is_file() {
+        return planned_module(
+            pkg_name,
+            pod_name,
+            ModuleResolutionStrategy::PrebuiltXcframework,
+            false,
+            list_prebuilt_spm_deps(pkg_root, flavor),
+        );
+    }
+    if let Ok(Some(prod)) = load_expo_spm_or_quirk(pkg_name, pod_name, pkg_root) {
+        collect_product_remotes(&prod, podfile_props, remotes);
+        let is_spm = pkg_root.join("spm.config.json").is_file()
+            && read_spm_config(&pkg_root.join("spm.config.json"))
+                .is_ok_and(|c| c.products.iter().any(|p| p.name == pod_name));
+        let strategy = if is_spm {
+            ModuleResolutionStrategy::SpmConfig
+        } else {
+            ModuleResolutionStrategy::PodQuirk
+        };
+        return planned_module(pkg_name, pod_name, strategy, false, Vec::new());
+    }
+    let podspec = podspec_dir.join(format!("{pod_name}.podspec"));
+    let podspec_json = podspec_dir.join(format!("{pod_name}.podspec.json"));
+    let strategy = if podspec.is_file() || podspec_json.is_file() {
+        ModuleResolutionStrategy::PodspecFallback
+    } else {
+        ModuleResolutionStrategy::Pending
+    };
+    planned_module(
+        pkg_name,
+        pod_name,
+        strategy,
+        has_nitrogen_generated_ios(pkg_root),
+        Vec::new(),
+    )
+}
+
+/// Unified React Native library strategy classification consumed by both `xdev plan` and builders.
+#[must_use]
+pub fn classify_rn_dependency(
+    pkg_name: &str,
+    dep: &RnDependencyEntry,
+    al_root: Option<&Path>,
+    installed_packages: &BTreeSet<String>,
+    podfile_props: &BTreeMap<String, String>,
+    remotes: &mut BTreeSet<String>,
+) -> PlannedModule {
+    let has_nitro = has_nitrogen_generated_ios(&dep.root);
+    let pod_name = dep
+        .platforms
+        .ios
+        .as_ref()
+        .and_then(|ios| ios.podspec_path.file_stem())
+        .and_then(|s| s.to_str())
+        .unwrap_or(pkg_name)
+        .to_owned();
+    if let Ok(Some(prod)) = load_rn_spm_or_quirk(pkg_name, &dep.root, al_root, installed_packages) {
+        collect_product_remotes(&prod, podfile_props, remotes);
+        let strategy = if has_spm_config_for_rn(pkg_name, &dep.root, al_root) {
+            ModuleResolutionStrategy::SpmConfig
+        } else {
+            ModuleResolutionStrategy::PodQuirk
+        };
+        return planned_module(pkg_name, &pod_name, strategy, has_nitro, Vec::new());
+    }
+    let has_podspec = dep
+        .platforms
+        .ios
+        .as_ref()
+        .is_some_and(|ios| ios.podspec_path.is_file());
+    let strategy = if has_podspec {
+        if has_nitro {
+            ModuleResolutionStrategy::NitroPodspec
+        } else {
+            ModuleResolutionStrategy::PodspecFallback
+        }
+    } else {
+        ModuleResolutionStrategy::Pending
+    };
+    planned_module(pkg_name, &pod_name, strategy, has_nitro, Vec::new())
+}
+
+fn planned_module(
+    package_name: &str,
+    pod_name: &str,
+    strategy: ModuleResolutionStrategy,
+    has_nitrogen: bool,
+    prebuilt_spm_deps: Vec<String>,
+) -> PlannedModule {
+    PlannedModule {
+        package_name: package_name.to_owned(),
+        pod_name: pod_name.to_owned(),
+        strategy,
+        has_nitrogen,
+        prebuilt_spm_deps,
+    }
+}
+
+fn has_spm_config_for_rn(pkg_name: &str, pkg_root: &Path, al_root: Option<&Path>) -> bool {
+    let ext = al_root.is_some_and(|r| {
+        r.join("external-configs/ios")
+            .join(pkg_name)
+            .join("spm.config.json")
+            .is_file()
+    });
+    ext || pkg_root.join("spm.config.json").is_file()
+}
+
+fn list_prebuilt_spm_deps(pkg_root: &Path, flavor: &str) -> Vec<String> {
+    let mut deps = Vec::new();
+    let dir = pkg_root.join("prebuilds/spm-deps");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return deps;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry
+            .path()
+            .join(flavor)
+            .join(format!("{name}.xcframework/Info.plist"))
+            .is_file()
+        {
+            deps.push(name);
+        }
+    }
+    deps.sort();
+    deps
+}
+
+fn collect_product_remotes(
+    product: &SpmProduct,
+    podfile_props: &BTreeMap<String, String>,
+    remotes: &mut BTreeSet<String>,
+) {
+    for pkg in &product.spm_packages {
+        let enabled = pkg
+            .autolink_when
+            .as_ref()
+            .is_none_or(|w| w.is_enabled(podfile_props).unwrap_or(true));
+        if enabled {
+            remotes.insert(render_spm_package_clause(pkg));
+        }
+    }
+    for target in &product.targets {
+        for prod in &target.products {
+            if let Some(remote) = lookup_remote_spm_product(prod) {
+                remotes.insert(remote.package_clause.to_owned());
+            }
+        }
+    }
+}
+
+fn render_spm_package_clause(pkg: &SpmPackageDep) -> String {
+    if let Some(exact) = &pkg.exact {
+        format!(".package(url: {:?}, exact: {exact:?})", pkg.url)
+    } else if let Some(from) = &pkg.from {
+        format!(".package(url: {:?}, from: {from:?})", pkg.url)
+    } else {
+        format!(".package(url: {:?}, branch: \"main\")", pkg.url)
+    }
+}
+
+fn spm_package_slug(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    last.strip_suffix(".git").unwrap_or(last).to_owned()
 }
 
 /// Collects all unique subdirectories under `root` that contain at least one `.h` or `.hpp` file.
@@ -373,7 +680,7 @@ pub fn prepare_expo_module_targets(
 
         if let Some(prod) = load_expo_spm_or_quirk(&module.package_name, &pod.pod_name, &pkg_root)?
         {
-            emit_spm_product_targets(
+            if emit_spm_product_targets(
                 ctx,
                 &pkg_root,
                 &module.package_version,
@@ -381,14 +688,16 @@ pub fn prepare_expo_module_targets(
                 true,
                 swift_v6,
                 &mut out,
-            )?;
-            out.app_dependencies.push(pod.pod_name.clone());
+            )? {
+                out.app_dependencies.push(pod.pod_name.clone());
+            }
             continue;
         }
 
         if podspec_path.is_file() {
-            emit_podspec_fallback_targets(ctx, &pkg_root, &podspec_path, true, &mut out)?;
-            out.app_dependencies.push(pod.pod_name.clone());
+            let added =
+                emit_podspec_fallback_targets(ctx, &pkg_root, &podspec_path, true, &mut out)?;
+            out.app_dependencies.extend(added);
         } else {
             out.pending_packages.push(module.package_name.clone());
         }
@@ -429,22 +738,24 @@ pub fn prepare_rn_library_targets(
             continue;
         }
         let version = read_pkg_version(&dep.root).unwrap_or_else(|| "0.0.0".to_owned());
-        if let Some(prod) = load_rn_spm_or_quirk(pkg_name, &dep.root, autolinking_pkg_root)? {
-            emit_spm_product_targets(ctx, &dep.root, &version, &prod, false, false, &mut out)?;
-            append_non_codegen_names(&prod.targets, &mut out.app_dependencies);
+        if let Some(prod) = load_rn_spm_or_quirk(
+            pkg_name,
+            &dep.root,
+            autolinking_pkg_root,
+            ctx.installed_rn_packages,
+        )? {
+            if emit_spm_product_targets(ctx, &dep.root, &version, &prod, false, false, &mut out)? {
+                append_non_codegen_names(&prod.targets, &mut out.app_dependencies);
+            }
             continue;
         }
 
         if let Some(ios) = &dep.platforms.ios
             && ios.podspec_path.is_file()
         {
-            emit_podspec_fallback_targets(ctx, &dep.root, &ios.podspec_path, false, &mut out)?;
-            let pod_stem = ios
-                .podspec_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(pkg_name);
-            out.app_dependencies.push(pod_stem.to_owned());
+            let added =
+                emit_podspec_fallback_targets(ctx, &dep.root, &ios.podspec_path, false, &mut out)?;
+            out.app_dependencies.extend(added);
         } else {
             out.pending_packages.push(pkg_name.clone());
         }
@@ -456,6 +767,7 @@ fn load_rn_spm_or_quirk(
     pkg_name: &str,
     pkg_root: &Path,
     autolinking_pkg_root: Option<&Path>,
+    installed_packages: &BTreeSet<String>,
 ) -> Result<Option<SpmProduct>, XdevError> {
     let external_spm = autolinking_pkg_root.map(|root| {
         root.join("external-configs/ios")
@@ -473,7 +785,11 @@ fn load_rn_spm_or_quirk(
             return Ok(Some(prod));
         }
     }
-    Ok(lookup_rn_quirk(pkg_name, pkg_root))
+    Ok(lookup_rn_quirk_with_packages(
+        pkg_name,
+        pkg_root,
+        installed_packages,
+    ))
 }
 
 fn ingest_prebuilt_expo_module(
@@ -523,7 +839,25 @@ fn emit_spm_product_targets(
     is_expo_module: bool,
     swift_v6: bool,
     out: &mut GeneratedTargetSet,
-) -> Result<(), XdevError> {
+) -> Result<bool, XdevError> {
+    let podfile_props = read_podfile_properties(ctx.project_ios_dir);
+    if let Some(when) = &product.autolink_when
+        && !when.is_enabled(&podfile_props)?
+    {
+        return Ok(false);
+    }
+    let mut spm_pkg_map = BTreeMap::new();
+    for pkg in &product.spm_packages {
+        if pkg
+            .autolink_when
+            .as_ref()
+            .is_none_or(|w| w.is_enabled(&podfile_props).unwrap_or(true))
+        {
+            out.remote_packages.insert(render_spm_package_clause(pkg));
+            spm_pkg_map.insert(pkg.product_name.clone(), spm_package_slug(&pkg.url));
+        }
+    }
+
     let vars = BTreeMap::from([
         ("PACKAGE_VERSION".to_owned(), pkg_version.to_owned()),
         (
@@ -549,6 +883,7 @@ fn emit_spm_product_targets(
             &product.name,
             target,
             &local_names,
+            &spm_pkg_map,
             &vars,
             &headers_dir,
             &shared_header_dirs,
@@ -557,7 +892,7 @@ fn emit_spm_product_targets(
             out,
         )?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn link_codegen_name_if_needed(
@@ -620,6 +955,7 @@ fn emit_single_spm_target(
     product_name: &str,
     target: &SpmTarget,
     local_names: &BTreeSet<&str>,
+    spm_pkg_map: &BTreeMap<String, String>,
     vars: &BTreeMap<String, String>,
     headers_dir: &Path,
     shared_header_dirs: &[PathBuf],
@@ -648,6 +984,7 @@ fn emit_single_spm_target(
         &target.dependencies,
         &target.products,
         local_names,
+        spm_pkg_map,
         ctx,
         is_expo_module,
         out,
@@ -1131,14 +1468,15 @@ fn emit_podspec_fallback_targets(
     podspec_path: &Path,
     is_expo_module: bool,
     out: &mut GeneratedTargetSet,
-) -> Result<(), XdevError> {
+) -> Result<Vec<String>, XdevError> {
     let resolve_ctx = PodspecResolveContext {
-        project_dir: ctx.project_ios_dir.and_then(Path::parent),
+        project_dir: Some(ctx.project_dir),
         ios_dir: ctx.project_ios_dir,
-        ruby_bin: Some(Path::new("ruby")),
+        ruby_bin: ctx.ruby_bin,
     };
     let spec = resolve_podspec(podspec_path, &resolve_ctx)?;
     let spec_base = podspec_path.parent().unwrap_or(pkg_root);
+    let mut app_deps = attach_vendored_frameworks(spec_base, &spec, out);
     let abs_files = walk_package_files(spec_base)?;
     let rel_files: Vec<String> = abs_files
         .iter()
@@ -1147,28 +1485,113 @@ fn emit_podspec_fallback_targets(
         .collect();
 
     let planned = plan_targets_from_podspec(&spec, &rel_files);
+    if planned.is_empty() {
+        return Ok(app_deps);
+    }
+
     let headers_dir = ctx.app_root.path().join("Headers");
     let shared_dirs = collect_shared_pod_header_dirs(pkg_root)?;
-    for derived_target in &planned {
+    let xcconfig_flags = extract_xcconfig_c_flags(&spec);
+    if has_nitrogen_generated_ios(pkg_root) && planned.len() >= 2 {
+        let nitro_deps = emit_nitro_three_stage_podspec_targets(
+            ctx,
+            spec_base,
+            &spec,
+            &planned,
+            &headers_dir,
+            &shared_dirs,
+            &xcconfig_flags,
+            is_expo_module,
+            out,
+        )?;
+        app_deps.extend(nitro_deps);
+        return Ok(app_deps);
+    }
+
+    emit_standard_podspec_targets(
+        ctx,
+        spec_base,
+        &spec,
+        &planned,
+        &headers_dir,
+        &shared_dirs,
+        &xcconfig_flags,
+        is_expo_module,
+        out,
+    )?;
+    app_deps.push(spec.name);
+    Ok(app_deps)
+}
+
+fn attach_vendored_frameworks(
+    spec_base: &Path,
+    spec: &PodSpec,
+    out: &mut GeneratedTargetSet,
+) -> Vec<String> {
+    let mut added = Vec::new();
+    for fw_rel in &spec.vendored_frameworks {
+        let candidate = spec_base.join(fw_rel);
+        if candidate.is_dir() && candidate.join("Info.plist").is_file() {
+            let name = candidate
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(spec.name.as_str())
+                .to_owned();
+            out.binary_targets.insert(name.clone(), candidate);
+            added.push(name);
+        }
+    }
+    added
+}
+
+fn extract_xcconfig_c_flags(spec: &PodSpec) -> Vec<String> {
+    let mut flags = Vec::new();
+    if let Some(defs) = spec.pod_target_xcconfig.get("GCC_PREPROCESSOR_DEFINITIONS") {
+        for tok in defs.split_whitespace() {
+            if !tok.contains("$(") && !tok.contains("${") {
+                flags.push(format!("-D{tok}"));
+            }
+        }
+    }
+    flags
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders standard non-Nitrogen podspec targets cleanly under 70 lines"
+)]
+fn emit_standard_podspec_targets(
+    ctx: &BuildContext<'_>,
+    spec_base: &Path,
+    spec: &PodSpec,
+    planned: &[DerivedPodTarget],
+    headers_dir: &Path,
+    shared_dirs: &[PathBuf],
+    xcconfig_flags: &[String],
+    is_expo_module: bool,
+    out: &mut GeneratedTargetSet,
+) -> Result<(), XdevError> {
+    let mut merged_c_flags = spec.compiler_flags.clone();
+    merged_c_flags.extend(xcconfig_flags.iter().cloned());
+    for derived_target in planned {
         let mut deps = normalize_base_deps(ctx.core_frameworks, is_expo_module);
         deps.extend(derived_target.internal_dependencies.iter().cloned());
         match derived_target.kind {
-            DerivedTargetKind::Swift => {
-                emit_podspec_swift_target(
-                    ctx,
-                    spec_base,
-                    &spec,
-                    derived_target,
-                    &deps,
-                    &headers_dir,
-                    is_expo_module,
-                    out,
-                )?;
-            }
+            DerivedTargetKind::Swift => emit_podspec_swift_target(
+                ctx,
+                spec_base,
+                spec,
+                derived_target,
+                &deps,
+                headers_dir,
+                is_expo_module,
+                false,
+                out,
+            )?,
             DerivedTargetKind::ObjcCxx => {
                 write_objc_swift_interop_if_mixed(
                     ctx.app_root,
-                    &headers_dir,
+                    headers_dir,
                     &spec.name,
                     derived_target,
                 )?;
@@ -1177,11 +1600,11 @@ fn emit_podspec_fallback_targets(
                     spec_base,
                     &spec.frameworks,
                     &spec.libraries,
-                    &spec.compiler_flags,
+                    &merged_c_flags,
                     derived_target,
                     &deps,
-                    &headers_dir,
-                    &shared_dirs,
+                    headers_dir,
+                    shared_dirs,
                     out,
                 )?;
             }
@@ -1195,16 +1618,214 @@ fn emit_podspec_fallback_targets(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "splits Nitrogen podspec into Cxx -> Swift -> Registration cleanly under 70 lines"
+)]
+fn emit_nitro_three_stage_podspec_targets(
+    ctx: &BuildContext<'_>,
+    spec_base: &Path,
+    spec: &PodSpec,
+    planned: &[DerivedPodTarget],
+    headers_dir: &Path,
+    shared_dirs: &[PathBuf],
+    xcconfig_flags: &[String],
+    is_expo_module: bool,
+    out: &mut GeneratedTargetSet,
+) -> Result<Vec<String>, XdevError> {
+    let swift_orig = planned.iter().find(|t| t.kind == DerivedTargetKind::Swift);
+    let objc_orig = planned
+        .iter()
+        .find(|t| t.kind == DerivedTargetKind::ObjcCxx);
+    let (Some(swift_t), Some(objc_t)) = (swift_orig, objc_orig) else {
+        emit_standard_podspec_targets(
+            ctx,
+            spec_base,
+            spec,
+            planned,
+            headers_dir,
+            shared_dirs,
+            xcconfig_flags,
+            is_expo_module,
+            out,
+        )?;
+        return Ok(vec![spec.name.clone()]);
+    };
+
+    let (reg_sources, cxx_sources): (Vec<String>, Vec<String>) = objc_t
+        .sources
+        .iter()
+        .cloned()
+        .partition(|rel| is_nitrogen_registration_source(rel));
+
+    let cxx_name = format!("{}_Cxx", spec.name);
+    let swift_name = spec.name.clone();
+    let reg_name = format!("{}Registration", spec.name);
+    let base_deps = normalize_base_deps(ctx.core_frameworks, is_expo_module);
+    let mut merged_c_flags = spec.compiler_flags.clone();
+    merged_c_flags.extend(xcconfig_flags.iter().cloned());
+
+    emit_nitro_cxx_and_swift_stages(
+        ctx,
+        spec_base,
+        spec,
+        swift_t,
+        objc_t,
+        cxx_sources,
+        &base_deps,
+        &merged_c_flags,
+        &cxx_name,
+        &swift_name,
+        headers_dir,
+        shared_dirs,
+        is_expo_module,
+        out,
+    )?;
+    if reg_sources.is_empty() {
+        return Ok(vec![swift_name]);
+    }
+    emit_nitro_registration_stage(
+        ctx,
+        spec_base,
+        spec,
+        &base_deps,
+        &cxx_name,
+        &swift_name,
+        &reg_name,
+        reg_sources,
+        &merged_c_flags,
+        headers_dir,
+        shared_dirs,
+        out,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits Cxx and Swift stages plus SwiftInterop header under 70 lines"
+)]
+fn emit_nitro_cxx_and_swift_stages(
+    ctx: &BuildContext<'_>,
+    spec_base: &Path,
+    spec: &PodSpec,
+    swift_t: &DerivedPodTarget,
+    objc_t: &DerivedPodTarget,
+    cxx_sources: Vec<String>,
+    base_deps: &[String],
+    merged_c_flags: &[String],
+    cxx_name: &str,
+    swift_name: &str,
+    headers_dir: &Path,
+    shared_dirs: &[PathBuf],
+    is_expo_module: bool,
+    out: &mut GeneratedTargetSet,
+) -> Result<(), XdevError> {
+    let cxx_target = DerivedPodTarget {
+        name: cxx_name.to_owned(),
+        kind: DerivedTargetKind::ObjcCxx,
+        sources: cxx_sources,
+        headers: objc_t.headers.clone(),
+        internal_dependencies: Vec::new(),
+    };
+    write_objc_podspec_target(
+        ctx,
+        spec_base,
+        &spec.frameworks,
+        &spec.libraries,
+        merged_c_flags,
+        &cxx_target,
+        base_deps,
+        headers_dir,
+        shared_dirs,
+        out,
+    )?;
+
+    let mut swift_deps = base_deps.to_vec();
+    swift_deps.push(cxx_name.to_owned());
+    let swift_target = DerivedPodTarget {
+        name: swift_name.to_owned(),
+        kind: DerivedTargetKind::Swift,
+        sources: swift_t.sources.clone(),
+        headers: Vec::new(),
+        internal_dependencies: vec![cxx_name.to_owned()],
+    };
+    emit_podspec_swift_target(
+        ctx,
+        spec_base,
+        spec,
+        &swift_target,
+        &swift_deps,
+        headers_dir,
+        is_expo_module,
+        true,
+        out,
+    )?;
+
+    let derived = derived_modulemaps_dir(ctx.app_root.path());
+    let alias = format!("{swift_name}-Swift.h");
+    write_swift_interop_headers(
+        ctx.app_root,
+        &headers_dir.join("SwiftInterop"),
+        &derived.join(&alias),
+        std::slice::from_ref(&alias),
+        true,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits post-Swift Nitrogen registration target under 70 lines"
+)]
+fn emit_nitro_registration_stage(
+    ctx: &BuildContext<'_>,
+    spec_base: &Path,
+    spec: &PodSpec,
+    base_deps: &[String],
+    cxx_name: &str,
+    swift_name: &str,
+    reg_name: &str,
+    reg_sources: Vec<String>,
+    merged_c_flags: &[String],
+    headers_dir: &Path,
+    shared_dirs: &[PathBuf],
+    out: &mut GeneratedTargetSet,
+) -> Result<Vec<String>, XdevError> {
+    let mut reg_deps = base_deps.to_vec();
+    reg_deps.push(swift_name.to_owned());
+    reg_deps.push(cxx_name.to_owned());
+    let reg_target = DerivedPodTarget {
+        name: reg_name.to_owned(),
+        kind: DerivedTargetKind::ObjcCxx,
+        sources: reg_sources,
+        headers: Vec::new(),
+        internal_dependencies: Vec::new(),
+    };
+    write_objc_podspec_target(
+        ctx,
+        spec_base,
+        &spec.frameworks,
+        &spec.libraries,
+        merged_c_flags,
+        &reg_target,
+        &reg_deps,
+        headers_dir,
+        shared_dirs,
+        out,
+    )?;
+    Ok(vec![swift_name.to_owned(), reg_name.to_owned()])
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "emits Swift target from PodSpec fallback under 70 lines"
 )]
 fn emit_podspec_swift_target(
     ctx: &BuildContext<'_>,
     spec_base: &Path,
-    spec: &xdev_core::podspec::PodSpec,
-    target: &xdev_core::podspec::DerivedPodTarget,
+    spec: &PodSpec,
+    target: &DerivedPodTarget,
     deps: &[String],
     headers_dir: &Path,
     is_expo_module: bool,
+    cxx_interop: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
     let source_target = ctx.app_root.path().join("Sources").join(&target.name);
@@ -1228,6 +1849,9 @@ fn emit_podspec_swift_target(
             "import React".to_owned()
         },
     ];
+    for local in &target.internal_dependencies {
+        imports.push(format!("import {local}"));
+    }
     if let Some(bridge) = bridge_name {
         imports.push(format!("import {bridge}"));
     }
@@ -1240,8 +1864,13 @@ fn emit_podspec_swift_target(
             format!("{import_header}{raw}").as_bytes(),
         )?;
     }
+    let interop = if cxx_interop {
+        ".interoperabilityMode(.Cxx), "
+    } else {
+        ""
+    };
     out.targets.push(format!(
-        ".target(name: {:?}, dependencies: {}, swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({})], linkerSettings: {})",
+        ".target(name: {:?}, dependencies: {}, swiftSettings: [{interop}.swiftLanguageMode(.v5), .unsafeFlags({})], linkerSettings: {})",
         target.name,
         json_array(deps),
         json_array(&swift_flags),
@@ -1254,7 +1883,7 @@ fn write_objc_swift_interop_if_mixed(
     app_root: &SafeOutputRoot,
     headers_dir: &Path,
     pod_name: &str,
-    target: &xdev_core::podspec::DerivedPodTarget,
+    target: &DerivedPodTarget,
 ) -> Result<(), XdevError> {
     if let Some(swift_dep) = target
         .internal_dependencies
@@ -1282,7 +1911,7 @@ fn write_objc_swift_interop_if_mixed(
 fn emit_podspec_asm_target(
     app_root: &SafeOutputRoot,
     spec_base: &Path,
-    target: &xdev_core::podspec::DerivedPodTarget,
+    target: &DerivedPodTarget,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
     let source_target = app_root.path().join("Sources").join(&target.name);
@@ -1310,7 +1939,7 @@ fn write_objc_podspec_target(
     frameworks: &[String],
     libraries: &[String],
     extra_flags: &[String],
-    target: &xdev_core::podspec::DerivedPodTarget,
+    target: &DerivedPodTarget,
     deps: &[String],
     headers_dir: &Path,
     shared_dirs: &[PathBuf],
@@ -1414,6 +2043,7 @@ fn resolve_target_dependencies(
     raw_deps: &[String],
     raw_products: &[String],
     local_names: &BTreeSet<&str>,
+    spm_pkg_map: &BTreeMap<String, String>,
     ctx: &BuildContext<'_>,
     is_expo_module: bool,
     out: &mut GeneratedTargetSet,
@@ -1440,7 +2070,9 @@ fn resolve_target_dependencies(
     }
     let mut remote_clauses = Vec::new();
     for prod in raw_products {
-        if let Some(remote) = lookup_remote_spm_product(prod) {
+        if let Some(pkg_slug) = spm_pkg_map.get(prod) {
+            remote_clauses.push(format!(".product(name: {prod:?}, package: {pkg_slug:?})"));
+        } else if let Some(remote) = lookup_remote_spm_product(prod) {
             out.remote_packages.insert(remote.package_clause.to_owned());
             remote_clauses.push(remote.product_clause.to_owned());
         }
@@ -1727,4 +2359,168 @@ fn is_c_family_source(path: &Path) -> bool {
 
 fn json_array(items: &[String]) -> String {
     serde_json::to_string(items).unwrap_or_else(|_| "[]".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use xdev_core::overlay::prepare_react_header_bridge;
+
+    struct NitroFixture {
+        project_dir: PathBuf,
+        ios_dir: PathBuf,
+        react_xcfw: PathBuf,
+        deps_xcfw: PathBuf,
+        hermes_xcfw: PathBuf,
+        manifest: RnAutolinkingManifest,
+    }
+
+    fn setup_fake_frameworks(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let react_xcfw = root.join("React.xcframework");
+        let headers = react_xcfw.join("ios-arm64/React.framework/Headers");
+        fs::create_dir_all(headers.join("React")).unwrap();
+        fs::write(headers.join("React/RCTBridge.h"), "// hdr\n").unwrap();
+        let rn_hdrs = root.join("ReactNativeHeaders.xcframework/ios-arm64/Headers");
+        fs::create_dir_all(rn_hdrs.join("React")).unwrap();
+        fs::write(rn_hdrs.join("module.modulemap"), "module React_React {}\n").unwrap();
+        fs::write(rn_hdrs.join("React/RCTBridge.h"), "// hdr\n").unwrap();
+        let deps_xcfw = root.join("ReactNativeDependencies.xcframework");
+        fs::create_dir_all(&deps_xcfw).unwrap();
+        let hermes_xcfw = root.join("hermesvm.xcframework");
+        fs::create_dir_all(&hermes_xcfw).unwrap();
+        (react_xcfw, deps_xcfw, hermes_xcfw)
+    }
+
+    fn setup_nitro_mmkv_fixture(root: &Path) -> NitroFixture {
+        let project_dir = root.join("app");
+        let ios_dir = project_dir.join("ios");
+        fs::create_dir_all(&ios_dir).unwrap();
+        fs::write(
+            ios_dir.join("Podfile.properties.json"),
+            r#"{"expo.sqlite.withSQLCipher":"true"}"#,
+        )
+        .unwrap();
+
+        let (react_xcfw, deps_xcfw, hermes_xcfw) = setup_fake_frameworks(root);
+
+        let pkg_dir = project_dir.join("node_modules/react-native-mmkv");
+        fs::create_dir_all(pkg_dir.join("nitrogen/generated/ios")).unwrap();
+        fs::create_dir_all(pkg_dir.join("ios")).unwrap();
+        fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"react-native-mmkv","version":"4.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("NitroMmkv.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = \"NitroMmkv\"\n  s.version = \"4.0.0\"\n  s.source_files = [\n    \"ios/**/*.{swift}\",\n    \"cpp/**/*.{hpp,cpp}\",\n    \"nitrogen/generated/ios/**/*.{swift,cpp,mm}\"\n  ]\n  s.dependency \"React-Core\"\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("ios/HybridMmkv.swift"),
+            "public final class HybridMmkv {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("nitrogen/generated/ios/MmkvCpp.cpp"),
+            "int x = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_dir.join("nitrogen/generated/ios/NitroMmkv-Swift-Cxx-Bridge.cpp"),
+            "int y = 2;\n",
+        )
+        .unwrap();
+
+        let manifest = RnAutolinkingManifest {
+            dependencies: BTreeMap::from([(
+                "react-native-mmkv".to_owned(),
+                RnDependencyEntry {
+                    name: Some("react-native-mmkv".to_owned()),
+                    root: pkg_dir.clone(),
+                    platforms: xdev_core::autolinking::RnDependencyPlatforms {
+                        ios: Some(xdev_core::autolinking::RnIosPlatformConfig {
+                            podspec_path: pkg_dir.join("NitroMmkv.podspec"),
+                            version: Some("4.0.0".to_owned()),
+                        }),
+                    },
+                },
+            )]),
+        };
+
+        NitroFixture {
+            project_dir,
+            ios_dir,
+            react_xcfw,
+            deps_xcfw,
+            hermes_xcfw,
+            manifest,
+        }
+    }
+
+    #[test]
+    fn generates_nitrogen_three_stage_targets_and_autolink_when_from_podspec() {
+        let dir = TempDir::new().unwrap();
+        let fix = setup_nitro_mmkv_fixture(dir.path());
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&build_root, &fix.react_xcfw).unwrap();
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("app_pkg")).unwrap();
+
+        let swift_cpp = dir.path().join("swift_inc");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_frameworks = CoreFrameworkPaths {
+            react: fix.react_xcfw,
+            react_dependencies: fix.deps_xcfw,
+            hermes: fix.hermes_xcfw,
+            expo_jsi: None,
+            expo_core: None,
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let installed: BTreeSet<String> = fix.manifest.dependencies.keys().cloned().collect();
+        let ctx = BuildContext {
+            project_dir: &fix.project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_frameworks,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "88",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: Some(&fix.ios_dir),
+            ruby_bin: None,
+            installed_rn_packages: &installed,
+        };
+
+        let generated = prepare_rn_library_targets(&ctx, &fix.manifest, None).unwrap();
+        assert_eq!(generated.pending_packages, Vec::<String>::new());
+        assert!(generated.app_dependencies.contains(&"NitroMmkv".to_owned()));
+        assert!(
+            generated
+                .app_dependencies
+                .contains(&"NitroMmkvRegistration".to_owned())
+        );
+
+        let rendered = generated.targets.join("\n");
+        assert!(rendered.contains("name: \"NitroMmkv_Cxx\""));
+        assert!(rendered.contains("name: \"NitroMmkv\""));
+        assert!(rendered.contains("name: \"NitroMmkvRegistration\""));
+        assert!(rendered.contains(".interoperabilityMode(.Cxx)"));
+
+        let pkg_swift = xdev_core::overlay::render_app_package_swift(
+            "MusicApp",
+            "16.4",
+            &[],
+            &BTreeMap::new(),
+            &generated.targets,
+            &generated.app_dependencies,
+            &[],
+        );
+        assert!(pkg_swift.contains("name: \"MusicApp\""));
+        assert!(pkg_swift.contains("\"NitroMmkvRegistration\""));
+    }
 }

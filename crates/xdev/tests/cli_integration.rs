@@ -189,3 +189,111 @@ fn invalid_flag_with_json_emits_valid_json_on_stdout_only() {
     assert_eq!(parsed["ok"], false);
     assert_eq!(parsed["code"], "invalid_argument");
 }
+
+#[cfg(unix)]
+fn write_mock_doctor_toolchain(
+    root: &std::path::Path,
+) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+
+    let runtime_res = root.join("swift-root/usr/lib/swift");
+    fs::create_dir_all(&runtime_res)?;
+    fs::create_dir_all(root.join("swift-root/usr/include/swift"))?;
+    fs::write(root.join("swift-root/usr/include/swift/bridging"), "//\n")?;
+
+    let sdk_bundle = root.join("darwin.artifactbundle");
+    fs::create_dir_all(sdk_bundle.join("iPhoneOS.sdk"))?;
+    fs::create_dir_all(sdk_bundle.join("swift-res/clang/17/lib/darwin"))?;
+    fs::write(sdk_bundle.join("toolset-swb.json"), "{}\n")?;
+    fs::write(
+        sdk_bundle.join("iPhoneOS.sdk/SDKSettings.json"),
+        r#"{"Version":"18.4"}"#,
+    )?;
+    fs::write(
+        sdk_bundle.join("swift-res/clang/17/lib/darwin/libclang_rt.ios.a"),
+        "ar\n",
+    )?;
+    fs::write(
+        sdk_bundle.join("swift-sdk.json"),
+        r#"{"targetTriples":{"arm64-apple-ios":{"sdkRootPath":"iPhoneOS.sdk","swiftResourcesPath":"swift-res/iphoneos"}}}"#,
+    )?;
+
+    let compiler_script = format!(
+        "#!/bin/sh\nprintf '%s\\n' '{{\"paths\":{{\"runtimeResourcePath\":\"{}\"}}}}'\n",
+        runtime_res.display()
+    );
+    for (name, body) in [
+        ("swift", "#!/bin/sh\necho 'Swift version 6.2.0'\n"),
+        ("swiftc", compiler_script.as_str()),
+        ("xtool", "#!/bin/sh\necho 'xtool 1.24.0'\n"),
+        ("bun", "#!/bin/sh\necho '1.3.0'\n"),
+    ] {
+        let p = bin_dir.join(name);
+        fs::write(&p, body)?;
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok((bin_dir, sdk_bundle))
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_nitro_ui_succeeds_without_node_or_ruby_on_isolated_path() {
+    let dir = TempDir::new().unwrap();
+    let (bin_dir, sdk_bundle) = write_mock_doctor_toolchain(dir.path()).unwrap();
+
+    let nitro_proj = dir.path().join("nitro-app");
+    fs::create_dir_all(&nitro_proj).unwrap();
+    fs::write(
+        nitro_proj.join("package.json"),
+        r#"{"name":"nitro-fixture","dependencies":{"nitro-ui-cli":"0.2.0"}}"#,
+    )
+    .unwrap();
+    fs::write(nitro_proj.join("app.json"), r#"{"name":"NitroFixture"}"#).unwrap();
+
+    let empty_home = dir.path().join("home");
+    fs::create_dir_all(&empty_home).unwrap();
+    let nitro_out = Command::new(xdev_bin())
+        .args(["doctor", nitro_proj.to_str().unwrap(), "--json"])
+        .env("PATH", &bin_dir)
+        .env("HOME", &empty_home)
+        .env("XTOOLBOX_DARWIN_SDK", &sdk_bundle)
+        .env_remove("XTOOLBOX_HOME")
+        .env_remove("XTOOLBOX_SWIFT")
+        .env_remove("XTOOLBOX_XTOOL")
+        .output()
+        .unwrap();
+    assert!(
+        nitro_out.status.success(),
+        "NitroUI doctor should succeed without node/ruby: stderr={}, stdout={}",
+        String::from_utf8_lossy(&nitro_out.stderr),
+        String::from_utf8_lossy(&nitro_out.stdout)
+    );
+    assert_eq!(nitro_out.stderr, [] as [u8; 0]);
+    let parsed: serde_json::Value = serde_json::from_slice(&nitro_out.stdout).unwrap();
+    assert_eq!(parsed["xtool_meets_floor"], true);
+    assert!(parsed["bun_bin"].as_str().is_some());
+    assert!(parsed["node_bin"].is_null());
+
+    // An Expo project without node must still fail `doctor <expo-dir>`.
+    let expo_proj = dir.path().join("expo-app");
+    fs::create_dir_all(&expo_proj).unwrap();
+    fs::write(
+        expo_proj.join("package.json"),
+        r#"{"name":"expo-fixture","dependencies":{"expo":"~58.0.26"}}"#,
+    )
+    .unwrap();
+    let expo_out = Command::new(xdev_bin())
+        .args(["doctor", expo_proj.to_str().unwrap(), "--json"])
+        .env("PATH", &bin_dir)
+        .env("HOME", &empty_home)
+        .env("XTOOLBOX_DARWIN_SDK", &sdk_bundle)
+        .env_remove("XTOOLBOX_HOME")
+        .env_remove("XTOOLBOX_SWIFT")
+        .env_remove("XTOOLBOX_XTOOL")
+        .output()
+        .unwrap();
+    assert!(!expo_out.status.success());
+}

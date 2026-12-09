@@ -6,22 +6,29 @@
 
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, emit_error, execute, parse_command};
 use xdev_core::detect::detect_project;
 use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::fingerprint::{FingerprintContext, NativeBuildCache, compute_native_fingerprint};
 use xdev_core::model::{
-    BundleMode, BundlerPolicy, CacheResetPolicy, HostPlatform, MetroHostMode, MinifyPolicy,
-    NetworkMode, OutputFormat, ProjectKind, RunIosOptions, StartOptions, StartPlatforms,
-    StartRuntimeTarget, TransportScheme,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform, InstallPolicy, MetroHostMode,
+    OutputFormat, ProjectKind, RunIosOptions, StartOptions,
 };
+use xdev_core::podspec::podspec_needs_ruby;
 use xdev_runtime::bare_rn::run_linux_bare_rn_build;
+use xdev_runtime::build_common::{install_prebuilt_binary, resolve_build_root};
 use xdev_runtime::expo_build::run_linux_expo_build;
-use xdev_runtime::metro::{run_dev_client_fast_path, run_linux_start};
-use xdev_runtime::nitro_ui::run_linux_nitro_ui_build;
+use xdev_runtime::metro::{
+    resolve_advertise_host, run_dev_client_fast_path, run_linux_start, start_options_from_run_ios,
+};
+use xdev_runtime::nitro_ui::{read_nitro_ui_app_config, run_linux_nitro_ui_build};
 use xdev_runtime::passthrough::{
     execute_passthrough, plan_run_ios_passthrough, plan_start_passthrough,
 };
@@ -79,12 +86,34 @@ fn main() -> ExitCode {
     let mut stderr = io::stderr().lock();
 
     let code = match parse_command(&args, &cwd) {
-        Ok(Command::Doctor { output_format: fmt }) => {
-            run_doctor(host, &env, fmt, &mut stdout, &mut stderr)
-        }
+        Ok(Command::Doctor {
+            project_dir,
+            output_format: fmt,
+        }) => run_doctor(
+            project_dir.as_deref(),
+            &cwd,
+            host,
+            &env,
+            fmt,
+            &mut stdout,
+            &mut stderr,
+        ),
         Ok(Command::Devices { output_format: fmt }) => {
             run_devices(&env, fmt, &mut stdout, &mut stderr)
         }
+        Ok(Command::Fingerprint {
+            project_dir,
+            configuration,
+            output_format: fmt,
+        }) => run_fingerprint(
+            &project_dir,
+            configuration,
+            host,
+            &env,
+            fmt,
+            &mut stdout,
+            &mut stderr,
+        ),
         Ok(Command::Plan {
             project_dir,
             configuration,
@@ -112,14 +141,19 @@ fn main() -> ExitCode {
 }
 
 fn run_doctor(
+    project_dir: Option<&Path>,
+    cwd: &Path,
     host: HostPlatform,
     env: &EnvSnapshot,
     output_format: OutputFormat,
     stdout: &mut dyn Write,
-    _stderr: &mut dyn Write,
+    stderr: &mut dyn Write,
 ) -> u8 {
     let probe = probe_toolchain(host, env);
-    let ready = host == HostPlatform::MacOs || probe.ready_for_linux_build();
+    let ready = match evaluate_doctor_readiness(project_dir, cwd, host, &probe) {
+        Ok(ok) => ok,
+        Err(err) => return emit_error(&err, output_format, stdout, stderr),
+    };
     let write_res = match output_format {
         OutputFormat::Json => serde_json::to_string_pretty(&probe).map_or_else(
             |_| Err(io::Error::other("json error")),
@@ -131,6 +165,116 @@ fn run_doctor(
         return EXIT_ERROR;
     }
     if ready { EXIT_OK } else { EXIT_ERROR }
+}
+
+fn evaluate_doctor_readiness(
+    project_dir: Option<&Path>,
+    cwd: &Path,
+    host: HostPlatform,
+    probe: &ToolchainProbe,
+) -> Result<bool, XdevError> {
+    if let Some(dir) = project_dir {
+        let summary = detect_project(dir, host)?;
+        let needs_ruby = project_podspecs_need_ruby(dir, summary.kind);
+        return Ok(host == HostPlatform::MacOs
+            || probe.ready_for_project_linux_build(summary.kind, needs_ruby));
+    }
+    if let Ok(summary) = detect_project(cwd, host) {
+        let needs_ruby = project_podspecs_need_ruby(cwd, summary.kind);
+        return Ok(host == HostPlatform::MacOs
+            || probe.ready_for_project_linux_build(summary.kind, needs_ruby));
+    }
+    Ok(host == HostPlatform::MacOs || probe.ready_for_linux_build())
+}
+
+fn project_podspecs_need_ruby(project_dir: &Path, kind: ProjectKind) -> bool {
+    if matches!(kind, ProjectKind::NitroUi | ProjectKind::SwiftPackage) {
+        return false;
+    }
+    let ios_dir = project_dir.join("ios");
+    let ios_opt = ios_dir.is_dir().then_some(ios_dir.as_path());
+    if dir_has_ruby_podspec(&ios_dir, project_dir, ios_opt) {
+        return true;
+    }
+    let nm_dir = project_dir.join("node_modules");
+    let Ok(entries) = fs::read_dir(&nm_dir) else {
+        return false;
+    };
+    let mut checked = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
+            continue;
+        }
+        if name_str.starts_with('@') {
+            if check_scoped_nm_podspecs(&path, project_dir, ios_opt, &mut checked) {
+                return true;
+            }
+        } else if check_pkg_dir_podspecs(&path, project_dir, ios_opt) {
+            return true;
+        }
+        checked += 1;
+        if checked >= 512 {
+            break;
+        }
+    }
+    false
+}
+
+fn check_scoped_nm_podspecs(
+    scope_dir: &Path,
+    project_dir: &Path,
+    ios_opt: Option<&Path>,
+    checked: &mut usize,
+) -> bool {
+    let Ok(entries) = fs::read_dir(scope_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() && check_pkg_dir_podspecs(&path, project_dir, ios_opt) {
+            return true;
+        }
+        *checked += 1;
+        if *checked >= 512 {
+            break;
+        }
+    }
+    false
+}
+
+fn check_pkg_dir_podspecs(pkg_dir: &Path, project_dir: &Path, ios_opt: Option<&Path>) -> bool {
+    for sub in [
+        pkg_dir.to_path_buf(),
+        pkg_dir.join("ios"),
+        pkg_dir.join("apple"),
+    ] {
+        if dir_has_ruby_podspec(&sub, project_dir, ios_opt) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_has_ruby_podspec(dir: &Path, project_dir: &Path, ios_opt: Option<&Path>) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path.extension().and_then(|e| e.to_str()) == Some("podspec")
+            && podspec_needs_ruby(&path, Some(project_dir), ios_opt)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn write_human_doctor(probe: &ToolchainProbe, stdout: &mut dyn Write) -> io::Result<()> {
@@ -154,11 +298,132 @@ fn write_human_doctor(probe: &ToolchainProbe, stdout: &mut dyn Write) -> io::Res
             .as_ref()
             .map_or("missing", |s| s.sdk_version.as_str())
     )?;
+    writeln!(
+        stdout,
+        "node: {}",
+        probe
+            .node_bin
+            .as_ref()
+            .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
+    )?;
+    writeln!(
+        stdout,
+        "bun: {}",
+        probe
+            .bun_bin
+            .as_ref()
+            .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
+    )?;
+    writeln!(
+        stdout,
+        "ruby: {}",
+        probe
+            .ruby_bin
+            .as_ref()
+            .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
+    )?;
     writeln!(stdout, "usbmuxd: {}", probe.usbmuxd_available)?;
     for issue in &probe.issues {
         writeln!(stdout, "issue: {issue}")?;
     }
     Ok(())
+}
+
+fn run_fingerprint(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let summary = match detect_project(project_dir, host) {
+        Ok(s) => s,
+        Err(err) => return emit_error(&err, output_format, stdout, stderr),
+    };
+    let ctx = build_cli_fingerprint_context(project_dir, summary.kind, configuration, host, env);
+    let fp = match compute_native_fingerprint(project_dir, &ctx) {
+        Ok(val) => val,
+        Err(err) => return emit_error(&err, output_format, stdout, stderr),
+    };
+    let cache_path = resolve_build_root(project_dir, env).join("fingerprint-cache.json");
+    let cache_hit = NativeBuildCache::load_or_empty(&cache_path)
+        .is_ok_and(|cache| cache.lookup_valid(&fp.sha256).is_some());
+    let payload = serde_json::json!({
+        "sha256": fp.sha256,
+        "files_hashed": fp.files_hashed,
+        "kind": fp.kind,
+        "configuration": fp.configuration,
+        "cache_hit": cache_hit,
+    });
+    match output_format {
+        OutputFormat::Json => match serde_json::to_string_pretty(&payload) {
+            Ok(json) => {
+                if writeln!(stdout, "{json}").is_ok() {
+                    EXIT_OK
+                } else {
+                    EXIT_ERROR
+                }
+            }
+            Err(_) => EXIT_ERROR,
+        },
+        OutputFormat::Human => {
+            if writeln!(
+                stdout,
+                "fingerprint: {} (files: {}, kind: {:?}, cache_hit: {cache_hit})",
+                fp.sha256, fp.files_hashed, fp.kind
+            )
+            .is_ok()
+            {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            }
+        }
+    }
+}
+
+fn build_cli_fingerprint_context(
+    project_dir: &Path,
+    kind: ProjectKind,
+    configuration: BuildConfiguration,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+) -> FingerprintContext {
+    let probe = probe_toolchain(host, env);
+    let excluded_modules = env.exclude_expo.as_deref().map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    let extra_native_dirs = if kind == ProjectKind::NitroUi {
+        read_nitro_ui_app_config(project_dir)
+            .map_or_default(|cfg| vec![PathBuf::from(cfg.ios.project)])
+    } else {
+        Vec::new()
+    };
+    let packager_host = if configuration == BuildConfiguration::Release {
+        env.packager_hostname.clone()
+    } else {
+        Some(resolve_advertise_host(MetroHostMode::Lan, env))
+    };
+    FingerprintContext {
+        kind,
+        configuration,
+        scheme: None,
+        metro_port: Some(8081),
+        packager_host,
+        bundler_policy: Some(BundlerPolicy::Start),
+        swift_version: probe.swift_version,
+        darwin_sdk_version: probe.darwin_sdk.map(|s| s.sdk_version),
+        xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        xtool_version: probe.xtool_version,
+        excluded_modules,
+        extra_native_dirs,
+    }
 }
 
 fn run_devices(
@@ -211,10 +476,6 @@ fn run_ios_command(
         Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
     };
 
-    if let Some(ipa_path) = &options.dev_client_ipa {
-        return run_dev_client_cli(summary.kind, ipa_path, options, host, env, stdout, stderr);
-    }
-
     if host == HostPlatform::MacOs {
         return match plan_run_ios_passthrough(summary.kind, options)
             .and_then(|inv| execute_passthrough(&inv))
@@ -225,7 +486,15 @@ fn run_ios_command(
     }
 
     let probe = probe_toolchain(host, env);
-    match summary.kind {
+    if let Some(binary_path) = &options.binary {
+        return run_binary_install_cli(binary_path, options, &probe, env, stdout, stderr);
+    }
+
+    if let Some(ipa_path) = &options.dev_client_ipa {
+        return run_dev_client_cli(summary.kind, ipa_path, options, host, env, stdout, stderr);
+    }
+
+    let build_exit = match summary.kind {
         ProjectKind::Expo => match run_linux_expo_build(options, &probe, env) {
             Ok(report) => emit_json_or_human_build(&report, options.output_format, stdout),
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
@@ -245,12 +514,73 @@ fn run_ios_command(
             );
             emit_error(&err, options.output_format, stdout, stderr)
         }
+    };
+    if build_exit != EXIT_OK || !should_auto_start_metro(summary.kind, options) {
+        return build_exit;
+    }
+    if metro_port_is_listening(options.port) {
+        return EXIT_OK;
+    }
+    let start_opts = start_options_from_run_ios(options);
+    match run_linux_start(summary.kind, &start_opts, &probe, env, stderr) {
+        Ok(code) => code,
+        Err(err) => emit_error(&err, options.output_format, stdout, stderr),
     }
 }
 
+fn run_binary_install_cli(
+    binary_path: &Path,
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match install_prebuilt_binary(binary_path, options, probe, env) {
+        Ok((app_name, bundle_identifier)) => {
+            let installed = options.device != DeviceSelector::GenericBuildOnly;
+            let report = serde_json::json!({
+                "app_name": app_name,
+                "bundle_identifier": bundle_identifier,
+                "binary_path": binary_path,
+                "installed": installed,
+            });
+            let res = match options.output_format {
+                OutputFormat::Json => serde_json::to_string_pretty(&report).map_or_else(
+                    |_| Err(io::Error::other("json error")),
+                    |json| writeln!(stdout, "{json}"),
+                ),
+                OutputFormat::Human => writeln!(
+                    stdout,
+                    "installed binary {app_name} ({bundle_identifier}) from {}",
+                    binary_path.display()
+                ),
+            };
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+        Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+    }
+}
+
+const fn should_auto_start_metro(kind: ProjectKind, options: &RunIosOptions) -> bool {
+    matches!(
+        kind,
+        ProjectKind::Expo | ProjectKind::BareReactNative | ProjectKind::NitroUi
+    ) && matches!(options.configuration, BuildConfiguration::Debug)
+        && matches!(options.output_format, OutputFormat::Human)
+        && matches!(options.install, InstallPolicy::Install)
+        && matches!(options.bundler, BundlerPolicy::Start)
+        && !matches!(options.device, DeviceSelector::GenericBuildOnly)
+}
+
+fn metro_port_is_listening(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
 fn run_plan(
-    project_dir: &std::path::Path,
-    configuration: xdev_core::model::BuildConfiguration,
+    project_dir: &Path,
+    configuration: BuildConfiguration,
     host: HostPlatform,
     env: &EnvSnapshot,
     output_format: OutputFormat,
@@ -335,7 +665,7 @@ fn emit_json_or_human_nitro_build(
 
 fn run_dev_client_cli(
     kind: ProjectKind,
-    ipa_path: &std::path::Path,
+    ipa_path: &Path,
     options: &RunIosOptions,
     host: HostPlatform,
     env: &EnvSnapshot,
@@ -343,15 +673,7 @@ fn run_dev_client_cli(
     stderr: &mut dyn Write,
 ) -> u8 {
     let probe = probe_toolchain(host, env);
-    let start_opts = start_options_from_run_ios(options);
-    match run_dev_client_fast_path(
-        kind,
-        ipa_path,
-        &start_opts,
-        options.bundler == BundlerPolicy::Start,
-        &probe,
-        env,
-    ) {
+    match run_dev_client_fast_path(kind, ipa_path, options, &probe, env, stderr) {
         Ok((info, code)) => {
             if options.output_format == OutputFormat::Json
                 && let Ok(json) = serde_json::to_string_pretty(&info)
@@ -362,30 +684,6 @@ fn run_dev_client_cli(
             code
         }
         Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-    }
-}
-
-fn start_options_from_run_ios(options: &RunIosOptions) -> StartOptions {
-    StartOptions {
-        project_dir: options.project_dir.clone(),
-        platforms: StartPlatforms {
-            ios: true,
-            android: false,
-            web: false,
-        },
-        runtime_target: StartRuntimeTarget::DevClient,
-        cache_reset: CacheResetPolicy::Keep,
-        max_workers: None,
-        bundle_mode: BundleMode::Development,
-        minify: MinifyPolicy::Default,
-        host_mode: MetroHostMode::Lan,
-        tunnel_provider: None,
-        network_mode: NetworkMode::Online,
-        transport: TransportScheme::Http,
-        scheme: options.scheme.clone(),
-        port: options.port,
-        private_key_path: None,
-        output_format: options.output_format,
     }
 }
 
@@ -411,7 +709,7 @@ fn run_start_command(
     }
 
     let probe = probe_toolchain(host, env);
-    match run_linux_start(summary.kind, options, &probe, env) {
+    match run_linux_start(summary.kind, options, &probe, env, stderr) {
         Ok(code) => code,
         Err(err) => emit_error(&err, options.output_format, stdout, stderr),
     }

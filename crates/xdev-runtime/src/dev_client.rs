@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use flate2::read::DeflateDecoder;
 use plist::Value;
 use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::model::DeviceSelector;
 
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_CD_SIG: u32 = 0x0201_4b50;
@@ -89,12 +90,29 @@ pub fn install_dev_client_ipa(
     ipa_path: &Path,
     xtool_bin: &Path,
 ) -> Result<DevClientIpaInfo, XdevError> {
+    install_dev_client_ipa_for_device(ipa_path, xtool_bin, &DeviceSelector::Auto)
+}
+
+/// Validates and installs a prebuilt Dev Client `.ipa` onto `device` via `xtool install [--udid]`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if IPA inspection fails or `xtool install` exits non-zero.
+pub fn install_dev_client_ipa_for_device(
+    ipa_path: &Path,
+    xtool_bin: &Path,
+    device: &DeviceSelector,
+) -> Result<DevClientIpaInfo, XdevError> {
     let info = inspect_dev_client_ipa(ipa_path)?;
-    let status = Command::new(xtool_bin)
-        .arg("install")
+    let mut cmd = Command::new(xtool_bin);
+    cmd.arg("install");
+    if let DeviceSelector::Named(udid) = device {
+        cmd.arg("--udid").arg(udid);
+    }
+    let status = cmd
         .arg(ipa_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
+        .stdout(crate::toolchain::child_stderr_stdio())
         .stderr(Stdio::inherit())
         .status()
         .map_err(|err| {

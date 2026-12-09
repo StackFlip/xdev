@@ -11,19 +11,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use xdev_core::autolinking::{RnAutolinkingManifest, parse_rn_autolinking};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
+    fingerprint_app_dir,
 };
 use xdev_core::macho::{
     FabricAuditReport, RpathAuditReport, verify_app_rpath_dependencies, verify_fabric_components,
 };
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy,
-    ProjectKind, RunIosOptions,
+    MetroHostMode, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, prepare_react_header_bridge, relative_path, render_app_package_swift,
@@ -32,12 +32,21 @@ use xdev_core::overlay::{
 use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
-use crate::artifacts::{ensure_artifact_extracted, maven_artifact_urls, resolve_hermes_version};
+use crate::artifacts::{
+    fetch_maven_artifact_set, maven_artifact_urls_with_base, resolve_hermes_version,
+    resolve_maven_base_url,
+};
+use crate::build_common::{
+    artifact_fetch_policy, capture_checked_cmd, copy_app_bundle_to, install_and_launch_app,
+    prepend_swift_path, resolve_build_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build, run_xtool_dev_run,
+};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
     prepare_codegen_targets, prepare_rn_library_targets,
 };
-use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
+use crate::metro::resolve_advertise_host;
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
 /// Structured report emitted after a Stage 3 bare React Native Linux build.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -139,27 +148,66 @@ pub fn run_linux_bare_rn_build(
     env: &EnvSnapshot,
 ) -> Result<BareRnBuildReport, XdevError> {
     let (swift_bin, swift_cpp_inc, xtool_bin, node_bin) = require_bare_rn_tools(probe)?;
-    let build_dir = env
-        .xdev_build_dir
-        .clone()
-        .unwrap_or_else(|| options.project_dir.join(".xdev/build"));
+    let build_dir = resolve_build_root(&options.project_dir, env);
     let build_root = SafeOutputRoot::open_or_create(&build_dir)?;
-    let cache_dir = resolve_bare_rn_cache_dir(env, build_root.path());
-    let frameworks_dir = build_root.path().join("frameworks");
+    let cache_dir = resolve_shared_cache_dir(env, build_root.path());
+    let frameworks_dir = resolve_shared_frameworks_dir(env, build_root.path());
     let fp_cache_path = build_root.path().join("fingerprint-cache.json");
 
-    let fingerprint = compute_bare_rn_fingerprint(&options.project_dir, options, probe)?;
+    let packager_host = resolve_bare_rn_packager_host(options, env);
+    let fingerprint =
+        compute_bare_rn_fingerprint(&options.project_dir, options, probe, packager_host.clone())?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
-    let swift_path = prepend_path_dir(swift_bin, &env.path);
+    let swift_path = prepend_swift_path(swift_bin, &env.path);
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
 
     if options.build_cache == BuildCachePolicy::Reuse
         && let Some(hit) = fp_cache.lookup_valid(&fingerprint)
     {
-        return reuse_cached_bare_rn_build(hit, xtool_bin, &swift_path, should_install);
+        return reuse_cached_bare_rn_build(options, hit, xtool_bin, &swift_path, should_install);
     }
 
+    build_and_record_bare_rn(
+        options,
+        probe,
+        env,
+        &build_root,
+        &cache_dir,
+        &frameworks_dir,
+        &fp_cache_path,
+        &mut fp_cache,
+        &fingerprint,
+        packager_host.as_deref(),
+        swift_cpp_inc,
+        xtool_bin,
+        &node_bin,
+        &swift_path,
+        should_install,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs bare RN preparation, Maven fetch, and SwiftPM build under 70 lines"
+)]
+fn build_and_record_bare_rn(
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    build_root: &SafeOutputRoot,
+    cache_dir: &Path,
+    frameworks_dir: &Path,
+    fp_cache_path: &Path,
+    fp_cache: &mut NativeBuildCache,
+    fingerprint: &str,
+    packager_host: Option<&str>,
+    swift_cpp_inc: &Path,
+    xtool_bin: &Path,
+    node_bin: &Path,
+    swift_path: &str,
+    should_install: bool,
+) -> Result<BareRnBuildReport, XdevError> {
     let rn_root = resolve_rn_root(node_bin, &options.project_dir)?;
     let rn_version = read_pkg_version(&rn_root)?;
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
@@ -188,31 +236,44 @@ pub fn run_linux_bare_rn_build(
     let core_fw = fetch_bare_rn_frameworks(
         &rn_version,
         &hermes_version,
-        &cache_dir,
-        &frameworks_dir,
+        cache_dir,
+        frameworks_dir,
         options.configuration,
+        env,
     )?;
-    let header_bridge = prepare_react_header_bridge(&build_root, &core_fw.react)?;
+    let header_bridge = prepare_react_header_bridge(build_root, &core_fw.react)?;
 
     let mut report = assemble_and_build_bare_rn(
         options,
-        &build_root,
-        &frameworks_dir,
+        build_root,
+        frameworks_dir,
         &codegen_dir,
         &rn_manifest,
         &core_fw,
         &header_bridge,
         &js_bundle,
+        &assets_dir,
+        fingerprint,
         swift_cpp_inc,
+        probe.ruby_bin.as_deref(),
         xtool_bin,
-        &swift_path,
+        swift_path,
         &rn_minor,
-        env.packager_hostname.as_deref(),
+        packager_host,
         should_install,
     )?;
     fingerprint.clone_into(&mut report.fingerprint);
-    record_bare_rn_cache(&mut fp_cache, &fp_cache_path, &report)?;
+    record_bare_rn_cache(fp_cache, fp_cache_path, &report)?;
     Ok(report)
+}
+
+fn resolve_bare_rn_packager_host(options: &RunIosOptions, env: &EnvSnapshot) -> Option<String> {
+    if options.configuration == BuildConfiguration::Release
+        || options.bundler == BundlerPolicy::Skip
+    {
+        return env.packager_hostname.clone();
+    }
+    Some(resolve_advertise_host(MetroHostMode::Lan, env))
 }
 
 #[expect(
@@ -228,7 +289,10 @@ fn assemble_and_build_bare_rn(
     core_fw: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
     js_bundle: &Path,
+    assets_dir: &Path,
+    fingerprint: &str,
     swift_cpp_inc: &Path,
+    ruby_bin: Option<&Path>,
     xtool_bin: &Path,
     swift_path: &str,
     rn_minor: &str,
@@ -244,6 +308,7 @@ fn assemble_and_build_bare_rn(
     let installed_rn_packages: BTreeSet<String> =
         rn_manifest.dependencies.keys().cloned().collect();
     let ctx = BuildContext {
+        project_dir: &options.project_dir,
         app_root: &app_root,
         frameworks_root: frameworks_dir,
         codegen_ios_dir: &codegen_dir.join("build/generated/ios"),
@@ -255,26 +320,28 @@ fn assemble_and_build_bare_rn(
         rn_minor,
         configuration: options.configuration,
         project_ios_dir: Some(&project_ios),
+        ruby_bin,
         installed_rn_packages: &installed_rn_packages,
     };
 
-    let mut merged = prepare_codegen_targets(&ctx)?;
-    let rn_targets = prepare_rn_library_targets(&ctx, rn_manifest, None)?;
-    merged.targets.extend(rn_targets.targets);
-    merged.app_dependencies.extend(rn_targets.app_dependencies);
-    merged.binary_targets.extend(rn_targets.binary_targets);
-    merged.remote_packages.extend(rn_targets.remote_packages);
-    merged.app_swift_flags.extend(rn_targets.app_swift_flags);
-    merged.pending_packages.extend(rn_targets.pending_packages);
+    let mut merged = merge_bare_rn_targets(&ctx, rn_manifest)?;
 
     let nitro_modules = stage_nitro_interop_bridges(&app_root, rn_manifest)?;
-    copy_app_sources(&app_root, &app_ios_src, &app_name)?;
+    copy_app_sources_and_objc_helper(
+        &app_root,
+        &app_ios_src,
+        &app_name,
+        header_bridge,
+        core_fw,
+        &mut merged,
+    )?;
     let resources = stage_bare_rn_resources(
         &app_root,
         &app_ios_src,
         &app_name,
         &bundle_id,
         js_bundle,
+        assets_dir,
         options.port,
         packager_host,
     )?;
@@ -289,21 +356,83 @@ fn assemble_and_build_bare_rn(
         &resources,
     )?;
 
-    run_xtool_cmd(xtool_bin, &["dev", "build"], app_root.path(), swift_path)?;
-    let app_bundle_path = app_root
+    compile_verify_and_install_bare_rn(
+        options,
+        build_root,
+        &app_root,
+        &app_name,
+        &bundle_id,
+        fingerprint,
+        nitro_modules,
+        xtool_bin,
+        swift_path,
+        should_install,
+    )
+}
+
+fn merge_bare_rn_targets(
+    ctx: &BuildContext<'_>,
+    rn_manifest: &RnAutolinkingManifest,
+) -> Result<GeneratedTargetSet, XdevError> {
+    let mut merged = prepare_codegen_targets(ctx)?;
+    let rn_targets = prepare_rn_library_targets(ctx, rn_manifest, None)?;
+    merged.targets.extend(rn_targets.targets);
+    merged.app_dependencies.extend(rn_targets.app_dependencies);
+    merged.binary_targets.extend(rn_targets.binary_targets);
+    merged.remote_packages.extend(rn_targets.remote_packages);
+    merged.app_swift_flags.extend(rn_targets.app_swift_flags);
+    merged.pending_packages.extend(rn_targets.pending_packages);
+    Ok(merged)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs xtool build, Mach-O gates, USB install, and fingerprint staging under 70 lines"
+)]
+fn compile_verify_and_install_bare_rn(
+    options: &RunIosOptions,
+    build_root: &SafeOutputRoot,
+    app_root: &SafeOutputRoot,
+    app_name: &str,
+    bundle_id: &str,
+    fingerprint: &str,
+    nitro_modules: Vec<String>,
+    xtool_bin: &Path,
+    swift_path: &str,
+    should_install: bool,
+) -> Result<BareRnBuildReport, XdevError> {
+    run_xtool_build(
+        xtool_bin,
+        app_root.path(),
+        swift_path,
+        options.configuration,
+    )?;
+    let built_app_path = app_root
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
-    let (rpath_audit, fabric_audit) = verify_bare_rn_gates(&app_root, &app_bundle_path, &app_name)?;
+    let (rpath_audit, fabric_audit) = verify_bare_rn_gates(app_root, &built_app_path, app_name)?;
     if should_install {
-        run_xtool_cmd(xtool_bin, &["dev", "run"], app_root.path(), swift_path)?;
+        run_xtool_dev_run(
+            xtool_bin,
+            app_root.path(),
+            options.configuration,
+            &options.device,
+            swift_path,
+        )?;
+    }
+    let app_bundle_path =
+        fingerprint_app_dir(build_root.path(), fingerprint).join(format!("{app_name}.app"));
+    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    if let Some(out_path) = &options.output {
+        copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
 
     Ok(BareRnBuildReport {
-        app_name,
-        bundle_identifier: bundle_id,
+        app_name: app_name.to_owned(),
+        bundle_identifier: bundle_id.to_owned(),
         app_bundle_path,
-        fingerprint: String::new(),
+        fingerprint: fingerprint.to_owned(),
         cache_hit: false,
         nitro_modules,
         rpath_audit,
@@ -335,7 +464,7 @@ fn stage_nitro_interop_bridges(
 
 fn require_bare_rn_tools(
     probe: &ToolchainProbe,
-) -> Result<(&Path, &Path, &Path, &Path), XdevError> {
+) -> Result<(&Path, &Path, &Path, PathBuf), XdevError> {
     let swift_bin = probe
         .swift_bin
         .as_deref()
@@ -350,37 +479,23 @@ fn require_bare_rn_tools(
         .xtool_bin
         .as_deref()
         .ok_or_else(|| XdevError::new(ErrorCode::ProjectNotFound, "xtool not found on PATH"))?;
-    let node_bin = probe
-        .node_bin
-        .as_deref()
-        .ok_or_else(|| XdevError::new(ErrorCode::ProjectNotFound, "node not found on PATH"))?;
+    let js_rt = resolve_js_runtime(ProjectKind::BareReactNative, probe)?;
+    let node_bin = probe.node_bin.clone().unwrap_or(js_rt.binary);
     Ok((swift_bin, swift_inc, xtool_bin, node_bin))
-}
-
-fn resolve_bare_rn_cache_dir(env: &EnvSnapshot, build_root: &Path) -> PathBuf {
-    if let Some(explicit) = &env.xdev_cache_dir {
-        return explicit.clone();
-    }
-    if let Some(xtb) = &env.xtoolbox_home {
-        return xtb.join("cache/xdev");
-    }
-    if let Some(home) = &env.home {
-        return home.join(".cache/xdev");
-    }
-    build_root.join("cache")
 }
 
 fn compute_bare_rn_fingerprint(
     project_dir: &Path,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
+    packager_host: Option<String>,
 ) -> Result<String, XdevError> {
     let ctx = FingerprintContext {
         kind: ProjectKind::BareReactNative,
         configuration: options.configuration,
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
-        packager_host: None,
+        packager_host,
         bundler_policy: Some(options.bundler),
         swift_version: probe.swift_version.clone(),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
@@ -393,14 +508,25 @@ fn compute_bare_rn_fingerprint(
 }
 
 fn reuse_cached_bare_rn_build(
+    options: &RunIosOptions,
     hit: &CachedBuildEntry,
     xtool_bin: &Path,
     swift_path: &str,
     should_install: bool,
 ) -> Result<BareRnBuildReport, XdevError> {
     let rpath_audit = verify_app_rpath_dependencies(&hit.app_bundle_path, &hit.app_name)?;
-    if should_install && let Some(pkg_dir) = hit.app_bundle_path.parent().and_then(Path::parent) {
-        run_xtool_cmd(xtool_bin, &["dev", "run"], pkg_dir, swift_path)?;
+    if let Some(out_path) = &options.output {
+        copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
+    }
+    if should_install {
+        install_and_launch_app(
+            xtool_bin,
+            &hit.app_bundle_path,
+            &hit.bundle_identifier,
+            &options.device,
+            swift_path,
+            &[],
+        )?;
     }
     Ok(BareRnBuildReport {
         app_name: hit.app_name.clone(),
@@ -438,7 +564,7 @@ fn resolve_rn_root(node_bin: &Path, project_dir: &Path) -> Result<PathBuf, XdevE
         "const p=require('node:path'); const r=require('node:module').createRequire({:?}); console.log(p.dirname(r.resolve('react-native/package.json')));",
         pkg.to_string_lossy()
     );
-    let out = capture_cmd(node_bin, &["-e", &script], project_dir)?;
+    let out = capture_checked_cmd(node_bin, &["-e", &script], project_dir)?;
     Ok(PathBuf::from(String::from_utf8_lossy(&out).trim()))
 }
 
@@ -468,10 +594,10 @@ fn run_rn_cli_config(
 ) -> Result<(RnAutolinkingManifest, Vec<u8>), XdevError> {
     let local_bin = project_dir.join("node_modules/.bin/react-native");
     let stdout = if local_bin.is_file() {
-        capture_cmd(&local_bin, &["config"], project_dir)?
+        capture_checked_cmd(&local_bin, &["config"], project_dir)?
     } else {
         let cli_js = resolve_rn_root(node_bin, project_dir)?.join("cli.js");
-        capture_cmd(
+        capture_checked_cmd(
             node_bin,
             &[&cli_js.to_string_lossy(), "config"],
             project_dir,
@@ -493,7 +619,7 @@ fn run_bare_rn_codegen(
     fs::write(al_dir.join("autolinking.json"), rn_raw)
         .map_err(|err| XdevError::io(&al_dir, &err))?;
     let script = rn_root.join("scripts/generate-codegen-artifacts.js");
-    run_cmd(
+    run_checked_cmd(
         node_bin,
         &[
             &script.to_string_lossy(),
@@ -505,6 +631,7 @@ fn run_bare_rn_codegen(
             &codegen_dir.to_string_lossy(),
         ],
         project_dir,
+        &[],
     )
 }
 
@@ -531,7 +658,7 @@ fn bundle_bare_rn_js(
     let bundle_s = bundle_out.to_string_lossy().into_owned();
     let assets_s = assets_dir.to_string_lossy().into_owned();
     if local_bin.is_file() {
-        run_cmd(
+        run_checked_cmd(
             &local_bin,
             &[
                 "bundle",
@@ -547,10 +674,11 @@ fn bundle_bare_rn_js(
                 &assets_s,
             ],
             project_dir,
+            &[],
         )
     } else {
         let cli_js = resolve_rn_root(node_bin, project_dir)?.join("cli.js");
-        run_cmd(
+        run_checked_cmd(
             node_bin,
             &[
                 &cli_js.to_string_lossy(),
@@ -567,6 +695,7 @@ fn bundle_bare_rn_js(
                 &assets_s,
             ],
             project_dir,
+            &[],
         )
     }
 }
@@ -577,17 +706,16 @@ fn fetch_bare_rn_frameworks(
     cache_dir: &Path,
     frameworks_dir: &Path,
     config: BuildConfiguration,
+    env: &EnvSnapshot,
 ) -> Result<CoreFrameworkPaths, XdevError> {
-    let specs = maven_artifact_urls(rn_version, hermes_version, config);
-    let (react, _) =
-        ensure_artifact_extracted(&specs.react_core, cache_dir, frameworks_dir, config)?;
-    let (react_dependencies, _) =
-        ensure_artifact_extracted(&specs.react_dependencies, cache_dir, frameworks_dir, config)?;
-    let (hermes, _) = ensure_artifact_extracted(&specs.hermes, cache_dir, frameworks_dir, config)?;
+    let base_url = resolve_maven_base_url(env.xdev_maven_base_url.as_deref());
+    let specs = maven_artifact_urls_with_base(&base_url, rn_version, hermes_version, config);
+    let policy = artifact_fetch_policy(env);
+    let fetched = fetch_maven_artifact_set(&specs, cache_dir, frameworks_dir, config, &policy)?;
     Ok(CoreFrameworkPaths {
-        react,
-        react_dependencies,
-        hermes,
+        react: fetched.react_core.0,
+        react_dependencies: fetched.react_dependencies.0,
+        hermes: fetched.hermes.0,
         expo_jsi: None,
         expo_core: None,
     })
@@ -631,34 +759,92 @@ fn discover_bare_rn_target(
     Ok((app_name, app_ios_src, bundle_id, deployment))
 }
 
-fn copy_app_sources(
+fn copy_app_sources_and_objc_helper(
     app_root: &SafeOutputRoot,
     app_ios_src: &Path,
     app_name: &str,
+    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
+    core_fw: &CoreFrameworkPaths,
+    merged: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
-    let target_dir = app_root.path().join("Sources").join(app_name);
+    let swift_dir = app_root.path().join("Sources").join(app_name);
+    let objc_name = format!("{app_name}_AppObjC");
+    let objc_dir = app_root.path().join("Sources").join(&objc_name);
+    let objc_inc = objc_dir.join("include");
+    let mut swift_count = 0usize;
+    let mut objc_count = 0usize;
+
     let entries = fs::read_dir(app_ios_src).map_err(|err| XdevError::io(app_ios_src, &err))?;
     for entry in entries {
         let entry = entry.map_err(|err| XdevError::io(app_ios_src, &err))?;
         let path = entry.path();
-        if path
+        let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
-        {
-            let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-            app_root.write_if_changed(&target_dir.join(entry.file_name()), &bytes)?;
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("swift") => {
+                swift_count += 1;
+                let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
+                app_root.write_if_changed(&swift_dir.join(entry.file_name()), &bytes)?;
+            }
+            Some("m" | "mm" | "c" | "cpp" | "cc") => {
+                objc_count += 1;
+                let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
+                app_root
+                    .write_if_changed(&objc_dir.join("native").join(entry.file_name()), &bytes)?;
+            }
+            Some("h" | "hpp") => {
+                let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
+                app_root.write_if_changed(&objc_inc.join(entry.file_name()), &bytes)?;
+            }
+            _ => {}
+        }
+    }
+    if objc_count > 0 {
+        app_root.write_if_changed(
+            &objc_inc.join("module.modulemap"),
+            format!("module {objc_name} {{\n  umbrella \".\"\n  export *\n}}\n").as_bytes(),
+        )?;
+        let c_flags = vec![
+            "-ivfsoverlay".to_owned(),
+            header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
+            format!("-I{}", header_bridge.react_headers_dir.display()),
+            format!("-I{}", core_fw.react_dependencies.join("Headers").display()),
+            format!("-I{}", header_bridge.react_forwarding_dir.display()),
+            format!("-I{}", objc_inc.display()),
+            "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
+        ];
+        let mut cxx_flags = c_flags.clone();
+        cxx_flags.push("-std=c++20".to_owned());
+        let deps_json = serde_json::to_string(&merged.app_dependencies).unwrap_or_default();
+        let c_json = serde_json::to_string(&c_flags).unwrap_or_default();
+        let cxx_json = serde_json::to_string(&cxx_flags).unwrap_or_default();
+        merged.targets.push(format!(
+            ".target(name: {objc_name:?}, dependencies: {deps_json}, sources: [\"native\"], publicHeadersPath: \"include\", cSettings: [.unsafeFlags({c_json})], cxxSettings: [.unsafeFlags({cxx_json})], linkerSettings: [.linkedFramework(\"Foundation\"), .linkedFramework(\"UIKit\"), .linkedLibrary(\"c++\"), .unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
+        ));
+        merged.app_dependencies.push(objc_name.clone());
+        if swift_count == 0 {
+            app_root.write_if_changed(
+                &swift_dir.join("EntryStub.swift"),
+                format!("@_exported import {objc_name}\n").as_bytes(),
+            )?;
         }
     }
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages bare RN Info.plist, main.jsbundle, bundle assets, and ip.txt cleanly"
+)]
 fn stage_bare_rn_resources(
     app_root: &SafeOutputRoot,
     app_ios_src: &Path,
     app_name: &str,
     bundle_id: &str,
     js_bundle: &Path,
+    assets_dir: &Path,
     metro_port: u16,
     packager_host: Option<&str>,
 ) -> Result<Vec<String>, XdevError> {
@@ -683,11 +869,51 @@ fn stage_bare_rn_resources(
         app_root.write_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
         staged.push("Resources/main.jsbundle".to_owned());
     }
+    let nested_assets = assets_dir.join("assets");
+    if nested_assets.is_dir() {
+        copy_bare_assets_tree(
+            app_root,
+            &nested_assets,
+            &res_dir.join("assets"),
+            &mut staged,
+        )?;
+    }
     if let Some(host) = packager_host {
         app_root.write_if_changed(&res_dir.join("ip.txt"), format!("{host}\n").as_bytes())?;
         staged.push("Resources/ip.txt".to_owned());
     }
     Ok(staged)
+}
+
+fn copy_bare_assets_tree(
+    app_root: &SafeOutputRoot,
+    src_root: &Path,
+    dst_root: &Path,
+    staged: &mut Vec<String>,
+) -> Result<(), XdevError> {
+    let mut stack = vec![src_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| XdevError::io(&dir, &err))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            let rel = path.strip_prefix(src_root).unwrap_or(&path);
+            let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
+            app_root.write_if_changed(&dst_root.join(rel), &bytes)?;
+            staged.push(format!(
+                "Resources/assets/{}",
+                rel.to_string_lossy().replace('\\', "/")
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[expect(
@@ -800,85 +1026,6 @@ fn verify_bare_rn_gates(
         None
     };
     Ok((rpath, fabric))
-}
-
-fn prepend_path_dir(bin: &Path, existing: &str) -> String {
-    let dir = bin.parent().unwrap_or(bin).display();
-    format!("{dir}:{existing}")
-}
-
-fn run_cmd(program: &Path, args: &[&str], cwd: &Path) -> Result<(), XdevError> {
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(child_stderr_stdio())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed running {}: {err}", program.display()),
-            )
-        })?;
-    if !status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("{} exited with status {status}", program.display()),
-        ));
-    }
-    Ok(())
-}
-
-fn run_xtool_cmd(
-    xtool_bin: &Path,
-    args: &[&str],
-    cwd: &Path,
-    swift_path: &str,
-) -> Result<(), XdevError> {
-    let status = Command::new(xtool_bin)
-        .args(args)
-        .current_dir(cwd)
-        .env("PATH", swift_path)
-        .stdin(Stdio::null())
-        .stdout(child_stderr_stdio())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|err| {
-            XdevError::new(ErrorCode::IoError, format!("failed running xtool: {err}"))
-        })?;
-    if !status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("xtool {args:?} exited with status {status}"),
-        ));
-    }
-    Ok(())
-}
-
-fn capture_cmd(program: &Path, args: &[&str], cwd: &Path) -> Result<Vec<u8>, XdevError> {
-    let out = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed running {}: {err}", program.display()),
-            )
-        })?;
-    if !out.status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!(
-                "{} failed: {}",
-                program.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
-    }
-    Ok(out.stdout)
 }
 
 #[cfg(test)]

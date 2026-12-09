@@ -39,6 +39,8 @@ pub enum Command {
     },
     /// Probe host Swift, Darwin SDK, `xtool`, Ruby, Node, Bun, and `usbmuxd` prerequisites.
     Doctor {
+        /// Optional project directory to evaluate runtime/Ruby requirements against.
+        project_dir: Option<PathBuf>,
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
@@ -105,7 +107,7 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "detect" => parse_detect_args(rest, default_dir),
-        "doctor" => parse_format_only_args("doctor", rest, |fmt| Command::Doctor { output_format: fmt }),
+        "doctor" => parse_doctor_args(rest),
         "devices" => parse_format_only_args("devices", rest, |fmt| Command::Devices { output_format: fmt }),
         "fingerprint" => parse_dir_and_config_args("fingerprint", rest, default_dir, false),
         "plan" => parse_dir_and_config_args("plan", rest, default_dir, true),
@@ -207,6 +209,38 @@ fn parse_dir_and_config_args(
             output_format,
         })
     }
+}
+
+fn parse_doctor_args(args: &[String]) -> Result<Command, XdevError> {
+    let mut project_dir: Option<PathBuf> = None;
+    let mut output_format = OutputFormat::Human;
+
+    for token in args {
+        match token.as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--json" => output_format = OutputFormat::Json,
+            other if other.starts_with('-') => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("unknown flag for doctor: '{other}'"),
+                ));
+            }
+            path_arg => {
+                if project_dir.is_some() {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        format!("unexpected positional argument for doctor: '{path_arg}'"),
+                    ));
+                }
+                project_dir = Some(PathBuf::from(path_arg));
+            }
+        }
+    }
+
+    Ok(Command::Doctor {
+        project_dir,
+        output_format,
+    })
 }
 
 fn parse_format_only_args(
@@ -379,7 +413,7 @@ pub fn execute(
             project_dir,
             output_format,
         } => run_detect(project_dir, host, *output_format, stdout, stderr),
-        Command::Doctor { output_format } => {
+        Command::Doctor { output_format, .. } => {
             emit_runtime_only_error("doctor", *output_format, stdout, stderr)
         }
         Command::Devices { output_format } => {
@@ -744,7 +778,7 @@ pub const fn usage_text() -> &'static str {
 \n\
 USAGE:\n\
   xdev detect [dir] [--json]\n\
-  xdev doctor [--json]\n\
+  xdev doctor [dir] [--json]\n\
   xdev devices [--json]\n\
   xdev fingerprint [dir] [--configuration Debug|Release] [--json]\n\
   xdev plan [dir] [--configuration Debug|Release] [--json]\n\
@@ -988,5 +1022,34 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(parsed["ok"], false);
         assert_eq!(parsed["code"], "stage_unimplemented");
+    }
+
+    #[test]
+    fn parses_doctor_optional_dir_and_json() {
+        let plain = parse_command(&args(&["doctor", "--json"]), Path::new("/w")).unwrap();
+        assert_eq!(
+            plain,
+            Command::Doctor {
+                project_dir: None,
+                output_format: OutputFormat::Json,
+            }
+        );
+
+        let targeted =
+            parse_command(&args(&["doctor", "/tmp/demo", "--json"]), Path::new("/w")).unwrap();
+        assert_eq!(
+            targeted,
+            Command::Doctor {
+                project_dir: Some(PathBuf::from("/tmp/demo")),
+                output_format: OutputFormat::Json,
+            }
+        );
+
+        assert_eq!(
+            parse_command(&args(&["doctor", "a", "b"]), Path::new("/w"))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
     }
 }

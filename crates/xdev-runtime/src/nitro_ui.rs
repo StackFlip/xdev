@@ -7,21 +7,27 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
+    fingerprint_app_dir,
 };
 use xdev_core::macho::{RpathAuditReport, verify_app_rpath_dependencies};
 use xdev_core::model::{
-    BuildCachePolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
+    BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy,
+    MetroHostMode, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{SafeOutputRoot, render_xtool_yml};
 use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
-use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
+use crate::build_common::{
+    copy_app_bundle_to, install_and_launch_app, prepend_swift_path, resolve_build_root,
+    run_checked_cmd, run_xtool_build, run_xtool_build_signed, run_xtool_dev_run,
+};
+use crate::metro::resolve_advertise_host;
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
 /// Parsed `app.json` subset matching `packages/nitro-ui-cli/src/appConfig.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -111,6 +117,42 @@ pub fn read_nitro_ui_app_config(project_dir: &Path) -> Result<NitroUiAppConfig, 
     })
 }
 
+/// Fallback Swift `@main` `AppDelegate` used when the project defines no `AppDelegate.swift`.
+const DEFAULT_NITRO_APP_DELEGATE_DEV: &str = r"import NitroUIApp
+import NitroUIDev
+import NitroUIRuntime
+import UIKit
+
+@main
+final class AppDelegate: NitroUIAppDelegate {
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    nitroUIRegisterAppModules()
+    registerDevLoader()
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+}
+";
+
+/// Fallback `AppDelegate` when `.nitro/native/nitro-ui-dev` is not present.
+const DEFAULT_NITRO_APP_DELEGATE_PROD: &str = r"import NitroUIApp
+import NitroUIRuntime
+import UIKit
+
+@main
+final class AppDelegate: NitroUIAppDelegate {
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    nitroUIRegisterAppModules()
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+}
+";
+
 /// Renders the thin SwiftPM wrapper `Package.swift` linking `.nitro/app` (`NitroUIApp`) cleanly
 /// with zero CocoaPods or Ruby involvement.
 #[must_use]
@@ -118,7 +160,36 @@ pub fn render_nitro_ui_wrapper_package(
     app_name: &str,
     deployment_target: &str,
     nitro_app_pkg_path: &Path,
+    nitro_runtime_pkg_path: Option<&Path>,
+    nitro_dev_pkg_path: Option<&Path>,
 ) -> String {
+    let mut pkg_deps = vec![format!(
+        "        .package(path: {:?}),",
+        nitro_app_pkg_path.to_string_lossy()
+    )];
+    let mut target_deps =
+        vec!["                .product(name: \"NitroUIApp\", package: \"app\"),".to_owned()];
+
+    if let Some(rt_path) = nitro_runtime_pkg_path {
+        pkg_deps.push(format!(
+            "        .package(path: {:?}),",
+            rt_path.to_string_lossy()
+        ));
+        target_deps.push(
+            "                .product(name: \"NitroUIRuntime\", package: \"nitro-ui-runtime\"),"
+                .to_owned(),
+        );
+    }
+    if let Some(dev_path) = nitro_dev_pkg_path {
+        pkg_deps.push(format!(
+            "        .package(path: {:?}),",
+            dev_path.to_string_lossy()
+        ));
+        target_deps.push(
+            "                .product(name: \"NitroUIDev\", package: \"nitro-ui-dev\"),".to_owned(),
+        );
+    }
+
     format!(
         "// swift-tools-version: 6.2\n\
 import PackageDescription\n\
@@ -128,24 +199,25 @@ let package = Package(\n\
     platforms: [.iOS({deployment_target:?})],\n\
     products: [.library(name: {app_name:?}, targets: [{app_name:?}])],\n\
     dependencies: [\n\
-        .package(path: {:?}),\n\
+{}\n\
     ],\n\
     targets: [\n\
         .target(\n\
             name: {app_name:?},\n\
             dependencies: [\n\
-                .product(name: \"NitroUIApp\", package: \"app\"),\n\
+{}\n\
             ],\n\
             swiftSettings: [.interoperabilityMode(.Cxx)]\n\
         ),\n\
     ],\n\
     cxxLanguageStandard: .cxx20\n\
 )\n",
-        nitro_app_pkg_path.to_string_lossy()
+        pkg_deps.join("\n"),
+        target_deps.join("\n"),
     )
 }
 
-/// Executes the Stage 3 Linux NitroUI build pipeline inside `<project_dir>/.xdev/build/nitro-ui`.
+/// Executes the Stage 3 Linux NitroUI build pipeline inside `resolve_build_root(project_dir)`.
 ///
 /// # Errors
 ///
@@ -158,45 +230,61 @@ pub fn run_linux_nitro_ui_build(
 ) -> Result<NitroUiBuildReport, XdevError> {
     let (bun_bin, swift_bin, xtool_bin) = require_nitro_tools(probe)?;
     let app_cfg = read_nitro_ui_app_config(&options.project_dir)?;
-    run_nitro_prepare(bun_bin, &options.project_dir)?;
+    run_nitro_prepare(&bun_bin, &options.project_dir)?;
 
     let xcodeproj_path = options.project_dir.join(&app_cfg.ios.project);
     let (app_name, bundle_id, deployment_target, info_plist_rel) =
         resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg)?;
 
-    let cache_path = options
-        .project_dir
-        .join(".xdev/build/fingerprint-cache.json");
-    let fingerprint = compute_nitro_fingerprint(options, probe, &app_cfg)?;
+    let build_dir = resolve_build_root(&options.project_dir, env);
+    let wrapper_dir = build_dir.join("nitro-ui");
+    let cache_path = build_dir.join("fingerprint-cache.json");
+    let packager_host = resolve_nitro_packager_host(options, env);
+    let fingerprint = compute_nitro_fingerprint(options, probe, &app_cfg, packager_host.clone())?;
     let mut cache = NativeBuildCache::load_or_empty(&cache_path)?;
     let swift_path = prepend_swift_path(swift_bin, &env.path);
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
+    let dev_server_url = nitro_dev_server_url(options, packager_host.as_deref());
 
     if options.build_cache == BuildCachePolicy::Reuse
         && let Some(hit) = cache.lookup_valid(&fingerprint)
     {
-        return reuse_cached_nitro_build(hit, xtool_bin, &swift_path, should_install);
+        return reuse_cached_nitro_build(
+            options,
+            hit,
+            xtool_bin,
+            &swift_path,
+            dev_server_url.as_deref(),
+            should_install,
+        );
     }
 
-    let build_root =
-        SafeOutputRoot::open_or_create(&options.project_dir.join(".xdev/build/nitro-ui"))?;
+    let wrapper_root = SafeOutputRoot::open_or_create(&wrapper_dir)?;
+    let resource_entries = prepare_nitro_runtime_resources(options, &wrapper_root, &bun_bin)?;
     stage_nitro_wrapper_package(
-        &build_root,
+        &wrapper_root,
         &options.project_dir,
         &app_name,
         &bundle_id,
         &deployment_target,
         info_plist_rel.as_deref(),
         options.port,
+        &resource_entries,
     )?;
-    run_xtool_step(xtool_bin, &["dev", "build"], build_root.path(), &swift_path)?;
 
-    let app_bundle_path = build_root
-        .path()
-        .join("xtool")
-        .join(format!("{app_name}.app"));
-    let rpath_audit = verify_nitro_rpath(&app_bundle_path, &app_name)?;
+    let (app_bundle_path, rpath_audit) = compile_and_install_nitro_app(
+        options,
+        &build_dir,
+        &wrapper_root,
+        &app_name,
+        &bundle_id,
+        &fingerprint,
+        xtool_bin,
+        &swift_path,
+        dev_server_url.as_deref(),
+        should_install,
+    )?;
     record_nitro_cache(
         &mut cache,
         &cache_path,
@@ -205,9 +293,6 @@ pub fn run_linux_nitro_ui_build(
         &bundle_id,
         &app_bundle_path,
     )?;
-    if should_install {
-        run_xtool_step(xtool_bin, &["dev", "run"], build_root.path(), &swift_path)?;
-    }
 
     Ok(NitroUiBuildReport {
         app_name,
@@ -220,13 +305,8 @@ pub fn run_linux_nitro_ui_build(
     })
 }
 
-fn require_nitro_tools(probe: &ToolchainProbe) -> Result<(&Path, &Path, &Path), XdevError> {
-    let bun_bin = probe.bun_bin.as_deref().ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "bun not found on PATH (required for `nitro-ui prepare`)",
-        )
-    })?;
+fn require_nitro_tools(probe: &ToolchainProbe) -> Result<(PathBuf, &Path, &Path), XdevError> {
+    let js_rt = resolve_js_runtime(ProjectKind::NitroUi, probe)?;
     let swift_bin = probe
         .swift_bin
         .as_deref()
@@ -235,25 +315,133 @@ fn require_nitro_tools(probe: &ToolchainProbe) -> Result<(&Path, &Path, &Path), 
         .xtool_bin
         .as_deref()
         .ok_or_else(|| XdevError::new(ErrorCode::ProjectNotFound, "xtool not found on PATH"))?;
-    Ok((bun_bin, swift_bin, xtool_bin))
+    Ok((js_rt.binary, swift_bin, xtool_bin))
 }
 
-fn prepend_swift_path(swift_bin: &Path, existing_path: &str) -> String {
-    let dir = swift_bin.parent().unwrap_or(swift_bin).display();
-    format!("{dir}:{existing_path}")
+fn resolve_nitro_packager_host(options: &RunIosOptions, env: &EnvSnapshot) -> Option<String> {
+    if options.configuration == BuildConfiguration::Release
+        || options.bundler == BundlerPolicy::Skip
+    {
+        return env.packager_hostname.clone();
+    }
+    Some(resolve_advertise_host(MetroHostMode::Lan, env))
+}
+
+fn nitro_dev_server_url(options: &RunIosOptions, packager_host: Option<&str>) -> Option<String> {
+    if options.configuration == BuildConfiguration::Debug && options.bundler == BundlerPolicy::Start
+    {
+        let host = packager_host.unwrap_or("127.0.0.1");
+        return Some(format!("http://{host}:{}", options.port));
+    }
+    None
+}
+
+fn prepare_nitro_runtime_resources(
+    options: &RunIosOptions,
+    wrapper_root: &SafeOutputRoot,
+    bun_bin: &Path,
+) -> Result<Vec<String>, XdevError> {
+    if options.configuration != BuildConfiguration::Release
+        && options.bundler != BundlerPolicy::Skip
+    {
+        return Ok(Vec::new());
+    }
+    let res_dir = wrapper_root.path().join("Resources");
+    fs::create_dir_all(&res_dir).map_err(|err| XdevError::io(&res_dir, &err))?;
+    let bundle_out = res_dir.join("main.hbc");
+    let out_str = bundle_out.to_string_lossy().into_owned();
+    let mut args = vec![
+        "run",
+        "nitro-ui",
+        "bundle",
+        "--platform",
+        "ios",
+        "--output",
+        &out_str,
+    ];
+    if options.configuration == BuildConfiguration::Release {
+        args.push("--release");
+    }
+    run_checked_cmd(bun_bin, &args, &options.project_dir, &[])?;
+    Ok(vec!["Resources/main.hbc".to_owned()])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compiles, verifies Mach-O rpaths, installs, and stages fingerprinted .app"
+)]
+fn compile_and_install_nitro_app(
+    options: &RunIosOptions,
+    build_dir: &Path,
+    wrapper_root: &SafeOutputRoot,
+    app_name: &str,
+    bundle_id: &str,
+    fingerprint: &str,
+    xtool_bin: &Path,
+    swift_path: &str,
+    dev_server_url: Option<&str>,
+    should_install: bool,
+) -> Result<(PathBuf, RpathAuditReport), XdevError> {
+    run_xtool_build(
+        xtool_bin,
+        wrapper_root.path(),
+        swift_path,
+        options.configuration,
+    )?;
+    let built_app_path = wrapper_root
+        .path()
+        .join("xtool")
+        .join(format!("{app_name}.app"));
+    let rpath_audit = verify_nitro_rpath(&built_app_path, app_name)?;
+
+    if should_install {
+        if let Some(url) = dev_server_url {
+            run_xtool_build_signed(
+                xtool_bin,
+                wrapper_root.path(),
+                swift_path,
+                options.configuration,
+            )?;
+            install_and_launch_app(
+                xtool_bin,
+                &built_app_path,
+                bundle_id,
+                &options.device,
+                swift_path,
+                &["-NitroUIDevServerURL", url],
+            )?;
+        } else {
+            run_xtool_dev_run(
+                xtool_bin,
+                wrapper_root.path(),
+                options.configuration,
+                &options.device,
+                swift_path,
+            )?;
+        }
+    }
+
+    let app_bundle_path =
+        fingerprint_app_dir(build_dir, fingerprint).join(format!("{app_name}.app"));
+    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    if let Some(out_path) = &options.output {
+        copy_app_bundle_to(&app_bundle_path, out_path)?;
+    }
+    Ok((app_bundle_path, rpath_audit))
 }
 
 fn compute_nitro_fingerprint(
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     app_cfg: &NitroUiAppConfig,
+    packager_host: Option<String>,
 ) -> Result<String, XdevError> {
     let fp_ctx = FingerprintContext {
         kind: ProjectKind::NitroUi,
         configuration: options.configuration,
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
-        packager_host: None,
+        packager_host,
         bundler_policy: Some(options.bundler),
         swift_version: probe.swift_version.clone(),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
@@ -283,14 +471,30 @@ fn verify_nitro_rpath(
 }
 
 fn reuse_cached_nitro_build(
+    options: &RunIosOptions,
     hit: &CachedBuildEntry,
     xtool_bin: &Path,
     swift_path: &str,
+    dev_server_url: Option<&str>,
     should_install: bool,
 ) -> Result<NitroUiBuildReport, XdevError> {
     let rpath_audit = verify_nitro_rpath(&hit.app_bundle_path, &hit.app_name)?;
-    if should_install && let Some(pkg_dir) = hit.app_bundle_path.parent().and_then(Path::parent) {
-        run_xtool_step(xtool_bin, &["dev", "run"], pkg_dir, swift_path)?;
+    if let Some(out_path) = &options.output {
+        copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
+    }
+    if should_install {
+        let launch_args: Vec<&str> = match dev_server_url {
+            Some(url) => vec!["-NitroUIDevServerURL", url],
+            None => Vec::new(),
+        };
+        install_and_launch_app(
+            xtool_bin,
+            &hit.app_bundle_path,
+            &hit.bundle_identifier,
+            &options.device,
+            swift_path,
+            &launch_args,
+        )?;
     }
     Ok(NitroUiBuildReport {
         app_name: hit.app_name.clone(),
@@ -324,26 +528,7 @@ fn record_nitro_cache(
 }
 
 fn run_nitro_prepare(bun_bin: &Path, project_dir: &Path) -> Result<(), XdevError> {
-    let status = Command::new(bun_bin)
-        .args(["run", "nitro-ui", "prepare"])
-        .current_dir(project_dir)
-        .stdin(Stdio::null())
-        .stdout(child_stderr_stdio())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed running `bun run nitro-ui prepare`: {err}"),
-            )
-        })?;
-    if !status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("`nitro-ui prepare` exited with status {status}"),
-        ));
-    }
-    Ok(())
+    run_checked_cmd(bun_bin, &["run", "nitro-ui", "prepare"], project_dir, &[])
 }
 
 fn resolve_nitro_xcode_metadata(
@@ -371,6 +556,10 @@ fn resolve_nitro_xcode_metadata(
     Ok((app_name, bundle_id, deployment, info_plist))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages NitroUI Package.swift, AppDelegate.swift, Info.plist, and xtool.yml"
+)]
 fn stage_nitro_wrapper_package(
     build_root: &SafeOutputRoot,
     project_dir: &Path,
@@ -379,6 +568,7 @@ fn stage_nitro_wrapper_package(
     deployment_target: &str,
     info_plist_rel: Option<&str>,
     port: u16,
+    resources: &[String],
 ) -> Result<(), XdevError> {
     let nitro_app_pkg = project_dir.join(".nitro/app");
     if !nitro_app_pkg.join("Package.swift").is_file() {
@@ -392,64 +582,113 @@ fn stage_nitro_wrapper_package(
         .with_hint("run `bun run nitro-ui prepare` inside the NitroUI project first"));
     }
 
-    let pkg_swift = render_nitro_ui_wrapper_package(app_name, deployment_target, &nitro_app_pkg);
+    let rt_pkg = project_dir.join(".nitro/native/nitro-ui-runtime");
+    let dev_pkg = project_dir.join(".nitro/native/nitro-ui-dev");
+    let rt_opt = rt_pkg
+        .join("Package.swift")
+        .is_file()
+        .then_some(rt_pkg.as_path());
+    let dev_opt = dev_pkg
+        .join("Package.swift")
+        .is_file()
+        .then_some(dev_pkg.as_path());
+
+    let pkg_swift = render_nitro_ui_wrapper_package(
+        app_name,
+        deployment_target,
+        &nitro_app_pkg,
+        rt_opt,
+        dev_opt,
+    );
     build_root.write_if_changed(
         &build_root.path().join("Package.swift"),
         pkg_swift.as_bytes(),
     )?;
+    stage_nitro_app_delegate(
+        build_root,
+        project_dir,
+        app_name,
+        info_plist_rel,
+        dev_opt.is_some(),
+    )?;
+    let info_path = stage_nitro_info_plist(
+        build_root,
+        project_dir,
+        app_name,
+        bundle_id,
+        info_plist_rel,
+        port,
+    )?;
 
-    let info_path = if let Some(rel) = info_plist_rel {
-        let src = project_dir.join(rel);
-        if src.is_file() {
-            let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
-            let vars = BTreeMap::from([
-                ("DEVELOPMENT_LANGUAGE".to_owned(), "en".to_owned()),
-                ("EXECUTABLE_NAME".to_owned(), app_name.to_owned()),
-                ("PRODUCT_MODULE_NAME".to_owned(), app_name.to_owned()),
-                ("PRODUCT_BUNDLE_IDENTIFIER".to_owned(), bundle_id.to_owned()),
-                ("PRODUCT_NAME".to_owned(), app_name.to_owned()),
-                ("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned()),
-                ("RCT_METRO_PORT".to_owned(), port.to_string()),
-            ]);
-            let expanded = prepare_ios_info_plist(&raw, &vars, &[1, 2])?;
-            build_root.write_if_changed(&build_root.path().join("Info.plist"), &expanded)?;
-            Some("Info.plist")
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let yml = render_xtool_yml(bundle_id, info_path, None, &[]);
+    let yml = render_xtool_yml(bundle_id, info_path, None, resources);
     build_root.write_if_changed(&build_root.path().join("xtool.yml"), yml.as_bytes())?;
     Ok(())
 }
 
-fn run_xtool_step(
-    xtool_bin: &Path,
-    args: &[&str],
-    cwd: &Path,
-    path_env: &str,
+fn stage_nitro_app_delegate(
+    build_root: &SafeOutputRoot,
+    project_dir: &Path,
+    app_name: &str,
+    info_plist_rel: Option<&str>,
+    has_dev_pkg: bool,
 ) -> Result<(), XdevError> {
-    let status = Command::new(xtool_bin)
-        .args(args)
-        .current_dir(cwd)
-        .env("PATH", path_env)
-        .stdin(Stdio::null())
-        .stdout(child_stderr_stdio())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|err| {
-            XdevError::new(ErrorCode::IoError, format!("failed running xtool: {err}"))
-        })?;
-    if !status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("xtool {args:?} exited with status {status}"),
-        ));
+    let mut candidates = vec![
+        project_dir
+            .join("ios")
+            .join(app_name)
+            .join("AppDelegate.swift"),
+        project_dir.join("node_modules/nitro-ui-cli/ios/NitroUI/AppDelegate.swift"),
+        project_dir.join("../../packages/nitro-ui-cli/ios/NitroUI/AppDelegate.swift"),
+    ];
+    if let Some(info_rel) = info_plist_rel
+        && let Some(parent) = Path::new(info_rel).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        candidates.insert(0, project_dir.join(parent).join("AppDelegate.swift"));
     }
+
+    let bytes = match candidates.into_iter().find(|p| p.is_file()) {
+        Some(path) => fs::read(&path).map_err(|err| XdevError::io(&path, &err))?,
+        None if has_dev_pkg => DEFAULT_NITRO_APP_DELEGATE_DEV.as_bytes().to_vec(),
+        None => DEFAULT_NITRO_APP_DELEGATE_PROD.as_bytes().to_vec(),
+    };
+    let dst = build_root
+        .path()
+        .join("Sources")
+        .join(app_name)
+        .join("AppDelegate.swift");
+    build_root.write_if_changed(&dst, &bytes)?;
     Ok(())
+}
+
+fn stage_nitro_info_plist(
+    build_root: &SafeOutputRoot,
+    project_dir: &Path,
+    app_name: &str,
+    bundle_id: &str,
+    info_plist_rel: Option<&str>,
+    port: u16,
+) -> Result<Option<&'static str>, XdevError> {
+    let Some(rel) = info_plist_rel else {
+        return Ok(None);
+    };
+    let src = project_dir.join(rel);
+    if !src.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
+    let vars = BTreeMap::from([
+        ("DEVELOPMENT_LANGUAGE".to_owned(), "en".to_owned()),
+        ("EXECUTABLE_NAME".to_owned(), app_name.to_owned()),
+        ("PRODUCT_MODULE_NAME".to_owned(), app_name.to_owned()),
+        ("PRODUCT_BUNDLE_IDENTIFIER".to_owned(), bundle_id.to_owned()),
+        ("PRODUCT_NAME".to_owned(), app_name.to_owned()),
+        ("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned()),
+        ("RCT_METRO_PORT".to_owned(), port.to_string()),
+    ]);
+    let expanded = prepare_ios_info_plist(&raw, &vars, &[1, 2])?;
+    build_root.write_if_changed(&build_root.path().join("Info.plist"), &expanded)?;
+    Ok(Some("Info.plist"))
 }
 
 #[cfg(test)]
@@ -479,12 +718,56 @@ mod tests {
         assert_eq!(cfg.ios.project, "NitroUI Example.xcodeproj");
         assert_eq!(cfg.ios.scheme, "NitroUI Example");
 
-        let pkg =
-            render_nitro_ui_wrapper_package("NitroUIExample", "16.0", Path::new("/app/.nitro/app"));
+        let pkg = render_nitro_ui_wrapper_package(
+            "NitroUIExample",
+            "16.0",
+            Path::new("/app/.nitro/app"),
+            Some(Path::new("/app/.nitro/native/nitro-ui-runtime")),
+            Some(Path::new("/app/.nitro/native/nitro-ui-dev")),
+        );
         assert!(pkg.contains("swift-tools-version: 6.2"));
         assert!(pkg.contains("NitroUIApp"));
+        assert!(pkg.contains("NitroUIRuntime"));
+        assert!(pkg.contains("NitroUIDev"));
         assert!(pkg.contains(".interoperabilityMode(.Cxx)"));
         assert!(pkg.contains("cxxLanguageStandard: .cxx20"));
+    }
+
+    #[test]
+    fn stages_nitro_wrapper_with_app_delegate_and_optional_dev() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join(".nitro/app")).unwrap();
+        fs::write(proj.join(".nitro/app/Package.swift"), "// stub").unwrap();
+        fs::create_dir_all(proj.join(".nitro/native/nitro-ui-runtime")).unwrap();
+        fs::write(
+            proj.join(".nitro/native/nitro-ui-runtime/Package.swift"),
+            "// stub",
+        )
+        .unwrap();
+
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        stage_nitro_wrapper_package(
+            &wrapper,
+            &proj,
+            "MyNitroApp",
+            "dev.stackflip.nitro",
+            "16.0",
+            None,
+            8081,
+            &["Resources/main.hbc".to_owned()],
+        )
+        .unwrap();
+
+        let app_del =
+            fs::read_to_string(wrapper.path().join("Sources/MyNitroApp/AppDelegate.swift"))
+                .unwrap();
+        assert!(app_del.contains("@main"));
+        assert!(app_del.contains("nitroUIRegisterAppModules()"));
+        assert!(!app_del.contains("registerDevLoader"));
+
+        let xtool_yml = fs::read_to_string(wrapper.path().join("xtool.yml")).unwrap();
+        assert!(xtool_yml.contains("Resources/main.hbc"));
     }
 
     #[test]

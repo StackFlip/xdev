@@ -8,7 +8,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use xdev_core::autolinking::{
     EXPO_LINUX_PROVIDER_SCRIPT, ExpoAutolinkingManifest, RnAutolinkingManifest,
@@ -17,6 +16,7 @@ use xdev_core::autolinking::{
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
+    fingerprint_app_dir,
 };
 use xdev_core::macho::{
     ExpoJsiAbiReport, FabricAuditReport, RpathAuditReport, verify_app_rpath_dependencies,
@@ -24,7 +24,7 @@ use xdev_core::macho::{
 };
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy,
-    ProjectKind, RunIosOptions,
+    MetroHostMode, ProjectKind, RebundlePolicy, RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge, relative_path,
@@ -34,7 +34,14 @@ use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::{build_bundle_info_plist, build_xcframework_info_plist};
 
 use crate::artifacts::{
-    ensure_artifact_extracted, extract_tar_gz_safely, maven_artifact_urls, resolve_hermes_version,
+    extract_tar_gz_safely, fetch_maven_artifact_set, maven_artifact_urls_with_base,
+    resolve_hermes_version, resolve_maven_base_url,
+};
+use crate::build_common::{
+    artifact_fetch_policy, capture_checked_cmd, copy_app_bundle_to, copy_dir_recursive,
+    install_and_launch_app, prepend_swift_path, resolve_build_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build, run_xtool_dev_run,
+    xtool_configuration_flag,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
@@ -42,7 +49,8 @@ use crate::expo_targets::{
     prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
     prepare_rn_library_targets,
 };
-use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe, child_stderr_stdio};
+use crate::metro::resolve_advertise_host;
+use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
 /// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.
 const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
@@ -51,9 +59,6 @@ const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
     "expo-dev-menu",
     "expo-dev-menu-interface",
 ];
-
-/// Bounded retries when `xtool dev run` hits Apple's personal-team newly-registered device race.
-const INSTALL_RETRIES_MAX: u32 = 2;
 
 /// Structured report emitted after a Stage 1 Linux Expo build (and optional USB install).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -92,36 +97,100 @@ pub fn run_linux_expo_build(
     let (swift_bin, swift_cpp_inc, xtool_bin, node_bin, sdk) = require_linux_toolchain(probe)?;
     let (build_root, cache_dir, frameworks_dir, fp_cache_path) =
         open_expo_build_dirs(&options.project_dir, env)?;
+    let (expo_root, rn_root, autolinking_root) =
+        resolve_expo_and_rn_roots(node_bin, &options.project_dir)?;
+    ensure_ios_prebuild(node_bin, &options.project_dir, &expo_root)?;
+
     let excludes = compute_excluded_expo_modules(options, env);
-    let fingerprint = compute_expo_fingerprint(&options.project_dir, options, probe, &excludes)?;
+    let packager_host = resolve_expo_packager_host(options, env);
+    let fingerprint = compute_expo_fingerprint(
+        &options.project_dir,
+        options,
+        probe,
+        &excludes,
+        packager_host.clone(),
+    )?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
     if options.build_cache == BuildCachePolicy::Reuse
         && let Some(hit) = fp_cache.lookup_valid(&fingerprint)
     {
-        return reuse_cached_expo_build(options, hit, xtool_bin, swift_bin, env);
+        return reuse_cached_expo_build(
+            options,
+            hit,
+            &build_root,
+            &expo_root,
+            node_bin,
+            xtool_bin,
+            swift_bin,
+            env,
+        );
     }
 
-    let (expo_root, rn_root, autolinking_root) =
-        resolve_expo_and_rn_roots(node_bin, &options.project_dir)?;
-    let rn_version = read_package_version(&rn_root)?;
+    build_and_record_expo_app(
+        options,
+        probe,
+        env,
+        &build_root,
+        &cache_dir,
+        &frameworks_dir,
+        &fp_cache_path,
+        &mut fp_cache,
+        &expo_root,
+        &rn_root,
+        autolinking_root.as_deref(),
+        swift_bin,
+        swift_cpp_inc,
+        xtool_bin,
+        node_bin,
+        sdk,
+        &fingerprint,
+        packager_host.as_deref(),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates JS codegen, Maven fetch, ExpoModulesJSI cross-build, and app assembly"
+)]
+fn build_and_record_expo_app(
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    build_root: &SafeOutputRoot,
+    cache_dir: &Path,
+    frameworks_dir: &Path,
+    fp_cache_path: &Path,
+    fp_cache: &mut NativeBuildCache,
+    expo_root: &Path,
+    rn_root: &Path,
+    autolinking_root: Option<&Path>,
+    swift_bin: &Path,
+    swift_cpp_inc: &Path,
+    xtool_bin: &Path,
+    node_bin: &Path,
+    sdk: &DarwinSdkInfo,
+    fingerprint: &str,
+    packager_host: Option<&str>,
+) -> Result<LinuxExpoBuildReport, XdevError> {
+    let rn_version = read_package_version(rn_root)?;
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
-    let hermes_version = resolve_hermes_version(&rn_root)?;
-    let js_stage =
-        prepare_js_and_codegen(node_bin, &build_root, &expo_root, &rn_root, options, env)?;
+    let hermes_version = resolve_hermes_version(rn_root)?;
+    let js_stage = prepare_js_and_codegen(node_bin, build_root, expo_root, rn_root, options, env)?;
     let base_fw = fetch_maven_core_frameworks(
         &rn_version,
         &hermes_version,
-        &cache_dir,
-        &frameworks_dir,
+        cache_dir,
+        frameworks_dir,
         options.configuration,
+        env,
     )?;
-    let header_bridge = prepare_react_header_bridge(&build_root, &base_fw.react)?;
+    let header_bridge = prepare_react_header_bridge(build_root, &base_fw.react)?;
     let expo_core = build_and_verify_expo_core(
-        &build_root,
-        &frameworks_dir,
+        build_root,
+        frameworks_dir,
         node_bin,
-        &expo_root,
-        &rn_root,
+        expo_root,
+        rn_root,
         &rn_minor,
         &base_fw,
         &header_bridge,
@@ -138,22 +207,25 @@ pub fn run_linux_expo_build(
     };
     let mut report = assemble_and_compile_app(
         options,
-        &build_root,
-        &frameworks_dir,
+        build_root,
+        frameworks_dir,
         &js_stage,
-        &expo_root,
-        autolinking_root.as_deref(),
+        expo_root,
+        autolinking_root,
         &core_frameworks,
         &header_bridge,
         swift_bin,
         swift_cpp_inc,
         xtool_bin,
         node_bin,
+        probe.ruby_bin.as_deref(),
         &rn_minor,
+        fingerprint,
+        packager_host,
         expo_core.jsi_abi,
         env,
     )?;
-    record_expo_fingerprint(&mut fp_cache, &fp_cache_path, &fingerprint, &mut report)?;
+    record_expo_fingerprint(fp_cache, fp_cache_path, fingerprint, &mut report)?;
     Ok(report)
 }
 
@@ -161,28 +233,21 @@ fn open_expo_build_dirs(
     project_dir: &Path,
     env: &EnvSnapshot,
 ) -> Result<(SafeOutputRoot, PathBuf, PathBuf, PathBuf), XdevError> {
-    let build_dir = env
-        .xdev_build_dir
-        .clone()
-        .unwrap_or_else(|| project_dir.join(".xdev/build"));
+    let build_dir = resolve_build_root(project_dir, env);
     let build_root = SafeOutputRoot::open_or_create(&build_dir)?;
     let cache_dir = resolve_shared_cache_dir(env, build_root.path());
-    let frameworks_dir = build_root.path().join("frameworks");
+    let frameworks_dir = resolve_shared_frameworks_dir(env, build_root.path());
     let fp_cache_path = build_root.path().join("fingerprint-cache.json");
     Ok((build_root, cache_dir, frameworks_dir, fp_cache_path))
 }
 
-fn resolve_shared_cache_dir(env: &EnvSnapshot, build_root: &Path) -> PathBuf {
-    if let Some(explicit) = &env.xdev_cache_dir {
-        return explicit.clone();
+fn resolve_expo_packager_host(options: &RunIosOptions, env: &EnvSnapshot) -> Option<String> {
+    if options.configuration == BuildConfiguration::Release
+        || options.bundler == BundlerPolicy::Skip
+    {
+        return env.packager_hostname.clone();
     }
-    if let Some(xtb) = &env.xtoolbox_home {
-        return xtb.join("cache/xdev");
-    }
-    if let Some(home) = &env.home {
-        return home.join(".cache/xdev");
-    }
-    build_root.join("cache")
+    Some(resolve_advertise_host(MetroHostMode::Lan, env))
 }
 
 fn record_expo_fingerprint(
@@ -209,13 +274,14 @@ fn compute_expo_fingerprint(
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     excludes: &[String],
+    packager_host: Option<String>,
 ) -> Result<String, XdevError> {
     let ctx = FingerprintContext {
         kind: ProjectKind::Expo,
         configuration: options.configuration,
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
-        packager_host: None,
+        packager_host,
         bundler_policy: Some(options.bundler),
         swift_version: probe.swift_version.clone(),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
@@ -227,20 +293,45 @@ fn compute_expo_fingerprint(
     Ok(compute_native_fingerprint(project_dir, &ctx)?.sha256)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "reuses cached .app with optional rebundle, --output copy, and xtool install"
+)]
 fn reuse_cached_expo_build(
     options: &RunIosOptions,
     hit: &CachedBuildEntry,
+    build_root: &SafeOutputRoot,
+    expo_root: &Path,
+    node_bin: &Path,
     xtool_bin: &Path,
     swift_bin: &Path,
     env: &EnvSnapshot,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
+    if options.rebundle == RebundlePolicy::UnstableRebundle {
+        rebundle_cached_expo_app(
+            node_bin,
+            build_root,
+            expo_root,
+            options,
+            &hit.app_bundle_path,
+        )?;
+    }
     let rpath_audit = verify_app_rpath_dependencies(&hit.app_bundle_path, &hit.app_name)?;
+    if let Some(out_path) = &options.output {
+        copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
+    }
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
-    if should_install && let Some(app_pkg_dir) = hit.app_bundle_path.parent().and_then(Path::parent)
-    {
-        let swift_path = prepend_swift_to_path(swift_bin, &env.path);
-        install_via_xtool_with_retry(xtool_bin, app_pkg_dir, &swift_path)?;
+    if should_install {
+        let swift_path = prepend_swift_path(swift_bin, &env.path);
+        install_and_launch_app(
+            xtool_bin,
+            &hit.app_bundle_path,
+            &hit.bundle_identifier,
+            &options.device,
+            &swift_path,
+            &[],
+        )?;
     }
     Ok(LinuxExpoBuildReport {
         app_name: hit.app_name.clone(),
@@ -253,6 +344,40 @@ fn reuse_cached_expo_build(
         expo_jsi_abi: None,
         installed: should_install,
     })
+}
+
+fn rebundle_cached_expo_app(
+    node_bin: &Path,
+    build_root: &SafeOutputRoot,
+    expo_root: &Path,
+    options: &RunIosOptions,
+    cached_app: &Path,
+) -> Result<(), XdevError> {
+    let js_entry = resolve_js_entry_file(node_bin, &options.project_dir);
+    let js_bundle_path = build_root.path().join("main.jsbundle");
+    let bundle_assets_dir = build_root.path().join("bundle-assets");
+    export_js_bundle_if_needed(
+        node_bin,
+        &options.project_dir,
+        expo_root,
+        js_entry.as_deref(),
+        options,
+        &js_bundle_path,
+        &bundle_assets_dir,
+    )?;
+    if js_bundle_path.is_file() {
+        let dst = cached_app.join("main.jsbundle");
+        fs::copy(&js_bundle_path, &dst).map_err(|err| XdevError::io(&dst, &err))?;
+    }
+    let assets_src = bundle_assets_dir.join("assets");
+    if assets_src.is_dir() {
+        let assets_dst = cached_app.join("assets");
+        if assets_dst.exists() {
+            fs::remove_dir_all(&assets_dst).map_err(|err| XdevError::io(&assets_dst, &err))?;
+        }
+        copy_dir_recursive(&assets_src, &assets_dst)?;
+    }
+    Ok(())
 }
 
 struct PreparedJsAndCodegen {
@@ -272,7 +397,6 @@ fn prepare_js_and_codegen(
     options: &RunIosOptions,
     env: &EnvSnapshot,
 ) -> Result<PreparedJsAndCodegen, XdevError> {
-    ensure_ios_prebuild(node_bin, &options.project_dir, expo_root)?;
     let excludes = compute_excluded_expo_modules(options, env);
     let expo_manifest =
         run_expo_autolinking_resolve(node_bin, &options.project_dir, expo_root, &excludes)?;
@@ -317,22 +441,21 @@ fn fetch_maven_core_frameworks(
     cache_dir: &Path,
     frameworks_dir: &Path,
     config: BuildConfiguration,
+    env: &EnvSnapshot,
 ) -> Result<CoreFrameworkPaths, XdevError> {
-    let maven_specs = maven_artifact_urls(rn_version, hermes_version, config);
-    let (react, _) =
-        ensure_artifact_extracted(&maven_specs.react_core, cache_dir, frameworks_dir, config)?;
-    let (react_dependencies, _) = ensure_artifact_extracted(
-        &maven_specs.react_dependencies,
+    let base_url = resolve_maven_base_url(env.xdev_maven_base_url.as_deref());
+    let maven_specs = maven_artifact_urls_with_base(&base_url, rn_version, hermes_version, config);
+    let fetched = fetch_maven_artifact_set(
+        &maven_specs,
         cache_dir,
         frameworks_dir,
         config,
+        &artifact_fetch_policy(env),
     )?;
-    let (hermes, _) =
-        ensure_artifact_extracted(&maven_specs.hermes, cache_dir, frameworks_dir, config)?;
     Ok(CoreFrameworkPaths {
-        react,
-        react_dependencies,
-        hermes,
+        react: fetched.react_core.0,
+        react_dependencies: fetched.react_dependencies.0,
+        hermes: fetched.hermes.0,
         expo_jsi: None,
         expo_core: None,
     })
@@ -355,7 +478,10 @@ fn assemble_and_compile_app(
     swift_cpp_inc: &Path,
     xtool_bin: &Path,
     node_bin: &Path,
+    ruby_bin: Option<&Path>,
     rn_minor: &str,
+    fingerprint: &str,
+    packager_host: Option<&str>,
     jsi_abi: Option<ExpoJsiAbiReport>,
     env: &EnvSnapshot,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
@@ -367,6 +493,7 @@ fn assemble_and_compile_app(
     let bundle_id = resolve_effective_bundle_id(expo_public_cfg.as_ref(), pbx_bundle_id);
 
     let merged = build_merged_expo_targets(
+        &options.project_dir,
         &app_root,
         frameworks_dir,
         &project_ios,
@@ -377,57 +504,98 @@ fn assemble_and_compile_app(
         header_bridge,
         swift_cpp_inc,
         node_bin,
+        ruby_bin,
         rn_minor,
         options.configuration,
     )?;
-    copy_app_swift_sources(&app_root, &app_ios_src, &app_name, &js_stage.codegen_dir)?;
+    stage_all_expo_manifests(
+        options,
+        &app_root,
+        &app_ios_src,
+        &app_name,
+        &bundle_id,
+        &deployment_target,
+        expo_root,
+        expo_public_cfg.as_ref(),
+        js_stage,
+        core_frameworks,
+        header_bridge,
+        merged,
+        node_bin,
+        packager_host,
+    )?;
+
+    let swift_path_env = prepend_swift_path(swift_bin, &env.path);
+    run_xtool_build(
+        xtool_bin,
+        app_root.path(),
+        &swift_path_env,
+        options.configuration,
+    )?;
+    verify_and_install_built_app(
+        options,
+        build_root,
+        &app_root,
+        &app_name,
+        &bundle_id,
+        fingerprint,
+        xtool_bin,
+        &swift_path_env,
+        jsi_abi,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages Swift sources, Info.plist/assets, Package.swift, and xtool.yml under 70 lines"
+)]
+fn stage_all_expo_manifests(
+    options: &RunIosOptions,
+    app_root: &SafeOutputRoot,
+    app_ios_src: &Path,
+    app_name: &str,
+    bundle_id: &str,
+    deployment_target: &str,
+    expo_root: &Path,
+    expo_public_cfg: Option<&serde_json::Value>,
+    js_stage: &PreparedJsAndCodegen,
+    core_frameworks: &CoreFrameworkPaths,
+    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
+    merged: GeneratedTargetSet,
+    node_bin: &Path,
+    packager_host: Option<&str>,
+) -> Result<(), XdevError> {
+    copy_app_swift_sources(app_root, app_ios_src, app_name, &js_stage.codegen_dir)?;
     let expo_updates_root =
         resolve_node_pkg_from_base(node_bin, expo_root, "expo-updates/package.json").ok();
     let staged = stage_expo_app_resources(
-        &app_root,
+        app_root,
         &ResourceStageRequest {
             project_dir: &options.project_dir,
-            app_ios_src: &app_ios_src,
-            app_name: &app_name,
-            bundle_id: &bundle_id,
+            app_ios_src,
+            app_name,
+            bundle_id,
             js_bundle_path: &js_stage.js_bundle_path,
             bundle_assets_dir: &js_stage.bundle_assets_dir,
             js_entry_path: js_stage.js_entry_path.as_deref(),
             expo_updates_root: expo_updates_root.as_deref(),
-            expo_public_config: expo_public_cfg.as_ref(),
+            expo_public_config: expo_public_cfg,
             rn_manifest: &js_stage.rn_manifest,
             node_bin,
             metro_port: options.port,
-            packager_host: env.packager_hostname.as_deref(),
+            packager_host,
         },
     )?;
     write_app_manifests(
-        &app_root,
-        &app_name,
-        &bundle_id,
-        &deployment_target,
+        app_root,
+        app_name,
+        bundle_id,
+        deployment_target,
         core_frameworks,
         header_bridge,
         merged,
         &staged.entries,
         staged.icon_path.as_deref(),
-    )?;
-
-    let swift_path_env = prepend_swift_to_path(swift_bin, &env.path);
-    run_checked_cmd(
-        xtool_bin,
-        &["dev", "build"],
-        app_root.path(),
-        &[("PATH", &swift_path_env)],
-    )?;
-    verify_and_install_built_app(
-        options,
-        &app_root,
-        &app_name,
-        &bundle_id,
-        xtool_bin,
-        &swift_path_env,
-        jsi_abi,
     )
 }
 
@@ -447,6 +615,7 @@ fn resolve_effective_bundle_id(
     reason = "generates and merges all codegen, Expo, and RN SwiftPM targets under 70 lines"
 )]
 fn build_merged_expo_targets(
+    project_dir: &Path,
     app_root: &SafeOutputRoot,
     frameworks_dir: &Path,
     project_ios: &Path,
@@ -457,6 +626,7 @@ fn build_merged_expo_targets(
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
     swift_cpp_inc: &Path,
     node_bin: &Path,
+    ruby_bin: Option<&Path>,
     rn_minor: &str,
     configuration: BuildConfiguration,
 ) -> Result<GeneratedTargetSet, XdevError> {
@@ -465,6 +635,7 @@ fn build_merged_expo_targets(
     let installed_rn_packages: BTreeSet<String> =
         js_stage.rn_manifest.dependencies.keys().cloned().collect();
     let ctx = BuildContext {
+        project_dir,
         app_root,
         frameworks_root: frameworks_dir,
         codegen_ios_dir: &js_stage.codegen_dir.join("build/generated/ios"),
@@ -476,6 +647,7 @@ fn build_merged_expo_targets(
         rn_minor,
         configuration,
         project_ios_dir: Some(project_ios),
+        ruby_bin,
         installed_rn_packages: &installed_rn_packages,
     };
 
@@ -588,20 +760,65 @@ fn write_app_manifests(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies Mach-O gates, stages fingerprint/.app output, and runs USB install"
+)]
 fn verify_and_install_built_app(
     options: &RunIosOptions,
+    build_root: &SafeOutputRoot,
     app_root: &SafeOutputRoot,
     app_name: &str,
     bundle_id: &str,
+    fingerprint: &str,
     xtool_bin: &Path,
     swift_path_env: &str,
     jsi_abi: Option<ExpoJsiAbiReport>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
-    let app_bundle_path = app_root
+    let built_app_path = app_root
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
-    let rpath_audit = verify_app_rpath_dependencies(&app_bundle_path, app_name)?;
+    let (rpath_audit, fabric_audit) = verify_expo_gates(app_root, &built_app_path, app_name)?;
+
+    let should_install = options.install == InstallPolicy::Install
+        && options.device != DeviceSelector::GenericBuildOnly;
+    if should_install {
+        run_xtool_dev_run(
+            xtool_bin,
+            app_root.path(),
+            options.configuration,
+            &options.device,
+            swift_path_env,
+        )?;
+    }
+
+    let app_bundle_path =
+        fingerprint_app_dir(build_root.path(), fingerprint).join(format!("{app_name}.app"));
+    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    if let Some(out_path) = &options.output {
+        copy_app_bundle_to(&app_bundle_path, out_path)?;
+    }
+
+    Ok(LinuxExpoBuildReport {
+        app_name: app_name.to_owned(),
+        bundle_identifier: bundle_id.to_owned(),
+        app_bundle_path,
+        fingerprint: String::new(),
+        cache_hit: false,
+        rpath_audit,
+        fabric_audit,
+        expo_jsi_abi: jsi_abi,
+        installed: should_install,
+    })
+}
+
+fn verify_expo_gates(
+    app_root: &SafeOutputRoot,
+    app_bundle_path: &Path,
+    app_name: &str,
+) -> Result<(RpathAuditReport, Option<FabricAuditReport>), XdevError> {
+    let rpath_audit = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
     if !rpath_audit.missing_libraries.is_empty() {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
@@ -632,24 +849,7 @@ fn verify_and_install_built_app(
     } else {
         None
     };
-
-    let should_install = options.install == InstallPolicy::Install
-        && options.device != DeviceSelector::GenericBuildOnly;
-    if should_install {
-        install_via_xtool_with_retry(xtool_bin, app_root.path(), swift_path_env)?;
-    }
-
-    Ok(LinuxExpoBuildReport {
-        app_name: app_name.to_owned(),
-        bundle_identifier: bundle_id.to_owned(),
-        app_bundle_path,
-        fingerprint: String::new(),
-        cache_hit: false,
-        rpath_audit,
-        fabric_audit,
-        expo_jsi_abi: jsi_abi,
-        installed: should_install,
-    })
+    Ok((rpath_audit, fabric_audit))
 }
 
 struct ExpoCoreArtifacts {
@@ -709,7 +909,7 @@ fn build_and_verify_expo_core(
         });
     };
 
-    let jsi_xcfw = frameworks_dir.join("ExpoModulesJSI.xcframework");
+    let jsi_xcfw = frameworks_dir.join(format!("ExpoModulesJSI-{flavor}.xcframework"));
     if !jsi_xcfw.join("Info.plist").is_file() {
         compile_expo_jsi_xcframework(
             build_root,
@@ -722,6 +922,7 @@ fn build_and_verify_expo_core(
             swift_bin,
             swift_cpp_inc,
             sdk,
+            config,
             env,
         )?;
     }
@@ -732,6 +933,13 @@ fn build_and_verify_expo_core(
         core_xcfw,
         jsi_abi,
     })
+}
+
+fn swiftbuild_platform_dir(config: BuildConfiguration) -> &'static str {
+    match config {
+        BuildConfiguration::Debug => "Debug-iphoneos",
+        BuildConfiguration::Release => "Release-iphoneos",
+    }
 }
 
 fn verify_optional_expo_jsi_abi(
@@ -774,6 +982,7 @@ fn compile_expo_jsi_xcframework(
     swift_bin: &Path,
     swift_cpp_inc: &Path,
     sdk: &DarwinSdkInfo,
+    config: BuildConfiguration,
     env: &EnvSnapshot,
 ) -> Result<(), XdevError> {
     let pkg_dir =
@@ -790,7 +999,11 @@ fn compile_expo_jsi_xcframework(
     )?;
 
     let modulemap_path = write_expo_jsi_modulemap(&pkg_dir, bridge)?;
-    let products_dir = pkg_dir.path().join(".build/out/Products/Debug-iphoneos");
+    let platform_dir = swiftbuild_platform_dir(config);
+    let products_dir = pkg_dir
+        .path()
+        .join(".build/out/Products")
+        .join(platform_dir);
     write_expo_jsi_package_swift(
         &pkg_dir,
         rn_root,
@@ -815,7 +1028,7 @@ fn compile_expo_jsi_xcframework(
         &[
             "build",
             "--configuration",
-            "debug",
+            xtool_configuration_flag(config),
             "--build-system",
             "swiftbuild",
             "--triple",
@@ -834,7 +1047,7 @@ fn compile_expo_jsi_xcframework(
     )?;
 
     relink_expo_jsi_dylib(&pkg_dir, &products_dir, sdk)?;
-    package_expo_jsi_xcframework(&pkg_dir, &products_dir, out_xcfw)
+    package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw)
 }
 
 fn write_expo_jsi_modulemap(
@@ -1061,6 +1274,7 @@ fn relink_expo_jsi_dylib(
 fn package_expo_jsi_xcframework(
     pkg_dir: &SafeOutputRoot,
     products_dir: &Path,
+    platform_dir: &str,
     out_xcfw: &Path,
 ) -> Result<(), XdevError> {
     let dylib_out = products_dir.join("libExpoModulesJSI.dylib");
@@ -1083,10 +1297,13 @@ fn package_expo_jsi_xcframework(
             .join("Sources/ExpoModulesJSI-Cxx/include/Public"),
         &slice.join("Headers"),
     )?;
+    let iface_rel = format!(
+        ".build/out/Intermediates.noindex/ExpoModulesJSI.build/{platform_dir}/ExpoModulesJSI-t.build/Objects-normal/arm64/ExpoModulesJSI.swiftinterface"
+    );
     copy_and_clean_swiftmodule(
         &xcfw_root,
         &products_dir.join("ExpoModulesJSI.swiftmodule"),
-        &pkg_dir.path().join(".build/out/Intermediates.noindex/ExpoModulesJSI.build/Debug-iphoneos/ExpoModulesJSI-t.build/Objects-normal/arm64/ExpoModulesJSI.swiftinterface"),
+        &pkg_dir.path().join(iface_rel),
         &slice.join("Modules/ExpoModulesJSI.swiftmodule"),
     )?;
     let modulemap = "framework module ExpoModulesJSI {\n  header \"ExpoModulesJSI-Swift.h\"\n  export *\n  explicit module Cxx {\n    requires cplusplus\n    header \"NativeState.h\"\n    export *\n  }\n}\n";
@@ -1643,31 +1860,6 @@ fn resolve_expo_macro_plugin_flags(node_bin: &Path, expo_root: &Path) -> Vec<Str
     ]
 }
 
-fn install_via_xtool_with_retry(
-    xtool_bin: &Path,
-    app_dir: &Path,
-    swift_path_env: &str,
-) -> Result<(), XdevError> {
-    let mut last_err = None;
-    for _attempt in 0..INSTALL_RETRIES_MAX {
-        match run_checked_cmd(
-            xtool_bin,
-            &["dev", "run"],
-            app_dir,
-            &[("PATH", swift_path_env)],
-        ) {
-            Ok(()) => return Ok(()),
-            Err(err) => last_err = Some(err),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| XdevError::new(ErrorCode::IoError, "xtool dev run failed")))
-}
-
-fn prepend_swift_to_path(swift_bin: &Path, existing_path: &str) -> String {
-    let dir = swift_bin.parent().unwrap_or(swift_bin);
-    format!("{}:{existing_path}", dir.display())
-}
-
 fn merge_targets(dest: &mut GeneratedTargetSet, part: GeneratedTargetSet) {
     dest.targets.extend(part.targets);
     dest.app_dependencies.extend(part.app_dependencies);
@@ -1680,56 +1872,4 @@ fn merge_targets(dest: &mut GeneratedTargetSet, part: GeneratedTargetSet) {
 fn insert_rel_binary(map: &mut BTreeMap<String, String>, base: &Path, name: &str, path: &Path) {
     let rel = relative_path(base, path);
     map.insert(name.to_owned(), rel.to_string_lossy().into_owned());
-}
-
-fn run_checked_cmd(
-    program: &Path,
-    args: &[&str],
-    cwd: &Path,
-    extra_env: &[(&str, &str)],
-) -> Result<(), XdevError> {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(child_stderr_stdio())
-        .stderr(Stdio::inherit());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-    let status = cmd.status().map_err(|err| {
-        XdevError::new(
-            ErrorCode::IoError,
-            format!("failed running {}: {err}", program.display()),
-        )
-    })?;
-    if !status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("{} exited with status {status}", program.display()),
-        ));
-    }
-    Ok(())
-}
-
-fn capture_checked_cmd(program: &Path, args: &[&str], cwd: &Path) -> Result<Vec<u8>, XdevError> {
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed running {}: {err}", program.display()),
-            )
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("{} failed: {}", program.display(), stderr.trim()),
-        ));
-    }
-    Ok(output.stdout)
 }

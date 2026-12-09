@@ -4,7 +4,7 @@
 //! target repository and emits the full resolved target matrix, strategy breakdown, remote
 //! SwiftPM dependencies, and Native Fingerprint cache status.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,48 +17,11 @@ use xdev_core::fingerprint::{
 };
 use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
 use xdev_core::pbxproj::read_pbxproj;
-use xdev_core::spm_config::read_spm_config;
 
-use crate::bare_rn::has_nitrogen_generated_ios;
-use crate::expo_targets::locate_package_root;
+pub use crate::expo_targets::{ModuleResolutionStrategy, PlannedModule};
+use crate::expo_targets::{classify_expo_module, classify_rn_dependency, read_podfile_properties};
 use crate::nitro_ui::{NitroUiAppConfig, read_nitro_ui_app_config};
-use crate::pod_quirks::{lookup_expo_quirk, lookup_remote_spm_product, lookup_rn_quirk};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe};
-
-/// Resolution strategy chosen for an autolinked iOS native package.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModuleResolutionStrategy {
-    /// Core Expo bootstrap package (`expo`, `expo-modules-core`, `expo-modules-jsi`).
-    CoreBootstrap,
-    /// Prebuilt `.xcframework` tarball shipped inside `prebuilds/output/<flavor>/`.
-    PrebuiltXcframework,
-    /// Upstream `spm.config.json` (in-package or `external-configs/ios/<pkg>/`).
-    SpmConfig,
-    /// Built-in SwiftPM quirk descriptor (`xdev-runtime::pod_quirks`).
-    PodQuirk,
-    /// Nitrogen-backed Nitro Module evaluated via Ruby `Pod::Spec` + Swift 6.4 `__OBJC__` guard.
-    NitroPodspec,
-    /// Legacy CocoaPods-only package evaluated via embedded Ruby `Pod::Spec` stub.
-    PodspecFallback,
-    /// Native iOS package with no resolvable build manifest.
-    Pending,
-}
-
-/// Planned resolution details for a single native package.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct PlannedModule {
-    /// npm package name.
-    pub package_name: String,
-    /// Primary iOS pod or SwiftPM target name.
-    pub pod_name: String,
-    /// Strategy selected to integrate this package on Linux.
-    pub strategy: ModuleResolutionStrategy,
-    /// Whether Nitrogen generated C++/Swift bridge sources were detected.
-    pub has_nitrogen: bool,
-    /// Extra prebuilt `spm-deps` XCFrameworks bundled beside a prebuilt Expo module.
-    pub prebuilt_spm_deps: Vec<String>,
-}
 
 /// Complete read-only Build Graph plan emitted by `xdev plan`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -241,6 +204,7 @@ fn populate_expo_plan(
         BuildConfiguration::Release => "release",
     };
 
+    let podfile_props = read_podfile_properties(Some(&project_dir.join("ios")));
     let mut remotes = BTreeSet::new();
     let expo_stdout = capture_node(
         node_bin,
@@ -255,7 +219,7 @@ fn populate_expo_plan(
     )?;
     let expo_manifest = parse_expo_autolinking(&expo_stdout)?;
     for module in &expo_manifest.modules {
-        let planned = classify_expo_module(module, flavor, &mut remotes);
+        let planned = classify_expo_module(module, flavor, &podfile_props, &mut remotes);
         if planned.strategy == ModuleResolutionStrategy::Pending {
             report.pending_packages.push(planned.package_name.clone());
         }
@@ -274,7 +238,13 @@ fn populate_expo_plan(
         project_dir,
     )?;
     let rn_manifest = parse_rn_autolinking(&rn_stdout)?;
-    classify_rn_manifest(&rn_manifest, Some(&al_root), &mut remotes, report);
+    classify_rn_manifest(
+        &rn_manifest,
+        Some(&al_root),
+        &podfile_props,
+        &mut remotes,
+        report,
+    );
     report.remote_packages = remotes.into_iter().collect();
     Ok(())
 }
@@ -298,232 +268,32 @@ fn populate_bare_rn_plan(
         return Ok(());
     };
     let manifest = parse_rn_autolinking(&raw)?;
+    let podfile_props = read_podfile_properties(Some(&project_dir.join("ios")));
     let mut remotes = BTreeSet::new();
-    classify_rn_manifest(&manifest, None, &mut remotes, report);
+    classify_rn_manifest(&manifest, None, &podfile_props, &mut remotes, report);
     report.remote_packages = remotes.into_iter().collect();
     Ok(())
-}
-
-fn planned_entry(
-    package_name: &str,
-    pod_name: &str,
-    strategy: ModuleResolutionStrategy,
-    has_nitrogen: bool,
-    prebuilt_spm_deps: Vec<String>,
-) -> PlannedModule {
-    PlannedModule {
-        package_name: package_name.to_owned(),
-        pod_name: pod_name.to_owned(),
-        strategy,
-        has_nitrogen,
-        prebuilt_spm_deps,
-    }
-}
-
-fn classify_expo_module(
-    module: &xdev_core::autolinking::ExpoModuleEntry,
-    flavor: &str,
-    remotes: &mut BTreeSet<String>,
-) -> PlannedModule {
-    let pod_name = module
-        .pods
-        .first()
-        .map_or_else(|| module.package_name.clone(), |p| p.pod_name.clone());
-    if matches!(
-        module.package_name.as_str(),
-        "expo" | "expo-modules-core" | "expo-modules-jsi"
-    ) {
-        return planned_entry(
-            &module.package_name,
-            &pod_name,
-            ModuleResolutionStrategy::CoreBootstrap,
-            false,
-            Vec::new(),
-        );
-    }
-    let Some(pod) = module.pods.first() else {
-        return planned_entry(
-            &module.package_name,
-            &pod_name,
-            ModuleResolutionStrategy::Pending,
-            false,
-            Vec::new(),
-        );
-    };
-    let Some(pkg_root) = locate_package_root(&pod.podspec_dir) else {
-        return planned_entry(
-            &module.package_name,
-            &pod_name,
-            ModuleResolutionStrategy::Pending,
-            false,
-            Vec::new(),
-        );
-    };
-    resolve_expo_strategy(
-        &module.package_name,
-        &pod_name,
-        &pod.podspec_dir,
-        &pkg_root,
-        flavor,
-        remotes,
-    )
-}
-
-fn resolve_expo_strategy(
-    pkg_name: &str,
-    pod_name: &str,
-    podspec_dir: &Path,
-    pkg_root: &Path,
-    flavor: &str,
-    remotes: &mut BTreeSet<String>,
-) -> PlannedModule {
-    let prebuilt = pkg_root
-        .join("prebuilds/output")
-        .join(flavor)
-        .join("xcframeworks")
-        .join(format!("{pod_name}.tar.gz"));
-    if prebuilt.is_file() {
-        return planned_entry(
-            pkg_name,
-            pod_name,
-            ModuleResolutionStrategy::PrebuiltXcframework,
-            false,
-            list_prebuilt_spm_deps(pkg_root, flavor),
-        );
-    }
-    let spm_path = pkg_root.join("spm.config.json");
-    if spm_path.is_file()
-        && let Ok(cfg) = read_spm_config(&spm_path)
-        && cfg.products.iter().any(|p| p.name == pod_name)
-    {
-        return planned_entry(
-            pkg_name,
-            pod_name,
-            ModuleResolutionStrategy::SpmConfig,
-            false,
-            Vec::new(),
-        );
-    }
-    if let Some(quirk) = lookup_expo_quirk(pkg_name, pod_name, pkg_root) {
-        collect_product_remotes(&quirk, remotes);
-        return planned_entry(
-            pkg_name,
-            pod_name,
-            ModuleResolutionStrategy::PodQuirk,
-            false,
-            Vec::new(),
-        );
-    }
-    let podspec = podspec_dir.join(format!("{pod_name}.podspec"));
-    let strategy = if podspec.is_file() {
-        ModuleResolutionStrategy::PodspecFallback
-    } else {
-        ModuleResolutionStrategy::Pending
-    };
-    planned_entry(
-        pkg_name,
-        pod_name,
-        strategy,
-        has_nitrogen_generated_ios(pkg_root),
-        Vec::new(),
-    )
 }
 
 fn classify_rn_manifest(
     manifest: &xdev_core::autolinking::RnAutolinkingManifest,
     al_root: Option<&Path>,
+    podfile_props: &BTreeMap<String, String>,
     remotes: &mut BTreeSet<String>,
     report: &mut BuildPlanReport,
 ) {
+    let installed: BTreeSet<String> = manifest.dependencies.keys().cloned().collect();
     for (pkg_name, dep) in &manifest.dependencies {
         if pkg_name == "expo" {
             continue;
         }
-        let has_nitro = has_nitrogen_generated_ios(&dep.root);
-        let pod_name = dep
-            .platforms
-            .ios
-            .as_ref()
-            .and_then(|ios| ios.podspec_path.file_stem())
-            .and_then(|s| s.to_str())
-            .unwrap_or(pkg_name)
-            .to_owned();
-
-        let ext_spm = al_root.map(|r| {
-            r.join("external-configs/ios")
-                .join(pkg_name)
-                .join("spm.config.json")
-        });
-        let local_spm = dep.root.join("spm.config.json");
-        let chosen_spm = ext_spm
-            .filter(|p| p.is_file())
-            .or_else(|| local_spm.is_file().then_some(local_spm));
-
-        let strategy = if chosen_spm.is_some() {
-            ModuleResolutionStrategy::SpmConfig
-        } else if let Some(quirk) = lookup_rn_quirk(pkg_name, &dep.root) {
-            collect_product_remotes(&quirk, remotes);
-            ModuleResolutionStrategy::PodQuirk
-        } else if dep
-            .platforms
-            .ios
-            .as_ref()
-            .is_some_and(|ios| ios.podspec_path.is_file())
-        {
-            if has_nitro {
-                ModuleResolutionStrategy::NitroPodspec
-            } else {
-                ModuleResolutionStrategy::PodspecFallback
-            }
-        } else {
-            ModuleResolutionStrategy::Pending
-        };
-
-        if strategy == ModuleResolutionStrategy::Pending {
+        let planned =
+            classify_rn_dependency(pkg_name, dep, al_root, &installed, podfile_props, remotes);
+        if planned.strategy == ModuleResolutionStrategy::Pending {
             report.pending_packages.push(pkg_name.clone());
         }
-        report.rn_libraries.push(PlannedModule {
-            package_name: pkg_name.clone(),
-            pod_name,
-            strategy,
-            has_nitrogen: has_nitro,
-            prebuilt_spm_deps: Vec::new(),
-        });
+        report.rn_libraries.push(planned);
     }
-}
-
-fn collect_product_remotes(
-    product: &xdev_core::spm_config::SpmProduct,
-    remotes: &mut BTreeSet<String>,
-) {
-    for target in &product.targets {
-        for prod in &target.products {
-            if let Some(remote) = lookup_remote_spm_product(prod) {
-                remotes.insert(remote.package_clause.to_owned());
-            }
-        }
-    }
-}
-
-fn list_prebuilt_spm_deps(pkg_root: &Path, flavor: &str) -> Vec<String> {
-    let mut deps = Vec::new();
-    let dir = pkg_root.join("prebuilds/spm-deps");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return deps;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry
-            .path()
-            .join(flavor)
-            .join(format!("{name}.xcframework/Info.plist"))
-            .is_file()
-        {
-            deps.push(name);
-        }
-    }
-    deps.sort();
-    deps
 }
 
 fn resolve_pkg(node_bin: &Path, base_dir: &Path, spec: &str) -> Result<PathBuf, XdevError> {

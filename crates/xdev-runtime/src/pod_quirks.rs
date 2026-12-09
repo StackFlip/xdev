@@ -4,6 +4,7 @@
 //! All other CocoaPods-only packages fall through automatically to the embedded Ruby `Pod::Spec`
 //! evaluator (`xdev_core::podspec`).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use xdev_core::spm_config::{
@@ -87,6 +88,17 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
 /// Modules (`nitrogen/`) and intentionally falls through to the Nitro/podspec path.
 #[must_use]
 pub fn lookup_rn_quirk(pkg_name: &str, pkg_root: &Path) -> Option<SpmProduct> {
+    lookup_rn_quirk_with_packages(pkg_name, pkg_root, &BTreeSet::new())
+}
+
+/// Package-set-aware variant of [`lookup_rn_quirk`] enabling optional cross-pod dependencies
+/// such as `react-native-worklets` for `react-native-gesture-handler` only when installed.
+#[must_use]
+pub fn lookup_rn_quirk_with_packages(
+    pkg_name: &str,
+    pkg_root: &Path,
+    installed_packages: &BTreeSet<String>,
+) -> Option<SpmProduct> {
     match pkg_name {
         "react-native-mmkv" if pkg_root.join("MMKV/Core").is_dir() => Some(rn_mmkv_v3_quirk()),
         "@react-native-masked-view/masked-view" => {
@@ -107,7 +119,9 @@ pub fn lookup_rn_quirk(pkg_name: &str, pkg_root: &Path) -> Option<SpmProduct> {
                 ..target_objc("RNCWebView", "apple", None)
             }],
         }),
-        "react-native-gesture-handler" => Some(rn_gesture_handler_quirk()),
+        "react-native-gesture-handler" => Some(rn_gesture_handler_quirk(
+            installed_packages.contains("react-native-worklets"),
+        )),
         "react-native-uitextview" => Some(rn_uitextview_quirk()),
         "react-native-keyboard-controller" => Some(rn_keyboard_controller_quirk()),
         "react-native-pager-view" => Some(rn_pager_view_quirk()),
@@ -180,7 +194,17 @@ fn rn_mmkv_v3_quirk() -> SpmProduct {
     }
 }
 
-fn rn_gesture_handler_quirk() -> SpmProduct {
+fn rn_gesture_handler_quirk(has_worklets: bool) -> SpmProduct {
+    let (dependencies, compiler_flags) = if has_worklets {
+        (
+            vec!["RNWorklets".to_owned()],
+            Some(SpmCompilerFlags::List(vec![
+                "-DRNGH_USE_WORKLETS=1".to_owned(),
+            ])),
+        )
+    } else {
+        (Vec::new(), None)
+    };
     SpmProduct {
         name: "RNGestureHandler".to_owned(),
         codegen_name: None,
@@ -190,10 +214,8 @@ fn rn_gesture_handler_quirk() -> SpmProduct {
             name: "RNGestureHandler".to_owned(),
             kind: "objc".to_owned(),
             paths: Some(vec!["apple".to_owned(), "shared".to_owned()]),
-            dependencies: vec!["RNWorklets".to_owned()],
-            compiler_flags: Some(SpmCompilerFlags::List(vec![
-                "-DRNGH_USE_WORKLETS=1".to_owned(),
-            ])),
+            dependencies,
+            compiler_flags,
             ..empty_target()
         }],
     }
@@ -361,5 +383,16 @@ mod tests {
         let reach = lookup_remote_spm_product("Reachability").unwrap();
         assert!(reach.product_clause.contains("Reachability.swift"));
         assert!(lookup_remote_spm_product("Unknown").is_none());
+
+        let rngh_no_wl = lookup_rn_quirk("react-native-gesture-handler", dir.path()).unwrap();
+        assert_eq!(rngh_no_wl.targets[0].dependencies, Vec::<String>::new());
+        assert!(rngh_no_wl.targets[0].compiler_flags.is_none());
+
+        let with_wl = BTreeSet::from(["react-native-worklets".to_owned()]);
+        let rngh_wl =
+            lookup_rn_quirk_with_packages("react-native-gesture-handler", dir.path(), &with_wl)
+                .unwrap();
+        assert_eq!(rngh_wl.targets[0].dependencies, vec!["RNWorklets"]);
+        assert!(rngh_wl.targets[0].compiler_flags.is_some());
     }
 }
