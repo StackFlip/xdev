@@ -3,6 +3,7 @@
 //! Enforces strict per-archive byte caps, SHA-256 hashing, advisory `flock` locking (preventing
 //! concurrent `.part` corruption), and tar entry path-traversal / symlink-escape rejection.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +12,7 @@ use std::time::Duration;
 use flate2::read::GzDecoder;
 use rustix::fs::{FlockOperation, flock};
 use sha2::{Digest, Sha256};
-use tar::Archive;
+use tar::{Archive, EntryType};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::BuildConfiguration;
 
@@ -24,6 +25,9 @@ pub const ARTIFACT_EXTRACT_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum tar entries permitted in a single extracted archive.
 pub const ARTIFACT_ENTRIES_MAX: usize = 65_536;
 
+/// Maximum bytes read when downloading a `.sha256` or `.sha1` digest sidecar.
+const DIGEST_RESPONSE_BYTES_MAX: u64 = 4096;
+
 /// Fixed streaming copy buffer size (64 KiB).
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
@@ -32,6 +36,26 @@ const DOWNLOAD_RETRIES_MAX: u32 = 5;
 
 /// Default Maven Central base URL for official React Native and Hermes artifacts.
 pub const MAVEN_CENTRAL_BASE_URL: &str = "https://repo1.maven.org/maven2";
+
+/// Policy controlling network access and mirror overrides when fetching Maven artifacts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArtifactFetchPolicy {
+    /// Optional override replacing [`MAVEN_CENTRAL_BASE_URL`] (from `XDEV_MAVEN_BASE_URL`).
+    pub maven_base_url: Option<String>,
+    /// When `true`, reject network fetches if a required archive is absent from cache.
+    pub offline: bool,
+}
+
+/// Resolved extracted `.xcframework` paths and verified archive SHA-256 digests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedArtifactSet {
+    /// Extracted `React.xcframework` directory and archive SHA-256.
+    pub react_core: (PathBuf, String),
+    /// Extracted `ReactNativeDependencies.xcframework` directory and archive SHA-256.
+    pub react_dependencies: (PathBuf, String),
+    /// Extracted `hermesvm.xcframework` directory and archive SHA-256.
+    pub hermes: (PathBuf, String),
+}
 
 /// Descriptor for one Maven Central XCFramework tarball.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -99,6 +123,15 @@ pub fn resolve_hermes_version(rn_root: &Path) -> Result<String, XdevError> {
     ))
 }
 
+/// Resolves the Maven base URL, honoring a non-empty `override_url` if supplied.
+#[must_use]
+pub fn resolve_maven_base_url(override_url: Option<&str>) -> String {
+    match override_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => custom.trim_end_matches('/').to_owned(),
+        None => MAVEN_CENTRAL_BASE_URL.to_owned(),
+    }
+}
+
 /// Computes the official Maven Central URLs for React Native and Hermes iOS XCFrameworks.
 #[must_use]
 pub fn maven_artifact_urls(
@@ -106,12 +139,24 @@ pub fn maven_artifact_urls(
     hermes_version: &str,
     config: BuildConfiguration,
 ) -> MavenArtifactSet {
+    maven_artifact_urls_with_base(MAVEN_CENTRAL_BASE_URL, rn_version, hermes_version, config)
+}
+
+/// Computes Maven URLs rooted at `base_url` for React Native and Hermes iOS XCFrameworks.
+#[must_use]
+pub fn maven_artifact_urls_with_base(
+    base_url: &str,
+    rn_version: &str,
+    hermes_version: &str,
+    config: BuildConfiguration,
+) -> MavenArtifactSet {
+    let base = base_url.trim_end_matches('/');
     let flavor = match config {
         BuildConfiguration::Debug => "debug",
         BuildConfiguration::Release => "release",
     };
     let rn_base = format!(
-        "{MAVEN_CENTRAL_BASE_URL}/com/facebook/react/react-native-artifacts/{rn_version}/react-native-artifacts-{rn_version}"
+        "{base}/com/facebook/react/react-native-artifacts/{rn_version}/react-native-artifacts-{rn_version}"
     );
     MavenArtifactSet {
         react_core: MavenArtifactSpec {
@@ -132,7 +177,7 @@ pub fn maven_artifact_urls(
             name: "hermes".to_owned(),
             version: hermes_version.to_owned(),
             url: format!(
-                "{MAVEN_CENTRAL_BASE_URL}/com/facebook/hermes/hermes-ios/{hermes_version}/hermes-ios-{hermes_version}-hermes-ios-{flavor}.tar.gz"
+                "{base}/com/facebook/hermes/hermes-ios/{hermes_version}/hermes-ios-{hermes_version}-hermes-ios-{flavor}.tar.gz"
             ),
             framework_rel_path: PathBuf::from(
                 "destroot/Library/Frameworks/universal/hermesvm.xcframework",
@@ -141,17 +186,101 @@ pub fn maven_artifact_urls(
     }
 }
 
+/// Downloads and extracts all three core XCFrameworks concurrently in a scoped thread pool.
+///
+/// # Errors
+///
+/// Returns the first [`XdevError`] if any artifact fetch, digest verification, or extraction fails.
+pub fn fetch_maven_artifact_set(
+    specs: &MavenArtifactSet,
+    cache_dir: &Path,
+    frameworks_dir: &Path,
+    config: BuildConfiguration,
+    policy: &ArtifactFetchPolicy,
+) -> Result<FetchedArtifactSet, XdevError> {
+    std::thread::scope(|scope| {
+        let h_core = scope.spawn(|| {
+            ensure_artifact_extracted_with_policy(
+                &specs.react_core,
+                cache_dir,
+                frameworks_dir,
+                config,
+                policy,
+            )
+        });
+        let h_deps = scope.spawn(|| {
+            ensure_artifact_extracted_with_policy(
+                &specs.react_dependencies,
+                cache_dir,
+                frameworks_dir,
+                config,
+                policy,
+            )
+        });
+        let h_hermes = scope.spawn(|| {
+            ensure_artifact_extracted_with_policy(
+                &specs.hermes,
+                cache_dir,
+                frameworks_dir,
+                config,
+                policy,
+            )
+        });
+        let react_core = join_fetch_thread(h_core, "react-native-core")?;
+        let react_dependencies = join_fetch_thread(h_deps, "react-native-dependencies")?;
+        let hermes = join_fetch_thread(h_hermes, "hermes")?;
+        Ok(FetchedArtifactSet {
+            react_core,
+            react_dependencies,
+            hermes,
+        })
+    })
+}
+
+fn join_fetch_thread(
+    handle: std::thread::ScopedJoinHandle<'_, Result<(PathBuf, String), XdevError>>,
+    label: &str,
+) -> Result<(PathBuf, String), XdevError> {
+    handle.join().map_err(|_| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("artifact worker thread terminated unexpectedly for {label}"),
+        )
+    })?
+}
+
 /// Downloads (if missing, with advisory `flock` + HTTP range resume) and safely extracts a
 /// `.tar.gz` artifact, returning the extracted `.xcframework` path and archive SHA-256 hex digest.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] on lock, network, size-cap, tar-safety, or post-extract verification failure.
+/// Returns [`XdevError`] on lock, network, digest, size-cap, tar-safety, or post-extract failure.
 pub fn ensure_artifact_extracted(
     spec: &MavenArtifactSpec,
     cache_dir: &Path,
     frameworks_dir: &Path,
     config: BuildConfiguration,
+) -> Result<(PathBuf, String), XdevError> {
+    ensure_artifact_extracted_with_policy(
+        spec,
+        cache_dir,
+        frameworks_dir,
+        config,
+        &ArtifactFetchPolicy::default(),
+    )
+}
+
+/// Policy-aware variant of [`ensure_artifact_extracted`] enforcing offline checks and custom mirrors.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] on lock, offline rejection, network, digest, size-cap, or extraction error.
+pub fn ensure_artifact_extracted_with_policy(
+    spec: &MavenArtifactSpec,
+    cache_dir: &Path,
+    frameworks_dir: &Path,
+    config: BuildConfiguration,
+    policy: &ArtifactFetchPolicy,
 ) -> Result<(PathBuf, String), XdevError> {
     fs::create_dir_all(cache_dir).map_err(|err| XdevError::io(cache_dir, &err))?;
     fs::create_dir_all(frameworks_dir).map_err(|err| XdevError::io(frameworks_dir, &err))?;
@@ -161,6 +290,7 @@ pub fn ensure_artifact_extracted(
         BuildConfiguration::Release => "release",
     };
     let archive_path = cache_dir.join(format!("{}-{}-{flavor}.tar.gz", spec.name, spec.version));
+    let sha_sidecar = append_suffix(&archive_path, ".sha256");
     let lock_path = cache_dir.join(format!("{}-{}-{flavor}.lock", spec.name, spec.version));
     let lock_file = OpenOptions::new()
         .create(true)
@@ -172,15 +302,70 @@ pub fn ensure_artifact_extracted(
         XdevError::new(ErrorCode::IoError, format!("failed locking cache: {err}"))
     })?;
 
-    if !archive_path.is_file() {
-        download_resumable(&spec.url, &archive_path)?;
-    }
-    let sha256_hex = hash_file_streaming(&archive_path)?;
+    let result = ensure_artifact_locked(
+        spec,
+        &archive_path,
+        &sha_sidecar,
+        frameworks_dir,
+        flavor,
+        policy,
+    );
+    let unlock_res = flock(&lock_file, FlockOperation::Unlock).map_err(|err| {
+        XdevError::new(ErrorCode::IoError, format!("failed unlocking cache: {err}"))
+    });
+    let out = result?;
+    unlock_res?;
+    Ok(out)
+}
 
-    let extract_root = frameworks_dir.join(format!("{}-{}-{flavor}", spec.name, spec.version));
+fn ensure_artifact_locked(
+    spec: &MavenArtifactSpec,
+    archive_path: &Path,
+    sha_sidecar: &Path,
+    frameworks_dir: &Path,
+    flavor: &str,
+    policy: &ArtifactFetchPolicy,
+) -> Result<(PathBuf, String), XdevError> {
+    if !archive_path.is_file() {
+        if policy.offline {
+            return Err(XdevError::new(
+                ErrorCode::IoError,
+                format!(
+                    "offline mode enabled (XDEV_OFFLINE) and artifact not cached: {}",
+                    archive_path.display()
+                ),
+            )
+            .with_hint("unset XDEV_OFFLINE or populate the artifact cache before building"));
+        }
+        download_and_verify(&spec.url, archive_path)?;
+    }
+
+    let sha256_hex = hash_file_streaming(archive_path)?;
+    if sha_sidecar.is_file() {
+        let recorded =
+            fs::read_to_string(sha_sidecar).map_err(|err| XdevError::io(sha_sidecar, &err))?;
+        let trimmed = recorded.trim();
+        if !trimmed.is_empty() && trimmed != sha256_hex {
+            let path_display = archive_path.display();
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "cached archive checksum mismatch for {path_display} (expected {trimmed}, got {sha256_hex})"
+                ),
+            ));
+        }
+    } else if fs::write(sha_sidecar, format!("{sha256_hex}\n")).is_err() {
+        // Sidecar write failure is non-fatal when cache archive is already present on read-only FS.
+    }
+
+    let short_sha = sha256_hex.get(..16).unwrap_or(&sha256_hex);
+    let extract_root = frameworks_dir.join(format!(
+        "{}-{}-{flavor}-{short_sha}",
+        spec.name, spec.version
+    ));
     let bundle_path = extract_root.join(&spec.framework_rel_path);
     if !bundle_path.join("Info.plist").is_file() {
-        extract_tar_gz_safely(&archive_path, &extract_root)?;
+        extract_tar_gz_safely(archive_path, &extract_root)?;
     }
     if !bundle_path.join("Info.plist").is_file() {
         return Err(XdevError::new(
@@ -191,32 +376,58 @@ pub fn ensure_artifact_extracted(
             ),
         ));
     }
-
-    flock(&lock_file, FlockOperation::Unlock).map_err(|err| {
-        XdevError::new(ErrorCode::IoError, format!("failed unlocking cache: {err}"))
-    })?;
     Ok((bundle_path, sha256_hex))
 }
 
-/// Safely extracts a `.tar.gz` archive into `dest_dir`, rejecting absolute paths, `..` traversal,
-/// device nodes, and symlinks pointing outside `dest_dir`.
+/// Safely extracts a `.tar.gz` archive into an atomic staging directory before renaming into
+/// `dest_dir`, rejecting absolute paths, `..` traversal, hardlinks, device nodes, and escaping symlinks.
 ///
 /// # Errors
 ///
 /// Returns [`XdevError`] when archive entries violate safety bounds or extraction fails.
 pub fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), XdevError> {
-    fs::create_dir_all(dest_dir).map_err(|err| XdevError::io(dest_dir, &err))?;
-    let canonical_dest = fs::canonicalize(dest_dir).map_err(|err| XdevError::io(dest_dir, &err))?;
+    let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
+
+    let mut stage_os = dest_dir.as_os_str().to_os_string();
+    stage_os.push(format!(".staging.{}", std::process::id()));
+    let staging_dir = PathBuf::from(stage_os);
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(&staging_dir).ok();
+    }
+    fs::create_dir_all(&staging_dir).map_err(|err| XdevError::io(&staging_dir, &err))?;
+
+    let extract_res = extract_into_staging(archive_path, &staging_dir);
+    if let Err(err) = extract_res {
+        let _ = fs::remove_dir_all(&staging_dir).ok();
+        return Err(err);
+    }
+
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir).map_err(|err| {
+            let _ = fs::remove_dir_all(&staging_dir).ok();
+            XdevError::io(dest_dir, &err)
+        })?;
+    }
+    fs::rename(&staging_dir, dest_dir).map_err(|err| {
+        let _ = fs::remove_dir_all(&staging_dir).ok();
+        XdevError::io(dest_dir, &err)
+    })?;
+    Ok(())
+}
+
+fn extract_into_staging(archive_path: &Path, staging_dir: &Path) -> Result<(), XdevError> {
+    let canonical_dest =
+        fs::canonicalize(staging_dir).map_err(|err| XdevError::io(staging_dir, &err))?;
     let file = File::open(archive_path).map_err(|err| XdevError::io(archive_path, &err))?;
     let decoder = GzDecoder::new(file);
     let mut archive = Archive::new(decoder);
-
     let entries = archive
         .entries()
         .map_err(|err| XdevError::io(archive_path, &err))?;
+
     let mut entry_count: usize = 0;
     let mut total_bytes: u64 = 0;
-
     for raw_entry in entries {
         entry_count = entry_count.saturating_add(1);
         if entry_count > ARTIFACT_ENTRIES_MAX {
@@ -226,44 +437,85 @@ pub fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(),
             ));
         }
         let mut entry = raw_entry.map_err(|err| XdevError::io(archive_path, &err))?;
-        let rel_path = entry
-            .path()
-            .map_err(|err| XdevError::io(archive_path, &err))?
-            .into_owned();
-        validate_relative_archive_path(&rel_path)?;
+        unpack_validated_entry(&mut entry, archive_path, &canonical_dest, &mut total_bytes)?;
+    }
+    Ok(())
+}
 
-        let entry_size = entry.size();
-        total_bytes = total_bytes.saturating_add(entry_size);
-        if total_bytes > ARTIFACT_EXTRACT_BYTES_MAX {
-            return Err(XdevError::new(
-                ErrorCode::ManifestTooLarge,
-                format!("archive uncompressed bytes exceed {ARTIFACT_EXTRACT_BYTES_MAX}"),
-            ));
-        }
+fn unpack_validated_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    archive_path: &Path,
+    canonical_dest: &Path,
+    total_bytes: &mut u64,
+) -> Result<(), XdevError> {
+    let entry_type = entry.header().entry_type();
+    if is_disallowed_entry_type(entry_type) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("archive contains disallowed entry type: {entry_type:?}"),
+        ));
+    }
+    let rel_path = entry
+        .path()
+        .map_err(|err| XdevError::io(archive_path, &err))?
+        .into_owned();
+    validate_relative_archive_path(&rel_path)?;
 
-        if let Some(link_target) = entry
-            .link_name()
-            .map_err(|err| XdevError::io(archive_path, &err))?
-        {
-            validate_symlink_target(&canonical_dest, &rel_path, &link_target)?;
-        }
-
-        let target_path = canonical_dest.join(&rel_path);
-        if entry.header().entry_type().is_dir() {
-            fs::create_dir_all(&target_path).map_err(|err| XdevError::io(&target_path, &err))?;
-            continue;
-        }
-        if let Some(parent) = target_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-        }
-        if fs::symlink_metadata(&target_path).is_ok() {
-            drop(fs::remove_file(&target_path));
-        }
-        entry
-            .unpack(&target_path)
-            .map_err(|err| XdevError::io(&target_path, &err))?;
+    *total_bytes = total_bytes.saturating_add(entry.size());
+    if *total_bytes > ARTIFACT_EXTRACT_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("archive uncompressed bytes exceed {ARTIFACT_EXTRACT_BYTES_MAX}"),
+        ));
     }
 
+    if let Some(link_target) = entry
+        .link_name()
+        .map_err(|err| XdevError::io(archive_path, &err))?
+    {
+        validate_symlink_target(canonical_dest, &rel_path, &link_target)?;
+    }
+
+    let target_path = canonical_dest.join(&rel_path);
+    if entry_type.is_dir() {
+        fs::create_dir_all(&target_path).map_err(|err| XdevError::io(&target_path, &err))?;
+        let real_dir =
+            fs::canonicalize(&target_path).map_err(|err| XdevError::io(&target_path, &err))?;
+        return ensure_within_staging(canonical_dest, &real_dir, &rel_path);
+    }
+
+    if let Some(parent) = target_path.parent() {
+        fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
+        let real_parent = fs::canonicalize(parent).map_err(|err| XdevError::io(parent, &err))?;
+        ensure_within_staging(canonical_dest, &real_parent, &rel_path)?;
+    }
+    if fs::symlink_metadata(&target_path).is_ok() {
+        let _ = fs::remove_file(&target_path).ok();
+    }
+    entry
+        .unpack(&target_path)
+        .map_err(|err| XdevError::io(&target_path, &err))?;
+    Ok(())
+}
+
+fn is_disallowed_entry_type(kind: EntryType) -> bool {
+    kind.is_hard_link() || kind.is_block_special() || kind.is_character_special() || kind.is_fifo()
+}
+
+fn ensure_within_staging(
+    canonical_dest: &Path,
+    real_path: &Path,
+    rel_path: &Path,
+) -> Result<(), XdevError> {
+    if !real_path.starts_with(canonical_dest) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "archive path escapes staging root through symlink: {}",
+                rel_path.display()
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -290,33 +542,162 @@ pub fn hash_file_streaming(path: &Path) -> Result<String, XdevError> {
     Ok(hex_lower(&hasher.finalize()))
 }
 
-fn download_resumable(url: &str, final_path: &Path) -> Result<(), XdevError> {
-    let part_path = final_path.with_extension("tar.gz.part");
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExpectedDigest {
+    Sha256(String),
+    Sha1(String),
+}
+
+enum DownloadOutcome {
+    Complete,
+    ResetPartial,
+    Retryable(XdevError),
+    Fatal(XdevError),
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn build_http_agent() -> ureq::Agent {
     let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(Duration::from_mins(30)))
         .build();
-    let agent: ureq::Agent = config.into();
+    config.into()
+}
 
+fn download_and_verify(url: &str, final_path: &Path) -> Result<(), XdevError> {
+    let agent = build_http_agent();
+    let expected = fetch_expected_digest(&agent, url)?;
+    let part_path = append_suffix(final_path, ".part");
+    download_with_resume_loop(&agent, url, &part_path)?;
+    verify_digest_or_cleanup(&part_path, &expected)?;
+    let sha256_hex = hash_file_streaming(&part_path)?;
+    let sha_sidecar = append_suffix(final_path, ".sha256");
+    if fs::write(&sha_sidecar, format!("{sha256_hex}\n")).is_err() {
+        // Sidecar persistence failure should not abort after verified download.
+    }
+    fs::rename(&part_path, final_path).map_err(|err| XdevError::io(final_path, &err))?;
+    Ok(())
+}
+
+fn fetch_expected_digest(agent: &ureq::Agent, url: &str) -> Result<ExpectedDigest, XdevError> {
+    if let Some(hex) = try_fetch_digest_sidecar(agent, &format!("{url}.sha256"), 64)? {
+        return Ok(ExpectedDigest::Sha256(hex));
+    }
+    if let Some(hex) = try_fetch_digest_sidecar(agent, &format!("{url}.sha1"), 40)? {
+        return Ok(ExpectedDigest::Sha1(hex));
+    }
+    Err(XdevError::new(
+        ErrorCode::InvalidManifest,
+        format!("upstream artifact lacks both .sha256 and .sha1 checksums: {url}"),
+    ))
+}
+
+fn try_fetch_digest_sidecar(
+    agent: &ureq::Agent,
+    digest_url: &str,
+    expected_hex_len: usize,
+) -> Result<Option<String>, XdevError> {
+    let response = agent.get(digest_url).call().map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("checksum fetch failed for {digest_url}: {err}"),
+        )
+    })?;
+    let status = response.status().as_u16();
+    if status == 404 {
+        return Ok(None);
+    }
+    if status != 200 {
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            format!("checksum fetch HTTP {status} for {digest_url}"),
+        ));
+    }
+    let mut raw = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(DIGEST_RESPONSE_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            XdevError::new(ErrorCode::IoError, format!("checksum read failed: {err}"))
+        })?;
+    let text = String::from_utf8_lossy(&raw);
+    let token = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if token.len() == expected_hex_len && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Some(token));
+    }
+    Err(XdevError::new(
+        ErrorCode::InvalidManifest,
+        format!("malformed digest body from {digest_url}"),
+    ))
+}
+
+fn verify_digest_or_cleanup(part_path: &Path, expected: &ExpectedDigest) -> Result<(), XdevError> {
+    let (algo, want, got) = match expected {
+        ExpectedDigest::Sha256(w) => ("sha256", w.as_str(), hash_file_streaming(part_path)?),
+        ExpectedDigest::Sha1(w) => ("sha1", w.as_str(), sha1_file_streaming(part_path)?),
+    };
+    if got != want {
+        let _ = fs::remove_file(part_path).ok();
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "{algo} checksum mismatch for {}: expected {want}, got {got}",
+                part_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn download_with_resume_loop(
+    agent: &ureq::Agent,
+    url: &str,
+    part_path: &Path,
+) -> Result<(), XdevError> {
     let mut last_error = String::new();
-    for _attempt in 0..DOWNLOAD_RETRIES_MAX {
-        let existing_bytes = fs::metadata(&part_path).map_or(0, |m| m.len());
+    let mut reset_used = false;
+    for attempt in 0..DOWNLOAD_RETRIES_MAX {
+        let existing_bytes = fs::metadata(part_path).map_or(0, |m| m.len());
         if existing_bytes > ARTIFACT_ARCHIVE_BYTES_MAX {
-            drop(fs::remove_file(&part_path));
+            let _ = fs::remove_file(part_path).ok();
             return Err(XdevError::new(
                 ErrorCode::ManifestTooLarge,
                 format!("partial download exceeds {ARTIFACT_ARCHIVE_BYTES_MAX} bytes"),
             ));
         }
 
-        match download_once(&agent, url, &part_path, existing_bytes) {
-            Ok(()) => {
-                fs::rename(&part_path, final_path)
-                    .map_err(|err| XdevError::io(final_path, &err))?;
-                return Ok(());
+        match download_once(agent, url, part_path, existing_bytes) {
+            DownloadOutcome::Complete => return Ok(()),
+            DownloadOutcome::ResetPartial if !reset_used => {
+                reset_used = true;
+                let _ = fs::remove_file(part_path).ok();
             }
-            Err(err) => {
+            DownloadOutcome::ResetPartial => {
+                let _ = fs::remove_file(part_path).ok();
+                return Err(XdevError::new(
+                    ErrorCode::IoError,
+                    format!("HTTP 416 persisted after clearing partial download for {url}"),
+                ));
+            }
+            DownloadOutcome::Fatal(err) => return Err(err),
+            DownloadOutcome::Retryable(err) => {
                 err.message().clone_into(&mut last_error);
+                if attempt + 1 < DOWNLOAD_RETRIES_MAX {
+                    let backoff_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
+                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                }
             }
         }
     }
@@ -332,16 +713,93 @@ fn download_once(
     url: &str,
     part_path: &Path,
     existing_bytes: u64,
-) -> Result<(), XdevError> {
+) -> DownloadOutcome {
     let mut req = agent.get(url);
     if existing_bytes > 0 {
         req = req.header("Range", &format!("bytes={existing_bytes}-"));
     }
-    let response = req
-        .call()
-        .map_err(|err| XdevError::new(ErrorCode::IoError, format!("HTTP request failed: {err}")))?;
+    let response = match req.call() {
+        Ok(resp) => resp,
+        Err(err) => {
+            return DownloadOutcome::Retryable(XdevError::new(
+                ErrorCode::IoError,
+                format!("HTTP request failed: {err}"),
+            ));
+        }
+    };
     let status = response.status().as_u16();
+    if status == 416 && existing_bytes > 0 {
+        return DownloadOutcome::ResetPartial;
+    }
+    if matches!(status, 401 | 403 | 404) {
+        return DownloadOutcome::Fatal(XdevError::new(
+            ErrorCode::IoError,
+            format!("HTTP {status} for {url}"),
+        ));
+    }
+    if status == 429 || (500..=599).contains(&status) {
+        return DownloadOutcome::Retryable(XdevError::new(
+            ErrorCode::IoError,
+            format!("transient HTTP {status} for {url}"),
+        ));
+    }
+    if status != 200 && status != 206 {
+        return DownloadOutcome::Fatal(XdevError::new(
+            ErrorCode::IoError,
+            format!("unexpected HTTP {status} for {url}"),
+        ));
+    }
+
     let resuming = status == 206 && existing_bytes > 0;
+    if resuming {
+        let range_ok = response
+            .headers()
+            .get("Content-Range")
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_content_range_start)
+            == Some(existing_bytes);
+        if !range_ok {
+            return DownloadOutcome::Fatal(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("server HTTP 206 returned missing or mismatched Content-Range for {url}"),
+            ));
+        }
+    }
+
+    let expected_len = response
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    match stream_response_body(response, part_path, existing_bytes, resuming, expected_len) {
+        Ok(()) => DownloadOutcome::Complete,
+        Err(err) if err.code() == ErrorCode::ManifestTooLarge => DownloadOutcome::Fatal(err),
+        Err(err) => DownloadOutcome::Retryable(err),
+    }
+}
+
+fn parse_content_range_start(header: &str) -> Option<u64> {
+    let rest = header.trim().strip_prefix("bytes ")?;
+    let start_str = rest.split('-').next()?.trim();
+    start_str.parse::<u64>().ok()
+}
+
+fn stream_response_body(
+    response: ureq::http::Response<ureq::Body>,
+    part_path: &Path,
+    existing_bytes: u64,
+    resuming: bool,
+    expected_len: Option<u64>,
+) -> Result<(), XdevError> {
+    let mut written: u64 = if resuming { existing_bytes } else { 0 };
+    if let Some(len) = expected_len
+        && written.saturating_add(len) > ARTIFACT_ARCHIVE_BYTES_MAX
+    {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("Content-Length exceeds {ARTIFACT_ARCHIVE_BYTES_MAX} bytes"),
+        ));
+    }
 
     let mut file = OpenOptions::new()
         .create(true)
@@ -351,10 +809,9 @@ fn download_once(
         .open(part_path)
         .map_err(|err| XdevError::io(part_path, &err))?;
 
-    let mut written: u64 = if resuming { existing_bytes } else { 0 };
+    let mut received: u64 = 0;
     let mut reader = response.into_body().into_reader();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
-
     loop {
         let read = reader
             .read(&mut buf)
@@ -362,7 +819,9 @@ fn download_once(
         if read == 0 {
             break;
         }
-        written = written.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        let chunk_u64 = u64::try_from(read).unwrap_or(u64::MAX);
+        received = received.saturating_add(chunk_u64);
+        written = written.saturating_add(chunk_u64);
         if written > ARTIFACT_ARCHIVE_BYTES_MAX {
             return Err(XdevError::new(
                 ErrorCode::ManifestTooLarge,
@@ -374,10 +833,130 @@ fn download_once(
                 .map_err(|err| XdevError::io(part_path, &err))?;
         }
     }
-
+    if let Some(want_len) = expected_len
+        && received != want_len
+    {
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            format!("truncated HTTP body: expected {want_len} bytes, got {received}"),
+        ));
+    }
     file.sync_all()
-        .map_err(|err| XdevError::io(part_path, &err))?;
-    Ok(())
+        .map_err(|err| XdevError::io(part_path, &err))
+}
+
+fn sha1_file_streaming(path: &Path) -> Result<String, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    let mut block = [0u8; 64];
+    let mut block_len = 0usize;
+    let mut total_bytes: u64 = 0;
+    let mut io_buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
+
+    loop {
+        let read = file
+            .read(&mut io_buf)
+            .map_err(|err| XdevError::io(path, &err))?;
+        if read == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+        for &byte in io_buf.get(..read).unwrap_or(&[]) {
+            if let Some(slot) = block.get_mut(block_len) {
+                *slot = byte;
+            }
+            block_len += 1;
+            if block_len == 64 {
+                sha1_compress(&mut state, &block);
+                block_len = 0;
+            }
+        }
+    }
+
+    if let Some(slot) = block.get_mut(block_len) {
+        *slot = 0x80;
+    }
+    block_len += 1;
+    if block_len > 56 {
+        for slot in block.get_mut(block_len..).unwrap_or(&mut []) {
+            *slot = 0;
+        }
+        sha1_compress(&mut state, &block);
+        block = [0u8; 64];
+    } else {
+        for slot in block.get_mut(block_len..56).unwrap_or(&mut []) {
+            *slot = 0;
+        }
+    }
+    let bit_len = total_bytes.saturating_mul(8).to_be_bytes();
+    if let Some(tail) = block.get_mut(56..64) {
+        tail.copy_from_slice(&bit_len);
+    }
+    sha1_compress(&mut state, &block);
+
+    let mut digest = [0u8; 20];
+    for (i, word) in state.iter().enumerate() {
+        if let Some(chunk) = digest.get_mut(i * 4..i * 4 + 4) {
+            chunk.copy_from_slice(&word.to_be_bytes());
+        }
+    }
+    Ok(hex_lower(&digest))
+}
+
+fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
+    let mut words = [0u32; 80];
+    for idx in 0..16 {
+        let base = idx * 4;
+        if let (Some(bytes), Some(slot)) = (block.get(base..base + 4), words.get_mut(idx))
+            && let Ok(arr) = bytes.try_into()
+        {
+            *slot = u32::from_be_bytes(arr);
+        }
+    }
+    for idx in 16..80 {
+        let mixed = words.get(idx - 3).copied().unwrap_or(0)
+            ^ words.get(idx - 8).copied().unwrap_or(0)
+            ^ words.get(idx - 14).copied().unwrap_or(0)
+            ^ words.get(idx - 16).copied().unwrap_or(0);
+        if let Some(slot) = words.get_mut(idx) {
+            *slot = mixed.rotate_left(1);
+        }
+    }
+    let (mut reg_a, mut reg_b, mut reg_c, mut reg_d, mut reg_e) =
+        (state[0], state[1], state[2], state[3], state[4]);
+    for (idx, &word) in words.iter().enumerate() {
+        let (fn_val, round_k) = match idx {
+            0..=19 => ((reg_b & reg_c) | ((!reg_b) & reg_d), 0x5a82_7999u32),
+            20..=39 => (reg_b ^ reg_c ^ reg_d, 0x6ed9_eba1u32),
+            40..=59 => (
+                (reg_b & reg_c) | (reg_b & reg_d) | (reg_c & reg_d),
+                0x8f1b_bcdcu32,
+            ),
+            _ => (reg_b ^ reg_c ^ reg_d, 0xca62_c1d6u32),
+        };
+        let next_a = reg_a
+            .rotate_left(5)
+            .wrapping_add(fn_val)
+            .wrapping_add(reg_e)
+            .wrapping_add(round_k)
+            .wrapping_add(word);
+        reg_e = reg_d;
+        reg_d = reg_c;
+        reg_c = reg_b.rotate_left(30);
+        reg_b = reg_a;
+        reg_a = next_a;
+    }
+    state[0] = state[0].wrapping_add(reg_a);
+    state[1] = state[1].wrapping_add(reg_b);
+    state[2] = state[2].wrapping_add(reg_c);
+    state[3] = state[3].wrapping_add(reg_d);
+    state[4] = state[4].wrapping_add(reg_e);
 }
 
 fn validate_relative_archive_path(rel: &Path) -> Result<(), XdevError> {
@@ -570,5 +1149,261 @@ mod tests {
             .code(),
             ErrorCode::InvalidManifest
         );
+    }
+
+    #[test]
+    fn rejects_hardlinks_in_tar_archive() {
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("hardlink.tar.gz");
+        {
+            let file = File::create(&archive).unwrap();
+            let enc = GzEncoder::new(file, Compression::fast());
+            let mut builder = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(EntryType::Link);
+            header.set_size(0);
+            header.set_mode(0o644);
+            header.set_link_name("/etc/passwd").unwrap();
+            header.set_cksum();
+            builder.append_data(&mut header, "evil", &b""[..]).unwrap();
+            builder.finish().unwrap();
+        }
+        let out = dir.path().join("extracted");
+        assert_eq!(
+            extract_tar_gz_safely(&archive, &out).unwrap_err().code(),
+            ErrorCode::InvalidManifest
+        );
+        assert!(!out.exists());
+    }
+
+    fn handle_mock_http_conn(
+        mut stream: std::net::TcpStream,
+        handler: &(impl Fn(String) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync),
+    ) {
+        use std::fmt::Write as _;
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut req_text = String::new();
+        while let Ok(n) = reader.read_line(&mut req_text) {
+            if n == 0 || req_text.ends_with("\r\n\r\n") {
+                break;
+            }
+        }
+        let (code, headers, body) = handler(req_text);
+        let reason = match code {
+            200 => "OK",
+            206 => "Partial Content",
+            404 => "Not Found",
+            416 => "Range Not Satisfiable",
+            _ => "Error",
+        };
+        let mut resp = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in headers {
+            let _ = write!(resp, "{k}: {v}\r\n").ok();
+        }
+        resp.push_str("\r\n");
+        let _ = (
+            stream.write_all(resp.as_bytes()).ok(),
+            stream.write_all(&body).ok(),
+        );
+    }
+
+    fn spawn_mock_http_server(
+        handler: impl Fn(String) -> (u16, Vec<(String, String)>, Vec<u8>) + Send + Sync + 'static,
+        max_requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..max_requests {
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                handle_mock_http_conn(stream, &handler);
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    #[test]
+    fn downloads_verifies_sha256_recovers_416_and_supports_offline_cache() {
+        let dir = TempDir::new().unwrap();
+        let src_tar = dir.path().join("src.tar.gz");
+        build_tar_gz(&src_tar, &[("React.xcframework/Info.plist", b"<plist/>")]);
+        let tar_bytes = fs::read(&src_tar).unwrap();
+        let tar_sha256 = hash_file_streaming(&src_tar).unwrap();
+
+        let cache1 = dir.path().join("cache1");
+        let fws1 = dir.path().join("fws1");
+        fs::create_dir_all(&cache1).unwrap();
+        let stale_part = cache1.join("react-native-core-0.88.1-debug.tar.gz.part");
+        fs::write(&stale_part, vec![b'X'; tar_bytes.len() + 64]).unwrap();
+
+        let bytes_ok = tar_bytes;
+        let sha_ok = tar_sha256.clone();
+        let (base_ok, srv_ok) = spawn_mock_http_server(
+            move |req| {
+                let first = req.lines().next().unwrap_or("");
+                if first.contains(".sha256") {
+                    return (200, vec![], sha_ok.as_bytes().to_vec());
+                }
+                if req.to_ascii_lowercase().contains("range:") {
+                    return (416, vec![], Vec::new());
+                }
+                (200, vec![], bytes_ok.clone())
+            },
+            3,
+        );
+        let specs =
+            maven_artifact_urls_with_base(&base_ok, "0.88.1", "1.0.0", BuildConfiguration::Debug);
+        let (extracted, got_sha) = ensure_artifact_extracted_with_policy(
+            &specs.react_core,
+            &cache1,
+            &fws1,
+            BuildConfiguration::Debug,
+            &ArtifactFetchPolicy::default(),
+        )
+        .unwrap();
+        srv_ok.join().unwrap();
+        assert_eq!(got_sha, tar_sha256);
+        assert!(extracted.join("Info.plist").is_file());
+        assert!(!stale_part.exists());
+
+        let (cached_path, _) = ensure_artifact_extracted_with_policy(
+            &specs.react_core,
+            &cache1,
+            &fws1,
+            BuildConfiguration::Debug,
+            &ArtifactFetchPolicy {
+                maven_base_url: None,
+                offline: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_path, extracted);
+    }
+
+    #[test]
+    fn rejects_corrupt_digest_and_offline_miss() {
+        let dir = TempDir::new().unwrap();
+        let src_tar = dir.path().join("src.tar.gz");
+        build_tar_gz(&src_tar, &[("React.xcframework/Info.plist", b"<plist/>")]);
+        let tar_bytes = fs::read(&src_tar).unwrap();
+
+        let abc_path = dir.path().join("abc.txt");
+        fs::write(&abc_path, b"abc").unwrap();
+        assert_eq!(
+            sha1_file_streaming(&abc_path).unwrap(),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+
+        let (base_bad, srv_bad) = spawn_mock_http_server(
+            move |req| {
+                if req.lines().next().unwrap_or("").contains(".sha256") {
+                    return (200, vec![], vec![b'0'; 64]);
+                }
+                (200, vec![], tar_bytes.clone())
+            },
+            2,
+        );
+        let cache2 = dir.path().join("cache2");
+        let spec_bad =
+            maven_artifact_urls_with_base(&base_bad, "0.88.1", "1.0.0", BuildConfiguration::Debug);
+        let err_bad = ensure_artifact_extracted(
+            &spec_bad.react_core,
+            &cache2,
+            &dir.path().join("fws2"),
+            BuildConfiguration::Debug,
+        )
+        .unwrap_err();
+        srv_bad.join().unwrap();
+        assert_eq!(err_bad.code(), ErrorCode::InvalidManifest);
+        assert!(
+            !cache2
+                .join("react-native-core-0.88.1-debug.tar.gz.part")
+                .exists()
+        );
+
+        let err_offline = ensure_artifact_extracted_with_policy(
+            &spec_bad.react_core,
+            &dir.path().join("empty_cache"),
+            &dir.path().join("fws_off"),
+            BuildConfiguration::Debug,
+            &ArtifactFetchPolicy {
+                maven_base_url: None,
+                offline: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_offline.code(), ErrorCode::IoError);
+    }
+
+    #[test]
+    fn rejects_mismatched_206_content_range_and_fails_fast_on_404() {
+        let dir = TempDir::new().unwrap();
+        let src_tar = dir.path().join("src.tar.gz");
+        build_tar_gz(&src_tar, &[("React.xcframework/Info.plist", b"<plist/>")]);
+        let tar_bytes = fs::read(&src_tar).unwrap();
+        let tar_sha256 = hash_file_streaming(&src_tar).unwrap();
+
+        let sha_r = tar_sha256.clone();
+        let (base_r, srv_r) = spawn_mock_http_server(
+            move |req| {
+                if req.lines().next().unwrap_or("").contains(".sha256") {
+                    return (200, vec![], sha_r.as_bytes().to_vec());
+                }
+                (
+                    206,
+                    vec![(
+                        "Content-Range".to_owned(),
+                        format!("bytes 0-{}/{}", tar_bytes.len() - 1, tar_bytes.len()),
+                    )],
+                    tar_bytes.clone(),
+                )
+            },
+            2,
+        );
+        let cache3 = dir.path().join("cache3");
+        fs::create_dir_all(&cache3).unwrap();
+        fs::write(
+            cache3.join("react-native-core-0.88.1-debug.tar.gz.part"),
+            b"123",
+        )
+        .unwrap();
+        let spec_r =
+            maven_artifact_urls_with_base(&base_r, "0.88.1", "1.0.0", BuildConfiguration::Debug);
+        let err_r = ensure_artifact_extracted(
+            &spec_r.react_core,
+            &cache3,
+            &dir.path().join("fws3"),
+            BuildConfiguration::Debug,
+        )
+        .unwrap_err();
+        srv_r.join().unwrap();
+        assert_eq!(err_r.code(), ErrorCode::InvalidManifest);
+
+        let (base_404, srv_404) = spawn_mock_http_server(
+            move |req| {
+                if req.lines().next().unwrap_or("").contains(".sha256") {
+                    return (200, vec![], tar_sha256.as_bytes().to_vec());
+                }
+                (404, vec![], Vec::new())
+            },
+            2,
+        );
+        let spec_404 =
+            maven_artifact_urls_with_base(&base_404, "0.88.1", "1.0.0", BuildConfiguration::Debug);
+        let err_404 = ensure_artifact_extracted(
+            &spec_404.react_core,
+            &dir.path().join("cache404"),
+            &dir.path().join("fws404"),
+            BuildConfiguration::Debug,
+        )
+        .unwrap_err();
+        srv_404.join().unwrap();
+        assert_eq!(err_404.code(), ErrorCode::IoError);
     }
 }
