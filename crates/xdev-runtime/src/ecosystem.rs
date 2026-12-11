@@ -168,7 +168,7 @@ pub fn probe_ecosystem_tools(env: &EnvSnapshot) -> EcosystemToolProbe {
     }
 
     EcosystemToolProbe {
-        swbuild: find_first_executable(&dirs, &["swbuild", "swift-build"]),
+        swbuild: find_swbuild_executable(&dirs),
         flutter: find_first_executable(&dirs, &["flutter"]),
         gradle: find_first_executable(&dirs, &["gradle"]),
         cargo: find_first_executable(&dirs, &["cargo"]),
@@ -197,6 +197,39 @@ fn build_eco_search_dirs(env: &EnvSnapshot) -> Vec<PathBuf> {
         dirs.push(home.join("Applications"));
     }
     dirs
+}
+
+fn find_swbuild_executable(dirs: &[PathBuf]) -> Option<PathBuf> {
+    if let Some(swbuild) = find_first_executable(dirs, &["swbuild"]) {
+        return Some(swbuild);
+    }
+    for dir in dirs {
+        let candidate = dir.join("swift-build");
+        if candidate.is_file() && is_standalone_swbuild_binary(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_standalone_swbuild_binary(candidate: &Path) -> bool {
+    let check_target = |target: &Path| -> bool {
+        let Some(name) = target.file_name().and_then(|n| n.to_str()) else {
+            return true;
+        };
+        !matches!(name, "swift-package" | "swift" | "swift-driver")
+    };
+    if let Ok(link_target) = fs::read_link(candidate)
+        && !check_target(&link_target)
+    {
+        return false;
+    }
+    if let Ok(canon) = fs::canonicalize(candidate)
+        && !check_target(&canon)
+    {
+        return false;
+    }
+    true
 }
 
 fn find_first_executable(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
@@ -579,6 +612,7 @@ fn execute_swbuild_plan(
         .as_ref()
         .map(|s| s.toolset_swb_json.as_path());
     let plan = plan_swift_build(project_dir, parsed, build_root, toolset)?;
+    ensure_generated_swbuild_container(&plan)?;
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(
         build_root,
@@ -685,6 +719,30 @@ pub fn run_linux_xcode_project_build(
         installed,
         notes: Vec::new(),
     })
+}
+
+fn ensure_generated_swbuild_container(plan: &SwiftBuildPlan) -> Result<(), XdevError> {
+    match plan.container_kind {
+        xdev_core::ecosystem::XcodeContainerKind::TuistManifest => Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "Tuist manifest {} requires generating an Xcode project before swbuild",
+                plan.container_path.display()
+            ),
+        )
+        .with_hint("run `tuist generate` to materialize .xcworkspace / .xcodeproj first")),
+        xdev_core::ecosystem::XcodeContainerKind::XcodeGenSpec => Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "XcodeGen spec {} requires generating an Xcode project before swbuild",
+                plan.container_path.display()
+            ),
+        )
+        .with_hint("run `xcodegen generate` to materialize .xcodeproj first")),
+        xdev_core::ecosystem::XcodeContainerKind::Workspace
+        | xdev_core::ecosystem::XcodeContainerKind::Project
+        | xdev_core::ecosystem::XcodeContainerKind::SwiftPackage => Ok(()),
+    }
 }
 
 fn build_xcodebuild_cmd_from_run_ios(options: &RunIosOptions) -> XcodebuildCommand {
@@ -1703,5 +1761,32 @@ mod tests {
                 .map(String::as_str),
             Some("dev.demo.app")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ignores_swiftpm_swift_build_symlink_and_rejects_pre_gen_swbuild() {
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let swift_pkg = bin_dir.join("swift-package");
+        fs::write(&swift_pkg, "#!/bin/sh\nexit 0\n").unwrap();
+        std::os::unix::fs::symlink(&swift_pkg, bin_dir.join("swift-build")).unwrap();
+
+        let env = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+        let eco = probe_ecosystem_tools(&env);
+        assert_eq!(eco.swbuild, None);
+
+        let tuist = dir.path().join("MensaDemo");
+        fs::create_dir_all(&tuist).unwrap();
+        fs::write(tuist.join("Project.swift"), "import ProjectDescription\n").unwrap();
+        let probe = probe_toolchain(HostPlatform::Linux, &env);
+        let err = run_xcodebuild_standin(&tuist, &XcodebuildCommand::default(), &probe, &env, None)
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+        assert!(err.message().contains("Tuist manifest"));
     }
 }

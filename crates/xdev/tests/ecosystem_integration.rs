@@ -816,4 +816,35 @@ mod tests {
         assert!(!aot_err.status.success());
         assert!(String::from_utf8_lossy(&aot_err.stdout).contains("PublishAot"));
     }
+
+    #[test]
+    fn pre_generation_tuist_and_xcodegen_detect_fingerprint_and_plan_hermetic() {
+        let env = HermeticEnv::new();
+
+        let tuist = env.root.path().join("MensaDemo");
+        fs::create_dir_all(tuist.join("fastlane")).unwrap();
+        fs::write(tuist.join("Project.swift"), "import ProjectDescription\n").unwrap();
+        fs::write(tuist.join("fastlane/Fastfile"), "lane :beta do\nend\n").unwrap();
+
+        let det = run_json_ok(&env, &["detect", tuist.to_str().unwrap(), "--json"]);
+        assert_eq!(det["kind"], "xcode_project");
+        assert_eq!(det["ecosystem"]["tuist_manifest"], "Project.swift");
+        assert_eq!(det["ecosystem"]["has_fastlane"], true);
+
+        let fp = run_json_ok(&env, &["fingerprint", tuist.to_str().unwrap(), "--json"]);
+        assert!(fp["files_hashed"].as_u64().unwrap_or(0) >= 2);
+
+        let plan = run_json_ok(&env, &["plan", tuist.to_str().unwrap(), "--json"]);
+        assert_eq!(plan["project"]["kind"], "xcode_project");
+        assert_eq!(plan["swift_build"]["container_kind"], "tuist_manifest");
+        assert!(!tuist.join(".xdev").exists());
+
+        let xg = env.root.path().join("BitwardenDemo");
+        fs::create_dir_all(&xg).unwrap();
+        fs::write(xg.join("project-ios.yml"), "name: BitwardenDemo\n").unwrap();
+        fs::write(xg.join("Package.swift"), "// swift-tools-version: 6.0\n").unwrap();
+        let xg_plan = run_json_ok(&env, &["plan", xg.to_str().unwrap(), "--json"]);
+        assert_eq!(xg_plan["project"]["kind"], "xcode_project");
+        assert_eq!(xg_plan["swift_build"]["container_kind"], "xcode_gen_spec");
+    }
 }

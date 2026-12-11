@@ -127,7 +127,11 @@ fn detect_non_js_kind(
     if tools.rust_framework.is_some() {
         return Ok(ProjectKind::RustIos);
     }
-    if !tools.xcworkspace_paths.is_empty() || !tools.xcodeproj_paths.is_empty() {
+    if !tools.xcworkspace_paths.is_empty()
+        || !tools.xcodeproj_paths.is_empty()
+        || tools.tuist_manifest.is_some()
+        || tools.xcodegen_spec.is_some()
+    {
         return Ok(ProjectKind::XcodeProject);
     }
     if has_package_swift {
@@ -309,7 +313,11 @@ fn classify_js_or_hybrid_kind(
     if tools.rust_framework.is_some() {
         return Ok(ProjectKind::RustIos);
     }
-    if !tools.xcworkspace_paths.is_empty() || !tools.xcodeproj_paths.is_empty() {
+    if !tools.xcworkspace_paths.is_empty()
+        || !tools.xcodeproj_paths.is_empty()
+        || tools.tuist_manifest.is_some()
+        || tools.xcodegen_spec.is_some()
+    {
         return Ok(ProjectKind::XcodeProject);
     }
     if has_package_swift {
@@ -516,5 +524,39 @@ mod tests {
         fs::write(&regular_file, "hello").unwrap();
         let err_file = detect_project(&regular_file, HostPlatform::Linux).unwrap_err();
         assert_eq!(err_file.code(), ErrorCode::ProjectNotFound);
+    }
+
+    #[test]
+    fn detects_pre_generation_tuist_and_xcodegen_projects() {
+        let dir = TempDir::new().unwrap();
+
+        let tuist_dir = dir.path().join("tuist_app");
+        fs::create_dir_all(tuist_dir.join("fastlane")).unwrap();
+        fs::write(
+            tuist_dir.join("Project.swift"),
+            "import ProjectDescription\n",
+        )
+        .unwrap();
+        fs::write(tuist_dir.join("fastlane/Fastfile"), "lane :beta do\nend\n").unwrap();
+        let tuist = detect_project(&tuist_dir, HostPlatform::Linux).unwrap();
+        assert_eq!(tuist.kind, ProjectKind::XcodeProject);
+        let tuist_eco = tuist.ecosystem.unwrap();
+        assert!(tuist_eco.tuist_manifest.is_some());
+        assert!(tuist_eco.has_fastlane);
+        assert!(tuist_eco.xcodegen_spec.is_none());
+
+        let xg_dir = dir.path().join("xcodegen_app");
+        fs::create_dir_all(&xg_dir).unwrap();
+        fs::write(xg_dir.join("project-ios.yml"), "name: Demo\n").unwrap();
+        fs::write(
+            xg_dir.join("Package.swift"),
+            "// swift-tools-version: 6.0\n",
+        )
+        .unwrap();
+        let xg = detect_project(&xg_dir, HostPlatform::Linux).unwrap();
+        assert_eq!(xg.kind, ProjectKind::XcodeProject);
+        let xg_eco = xg.ecosystem.unwrap();
+        assert!(xg_eco.xcodegen_spec.is_some());
+        assert!(xg_eco.tuist_manifest.is_none());
     }
 }

@@ -89,7 +89,7 @@ const SKIPPED_NATIVE_DIRS: [&str; 11] = [
 ];
 
 /// Root-level manifest files relevant to Stage 5.1 multi-framework iOS builds.
-const ECOSYSTEM_ROOT_FILES: [&str; 17] = [
+const ECOSYSTEM_ROOT_FILES: [&str; 21] = [
     "pubspec.yaml",
     "pubspec.lock",
     "Podfile",
@@ -106,7 +106,11 @@ const ECOSYSTEM_ROOT_FILES: [&str; 17] = [
     "settings.gradle",
     "gradle.properties",
     "project.yml",
+    "project.yaml",
     "Project.swift",
+    "Workspace.swift",
+    "Tuist.swift",
+    "Package.resolved",
 ];
 
 /// Non-file inputs folded into a [`NativeFingerprint`].
@@ -477,6 +481,9 @@ fn collect_ecosystem_root_files(
             project_dir.join("fastlane/Fastfile"),
         ));
     }
+    if kind == ProjectKind::XcodeProject {
+        collect_xcode_generator_specs(project_dir, files);
+    }
     if kind == ProjectKind::DotnetIos
         && let Ok(entries) = fs::read_dir(project_dir)
     {
@@ -529,8 +536,31 @@ fn append_ecosystem_scan_roots(
         }
         ProjectKind::XcodeProject => {
             scan_roots.push(project_dir.join("fastlane"));
+            scan_roots.push(project_dir.join("Tuist"));
         }
-        ProjectKind::SwiftPackage => {}
+        ProjectKind::SwiftPackage => {
+            scan_roots.push(project_dir.join("Sources"));
+        }
+    }
+}
+
+fn collect_xcode_generator_specs(project_dir: &Path, files: &mut Vec<(String, PathBuf)>) {
+    let Ok(entries) = fs::read_dir(project_dir) else {
+        return;
+    };
+    for entry in entries.take(256).flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str()
+            && name.starts_with("project-")
+            && Path::new(name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+            })
+        {
+            files.push((name.to_owned(), p));
+        }
     }
 }
 
@@ -933,5 +963,26 @@ mod tests {
         fs::write(md.join("Package.swift"), "// swift-tools-version: 6.1\n").unwrap();
         let fp2 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
         assert_ne!(fp2.sha256, fp1.sha256);
+    }
+
+    #[test]
+    fn xcode_project_fingerprint_hashes_tuist_and_xcodegen_manifests() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("Tuist")).unwrap();
+        fs::write(dir.path().join("Project.swift"), "// v1\n").unwrap();
+        fs::write(dir.path().join("Tuist/Package.swift"), "// pkg v1\n").unwrap();
+        fs::write(dir.path().join("project-ios.yml"), "name: AppV1\n").unwrap();
+
+        let ctx = minimal_ctx(ProjectKind::XcodeProject);
+        let fp1 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert!(fp1.files_hashed >= 3);
+
+        fs::write(dir.path().join("project-ios.yml"), "name: AppV2\n").unwrap();
+        let fp2 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_ne!(fp2.sha256, fp1.sha256);
+
+        fs::write(dir.path().join("Tuist/Package.swift"), "// pkg v2\n").unwrap();
+        let fp3 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_ne!(fp3.sha256, fp2.sha256);
     }
 }

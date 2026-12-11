@@ -59,6 +59,10 @@ pub struct EcosystemTools {
     pub xcodeproj_paths: Vec<PathBuf>,
     /// Relative `.xcworkspace` directories discovered in root, `ios/`, or `iosApp/`.
     pub xcworkspace_paths: Vec<PathBuf>,
+    /// Relative `Tuist` manifest path (`Workspace.swift` or `Project.swift`), if present.
+    pub tuist_manifest: Option<PathBuf>,
+    /// Relative `XcodeGen` specification path (`project.yml`, `project.yaml`, or `project-*.yml`), if present.
+    pub xcodegen_spec: Option<PathBuf>,
     /// Detected `Rust` iOS framework flavor, if any.
     pub rust_framework: Option<RustIosFramework>,
     /// Relative `.csproj` file path declaring a `net*-ios` target framework.
@@ -76,6 +80,8 @@ impl EcosystemTools {
         !self.has_cocoapods
             && !self.has_carthage
             && !self.has_fastlane
+            && self.tuist_manifest.is_none()
+            && self.xcodegen_spec.is_none()
             && self.xcodeproj_paths.is_empty()
             && self.xcworkspace_paths.is_empty()
             && self.rust_framework.is_none()
@@ -155,15 +161,29 @@ fn collect_xcode_containers(
     project_dir: &Path,
     tools: &mut EcosystemTools,
 ) -> Result<(), XdevError> {
+    let mut tuist_candidates = Vec::new();
+    let mut xcodegen_candidates = Vec::new();
     let subdirs = [
         PathBuf::from("."),
         PathBuf::from("ios"),
         PathBuf::from("iosApp"),
     ];
     for rel_dir in subdirs {
-        collect_containers_in_dir(project_dir, &rel_dir, tools)?;
+        collect_containers_in_dir(
+            project_dir,
+            &rel_dir,
+            tools,
+            &mut tuist_candidates,
+            &mut xcodegen_candidates,
+        )?;
         if rel_dir != Path::new(".") {
-            collect_nested_xcodeproj_dirs(project_dir, &rel_dir, tools)?;
+            collect_nested_xcodeproj_dirs(
+                project_dir,
+                &rel_dir,
+                tools,
+                &mut tuist_candidates,
+                &mut xcodegen_candidates,
+            )?;
         }
     }
     collect_workspace_member_projects(project_dir, tools);
@@ -171,6 +191,8 @@ fn collect_xcode_containers(
     tools.xcodeproj_paths.dedup();
     tools.xcworkspace_paths.sort();
     tools.xcworkspace_paths.dedup();
+    tools.tuist_manifest = pick_preferred_tuist_manifest(&mut tuist_candidates);
+    tools.xcodegen_spec = pick_preferred_xcodegen_spec(&mut xcodegen_candidates);
     Ok(())
 }
 
@@ -178,6 +200,8 @@ fn collect_containers_in_dir(
     project_dir: &Path,
     rel_dir: &Path,
     tools: &mut EcosystemTools,
+    tuist_candidates: &mut Vec<PathBuf>,
+    xcodegen_candidates: &mut Vec<PathBuf>,
 ) -> Result<(), XdevError> {
     let abs_dir = if rel_dir == Path::new(".") {
         project_dir.to_path_buf()
@@ -187,29 +211,35 @@ fn collect_containers_in_dir(
     if !abs_dir.is_dir() {
         return Ok(());
     }
+    let check_generators = rel_dir != Path::new("iosApp");
     let entries = fs::read_dir(&abs_dir).map_err(|err| XdevError::io(&abs_dir, &err))?;
-    let mut count = 0usize;
-    for entry_res in entries {
-        count = count.saturating_add(1);
-        if count > PROJECT_SCAN_ENTRIES_MAX {
-            break;
-        }
+    for entry_res in entries.take(PROJECT_SCAN_ENTRIES_MAX) {
         let entry = entry_res.map_err(|err| XdevError::io(&abs_dir, &err))?;
         let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
         let rel_path = if rel_dir == Path::new(".") {
             PathBuf::from(entry.file_name())
         } else {
             rel_dir.join(entry.file_name())
         };
-        match path.extension().and_then(|ext| ext.to_str()) {
-            Some("xcodeproj") if !is_ignored_pods_xcodeproj(&rel_path) => {
-                tools.xcodeproj_paths.push(rel_path);
+        if path.is_dir() {
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("xcodeproj") if !is_ignored_pods_xcodeproj(&rel_path) => {
+                    tools.xcodeproj_paths.push(rel_path);
+                }
+                Some("xcworkspace") => tools.xcworkspace_paths.push(rel_path),
+                _ => {}
             }
-            Some("xcworkspace") => tools.xcworkspace_paths.push(rel_path),
-            _ => {}
+            continue;
+        }
+        if check_generators
+            && path.is_file()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            if is_tuist_manifest_name(name) {
+                tuist_candidates.push(rel_path);
+            } else if is_xcodegen_spec_name(name) {
+                xcodegen_candidates.push(rel_path);
+            }
         }
     }
     Ok(())
@@ -219,18 +249,15 @@ fn collect_nested_xcodeproj_dirs(
     project_dir: &Path,
     rel_dir: &Path,
     tools: &mut EcosystemTools,
+    tuist_candidates: &mut Vec<PathBuf>,
+    xcodegen_candidates: &mut Vec<PathBuf>,
 ) -> Result<(), XdevError> {
     let abs_dir = project_dir.join(rel_dir);
     if !abs_dir.is_dir() {
         return Ok(());
     }
     let entries = fs::read_dir(&abs_dir).map_err(|err| XdevError::io(&abs_dir, &err))?;
-    let mut count = 0usize;
-    for entry_res in entries {
-        count = count.saturating_add(1);
-        if count > PROJECT_SCAN_ENTRIES_MAX {
-            break;
-        }
+    for entry_res in entries.take(PROJECT_SCAN_ENTRIES_MAX) {
         let entry = entry_res.map_err(|err| XdevError::io(&abs_dir, &err))?;
         let path = entry.path();
         if !path.is_dir() {
@@ -251,7 +278,13 @@ fn collect_nested_xcodeproj_dirs(
             continue;
         }
         let child_rel = rel_dir.join(name);
-        collect_containers_in_dir(project_dir, &child_rel, tools)?;
+        collect_containers_in_dir(
+            project_dir,
+            &child_rel,
+            tools,
+            tuist_candidates,
+            xcodegen_candidates,
+        )?;
     }
     Ok(())
 }
@@ -281,6 +314,51 @@ fn is_ignored_pods_xcodeproj(path: &Path) -> bool {
         || path
             .file_name()
             .is_some_and(|name| name == "Pods.xcodeproj")
+}
+
+fn pick_preferred_tuist_manifest(candidates: &mut [PathBuf]) -> Option<PathBuf> {
+    for preferred in [
+        "Workspace.swift",
+        "Project.swift",
+        "ios/Workspace.swift",
+        "ios/Project.swift",
+    ] {
+        let target = Path::new(preferred);
+        if let Some(found) = candidates.iter().find(|p| p.as_path() == target) {
+            return Some(found.clone());
+        }
+    }
+    candidates.sort();
+    candidates.first().cloned()
+}
+
+fn pick_preferred_xcodegen_spec(candidates: &mut [PathBuf]) -> Option<PathBuf> {
+    for preferred in [
+        "project.yml",
+        "project.yaml",
+        "ios/project.yml",
+        "ios/project.yaml",
+    ] {
+        let target = Path::new(preferred);
+        if let Some(found) = candidates.iter().find(|p| p.as_path() == target) {
+            return Some(found.clone());
+        }
+    }
+    candidates.sort();
+    candidates.first().cloned()
+}
+
+fn is_tuist_manifest_name(name: &str) -> bool {
+    matches!(name, "Project.swift" | "Workspace.swift")
+}
+
+fn is_xcodegen_spec_name(name: &str) -> bool {
+    name == "project.yml"
+        || name == "project.yaml"
+        || (name.starts_with("project-")
+            && Path::new(name).extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+            }))
 }
 
 fn detect_flutter_pubspec(project_dir: &Path) -> Result<Option<PathBuf>, XdevError> {
@@ -708,14 +786,31 @@ fn classify_workspace_entry(rel_path: &Path, resolved_path: &Path) -> WorkspaceE
 }
 
 fn extract_xml_attr(tag_body: &str, attr_name: &str) -> Option<String> {
-    for quote in ['"', '\''] {
-        let needle = format!("{attr_name}={quote}");
-        if let Some(pos) = tag_body.find(&needle) {
-            let after = tag_body.get(pos + needle.len()..)?;
-            if let Some(end) = after.find(quote) {
-                return after.get(..end).map(str::to_owned);
-            }
+    let mut offset = 0usize;
+    while let Some(rel_pos) = tag_body.get(offset..)?.find(attr_name) {
+        let pos = offset + rel_pos;
+        let has_boundary = match pos.checked_sub(1) {
+            None => true,
+            Some(prev_idx) => tag_body
+                .as_bytes()
+                .get(prev_idx)
+                .is_some_and(u8::is_ascii_whitespace),
+        };
+        let after_attr = pos + attr_name.len();
+        if has_boundary
+            && let Some(after_eq) = tag_body
+                .get(after_attr..)?
+                .trim_start()
+                .strip_prefix('=')
+                .map(str::trim_start)
+            && let Some(quote) = after_eq.chars().next()
+            && (quote == '"' || quote == '\'')
+            && let Some(rest) = after_eq.get(1..)
+            && let Some(end) = rest.find(quote)
+        {
+            return rest.get(..end).map(str::to_owned);
         }
+        offset = after_attr;
     }
     None
 }
@@ -770,6 +865,10 @@ pub enum XcodeContainerKind {
     Project,
     /// Direct `SwiftPM` package directory (`Package.swift`).
     SwiftPackage,
+    /// `Tuist` manifest (`Project.swift` / `Workspace.swift`) before `.xcodeproj` generation.
+    TuistManifest,
+    /// `XcodeGen` specification (`project.yml` / `project-*.yml`) before `.xcodeproj` generation.
+    XcodeGenSpec,
 }
 
 /// Primary execution or query mode requested on `xcodebuild`.
@@ -1153,6 +1252,20 @@ fn resolve_xcode_container(
         let abs = project_dir.join(proj_rel);
         return Ok((XcodeContainerKind::Project, abs.clone(), vec![abs]));
     }
+    if let Some(rel_manifest) = &tools.tuist_manifest {
+        return Ok((
+            XcodeContainerKind::TuistManifest,
+            project_dir.join(rel_manifest),
+            Vec::new(),
+        ));
+    }
+    if let Some(rel_spec) = &tools.xcodegen_spec {
+        return Ok((
+            XcodeContainerKind::XcodeGenSpec,
+            project_dir.join(rel_spec),
+            Vec::new(),
+        ));
+    }
     if project_dir.join("Package.swift").is_file() {
         return Ok((
             XcodeContainerKind::SwiftPackage,
@@ -1163,7 +1276,7 @@ fn resolve_xcode_container(
     Err(XdevError::new(
         ErrorCode::ProjectNotFound,
         format!(
-            "no .xcworkspace, .xcodeproj, or Package.swift found in {}",
+            "no .xcworkspace, .xcodeproj, Tuist manifest, XcodeGen spec, or Package.swift found in {}",
             project_dir.display()
         ),
     ))
@@ -1231,6 +1344,9 @@ fn build_swbuild_args(spec: &SwbuildArgSpec<'_>) -> Vec<String> {
             args.push("--package-path".to_owned());
             args.push(spec.container_path.to_string_lossy().into_owned());
         }
+        XcodeContainerKind::TuistManifest | XcodeContainerKind::XcodeGenSpec => {
+            return args;
+        }
     }
     if let Some(s) = spec.scheme {
         args.push("--scheme".to_owned());
@@ -1260,8 +1376,15 @@ pub fn inspect_xcode_list(
     cmd: &XcodebuildCommand,
 ) -> Result<XcodeListReport, XdevError> {
     check_bazel_rules_apple_unsupported(project_dir)?;
-    let (_, container_path, resolved_projects) = resolve_xcode_container(project_dir, cmd)?;
-    let container_name = container_path.file_stem().map_or_else(
+    let (container_kind, container_path, resolved_projects) =
+        resolve_xcode_container(project_dir, cmd)?;
+    let name_source = match container_kind {
+        XcodeContainerKind::TuistManifest
+        | XcodeContainerKind::XcodeGenSpec
+        | XcodeContainerKind::SwiftPackage => project_dir,
+        XcodeContainerKind::Workspace | XcodeContainerKind::Project => &container_path,
+    };
+    let container_name = name_source.file_stem().map_or_else(
         || "Project".to_owned(),
         |s| s.to_string_lossy().into_owned(),
     );
@@ -3536,5 +3659,50 @@ mod tests {
             tools.xcworkspace_paths,
             vec![PathBuf::from("ios/Demo.xcworkspace")]
         );
+    }
+
+    #[test]
+    fn parses_multiline_xcworkspace_attrs_and_pre_generation_tuist_xcodegen() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("SignalLike.xcworkspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("contents.xcworkspacedata"),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Workspace\n   version = \"1.0\">\n   <FileRef\n      location = \"group:Signal.xcodeproj\">\n   </FileRef>\n   <FileRef\n      location = \"group:BinaryDependencies\">\n   </FileRef>\n</Workspace>\n",
+        )
+        .unwrap();
+        let manifest = read_xcworkspace(&ws).unwrap();
+        assert_eq!(
+            manifest.project_paths,
+            vec![dir.path().join("Signal.xcodeproj")]
+        );
+        assert_eq!(manifest.file_refs.len(), 2);
+
+        let tuist = dir.path().join("MensaDemo");
+        fs::create_dir_all(&tuist).unwrap();
+        fs::write(tuist.join("Project.swift"), "import ProjectDescription\n").unwrap();
+        let plan = plan_swift_build(
+            &tuist,
+            &XcodebuildCommand::default(),
+            &tuist.join(".xdev/build"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.container_kind, XcodeContainerKind::TuistManifest);
+        assert_eq!(plan.swbuild_args, Vec::<String>::new());
+        let list = inspect_xcode_list(&tuist, &XcodebuildCommand::default()).unwrap();
+        assert_eq!(list.name, "MensaDemo");
+
+        let xg = dir.path().join("BitwardenLike");
+        fs::create_dir_all(&xg).unwrap();
+        fs::write(xg.join("project-ios.yml"), "name: BitwardenLike\n").unwrap();
+        let xg_plan = plan_swift_build(
+            &xg,
+            &XcodebuildCommand::default(),
+            &xg.join(".xdev/build"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(xg_plan.container_kind, XcodeContainerKind::XcodeGenSpec);
     }
 }
