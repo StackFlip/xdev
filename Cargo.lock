@@ -698,6 +698,7 @@ dependencies = [
 name = "xdev-core"
 version = "0.1.0-dev"
 dependencies = [
+ "flate2",
  "plist",
  "serde",
  "serde_json",

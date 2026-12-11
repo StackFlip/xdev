@@ -7,6 +7,14 @@ use crate::cli_debug::parse_debug_args;
 use crate::cli_ecosystem::{
     PodsAction, parse_carthage_args, parse_fastlane_args, parse_pods_args, parse_xcodebuild_command,
 };
+pub use crate::cli_release::{
+    CacheAction, CacheCommandOptions, CiCommandOptions, McpCommandOptions, RpcCommandOptions,
+    SchemaCommandOptions, SchemaFormat,
+};
+use crate::cli_release::{
+    parse_build_args, parse_cache_args, parse_ci_args, parse_mcp_args, parse_rpc_args,
+    parse_schema_args,
+};
 use crate::cli_run_ios::parse_run_ios_args;
 use crate::cli_sim::{parse_sim_command, parse_test_args};
 use crate::cli_start::parse_start_args;
@@ -17,6 +25,7 @@ use crate::error::{ErrorCode, XdevError};
 use crate::model::{
     BuildConfiguration, HostPlatform, OutputFormat, ProjectSummary, RunIosOptions, StartOptions,
 };
+use crate::release::ReleaseBuildOptions;
 use crate::simctl::{SimCommand, TestOptions};
 
 /// Upper bound on accepted CLI argument tokens to prevent pathological invocations.
@@ -132,6 +141,18 @@ pub enum Command {
     },
     /// Stage 5.2 debugging, `Tailnet`, symbolication, `xsim` hooks, and `no-xcode` tools.
     Debug(DebugCommand),
+    /// Package, validate offline, and optionally upload a release `.ipa` (`xtoolbox upload`).
+    Build(ReleaseBuildOptions),
+    /// Inspect, pull, or push artifacts in the shared remote binary cache.
+    Cache(CacheCommandOptions),
+    /// Generate parked offline `stackflip/setup-xsim` CI workflow files.
+    Ci(CiCommandOptions),
+    /// Export unified `CLI`, `MCP`, or `xtoolbox` `GPUI` automation schemas.
+    Schema(SchemaCommandOptions),
+    /// Serve the local line-delimited `JSON` `RPC` daemon over a `0600` UNIX socket.
+    Rpc(RpcCommandOptions),
+    /// Run the `MCP` `JSON-RPC` 2.0 server over `stdin`/`stdout`.
+    Mcp(McpCommandOptions),
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) without reading ambient process globals.
@@ -182,12 +203,18 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         "carthage" => parse_carthage_args(rest, default_dir),
         "pods" => parse_pods_args(rest, default_dir),
         "debug" => parse_debug_args(rest, default_dir),
+        "build" => parse_build_args(rest, default_dir),
+        "cache" => parse_cache_args(rest),
+        "ci" => parse_ci_args(rest, default_dir),
+        "schema" => parse_schema_args(rest),
+        "rpc" => parse_rpc_args(rest, default_dir),
+        "mcp" => parse_mcp_args(rest, default_dir),
         unknown => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, --help, --version",
+            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
         )),
     }
 }
@@ -495,6 +522,7 @@ pub fn execute(
             stdout,
             stderr,
         ),
+        Command::Schema(options) => run_schema_command(options, stdout),
         other => execute_runtime_or_stage_gated(other, host, stdout, stderr),
     }
 }
@@ -562,8 +590,26 @@ fn runtime_only_subcommand_info(command: &Command) -> Option<(&'static str, Outp
         Command::Fastlane { output_format, .. } => Some(("fastlane", *output_format)),
         Command::Carthage { output_format, .. } => Some(("carthage", *output_format)),
         Command::Pods { output_format, .. } => Some(("pods", *output_format)),
+        Command::Build(options) => Some(("build", options.output_format)),
+        Command::Cache(options) => Some(("cache", options.output_format)),
+        Command::Ci(options) => Some(("ci", options.output_format)),
+        Command::Rpc(options) => Some(("rpc", options.output_format)),
+        Command::Mcp(_) => Some(("mcp", OutputFormat::Json)),
         _ => None,
     }
+}
+
+fn run_schema_command(options: &SchemaCommandOptions, stdout: &mut dyn Write) -> u8 {
+    let payload = match options.format {
+        SchemaFormat::Unified => crate::automation::export_unified_schema(),
+        SchemaFormat::Mcp => crate::automation::mcp_tools_list(),
+        SchemaFormat::Gpui => serde_json::to_value(crate::automation::gpui_control_manifest())
+            .unwrap_or(serde_json::Value::Null),
+    };
+    let Ok(rendered) = serde_json::to_string_pretty(&payload) else {
+        return EXIT_ERROR;
+    };
+    exit_for_write(&writeln!(stdout, "{rendered}"))
 }
 
 fn emit_runtime_only_error(
@@ -880,6 +926,12 @@ USAGE:\n\
   xdev carthage <bootstrap|update|plan> [dir] [--json]\n\
   xdev pods <install|plan> [dir] [--json]\n\
   xdev debug <lldb|tailnet|symbolicate|inspector|profile|network|no-xcode> [options]\n\
+  xdev build [dir] [--release] [--app-bundle <path>] [--output <ipa>] [--export-method app-store|ad-hoc|development] [--profile <path>] [--upload] [--no-verify] [--dry-run] [--json]\n\
+  xdev cache <status|pull|push> [--triple <t>] [--swift <v>] [--fingerprint <fp>] [--json]\n\
+  xdev ci init [--output <path>] [--shards <n>] [--remote-cache] [--json]\n\
+  xdev schema [--format unified|mcp|gpui] [--json]\n\
+  xdev rpc serve [--socket <path>] [--max-requests <n>] [--json]\n\
+  xdev mcp [--project <dir>]\n\
   xdev --help | --version\n\
 \n\
 DEBUG SUBCOMMANDS (Stage 5.2):\n\

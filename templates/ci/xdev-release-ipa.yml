@@ -1,0 +1,48 @@
+name: xdev Release IPA & TestFlight Upload
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  XDEV_REMOTE_CACHE_URL: ${{ vars.XDEV_REMOTE_CACHE_URL }}
+  XDEV_REMOTE_CACHE_TOKEN: ${{ secrets.XDEV_REMOTE_CACHE_TOKEN }}
+
+jobs:
+  release-ipa:
+    name: Release App Store IPA (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    steps:
+      - name: Checkout application project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up xsim, xtoolbox, and xdev (Linux)
+        if: runner.os == 'Linux'
+        uses: stackflip/setup-xsim@v1
+        with:
+          xdev: true
+
+      - name: Verify toolchain
+        run: xdev doctor --json
+
+      - name: Build, validate, and upload App Store distribution IPA
+        env:
+          APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
+        run: |
+          xdev build . \
+            --release \
+            --export-method app-store \
+            --output dist/App.ipa \
+            --upload \
+            --json

@@ -8,6 +8,7 @@
 
 mod cmd_debug;
 mod cmd_ecosystem;
+mod cmd_release;
 
 use std::fs;
 use std::io::{self, Write};
@@ -25,6 +26,7 @@ use xdev_core::model::{
     ProjectKind, RunIosOptions, StartOptions,
 };
 use xdev_core::podspec::podspec_needs_ruby;
+use xdev_core::release::RedactedCacheToken;
 use xdev_runtime::bare_rn::run_linux_bare_rn_build;
 use xdev_runtime::build_common::{
     default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
@@ -37,6 +39,7 @@ use xdev_runtime::passthrough::{
     execute_passthrough, plan_run_ios_passthrough, plan_start_passthrough,
 };
 use xdev_runtime::plan::plan_project_build;
+use xdev_runtime::release::RemoteCacheEnv;
 use xdev_runtime::toolchain::{
     EnvSnapshot, ToolchainProbe, probe_toolchain, resolve_usbmuxd_socket,
 };
@@ -50,11 +53,12 @@ struct ProcessInputs {
     env: EnvSnapshot,
     xdev_exe: Option<PathBuf>,
     debug_env: DebugEnvConfig,
+    remote_env: RemoteCacheEnv,
 }
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "binary entry point boundary captures argv, working directory, EnvSnapshot, and DebugEnvConfig once"
+    reason = "binary entry point boundary captures argv, working directory, EnvSnapshot, DebugEnvConfig, and RemoteCacheEnv once"
 )]
 fn collect_process_inputs() -> ProcessInputs {
     let args = std::env::args_os()
@@ -63,7 +67,38 @@ fn collect_process_inputs() -> ProcessInputs {
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let xdev_exe = std::env::current_exe().ok();
-    let env = EnvSnapshot {
+    let env = collect_env_snapshot();
+    let debug_env = DebugEnvConfig {
+        lldb: std::env::var_os("XDEV_LLDB").map(PathBuf::from),
+        llvm_symbolizer: std::env::var_os("XDEV_LLVM_SYMBOLIZER").map(PathBuf::from),
+        private_python_home: std::env::var_os("XDEV_PRIVATE_PYTHON_HOME").map(PathBuf::from),
+        tailnet_pairing_dir: std::env::var_os("XDEV_TAILNET_PAIRING_DIR").map(PathBuf::from),
+        no_xcode_stubs_dir: std::env::var_os("XDEV_NO_XCODE_STUBS_DIR").map(PathBuf::from),
+    };
+    let remote_env = RemoteCacheEnv {
+        remote_cache_url: std::env::var("XDEV_REMOTE_CACHE_URL").ok(),
+        remote_cache_token: std::env::var("XDEV_REMOTE_CACHE_TOKEN")
+            .ok()
+            .and_then(|raw| RedactedCacheToken::new(raw).ok()),
+        xtoolbox_bin: std::env::var_os("XTOOLBOX_BIN").map(PathBuf::from),
+        xdev_rpc_socket: std::env::var_os("XDEV_RPC_SOCKET").map(PathBuf::from),
+    };
+    ProcessInputs {
+        args,
+        cwd,
+        env,
+        xdev_exe,
+        debug_env,
+        remote_env,
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "helper called exclusively from collect_process_inputs at binary entry point boundary"
+)]
+fn collect_env_snapshot() -> EnvSnapshot {
+    EnvSnapshot {
         path: std::env::var("PATH").unwrap_or_default(),
         home: std::env::var_os("HOME").map(PathBuf::from),
         xtoolbox_home: std::env::var_os("XTOOLBOX_HOME").map(PathBuf::from),
@@ -85,20 +120,6 @@ fn collect_process_inputs() -> ProcessInputs {
         exclude_expo: std::env::var("XDEV_EXCLUDE_EXPO").ok(),
         xdev_build_dir: std::env::var_os("XDEV_BUILD_DIR").map(PathBuf::from),
         xdev_cache_dir: std::env::var_os("XDEV_CACHE_DIR").map(PathBuf::from),
-    };
-    let debug_env = DebugEnvConfig {
-        lldb: std::env::var_os("XDEV_LLDB").map(PathBuf::from),
-        llvm_symbolizer: std::env::var_os("XDEV_LLVM_SYMBOLIZER").map(PathBuf::from),
-        private_python_home: std::env::var_os("XDEV_PRIVATE_PYTHON_HOME").map(PathBuf::from),
-        tailnet_pairing_dir: std::env::var_os("XDEV_TAILNET_PAIRING_DIR").map(PathBuf::from),
-        no_xcode_stubs_dir: std::env::var_os("XDEV_NO_XCODE_STUBS_DIR").map(PathBuf::from),
-    };
-    ProcessInputs {
-        args,
-        cwd,
-        env,
-        xdev_exe,
-        debug_env,
     }
 }
 
@@ -132,14 +153,7 @@ fn main() -> ExitCode {
             ) {
                 eco_code
             } else {
-                dispatch_core_command(
-                    &command,
-                    &inputs.cwd,
-                    &eco_ctx,
-                    &inputs.debug_env,
-                    &mut stdout,
-                    &mut stderr,
-                )
+                dispatch_core_command(&command, &inputs, &eco_ctx, &mut stdout, &mut stderr)
             }
         }
         Err(err) => emit_error(&err, output_format, &mut stdout, &mut stderr),
@@ -150,12 +164,15 @@ fn main() -> ExitCode {
 
 fn dispatch_core_command(
     command: &Command,
-    cwd: &Path,
+    inputs: &ProcessInputs,
     ctx: &cmd_ecosystem::ExecContext<'_>,
-    debug_env: &DebugEnvConfig,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if let Some(code) = try_dispatch_release_command(command, inputs, ctx, stdout, stderr) {
+        return code;
+    }
+    let cwd = inputs.cwd.as_path();
     match command {
         Command::Doctor {
             project_dir,
@@ -206,10 +223,62 @@ fn dispatch_core_command(
         Command::Test(test_opts) => {
             cmd_sim::run_test_command(test_opts, ctx.host, ctx.env, stdout, stderr)
         }
-        Command::Debug(debug_cmd) => {
-            cmd_debug::run_debug_command(debug_cmd, ctx.host, ctx.env, debug_env, stdout, stderr)
-        }
+        Command::Debug(debug_cmd) => cmd_debug::run_debug_command(
+            debug_cmd,
+            ctx.host,
+            ctx.env,
+            &inputs.debug_env,
+            stdout,
+            stderr,
+        ),
         other => execute(other, ctx.host, stdout, stderr),
+    }
+}
+
+fn try_dispatch_release_command(
+    command: &Command,
+    inputs: &ProcessInputs,
+    ctx: &cmd_ecosystem::ExecContext<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Option<u8> {
+    let cwd = inputs.cwd.as_path();
+    match command {
+        Command::Build(options) => Some(cmd_release::run_build_command(
+            options,
+            ctx.host,
+            ctx.env,
+            &inputs.remote_env,
+            stdout,
+            stderr,
+        )),
+        Command::Cache(options) => Some(cmd_release::run_cache_command(
+            options,
+            cwd,
+            ctx.env,
+            &inputs.remote_env,
+            stdout,
+            stderr,
+        )),
+        Command::Ci(options) => Some(cmd_release::run_ci_command(options, stdout, stderr)),
+        Command::Schema(options) => Some(cmd_release::run_schema_cli(options, stdout, stderr)),
+        Command::Rpc(options) => Some(cmd_release::run_rpc_command(
+            options,
+            ctx.host,
+            ctx.env,
+            &inputs.remote_env,
+            stdout,
+            stderr,
+        )),
+        Command::Mcp(options) => Some(cmd_release::run_mcp_command(
+            options,
+            ctx.host,
+            ctx.env,
+            &inputs.remote_env,
+            stdout,
+            stderr,
+        )),
+        _ => None,
     }
 }
 

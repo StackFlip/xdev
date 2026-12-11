@@ -1,0 +1,291 @@
+//! CLI handlers for Stage 5.3 commands (`build`, `cache`, `ci`, `schema`, `rpc`, `mcp`).
+
+use std::io::{self, Write};
+use std::path::Path;
+
+use xdev_core::automation::{export_unified_schema, gpui_control_manifest, mcp_tools_list};
+use xdev_core::cli::{
+    CacheAction, CacheCommandOptions, CiCommandOptions, EXIT_ERROR, EXIT_OK, McpCommandOptions,
+    RpcCommandOptions, SchemaCommandOptions, SchemaFormat, emit_error,
+};
+use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::model::{HostPlatform, OutputFormat};
+use xdev_core::release::{ReleaseBuildOptions, RemoteCacheKey, render_setup_xsim_workflow};
+use xdev_runtime::automation::{
+    RpcServeOptions, XdevRpcState, serve_mcp_stdio, serve_xdev_rpc_socket,
+};
+use xdev_runtime::release::{
+    ReleaseBuildMode, RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build,
+    write_atomic_bytes,
+};
+use xdev_runtime::toolchain::{EnvSnapshot, probe_toolchain};
+
+/// Executes `xdev build`.
+pub(crate) fn run_build_command(
+    options: &ReleaseBuildOptions,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    remote_env: &RemoteCacheEnv,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let probe = probe_toolchain(host, env);
+    match run_release_build(options, &probe, env, remote_env) {
+        Ok(report) => emit_json_or_human(
+            serde_json::to_string_pretty(&report),
+            options.output_format,
+            stdout,
+            || {
+                format!(
+                    "release build {:?} ({}) -> {} [mode: {:?}, validated: {}, uploaded: {}]",
+                    report.configuration,
+                    report.export_method.as_str(),
+                    report.ipa_path.display(),
+                    report.mode,
+                    report.validated,
+                    report.uploaded
+                )
+            },
+        ),
+        Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+    }
+}
+
+/// Executes `xdev cache <status|pull|push>`.
+pub(crate) fn run_cache_command(
+    options: &CacheCommandOptions,
+    cwd: &Path,
+    env: &EnvSnapshot,
+    remote_env: &RemoteCacheEnv,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let client = match RemoteBinaryCacheClient::from_env(
+        cwd,
+        env,
+        remote_env,
+        options.remote_url.as_deref(),
+        options.cache_dir.as_deref(),
+        options.offline,
+    ) {
+        Ok(c) => c,
+        Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
+    };
+    let key = RemoteCacheKey {
+        triple: options.triple.clone(),
+        swift_version: options.swift_version.clone(),
+        fingerprint: options.fingerprint.clone(),
+    };
+    match &options.action {
+        CacheAction::Status => match client.status(Some(&key)) {
+            Ok(rep) => emit_json_or_human(
+                serde_json::to_string_pretty(&rep),
+                options.output_format,
+                stdout,
+                || {
+                    format!(
+                        "remote_cache: configured={} network={:?} auth_token={} local_hit={}",
+                        rep.configured, rep.network_mode, rep.has_auth_token, rep.local_hit
+                    )
+                },
+            ),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        CacheAction::Pull { output_path } => match client.pull(&key, output_path) {
+            Ok(rep) => emit_json_or_human(
+                serde_json::to_string_pretty(&rep),
+                options.output_format,
+                stdout,
+                || {
+                    format!(
+                        "cache pull {}: hit={} source={} bytes={}",
+                        key.object_path(),
+                        rep.hit,
+                        rep.source,
+                        rep.bytes
+                    )
+                },
+            ),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        CacheAction::Push {
+            input_path,
+            artifact_name,
+        } => match client.push(&key, input_path, artifact_name) {
+            Ok(rep) => emit_json_or_human(
+                serde_json::to_string_pretty(&rep),
+                options.output_format,
+                stdout,
+                || {
+                    format!(
+                        "cache push {}: pushed={} sha256={} bytes={}",
+                        key.object_path(),
+                        rep.pushed,
+                        rep.sha256,
+                        rep.bytes
+                    )
+                },
+            ),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+    }
+}
+
+/// Executes `xdev ci init`.
+pub(crate) fn run_ci_command(
+    options: &CiCommandOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let yaml = match render_setup_xsim_workflow(&options.config) {
+        Ok(rendered) => rendered,
+        Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
+    };
+    let output_path = options.output_path.clone().unwrap_or_else(|| {
+        options
+            .project_dir
+            .join(".github")
+            .join("workflows")
+            .join("xdev-ios-ci.yml")
+    });
+    if let Err(err) = write_atomic_bytes(&output_path, yaml.as_bytes()) {
+        return emit_error(&err, options.output_format, stdout, stderr);
+    }
+    let payload = serde_json::json!({
+        "ok": true,
+        "output_path": output_path,
+        "shards": options.config.shards,
+        "remote_cache": options.config.remote_cache,
+        "workflow_yaml": yaml,
+    });
+    emit_json_or_human(
+        serde_json::to_string_pretty(&payload),
+        options.output_format,
+        stdout,
+        || format!("wrote CI workflow {}", output_path.display()),
+    )
+}
+
+/// Executes `xdev schema`.
+pub(crate) fn run_schema_cli(
+    options: &SchemaCommandOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let payload = match options.format {
+        SchemaFormat::Unified => export_unified_schema(),
+        SchemaFormat::Mcp => mcp_tools_list(),
+        SchemaFormat::Gpui => match serde_json::to_value(gpui_control_manifest()) {
+            Ok(v) => v,
+            Err(err) => {
+                let xerr = XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!("failed serializing GPUI control manifest: {err}"),
+                );
+                return emit_error(&xerr, options.output_format, stdout, stderr);
+            }
+        },
+    };
+    let Ok(json) = serde_json::to_string_pretty(&payload) else {
+        return EXIT_ERROR;
+    };
+    if writeln!(stdout, "{json}").is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    }
+}
+
+/// Executes `xdev rpc serve`.
+pub(crate) fn run_rpc_command(
+    options: &RpcCommandOptions,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    remote_env: &RemoteCacheEnv,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    #[cfg(unix)]
+    {
+        let mut state = XdevRpcState::new(
+            options.project_dir.clone(),
+            host,
+            env.clone(),
+            remote_env.clone(),
+        );
+        let serve_opts = RpcServeOptions {
+            socket_path: options.socket_path.clone(),
+            max_requests: options.max_requests,
+        };
+        match serve_xdev_rpc_socket(&mut state, &serve_opts) {
+            Ok(report) => emit_json_or_human(
+                serde_json::to_string_pretty(&report),
+                options.output_format,
+                stdout,
+                || {
+                    format!(
+                        "served {} requests on {} (shutdown_requested={})",
+                        report.requests_served,
+                        report.socket_path.display(),
+                        report.shutdown_requested
+                    )
+                },
+            ),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (options, host, env, remote_env);
+        let err = XdevError::new(
+            ErrorCode::StageUnimplemented,
+            "xdev rpc serve UNIX domain sockets are only supported on Unix platforms",
+        );
+        emit_error(&err, options.output_format, stdout, stderr)
+    }
+}
+
+/// Executes `xdev mcp`.
+pub(crate) fn run_mcp_command(
+    options: &McpCommandOptions,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    remote_env: &RemoteCacheEnv,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let mut state = XdevRpcState::new(
+        options.project_dir.clone(),
+        host,
+        env.clone(),
+        remote_env.clone(),
+    );
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    match serve_mcp_stdio(&mut state, &mut reader, stdout) {
+        Ok(_) => EXIT_OK,
+        Err(err) => {
+            let _ = writeln!(stderr, "error: {err}").ok();
+            EXIT_ERROR
+        }
+    }
+}
+
+fn emit_json_or_human(
+    json_res: Result<String, serde_json::Error>,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    human_line: impl FnOnce() -> String,
+) -> u8 {
+    let res = match output_format {
+        OutputFormat::Json => json_res.map_or_else(
+            |_| Err(io::Error::other("json encode error")),
+            |json| writeln!(stdout, "{json}"),
+        ),
+        OutputFormat::Human => writeln!(stdout, "{}", human_line()),
+    };
+    if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+}
+
+// Keep ReleaseBuildMode referenced cleanly across non-test code.
+const _: ReleaseBuildMode = ReleaseBuildMode::Packaged;

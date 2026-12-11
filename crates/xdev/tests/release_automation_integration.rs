@@ -1,0 +1,856 @@
+//! Hermetic offline integration tests for Stage 5.3:
+//! release `.ipa` packaging & App Store validation, mock `xtoolbox upload` handoff,
+//! `LCOV` merging & multi-device sharding, loopback `127.0.0.1` remote binary cache,
+//! `0600` UNIX socket `xdev rpc serve`, `xdev mcp` stdio, `xdev schema`, and `xdev ci init`.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tempfile::TempDir;
+use xdev_core::automation::{XDEV_RPC_PROTOCOL_VERSION, XdevRpcRequest};
+use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::release::{
+    ExportMethod, ShardStrategy, TestCaseSpec, TestShard, package_app_to_ipa,
+    sha256_file_streaming, validate_release_ipa,
+};
+use xdev_runtime::automation::send_xdev_rpc_request;
+use xdev_runtime::dev_client::inspect_dev_client_ipa;
+use xdev_runtime::release::{
+    ShardCommandRunner, ShardRunOutput, ShardedTestRequest, run_sharded_tests,
+};
+
+fn xdev_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_xdev")
+}
+
+fn build_synthetic_macho(platform: u32, dylibs: &[&str], rpath: Option<&str>) -> Vec<u8> {
+    let mut load_cmds = Vec::new();
+    let mut ncmds: u32 = 0;
+
+    for dylib in dylibs {
+        ncmds += 1;
+        let mut str_bytes = dylib.as_bytes().to_vec();
+        str_bytes.push(0);
+        while !(24 + str_bytes.len()).is_multiple_of(8) {
+            str_bytes.push(0);
+        }
+        let cmdsize = u32::try_from(24 + str_bytes.len()).unwrap_or(0);
+        load_cmds.extend_from_slice(&0x0000_000cu32.to_le_bytes());
+        load_cmds.extend_from_slice(&cmdsize.to_le_bytes());
+        load_cmds.extend_from_slice(&24u32.to_le_bytes());
+        load_cmds.extend_from_slice(&[0u8; 12]);
+        load_cmds.extend_from_slice(&str_bytes);
+    }
+
+    if let Some(rp) = rpath {
+        ncmds += 1;
+        let mut str_bytes = rp.as_bytes().to_vec();
+        str_bytes.push(0);
+        while !(12 + str_bytes.len()).is_multiple_of(8) {
+            str_bytes.push(0);
+        }
+        let cmdsize = u32::try_from(12 + str_bytes.len()).unwrap_or(0);
+        load_cmds.extend_from_slice(&0x8000_001cu32.to_le_bytes());
+        load_cmds.extend_from_slice(&cmdsize.to_le_bytes());
+        load_cmds.extend_from_slice(&12u32.to_le_bytes());
+        load_cmds.extend_from_slice(&str_bytes);
+    }
+
+    ncmds += 1;
+    load_cmds.extend_from_slice(&0x0000_0032u32.to_le_bytes());
+    load_cmds.extend_from_slice(&24u32.to_le_bytes());
+    load_cmds.extend_from_slice(&platform.to_le_bytes());
+    load_cmds.extend_from_slice(&[0u8; 12]);
+
+    let sizeofcmds = u32::try_from(load_cmds.len()).unwrap_or(0);
+    let mut out = Vec::new();
+    out.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+    out.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&ncmds.to_le_bytes());
+    out.extend_from_slice(&sizeofcmds.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&load_cmds);
+    out
+}
+
+fn create_valid_app_bundle(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let app_dir = root.join(format!("{name}.app"));
+    let fw_dir = app_dir.join("Frameworks/HermesKit.framework");
+    fs::create_dir_all(&fw_dir)?;
+    let exe_bytes = build_synthetic_macho(
+        2,
+        &["@rpath/HermesKit.framework/HermesKit"],
+        Some("@executable_path/Frameworks"),
+    );
+    fs::write(app_dir.join(name), exe_bytes)?;
+    fs::set_permissions(app_dir.join(name), fs::Permissions::from_mode(0o755))?;
+    fs::write(
+        fw_dir.join("HermesKit"),
+        build_synthetic_macho(2, &[], None),
+    )?;
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<plist version=\"1.0\"><dict>\n\
+  <key>CFBundleIdentifier</key><string>dev.stackflip.{name}</string>\n\
+  <key>CFBundleVersion</key><string>101</string>\n\
+  <key>CFBundleShortVersionString</key><string>2.0.0</string>\n\
+  <key>CFBundleExecutable</key><string>{name}</string>\n\
+  <key>MinimumOSVersion</key><string>16.4</string>\n\
+  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>\n\
+</dict></plist>\n"
+    );
+    fs::write(app_dir.join("Info.plist"), plist)?;
+    Ok(app_dir)
+}
+
+#[test]
+fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload() {
+    let dir = TempDir::new().unwrap();
+    let app_dir = create_valid_app_bundle(dir.path(), "MedMate").unwrap();
+    let profile = dir.path().join("dist.mobileprovision");
+    fs::write(
+        &profile,
+        b"CMS<plist version=\"1.0\"><dict><key>Entitlements</key><dict><key>get-task-allow</key><false/></dict></dict></plist>",
+    )
+    .unwrap();
+
+    let log_file = dir.path().join("upload.log");
+    let mock_xtoolbox = dir.path().join("xtoolbox");
+    fs::write(
+        &mock_xtoolbox,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_xtoolbox, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out_ipa = dir.path().join("dist/MedMate-Release.ipa");
+    let out = Command::new(xdev_bin())
+        .args([
+            "build",
+            dir.path().to_str().unwrap(),
+            "--release",
+            "--app-bundle",
+            app_dir.to_str().unwrap(),
+            "--profile",
+            profile.to_str().unwrap(),
+            "--export-method",
+            "app-store",
+            "--output",
+            out_ipa.to_str().unwrap(),
+            "--upload",
+            "--json",
+        ])
+        .env("XTOOLBOX_BIN", &mock_xtoolbox)
+        .output()
+        .unwrap();
+
+    assert!(out.status.success());
+    assert_eq!(out.stderr, [] as [u8; 0]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["mode"], "packaged");
+    assert_eq!(json["validated"], true);
+    assert_eq!(json["uploaded"], true);
+    assert_eq!(json["bundle_identifier"], "dev.stackflip.MedMate");
+
+    let dev_client_info = inspect_dev_client_ipa(&out_ipa).unwrap();
+    assert_eq!(dev_client_info.app_bundle_name, "MedMate.app");
+    assert_eq!(dev_client_info.bundle_identifier, "dev.stackflip.MedMate");
+    assert_eq!(dev_client_info.executable_name, "MedMate");
+    assert_eq!(dev_client_info.short_version.as_deref(), Some("2.0.0"));
+
+    let recorded = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(recorded.trim(), format!("upload {}", out_ipa.display()));
+}
+
+#[test]
+fn release_ipa_validator_rejects_bad_plist_signing_rpath_and_symlink_escape() {
+    let dir = TempDir::new().unwrap();
+
+    let conflict = Command::new(xdev_bin())
+        .args(["build", "--release", "--configuration", "Debug", "--json"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert_eq!(conflict.stderr, [] as [u8; 0]);
+    let cj: serde_json::Value = serde_json::from_slice(&conflict.stdout).unwrap();
+    assert_eq!(cj["code"], "invalid_argument");
+
+    let missing_key_app = create_valid_app_bundle(dir.path(), "MissingKey").unwrap();
+    fs::write(
+        missing_key_app.join("Info.plist"),
+        b"<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.x</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>1.0</string><key>CFBundleExecutable</key><string>MissingKey</string><key>UIDeviceFamily</key><array><integer>1</integer></array></dict></plist>",
+    )
+    .unwrap();
+    fs::write(missing_key_app.join("embedded.mobileprovision"), b"prov").unwrap();
+    let missing_ipa = dir.path().join("missing-key.ipa");
+    package_app_to_ipa(&missing_key_app, &missing_ipa).unwrap();
+    assert_eq!(
+        validate_release_ipa(&missing_ipa, ExportMethod::AppStore, true)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidManifest
+    );
+
+    let unsigned_app = create_valid_app_bundle(dir.path(), "Unsigned").unwrap();
+    let unsigned_ipa = dir.path().join("unsigned.ipa");
+    package_app_to_ipa(&unsigned_app, &unsigned_ipa).unwrap();
+    assert_eq!(
+        validate_release_ipa(&unsigned_ipa, ExportMethod::AppStore, true)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidManifest
+    );
+
+    let broken_rpath_app = create_valid_app_bundle(dir.path(), "BrokenRpath").unwrap();
+    fs::remove_dir_all(broken_rpath_app.join("Frameworks")).unwrap();
+    fs::write(broken_rpath_app.join("embedded.mobileprovision"), b"prov").unwrap();
+    let broken_ipa = dir.path().join("broken-rpath.ipa");
+    package_app_to_ipa(&broken_rpath_app, &broken_ipa).unwrap();
+    assert_eq!(
+        validate_release_ipa(&broken_ipa, ExportMethod::AppStore, true)
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidManifest
+    );
+
+    let outside_secret = dir.path().join("secret.txt");
+    fs::write(&outside_secret, b"top-secret").unwrap();
+    let escape_app = create_valid_app_bundle(dir.path(), "EscapeApp").unwrap();
+    symlink(&outside_secret, escape_app.join("leak.txt")).unwrap();
+    assert_eq!(
+        package_app_to_ipa(&escape_app, &dir.path().join("escape.ipa"))
+            .unwrap_err()
+            .code(),
+        ErrorCode::InvalidManifest
+    );
+}
+
+#[test]
+fn release_ipa_validator_rejects_get_task_allow_in_app_store_mode() {
+    let dir = TempDir::new().unwrap();
+    let app = create_valid_app_bundle(dir.path(), "DebugEnt").unwrap();
+    fs::write(
+        app.join("embedded.mobileprovision"),
+        b"<plist version=\"1.0\"><dict><key>Entitlements</key><dict><key>get-task-allow</key><true/></dict></dict></plist>",
+    )
+    .unwrap();
+    let ipa = dir.path().join("debug-ent.ipa");
+    package_app_to_ipa(&app, &ipa).unwrap();
+    let err = validate_release_ipa(&ipa, ExportMethod::AppStore, true).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidManifest);
+    assert!(err.message().contains("get-task-allow"));
+}
+
+struct PoolShardRunner;
+
+impl ShardCommandRunner for PoolShardRunner {
+    fn run_shard(&self, shard: &TestShard) -> Result<ShardRunOutput, XdevError> {
+        use std::fmt::Write as _;
+
+        let mut lcov = String::from("SF:Sources/App.swift\n");
+        for (offset, _test) in shard.tests.iter().enumerate() {
+            let line = 10 + shard.shard_index * 10 + offset;
+            let _ = writeln!(lcov, "DA:{line},1").ok();
+        }
+        lcov.push_str("end_of_record\n");
+        Ok(ShardRunOutput {
+            shard_index: shard.shard_index,
+            device_id: shard.device_id.clone(),
+            passed: true,
+            lcov_raw: Some(lcov),
+            duration_ms: 12,
+            summary: format!("{} tests ok", shard.tests.len()),
+        })
+    }
+}
+
+#[test]
+fn sharded_tests_partition_all_cases_and_enforce_merged_lcov_threshold() {
+    let dir = TempDir::new().unwrap();
+    let merged = dir.path().join("out/coverage.lcov");
+    let tests: Vec<TestCaseSpec> = (1..=7)
+        .map(|i| TestCaseSpec {
+            id: format!("Suite/test_{i}"),
+            estimated_duration_ms: u64::try_from(i * 100).unwrap(),
+        })
+        .collect();
+    let req = ShardedTestRequest {
+        devices: vec![
+            "pool-sim-1".to_owned(),
+            "pool-sim-2".to_owned(),
+            "pool-sim-3".to_owned(),
+        ],
+        tests,
+        strategy: ShardStrategy::DurationBalanced,
+        min_coverage_pct: Some(100.0),
+        merged_lcov_output: Some(merged.clone()),
+    };
+
+    let rep = run_sharded_tests(&req, &PoolShardRunner).unwrap();
+    assert!(rep.all_passed);
+    let assigned_total: usize = rep.shards.iter().map(|s| s.tests.len()).sum();
+    assert_eq!(assigned_total, 7);
+    assert_eq!(rep.coverage.lines_found, 7);
+    assert_eq!(rep.coverage.lines_hit, 7);
+    assert!(merged.is_file());
+}
+
+type HttpLog = Arc<Mutex<Vec<String>>>;
+type CacheStore = Arc<Mutex<BTreeMap<String, Vec<u8>>>>;
+
+fn spawn_loopback_cache_server(
+    tamper_get_body: bool,
+) -> io::Result<(String, HttpLog, CacheStore, thread::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let store: CacheStore = Arc::new(Mutex::new(BTreeMap::new()));
+    let store_bg = Arc::clone(&store);
+    let auth_headers: HttpLog = Arc::new(Mutex::new(Vec::new()));
+    let auth_bg = Arc::clone(&auth_headers);
+
+    let handle = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    handle_cache_http_conn(&mut stream, &store_bg, &auth_bg, tamper_get_body);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    Ok((
+        format!("http://127.0.0.1:{port}"),
+        auth_headers,
+        store,
+        handle,
+    ))
+}
+
+fn handle_cache_http_conn(
+    stream: &mut std::net::TcpStream,
+    store: &CacheStore,
+    auth_log: &HttpLog,
+    tamper_get_body: bool,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    let Ok(cloned) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(cloned);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+        return;
+    }
+    let content_len = read_cache_headers(&mut reader, auth_log);
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 && reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+    let (code, resp_body) = route_cache_http(method, path, body, store, tamper_get_body);
+    let resp = format!(
+        "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        resp_body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).ok();
+    let _ = stream.write_all(&resp_body).ok();
+}
+
+fn read_cache_headers(reader: &mut BufReader<std::net::TcpStream>, auth_log: &HttpLog) -> usize {
+    let mut content_len: usize = 0;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+            break;
+        }
+        let lower = h.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("content-length:") {
+            content_len = val.trim().parse().unwrap_or(0);
+        }
+        if let Some(val) = h
+            .strip_prefix("Authorization:")
+            .or_else(|| h.strip_prefix("authorization:"))
+            && let Ok(mut guard) = auth_log.lock()
+        {
+            guard.push(val.trim().to_owned());
+        }
+    }
+    content_len
+}
+
+fn route_cache_http(
+    method: &str,
+    path: &str,
+    body: Vec<u8>,
+    store: &CacheStore,
+    tamper_get_body: bool,
+) -> (u16, Vec<u8>) {
+    match method {
+        "PUT" => {
+            if let Ok(mut guard) = store.lock() {
+                guard.insert(path.to_owned(), body);
+            }
+            (201, Vec::new())
+        }
+        "GET" => {
+            let found = store.lock().ok().and_then(|g| g.get(path).cloned());
+            if let Some(mut payload) = found {
+                if tamper_get_body && path.ends_with(".tar.gz") {
+                    payload = b"TAMPERED-BYTES".to_vec();
+                }
+                (200, payload)
+            } else {
+                (404, b"not found".to_vec())
+            }
+        }
+        _ => (405, Vec::new()),
+    }
+}
+
+fn run_cache_cli(args: &[&str], url: &str, token: &str) -> io::Result<std::process::Output> {
+    Command::new(xdev_bin())
+        .args(args)
+        .env("XDEV_REMOTE_CACHE_URL", url)
+        .env("XDEV_REMOTE_CACHE_TOKEN", token)
+        .output()
+}
+
+#[test]
+fn loopback_remote_cache_push_pull_and_token_redaction() {
+    let dir = TempDir::new().unwrap();
+    let secret = "tok_secret_never_leak_999";
+    let (base_url, auth_headers, _store, _server) = spawn_loopback_cache_server(false).unwrap();
+    let archive = dir.path().join("sdk.tar.gz");
+    fs::write(&archive, b"fake-tar-gz-xcframework-payload").unwrap();
+    let expected_sha = sha256_file_streaming(&archive).unwrap();
+    let cache_a = dir.path().join("cache-push");
+    let cache_b = dir.path().join("cache-pull");
+
+    let status_args = [
+        "cache",
+        "status",
+        "--cache-dir",
+        cache_a.to_str().unwrap(),
+        "--json",
+    ];
+    let status_out = run_cache_cli(&status_args, &base_url, secret).unwrap();
+    assert!(status_out.status.success());
+    let status_str = String::from_utf8(status_out.stdout).unwrap();
+    assert!(!status_str.contains(secret));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&status_str).unwrap()["has_auth_token"],
+        true
+    );
+
+    let push_args = [
+        "cache",
+        "push",
+        "--triple",
+        "arm64-apple-ios",
+        "--swift",
+        "6.2.0",
+        "--fingerprint",
+        "fp1234",
+        "--input",
+        archive.to_str().unwrap(),
+        "--cache-dir",
+        cache_a.to_str().unwrap(),
+        "--json",
+    ];
+    let push_out = run_cache_cli(&push_args, &base_url, secret).unwrap();
+    assert!(push_out.status.success());
+    let push_str = String::from_utf8(push_out.stdout).unwrap();
+    assert!(!push_str.contains(secret));
+    let push_json: serde_json::Value = serde_json::from_str(&push_str).unwrap();
+    assert_eq!(push_json["pushed"], true);
+    assert_eq!(push_json["sha256"], expected_sha);
+    let bearer = format!("Bearer {secret}");
+    assert!(auth_headers.lock().unwrap().iter().any(|h| h == &bearer));
+
+    let pulled = dir.path().join("pulled.tar.gz");
+    let pull_args = [
+        "cache",
+        "pull",
+        "--triple",
+        "arm64-apple-ios",
+        "--swift",
+        "6.2.0",
+        "--fingerprint",
+        "fp1234",
+        "--output",
+        pulled.to_str().unwrap(),
+        "--cache-dir",
+        cache_b.to_str().unwrap(),
+        "--json",
+    ];
+    let pull_out = run_cache_cli(&pull_args, &base_url, secret).unwrap();
+    assert!(pull_out.status.success());
+    assert!(!String::from_utf8(pull_out.stdout).unwrap().contains(secret));
+    assert_eq!(
+        fs::read(&pulled).unwrap(),
+        b"fake-tar-gz-xcframework-payload"
+    );
+}
+
+#[test]
+fn loopback_remote_cache_supports_offline_bypass() {
+    let dir = TempDir::new().unwrap();
+    let (base_url, auth_headers, _store, _server) = spawn_loopback_cache_server(false).unwrap();
+    let dest = dir.path().join("offline.tar.gz");
+    let out = run_cache_cli(
+        &[
+            "cache",
+            "pull",
+            "--triple",
+            "arm64-apple-ios",
+            "--swift",
+            "6.2.0",
+            "--fingerprint",
+            "fp1234",
+            "--output",
+            dest.to_str().unwrap(),
+            "--cache-dir",
+            dir.path().join("cache").to_str().unwrap(),
+            "--offline",
+            "--json",
+        ],
+        &base_url,
+        "tok_secret",
+    )
+    .unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["offline_bypassed"], true);
+    assert_eq!(json["hit"], false);
+    assert!(!dest.exists());
+    assert!(auth_headers.lock().unwrap().is_empty());
+}
+
+#[test]
+fn loopback_remote_cache_rejects_tampered_sha256_fail_closed() {
+    let dir = TempDir::new().unwrap();
+    let (tamper_url, _ah, _st, _srv) = spawn_loopback_cache_server(true).unwrap();
+    let archive = dir.path().join("sdk.tar.gz");
+    fs::write(&archive, b"original-archive-bytes").unwrap();
+
+    let push_out = Command::new(xdev_bin())
+        .args([
+            "cache",
+            "push",
+            "--triple",
+            "arm64-apple-ios",
+            "--swift",
+            "6.2.0",
+            "--fingerprint",
+            "tamper1",
+            "--input",
+            archive.to_str().unwrap(),
+            "--cache-dir",
+            dir.path().join("cache-push").to_str().unwrap(),
+            "--json",
+        ])
+        .env("XDEV_REMOTE_CACHE_URL", &tamper_url)
+        .output()
+        .unwrap();
+    assert!(push_out.status.success());
+
+    let dest = dir.path().join("tampered.tar.gz");
+    let pull_out = Command::new(xdev_bin())
+        .args([
+            "cache",
+            "pull",
+            "--triple",
+            "arm64-apple-ios",
+            "--swift",
+            "6.2.0",
+            "--fingerprint",
+            "tamper1",
+            "--output",
+            dest.to_str().unwrap(),
+            "--cache-dir",
+            dir.path().join("cache-pull").to_str().unwrap(),
+            "--json",
+        ])
+        .env("XDEV_REMOTE_CACHE_URL", &tamper_url)
+        .output()
+        .unwrap();
+    assert!(!pull_out.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&pull_out.stdout).unwrap();
+    assert_eq!(err_json["code"], "invalid_manifest");
+    assert!(!dest.exists());
+}
+
+fn call_rpc(sock: &Path, id: u64, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let resp = send_xdev_rpc_request(
+        sock,
+        &XdevRpcRequest {
+            protocol: Some(XDEV_RPC_PROTOCOL_VERSION),
+            id: serde_json::json!(id),
+            method: method.to_owned(),
+            params,
+        },
+    )
+    .ok();
+    resp.and_then(|r| if r.ok { r.result } else { None })
+        .unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn rpc_unix_socket_refuses_symlink_target() {
+    let dir = TempDir::new().unwrap();
+    let symlink_sock = dir.path().join("evil-link.sock");
+    symlink("/tmp/nonexistent-rpc-target", &symlink_sock).unwrap();
+    let sym_out = Command::new(xdev_bin())
+        .args([
+            "rpc",
+            "serve",
+            "--socket",
+            symlink_sock.to_str().unwrap(),
+            "--max-requests",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!sym_out.status.success());
+}
+
+fn assert_rpc_control_round_trip(sock_path: &Path) {
+    let empty = serde_json::json!({});
+    assert_eq!(
+        call_rpc(sock_path, 1, "ping", empty.clone()).get("pong"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        call_rpc(sock_path, 2, "detect", empty.clone()).get("kind"),
+        Some(&serde_json::json!("expo"))
+    );
+    let metro_start = call_rpc(
+        sock_path,
+        3,
+        "metro.start",
+        serde_json::json!({"dry_run": true}),
+    );
+    assert_eq!(metro_start.get("running"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        call_rpc(sock_path, 4, "metro.reload", empty.clone()).get("reloaded"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        call_rpc(sock_path, 5, "metro.stop", empty.clone()).get("running"),
+        Some(&serde_json::json!(false))
+    );
+    let sim_list = call_rpc(sock_path, 6, "sim.list", empty.clone());
+    assert_eq!(
+        sim_list
+            .get("devices")
+            .and_then(|d| d.get("iOS-26-5"))
+            .and_then(|arr| arr.get(0))
+            .and_then(|item| item.get("udid")),
+        Some(&serde_json::json!("SIM-1"))
+    );
+    let sim_boot = call_rpc(
+        sock_path,
+        7,
+        "sim.boot",
+        serde_json::json!({"device": "SIM-1", "fresh": true}),
+    );
+    assert_eq!(sim_boot.get("booted"), Some(&serde_json::json!(true)));
+    let sim_down = call_rpc(
+        sock_path,
+        8,
+        "sim.shutdown",
+        serde_json::json!({"device": "SIM-1"}),
+    );
+    assert_eq!(sim_down.get("shutdown"), Some(&serde_json::json!(true)));
+    assert_eq!(
+        call_rpc(sock_path, 9, "shutdown", empty).get("shutting_down"),
+        Some(&serde_json::json!(true))
+    );
+}
+
+#[test]
+fn rpc_unix_socket_enforces_0600_and_handles_controls() {
+    let dir = TempDir::new().unwrap();
+    let proj = dir.path().join("expo-app");
+    fs::create_dir_all(&proj).unwrap();
+    let pkg = r#"{"name":"rpc-demo","dependencies":{"expo":"~58.0.26"}}"#;
+    fs::write(proj.join("package.json"), pkg).unwrap();
+
+    let mock_simctl = dir.path().join("simctl");
+    let simctl_script = "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  printf '{\"devices\":{\"iOS-26-5\":[{\"udid\":\"SIM-1\",\"name\":\"iPhone 16\",\"state\":\"Shutdown\"}]}}\\n'\nfi\n";
+    fs::write(&mock_simctl, simctl_script).unwrap();
+    fs::set_permissions(&mock_simctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sock_path = dir.path().join("state/xdev-rpc.sock");
+    let args = [
+        "rpc",
+        "serve",
+        "--project",
+        proj.to_str().unwrap(),
+        "--socket",
+        sock_path.to_str().unwrap(),
+        "--max-requests",
+        "9",
+        "--json",
+    ];
+    let child = Command::new(xdev_bin())
+        .args(args)
+        .env("XTOOLBOX_SIMCTL", &mock_simctl)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    for _ in 0..100 {
+        if sock_path.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mode = fs::symlink_metadata(&sock_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    assert_rpc_control_round_trip(&sock_path);
+
+    let exit = child.wait_with_output().unwrap();
+    assert!(exit.status.success());
+    assert_eq!(exit.stderr, [] as [u8; 0]);
+    let summary: serde_json::Value = serde_json::from_slice(&exit.stdout).unwrap();
+    assert_eq!(summary["requests_served"], 9);
+    assert_eq!(summary["shutdown_requested"], true);
+    assert!(!sock_path.exists());
+}
+
+#[test]
+fn mcp_stdio_and_schema_commands_work_hermetically() {
+    let dir = TempDir::new().unwrap();
+    let proj = dir.path().join("nitro-app");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("package.json"),
+        r#"{"name": "mcp-app", "dependencies": {"nitro-ui-cli": "0.2.0"}}"#,
+    )
+    .unwrap();
+
+    let mut mcp_child = Command::new(xdev_bin())
+        .args(["mcp", "--project", proj.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = mcp_child.stdin.take().unwrap();
+        stdin
+            .write_all(
+                concat!(
+                    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"xdev_detect\",\"arguments\":{}}}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+    }
+    let mcp_out = mcp_child.wait_with_output().unwrap();
+    assert!(mcp_out.status.success());
+    assert_eq!(mcp_out.stderr, [] as [u8; 0]);
+    let mcp_lines: Vec<&str> = std::str::from_utf8(&mcp_out.stdout)
+        .unwrap()
+        .lines()
+        .collect();
+    assert_eq!(mcp_lines.len(), 3);
+    let mcp_detect: serde_json::Value = serde_json::from_str(mcp_lines[2]).unwrap();
+    assert_eq!(
+        mcp_detect["result"]["structuredContent"]["kind"],
+        "nitro_ui"
+    );
+
+    let schema_out = Command::new(xdev_bin())
+        .args(["schema", "--format", "gpui", "--json"])
+        .output()
+        .unwrap();
+    assert!(schema_out.status.success());
+    assert_eq!(schema_out.stderr, [] as [u8; 0]);
+    let gpui: serde_json::Value = serde_json::from_slice(&schema_out.stdout).unwrap();
+    assert!(gpui["groups"]["metro"].as_array().is_some());
+    assert!(gpui["groups"]["simulator"].as_array().is_some());
+    assert!(gpui["groups"]["devices"].as_array().is_some());
+}
+
+#[test]
+fn ci_init_and_parked_setup_xsim_templates_match_targets() {
+    let dir = TempDir::new().unwrap();
+    let wf_path = dir.path().join(".github/workflows/ci-generated.yml");
+    let ci_out = Command::new(xdev_bin())
+        .args([
+            "ci",
+            "init",
+            "--output",
+            wf_path.to_str().unwrap(),
+            "--shards",
+            "3",
+            "--remote-cache",
+            "--min-coverage",
+            "85",
+            "--release-ipa",
+            "--upload",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(ci_out.status.success());
+    assert_eq!(ci_out.stderr, [] as [u8; 0]);
+    let wf_text = fs::read_to_string(&wf_path).unwrap();
+    assert!(wf_text.contains("stackflip/setup-xsim@v1"));
+    assert!(wf_text.contains("ubuntu-latest"));
+    assert!(wf_text.contains("ubuntu-24.04-arm"));
+    assert!(wf_text.contains("macos-15"));
+    assert!(wf_text.contains("shard: [1, 2, 3]"));
+    assert!(wf_text.contains("XDEV_REMOTE_CACHE_TOKEN"));
+
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    for rel in [
+        "templates/ci/xdev-ios-ci.yml",
+        "templates/ci/xdev-release-ipa.yml",
+    ] {
+        let tmpl = fs::read_to_string(repo_root.join(rel)).unwrap();
+        assert!(tmpl.contains("stackflip/setup-xsim@v1"));
+        assert!(tmpl.contains("ubuntu-latest"));
+        assert!(tmpl.contains("ubuntu-24.04-arm"));
+        assert!(tmpl.contains("macos-15"));
+    }
+}

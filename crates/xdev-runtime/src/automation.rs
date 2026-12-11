@@ -1,0 +1,1309 @@
+//! Local `0600` UNIX socket `RPC` daemon (`STATE/rpc.sock` protocol v1), `MCP` stdio `JSON-RPC`
+//! 2.0 server, and live `Metro` / device / simulator controls for the `xtoolbox` `GPUI` desktop app.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use xdev_core::automation::{
+    MCP_PROTOCOL_VERSION, McpRequest, McpResponse, RPC_REQUEST_BYTES_MAX, RPC_RESPONSE_BYTES_MAX,
+    XDEV_RPC_PROTOCOL_VERSION, XdevRpcRequest, XdevRpcResponse, export_unified_schema,
+    find_operation_for_mcp_tool, gpui_control_manifest, mcp_tools_list,
+};
+use xdev_core::cli::XDEV_VERSION;
+use xdev_core::detect::detect_project;
+use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::model::{
+    BuildConfiguration, BundleMode, CacheResetPolicy, DEFAULT_METRO_PORT, HostPlatform,
+    MetroHostMode, MinifyPolicy, NetworkMode, OutputFormat, ProjectKind, StartOptions,
+    StartPlatforms, StartRuntimeTarget, TransportScheme,
+};
+use xdev_core::release::{
+    ExportMethod, ReleaseBuildOptions, RemoteCacheKey, ShardStrategy, TestCaseSpec,
+    plan_test_shards,
+};
+
+use crate::metro::{plan_linux_dev_server, resolve_advertise_host};
+use crate::plan::plan_project_build;
+use crate::release::{RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build};
+use crate::toolchain::{
+    EnvSnapshot, ToolchainProbe, child_stderr_stdio, probe_toolchain, resolve_js_runtime,
+    resolve_usbmuxd_socket,
+};
+use crate::usbmux::list_usb_devices;
+
+const RPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
+const RPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const METRO_HTTP_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Serialized status snapshot for [`MetroControlState`] exposed to `xtoolbox` `GPUI`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MetroStatusSnapshot {
+    /// Whether a managed `Metro` / `NitroUI` dev server session is currently active.
+    pub running: bool,
+    /// Active Application Project directory, if started.
+    pub project_dir: Option<PathBuf>,
+    /// Detected Application Project kind, if started.
+    pub kind: Option<ProjectKind>,
+    /// Bound `Metro` TCP port.
+    pub port: u16,
+    /// Reachability mode (`lan`, `localhost`, `tunnel`).
+    pub host_mode: MetroHostMode,
+    /// Advertised host IP or hostname.
+    pub advertise_host: Option<String>,
+    /// Child process ID when spawned live (`None` for dry-run sessions or stopped state).
+    pub pid: Option<u32>,
+    /// Number of reload triggers issued in this session.
+    pub reload_count: u64,
+}
+
+/// Bounded live `Metro` session controller managed by [`XdevRpcState`].
+#[derive(Debug)]
+pub struct MetroControlState {
+    running: bool,
+    project_dir: Option<PathBuf>,
+    kind: Option<ProjectKind>,
+    port: u16,
+    host_mode: MetroHostMode,
+    advertise_host: Option<String>,
+    reload_count: u64,
+    child: Option<Child>,
+}
+
+impl Default for MetroControlState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            project_dir: None,
+            kind: None,
+            port: DEFAULT_METRO_PORT,
+            host_mode: MetroHostMode::Lan,
+            advertise_host: None,
+            reload_count: 0,
+            child: None,
+        }
+    }
+}
+
+impl Drop for MetroControlState {
+    fn drop(&mut self) {
+        self.terminate_child();
+    }
+}
+
+impl MetroControlState {
+    /// Returns the current [`MetroStatusSnapshot`], reaping any exited child process first.
+    pub fn snapshot(&mut self) -> MetroStatusSnapshot {
+        self.refresh_child_liveness();
+        MetroStatusSnapshot {
+            running: self.running,
+            project_dir: self.project_dir.clone(),
+            kind: self.kind,
+            port: self.port,
+            host_mode: self.host_mode,
+            advertise_host: self.advertise_host.clone(),
+            pid: self.child.as_ref().map(Child::id),
+            reload_count: self.reload_count,
+        }
+    }
+
+    fn refresh_child_liveness(&mut self) {
+        if let Some(child) = self.child.as_mut()
+            && let Ok(Some(_)) = child.try_wait()
+        {
+            self.child = None;
+            self.running = false;
+        }
+    }
+
+    fn terminate_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().ok();
+            let _ = child.wait().ok();
+        }
+        self.running = false;
+    }
+}
+
+/// Mutable runtime state backing [`dispatch_xdev_rpc`] and [`serve_mcp_stdio`].
+#[derive(Debug)]
+pub struct XdevRpcState {
+    /// Default Application Project directory.
+    pub project_dir: PathBuf,
+    /// Active Host Platform.
+    pub host: HostPlatform,
+    /// Explicit environment snapshot.
+    pub env: EnvSnapshot,
+    /// Explicit release, remote cache, and `RPC` environment snapshot.
+    pub remote_env: RemoteCacheEnv,
+    /// Probed host toolchain state.
+    pub probe: ToolchainProbe,
+    /// Managed live `Metro` session state.
+    pub metro: MetroControlState,
+}
+
+impl XdevRpcState {
+    /// Constructs [`XdevRpcState`] using explicit `project_dir`, `host`, and captured env snapshots.
+    #[must_use]
+    pub fn new(
+        project_dir: PathBuf,
+        host: HostPlatform,
+        env: EnvSnapshot,
+        remote_env: RemoteCacheEnv,
+    ) -> Self {
+        let probe = probe_toolchain(host, &env);
+        Self {
+            project_dir,
+            host,
+            env,
+            remote_env,
+            probe,
+            metro: MetroControlState::default(),
+        }
+    }
+}
+
+/// Runtime options controlling [`serve_xdev_rpc_socket`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RpcServeOptions {
+    /// Explicit `0600` UNIX socket path override.
+    pub socket_path: Option<PathBuf>,
+    /// Optional bounded request count after which the daemon exits cleanly.
+    pub max_requests: Option<u64>,
+}
+
+/// Summary report emitted when `xdev rpc serve` terminates.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RpcServeReport {
+    /// UNIX domain socket path served.
+    pub socket_path: PathBuf,
+    /// Total request frames handled.
+    pub requests_served: u64,
+    /// `true` if a `shutdown` `RPC` call requested exit.
+    pub shutdown_requested: bool,
+}
+
+/// Summary report emitted when `xdev mcp` exits cleanly on `EOF`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpServeReport {
+    /// Total `JSON-RPC` 2.0 requests or notifications processed.
+    pub messages_processed: u64,
+}
+
+/// Dispatches one line-delimited `JSON` `RPC` request against `state`, returning `(response, should_shutdown)`.
+#[must_use]
+pub fn dispatch_xdev_rpc(state: &mut XdevRpcState, raw_line: &str) -> (XdevRpcResponse, bool) {
+    let req: XdevRpcRequest = match serde_json::from_str(raw_line) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                XdevRpcResponse::err(
+                    serde_json::Value::Null,
+                    "invalid_request",
+                    format!("malformed JSON request: {err}"),
+                ),
+                false,
+            );
+        }
+    };
+    if let Some(proto) = req.protocol
+        && proto != XDEV_RPC_PROTOCOL_VERSION
+    {
+        return (
+            XdevRpcResponse::err(
+                req.id,
+                "invalid_request",
+                format!(
+                    "unsupported RPC protocol version {proto} (expected {XDEV_RPC_PROTOCOL_VERSION})"
+                ),
+            ),
+            false,
+        );
+    }
+    dispatch_rpc_method(state, req.id, req.method.as_str(), &req.params)
+}
+
+fn dispatch_rpc_method(
+    state: &mut XdevRpcState,
+    id: serde_json::Value,
+    method: &str,
+    params: &serde_json::Value,
+) -> (XdevRpcResponse, bool) {
+    match method {
+        "ping" => (
+            XdevRpcResponse::ok(
+                id,
+                serde_json::json!({
+                    "pong": true,
+                    "protocol": XDEV_RPC_PROTOCOL_VERSION,
+                    "product": "xdev",
+                    "version": XDEV_VERSION,
+                }),
+            ),
+            false,
+        ),
+        "shutdown" => {
+            state.metro.terminate_child();
+            (
+                XdevRpcResponse::ok(id, serde_json::json!({ "shutting_down": true })),
+                true,
+            )
+        }
+        "status" => {
+            let metro = state.metro.snapshot();
+            let payload = serde_json::json!({
+                "protocol": XDEV_RPC_PROTOCOL_VERSION,
+                "version": XDEV_VERSION,
+                "host": state.host,
+                "project_dir": state.project_dir,
+                "toolchain_ready": state.probe.ready_for_linux_build(),
+                "usbmuxd_available": state.probe.usbmuxd_available,
+                "metro": metro,
+            });
+            (XdevRpcResponse::ok(id, payload), false)
+        }
+        "schema" => match handle_schema_rpc(params) {
+            Ok(val) => (XdevRpcResponse::ok(id, val), false),
+            Err((code, msg)) => (XdevRpcResponse::err(id, code, msg), false),
+        },
+        other => dispatch_control_or_unknown(state, id, other, params),
+    }
+}
+
+fn dispatch_control_or_unknown(
+    state: &mut XdevRpcState,
+    id: serde_json::Value,
+    method: &str,
+    params: &serde_json::Value,
+) -> (XdevRpcResponse, bool) {
+    let outcome = match method {
+        "detect" => handle_detect_rpc(state, params),
+        "plan" => handle_plan_rpc(state, params),
+        "metro.start" => handle_metro_start(state, params),
+        "metro.stop" => {
+            state.metro.terminate_child();
+            to_rpc_json(state.metro.snapshot())
+        }
+        "metro.status" => to_rpc_json(state.metro.snapshot()),
+        "metro.reload" => handle_metro_reload(state),
+        "devices.list" => handle_devices_list(state),
+        "sim.list" => run_simctl_json(&state.probe, &["list", "devices", "--json"]),
+        "sim.boot" => handle_sim_boot(&state.probe, params),
+        "sim.shutdown" => handle_sim_shutdown(&state.probe, params),
+        "build.release" => handle_build_release(state, params),
+        "test.shard" => handle_test_shard(params),
+        "cache.status" => handle_cache_status(state, params),
+        _ => Err(("method_not_found", format!("unknown RPC method '{method}'"))),
+    };
+    match outcome {
+        Ok(val) => (XdevRpcResponse::ok(id, val), false),
+        Err((code, msg)) => (XdevRpcResponse::err(id, code, msg), false),
+    }
+}
+
+fn handle_schema_rpc(
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let fmt = optional_str_param(params, "format")?.unwrap_or("unified");
+    match fmt {
+        "unified" => Ok(export_unified_schema()),
+        "mcp" => Ok(mcp_tools_list()),
+        "gpui" => to_rpc_json(gpui_control_manifest()),
+        other => Err((
+            "invalid_request",
+            format!("unsupported schema format '{other}' (expected unified, mcp, or gpui)"),
+        )),
+    }
+}
+
+fn handle_detect_rpc(
+    state: &XdevRpcState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let dir = optional_str_param(params, "project_dir")?
+        .map_or_else(|| state.project_dir.clone(), PathBuf::from);
+    let summary =
+        detect_project(&dir, state.host).map_err(|e| ("internal_error", e.to_string()))?;
+    to_rpc_json(summary)
+}
+
+fn handle_plan_rpc(
+    state: &XdevRpcState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let dir = optional_str_param(params, "project_dir")?
+        .map_or_else(|| state.project_dir.clone(), PathBuf::from);
+    let cfg_str = optional_str_param(params, "configuration")?.unwrap_or("Debug");
+    let cfg = if cfg_str.eq_ignore_ascii_case("release") {
+        BuildConfiguration::Release
+    } else if cfg_str.eq_ignore_ascii_case("debug") {
+        BuildConfiguration::Debug
+    } else {
+        return Err((
+            "invalid_request",
+            format!("invalid configuration '{cfg_str}' (expected Debug or Release)"),
+        ));
+    };
+    let report = plan_project_build(&dir, cfg, state.host, &state.probe, &state.env)
+        .map_err(|e| ("internal_error", e.to_string()))?;
+    to_rpc_json(report)
+}
+
+fn handle_metro_start(
+    state: &mut XdevRpcState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let dir = optional_str_param(params, "project_dir")?
+        .map_or_else(|| state.project_dir.clone(), PathBuf::from);
+    let port = parse_optional_port(params)?;
+    let host_mode = parse_optional_host_mode(params)?;
+    let clear_cache = optional_bool_param(params, "clear_cache")?.unwrap_or(false);
+    let dry_run = optional_bool_param(params, "dry_run")?.unwrap_or(false);
+
+    let summary =
+        detect_project(&dir, state.host).map_err(|e| ("internal_error", e.to_string()))?;
+    let advertise_host = resolve_advertise_host(host_mode, &state.env);
+    state.metro.terminate_child();
+
+    if !dry_run {
+        let start_opts = build_metro_start_options(&dir, port, host_mode, clear_cache);
+        let runtime = resolve_js_runtime(summary.kind, &state.probe)
+            .map_err(|e| ("internal_error", e.to_string()))?;
+        let (node_bin, bun_bin) = match runtime.kind {
+            crate::toolchain::JsRuntimeKind::Node => (Some(runtime.binary.as_path()), None),
+            crate::toolchain::JsRuntimeKind::Bun => (None, Some(runtime.binary.as_path())),
+        };
+        let plan = plan_linux_dev_server(
+            summary.kind,
+            &start_opts,
+            node_bin,
+            bun_bin,
+            &advertise_host,
+        )
+        .map_err(|e| ("internal_error", e.to_string()))?;
+        let child = spawn_managed_metro_child(&plan)?;
+        state.metro.child = Some(child);
+    }
+
+    state.metro.running = true;
+    state.metro.project_dir = Some(dir);
+    state.metro.kind = Some(summary.kind);
+    state.metro.port = port;
+    state.metro.host_mode = host_mode;
+    state.metro.advertise_host = Some(advertise_host);
+    state.metro.reload_count = 0;
+    to_rpc_json(state.metro.snapshot())
+}
+
+fn spawn_managed_metro_child(
+    plan: &crate::metro::DevServerPlan,
+) -> Result<Child, (&'static str, String)> {
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args)
+        .current_dir(&plan.cwd)
+        .stdin(Stdio::null())
+        .stdout(child_stderr_stdio())
+        .stderr(child_stderr_stdio());
+    for (k, v) in &plan.env_overrides {
+        cmd.env(k, v);
+    }
+    cmd.spawn().map_err(|err| {
+        (
+            "internal_error",
+            format!(
+                "failed starting Metro process `{}`: {err}",
+                plan.program.display()
+            ),
+        )
+    })
+}
+
+fn build_metro_start_options(
+    project_dir: &Path,
+    port: u16,
+    host_mode: MetroHostMode,
+    clear_cache: bool,
+) -> StartOptions {
+    StartOptions {
+        project_dir: project_dir.to_path_buf(),
+        platforms: StartPlatforms {
+            ios: true,
+            android: false,
+            web: false,
+        },
+        runtime_target: StartRuntimeTarget::DevClient,
+        cache_reset: if clear_cache {
+            CacheResetPolicy::Clear
+        } else {
+            CacheResetPolicy::Keep
+        },
+        max_workers: None,
+        bundle_mode: BundleMode::Development,
+        minify: MinifyPolicy::Default,
+        host_mode,
+        tunnel_provider: None,
+        network_mode: NetworkMode::Online,
+        transport: TransportScheme::Http,
+        scheme: None,
+        port,
+        private_key_path: None,
+        output_format: OutputFormat::Json,
+    }
+}
+
+fn handle_metro_reload(
+    state: &mut XdevRpcState,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    state.metro.refresh_child_liveness();
+    if !state.metro.running {
+        return Err((
+            "invalid_request",
+            "Metro session is not active; call `metro.start` first".to_owned(),
+        ));
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, state.metro.port));
+    let mut http_triggered = false;
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, METRO_HTTP_TIMEOUT) {
+        let _ = (
+            stream.set_write_timeout(Some(METRO_HTTP_TIMEOUT)).ok(),
+            stream
+                .write_all(b"GET /reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .ok(),
+        );
+        http_triggered = true;
+    }
+    state.metro.reload_count = state.metro.reload_count.saturating_add(1);
+    Ok(serde_json::json!({
+        "reloaded": true,
+        "http_triggered": http_triggered,
+        "metro": state.metro.snapshot(),
+    }))
+}
+
+fn handle_devices_list(state: &XdevRpcState) -> Result<serde_json::Value, (&'static str, String)> {
+    let sock = resolve_usbmuxd_socket(&state.env);
+    let devices = list_usb_devices(&sock).map_err(|e| ("internal_error", e.to_string()))?;
+    Ok(serde_json::json!({ "devices": devices }))
+}
+
+fn handle_sim_boot(
+    probe: &ToolchainProbe,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_device_param(params)?;
+    let fresh = optional_bool_param(params, "fresh")?.unwrap_or(false);
+    let mut args = vec!["boot", device];
+    if fresh {
+        args.push("--fresh");
+    }
+    let _ = run_simctl_checked(probe, &args)?;
+    Ok(serde_json::json!({ "device": device, "fresh": fresh, "booted": true }))
+}
+
+fn handle_sim_shutdown(
+    probe: &ToolchainProbe,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let device = require_safe_device_param(params)?;
+    let _ = run_simctl_checked(probe, &["shutdown", device])?;
+    Ok(serde_json::json!({ "device": device, "shutdown": true }))
+}
+
+fn handle_build_release(
+    state: &XdevRpcState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let project_dir = optional_str_param(params, "project_dir")?
+        .map_or_else(|| state.project_dir.clone(), PathBuf::from);
+    let app_bundle = optional_str_param(params, "app_bundle")?.map(PathBuf::from);
+    let output = optional_str_param(params, "output")?.map(PathBuf::from);
+    let export_method = match optional_str_param(params, "export_method")? {
+        Some(raw) => ExportMethod::parse(raw).map_err(|e| ("invalid_request", e.to_string()))?,
+        None => ExportMethod::AppStore,
+    };
+    let upload = optional_bool_param(params, "upload")?.unwrap_or(false);
+    let no_verify = optional_bool_param(params, "no_verify")?.unwrap_or(false);
+    let dry_run = optional_bool_param(params, "dry_run")?.unwrap_or(false);
+    let opts = ReleaseBuildOptions {
+        project_dir,
+        configuration: BuildConfiguration::Release,
+        app_bundle,
+        output,
+        export_method,
+        provisioning_profile: None,
+        upload,
+        no_verify,
+        dry_run,
+        output_format: OutputFormat::Json,
+    };
+    let report = run_release_build(&opts, &state.probe, &state.env, &state.remote_env)
+        .map_err(|e| ("internal_error", e.to_string()))?;
+    to_rpc_json(report)
+}
+
+fn handle_test_shard(
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let devices_val = params
+        .get("devices")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            (
+                "invalid_request",
+                "missing required array param 'devices'".to_owned(),
+            )
+        })?;
+    let mut devices = Vec::with_capacity(devices_val.len());
+    for item in devices_val {
+        let s = item.as_str().ok_or_else(|| {
+            (
+                "invalid_request",
+                "devices entries must be strings".to_owned(),
+            )
+        })?;
+        devices.push(s.to_owned());
+    }
+    let tests_val = params.get("tests").ok_or_else(|| {
+        (
+            "invalid_request",
+            "missing required array param 'tests'".to_owned(),
+        )
+    })?;
+    let tests: Vec<TestCaseSpec> = serde_json::from_value(tests_val.clone())
+        .map_err(|err| ("invalid_request", format!("invalid 'tests' array: {err}")))?;
+    let strategy = match optional_str_param(params, "strategy")? {
+        Some("round_robin") | None => ShardStrategy::RoundRobin,
+        Some("duration_balanced") => ShardStrategy::DurationBalanced,
+        Some(other) => {
+            return Err((
+                "invalid_request",
+                format!("invalid strategy '{other}' (expected round_robin or duration_balanced)"),
+            ));
+        }
+    };
+    let shards = plan_test_shards(&devices, &tests, strategy)
+        .map_err(|e| ("invalid_request", e.to_string()))?;
+    to_rpc_json(shards)
+}
+
+fn handle_cache_status(
+    state: &XdevRpcState,
+    params: &serde_json::Value,
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let client = RemoteBinaryCacheClient::from_env(
+        &state.project_dir,
+        &state.env,
+        &state.remote_env,
+        None,
+        None,
+        false,
+    )
+    .map_err(|e| ("internal_error", e.to_string()))?;
+    let key = if let Some(fp) = optional_str_param(params, "fingerprint")? {
+        Some(RemoteCacheKey {
+            triple: optional_str_param(params, "triple")?
+                .unwrap_or("arm64-apple-ios")
+                .to_owned(),
+            swift_version: optional_str_param(params, "swift_version")?
+                .unwrap_or("6.2.0")
+                .to_owned(),
+            fingerprint: fp.to_owned(),
+        })
+    } else {
+        None
+    };
+    let rep = client
+        .status(key.as_ref())
+        .map_err(|e| ("invalid_request", e.to_string()))?;
+    to_rpc_json(rep)
+}
+
+fn run_simctl_json(
+    probe: &ToolchainProbe,
+    args: &[&str],
+) -> Result<serde_json::Value, (&'static str, String)> {
+    let stdout = run_simctl_checked(probe, args)?;
+    serde_json::from_slice(&stdout).map_err(|err| {
+        (
+            "internal_error",
+            format!("decode simctl JSON output failed: {err}"),
+        )
+    })
+}
+
+fn run_simctl_checked(
+    probe: &ToolchainProbe,
+    args: &[&str],
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let simctl_bin = probe.simctl_bin.as_deref().ok_or_else(|| {
+        (
+            "internal_error",
+            "simctl not found via XTOOLBOX_SIMCTL, xtoolbox, or PATH".to_owned(),
+        )
+    })?;
+    let mut cmd = Command::new(simctl_bin);
+    if simctl_bin.file_name().and_then(|n| n.to_str()) == Some("xcrun") {
+        cmd.arg("simctl");
+    }
+    cmd.args(args).stdin(Stdio::null());
+    let output = cmd
+        .output()
+        .map_err(|err| ("internal_error", format!("execute simctl failed: {err}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim().to_owned()
+        } else {
+            stderr.trim().to_owned()
+        };
+        return Err((
+            "internal_error",
+            format!(
+                "simctl {} exited with {}: {detail}",
+                args.join(" "),
+                output.status.code().unwrap_or(1)
+            ),
+        ));
+    }
+    Ok(output.stdout)
+}
+
+fn require_safe_device_param(params: &serde_json::Value) -> Result<&str, (&'static str, String)> {
+    let device = require_str_param(params, "device")?;
+    if device.starts_with('-') || device.contains('\0') {
+        return Err((
+            "invalid_request",
+            format!("unsafe simulator device selector '{device}'"),
+        ));
+    }
+    Ok(device)
+}
+
+fn require_str_param<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<&'a str, (&'static str, String)> {
+    let Some(val) = params.get(key) else {
+        return Err((
+            "invalid_request",
+            format!("missing required string param '{key}'"),
+        ));
+    };
+    let Some(text) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' must be a non-empty string"),
+        ));
+    };
+    Ok(text)
+}
+
+fn optional_str_param<'a>(
+    params: &'a serde_json::Value,
+    key: &str,
+) -> Result<Option<&'a str>, (&'static str, String)> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(text) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' must be a non-empty string"),
+        ));
+    };
+    Ok(Some(text))
+}
+
+fn optional_bool_param(
+    params: &serde_json::Value,
+    key: &str,
+) -> Result<Option<bool>, (&'static str, String)> {
+    let Some(val) = params.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(flag) = val.as_bool() else {
+        return Err((
+            "invalid_request",
+            format!("param '{key}' must be a boolean"),
+        ));
+    };
+    Ok(Some(flag))
+}
+
+fn parse_optional_port(params: &serde_json::Value) -> Result<u16, (&'static str, String)> {
+    let Some(val) = params.get("port") else {
+        return Ok(DEFAULT_METRO_PORT);
+    };
+    let Some(raw) = val.as_u64() else {
+        return Err((
+            "invalid_request",
+            "param 'port' must be an integer 1..=65535".to_owned(),
+        ));
+    };
+    let Ok(port) = u16::try_from(raw) else {
+        return Err((
+            "invalid_request",
+            "param 'port' must be in 1..=65535".to_owned(),
+        ));
+    };
+    if port == 0 {
+        return Err(("invalid_request", "param 'port' must not be 0".to_owned()));
+    }
+    Ok(port)
+}
+
+fn parse_optional_host_mode(
+    params: &serde_json::Value,
+) -> Result<MetroHostMode, (&'static str, String)> {
+    match optional_str_param(params, "host_mode")? {
+        None | Some("lan") => Ok(MetroHostMode::Lan),
+        Some("localhost") => Ok(MetroHostMode::Localhost),
+        Some("tunnel") => Ok(MetroHostMode::Tunnel),
+        Some(other) => Err((
+            "invalid_request",
+            format!("invalid host_mode '{other}' (expected lan, localhost, or tunnel)"),
+        )),
+    }
+}
+
+fn to_rpc_json(val: impl serde::Serialize) -> Result<serde_json::Value, (&'static str, String)> {
+    serde_json::to_value(val)
+        .map_err(|err| ("internal_error", format!("encode JSON failed: {err}")))
+}
+
+/// Resolves the default `xdev` `RPC` socket path cleanly from explicit config without reading ambient globals.
+#[must_use]
+pub fn resolve_default_rpc_socket(
+    env: &EnvSnapshot,
+    remote_env: &RemoteCacheEnv,
+    project_dir: &Path,
+) -> PathBuf {
+    if let Some(explicit) = &remote_env.xdev_rpc_socket {
+        return explicit.clone();
+    }
+    if let Some(home) = &env.xtoolbox_home {
+        return home.join("state").join("xdev-rpc.sock");
+    }
+    project_dir.join(".xdev").join("rpc.sock")
+}
+
+/// Runs the local line-delimited `JSON` `RPC` daemon over a `0600` UNIX socket, refusing symlinks
+/// and non-socket existing files cleanly matching `xtoolbox`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] on unsafe socket paths, `chmod` failures, or listener errors.
+#[cfg(unix)]
+pub fn serve_xdev_rpc_socket(
+    state: &mut XdevRpcState,
+    options: &RpcServeOptions,
+) -> Result<RpcServeReport, XdevError> {
+    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    use std::os::unix::net::UnixListener;
+
+    let socket_path = options.socket_path.clone().unwrap_or_else(|| {
+        resolve_default_rpc_socket(&state.env, &state.remote_env, &state.project_dir)
+    });
+    prepare_socket_parent(&socket_path)?;
+    match fs::symlink_metadata(&socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("refusing symlink at RPC socket '{}'", socket_path.display()),
+                ));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!(
+                        "refusing to replace non-socket file at '{}'",
+                        socket_path.display()
+                    ),
+                ));
+            }
+            fs::remove_file(&socket_path).map_err(|err| XdevError::io(&socket_path, &err))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(XdevError::io(&socket_path, &err)),
+    }
+
+    let listener =
+        UnixListener::bind(&socket_path).map_err(|err| XdevError::io(&socket_path, &err))?;
+    let _guard = SocketGuard {
+        path: socket_path.clone(),
+    };
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|err| XdevError::io(&socket_path, &err))?;
+
+    accept_rpc_loop(state, &listener, &socket_path, options.max_requests)
+}
+
+#[cfg(unix)]
+struct SocketGuard {
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path).ok();
+    }
+}
+
+#[cfg(unix)]
+fn prepare_socket_parent(socket_path: &Path) -> Result<(), XdevError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(parent) = socket_path.parent() else {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "RPC socket path '{}' has no parent directory",
+                socket_path.display()
+            ),
+        ));
+    };
+    if let Ok(meta) = fs::symlink_metadata(parent)
+        && meta.file_type().is_symlink()
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "refusing symlink parent for RPC socket: {}",
+                parent.display()
+            ),
+        ));
+    }
+    fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+        .map_err(|err| XdevError::io(parent, &err))
+}
+
+#[cfg(unix)]
+fn accept_rpc_loop(
+    state: &mut XdevRpcState,
+    listener: &std::os::unix::net::UnixListener,
+    socket_path: &Path,
+    max_requests: Option<u64>,
+) -> Result<RpcServeReport, XdevError> {
+    let mut requests_served: u64 = 0;
+    let mut shutdown_requested = false;
+
+    for stream_res in listener.incoming() {
+        let mut stream = stream_res.map_err(|err| XdevError::io(socket_path, &err))?;
+        let should_stop = handle_rpc_client(state, &mut stream, socket_path)?;
+        requests_served = requests_served.saturating_add(1);
+        if should_stop {
+            shutdown_requested = true;
+            break;
+        }
+        if max_requests.is_some_and(|cap| requests_served >= cap) {
+            break;
+        }
+    }
+
+    Ok(RpcServeReport {
+        socket_path: socket_path.to_path_buf(),
+        requests_served,
+        shutdown_requested,
+    })
+}
+
+#[cfg(unix)]
+fn handle_rpc_client(
+    state: &mut XdevRpcState,
+    stream: &mut std::os::unix::net::UnixStream,
+    socket_path: &Path,
+) -> Result<bool, XdevError> {
+    let reader_stream = stream
+        .try_clone()
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    let cap = u64::try_from(RPC_REQUEST_BYTES_MAX)
+        .unwrap_or(65_536)
+        .saturating_add(1);
+    let mut reader = BufReader::new(reader_stream.take(cap));
+    let mut raw = Vec::new();
+    reader
+        .read_until(b'\n', &mut raw)
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+
+    let (response, should_stop) = if raw.len() > RPC_REQUEST_BYTES_MAX {
+        (
+            XdevRpcResponse::err(
+                serde_json::Value::Null,
+                "invalid_request",
+                format!("RPC line exceeds {RPC_REQUEST_BYTES_MAX} byte limit"),
+            ),
+            false,
+        )
+    } else {
+        match String::from_utf8(raw) {
+            Ok(line) => dispatch_xdev_rpc(state, line.trim()),
+            Err(err) => (
+                XdevRpcResponse::err(
+                    serde_json::Value::Null,
+                    "invalid_request",
+                    format!("non-UTF-8 RPC request: {err}"),
+                ),
+                false,
+            ),
+        }
+    };
+
+    let mut encoded = encode_bounded_rpc_response(&response)?;
+    encoded.push(b'\n');
+    let _ = stream
+        .write_all(&encoded)
+        .and_then(|()| stream.flush())
+        .ok();
+    Ok(should_stop)
+}
+
+fn encode_bounded_rpc_response(resp: &XdevRpcResponse) -> Result<Vec<u8>, XdevError> {
+    let encoded = serde_json::to_vec(resp).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("failed encoding RPC response: {err}"),
+        )
+    })?;
+    if encoded.len() >= RPC_RESPONSE_BYTES_MAX {
+        let fallback = XdevRpcResponse::err(
+            resp.id.clone(),
+            "internal_error",
+            format!("RPC response exceeded {RPC_RESPONSE_BYTES_MAX} byte limit"),
+        );
+        return serde_json::to_vec(&fallback).map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("failed encoding RPC fallback error: {err}"),
+            )
+        });
+    }
+    Ok(encoded)
+}
+
+/// Sends one line-delimited [`XdevRpcRequest`] to a running `xdev rpc serve` UNIX socket and
+/// returns the bounded parsed [`XdevRpcResponse`].
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when request size exceeds limits, socket I/O fails, or response decoding fails.
+#[cfg(unix)]
+pub fn send_xdev_rpc_request(
+    socket_path: &Path,
+    request: &XdevRpcRequest,
+) -> Result<XdevRpcResponse, XdevError> {
+    use std::os::unix::net::UnixStream;
+
+    let mut payload = serde_json::to_vec(request).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("encode RPC request: {err}"),
+        )
+    })?;
+    payload.push(b'\n');
+    if payload.len() > RPC_REQUEST_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("RPC request exceeds {RPC_REQUEST_BYTES_MAX} byte limit"),
+        ));
+    }
+
+    let mut stream =
+        UnixStream::connect(socket_path).map_err(|err| XdevError::io(socket_path, &err))?;
+    stream
+        .set_read_timeout(Some(RPC_CLIENT_READ_TIMEOUT))
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    stream
+        .set_write_timeout(Some(RPC_CLIENT_WRITE_TIMEOUT))
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    stream
+        .write_all(&payload)
+        .and_then(|()| stream.flush())
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+
+    let cap = u64::try_from(RPC_RESPONSE_BYTES_MAX)
+        .unwrap_or(1_048_576)
+        .saturating_add(1);
+    let mut raw = Vec::new();
+    BufReader::new(stream.take(cap))
+        .read_until(b'\n', &mut raw)
+        .map_err(|err| XdevError::io(socket_path, &err))?;
+    if raw.len() > RPC_RESPONSE_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("RPC response exceeds {RPC_RESPONSE_BYTES_MAX} byte limit"),
+        ));
+    }
+    if raw.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            "RPC server closed connection without responding",
+        ));
+    }
+    serde_json::from_slice(&raw).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("decode RPC response: {err}"),
+        )
+    })
+}
+
+/// Runs the bounded line-delimited `MCP` `JSON-RPC` 2.0 server loop over `reader` and `writer`.
+///
+/// `writer` emits strictly valid newline-delimited `JSON-RPC` 2.0 response frames and never
+/// human diagnostics.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when reading from `reader` or writing to `writer` fails.
+pub fn serve_mcp_stdio(
+    state: &mut XdevRpcState,
+    reader: &mut dyn BufRead,
+    writer: &mut dyn Write,
+) -> Result<McpServeReport, XdevError> {
+    let mut messages_processed: u64 = 0;
+
+    while let Some(raw) = read_bounded_mcp_line(reader)? {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        messages_processed = messages_processed.saturating_add(1);
+        if raw.len() > RPC_REQUEST_BYTES_MAX {
+            let err_resp = McpResponse::err(
+                serde_json::Value::Null,
+                -32600,
+                format!("MCP request exceeds {RPC_REQUEST_BYTES_MAX} byte limit"),
+            );
+            write_mcp_response(writer, &err_resp)?;
+            continue;
+        }
+        if let Some(response) = dispatch_mcp_line(state, raw.trim()) {
+            write_mcp_response(writer, &response)?;
+        }
+    }
+
+    Ok(McpServeReport { messages_processed })
+}
+
+fn read_bounded_mcp_line(reader: &mut dyn BufRead) -> Result<Option<String>, XdevError> {
+    let mut raw = Vec::new();
+    let cap = u64::try_from(RPC_REQUEST_BYTES_MAX)
+        .unwrap_or(65_536)
+        .saturating_add(1);
+    let bytes = reader
+        .take(cap)
+        .read_until(b'\n', &mut raw)
+        .map_err(|err| {
+            XdevError::new(ErrorCode::IoError, format!("MCP stdin read error: {err}"))
+        })?;
+    if bytes == 0 {
+        return Ok(None);
+    }
+    if raw.len() > RPC_REQUEST_BYTES_MAX && !raw.ends_with(b"\n") {
+        // Drain remainder of oversized line cleanly up to newline/EOF before returning error frame.
+        let mut sink = [0u8; 4096];
+        loop {
+            let extra = reader.read(&mut sink).unwrap_or(0);
+            if extra == 0 || sink.get(..extra).is_some_and(|s| s.contains(&b'\n')) {
+                break;
+            }
+        }
+    }
+    Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+}
+
+fn write_mcp_response(writer: &mut dyn Write, response: &McpResponse) -> Result<(), XdevError> {
+    let mut line = serde_json::to_vec(response).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("encode MCP response: {err}"),
+        )
+    })?;
+    line.push(b'\n');
+    writer
+        .write_all(&line)
+        .and_then(|()| writer.flush())
+        .map_err(|err| XdevError::new(ErrorCode::IoError, format!("MCP stdout write error: {err}")))
+}
+
+fn dispatch_mcp_line(state: &mut XdevRpcState, line: &str) -> Option<McpResponse> {
+    let req: McpRequest = match serde_json::from_str(line) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Some(McpResponse::err(
+                serde_json::Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            ));
+        }
+    };
+    if req.jsonrpc != "2.0" {
+        return Some(McpResponse::err(
+            req.id.unwrap_or(serde_json::Value::Null),
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
+    }
+    let Some(id) = req.id else {
+        // JSON-RPC 2.0 notifications omit `id` and expect no response frame.
+        return None;
+    };
+    Some(dispatch_mcp_request(
+        state,
+        id,
+        req.method.as_str(),
+        &req.params,
+    ))
+}
+
+fn dispatch_mcp_request(
+    state: &mut XdevRpcState,
+    id: serde_json::Value,
+    method: &str,
+    params: &serde_json::Value,
+) -> McpResponse {
+    match method {
+        "initialize" => McpResponse::ok(
+            id,
+            serde_json::json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": { "listChanged": false }
+                },
+                "serverInfo": {
+                    "name": "xdev",
+                    "version": XDEV_VERSION
+                }
+            }),
+        ),
+        "ping" => McpResponse::ok(id, serde_json::json!({})),
+        "tools/list" => McpResponse::ok(id, mcp_tools_list()),
+        "tools/call" => dispatch_mcp_tools_call(state, id, params),
+        other => McpResponse::err(id, -32601, format!("Method not found: '{other}'")),
+    }
+}
+
+fn dispatch_mcp_tools_call(
+    state: &mut XdevRpcState,
+    id: serde_json::Value,
+    params: &serde_json::Value,
+) -> McpResponse {
+    let Some(tool_name) = params
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return McpResponse::err(id, -32602, "Invalid params: missing tool 'name'");
+    };
+    let Some(spec) = find_operation_for_mcp_tool(tool_name) else {
+        return McpResponse::err(id, -32601, format!("Unknown MCP tool '{tool_name}'"));
+    };
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !arguments.is_object() {
+        return McpResponse::err(
+            id,
+            -32602,
+            "Invalid params: 'arguments' must be a JSON object",
+        );
+    }
+
+    let (rpc_resp, _) = dispatch_rpc_method(state, id.clone(), spec.rpc_method, &arguments);
+    if rpc_resp.ok {
+        let payload = rpc_resp.result.unwrap_or(serde_json::Value::Null);
+        let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
+        McpResponse::ok(
+            id,
+            serde_json::json!({
+                "content": [{ "type": "text", "text": text }],
+                "structuredContent": payload,
+                "isError": false
+            }),
+        )
+    } else {
+        let msg = rpc_resp
+            .error
+            .map_or_else(|| "tool execution failed".to_owned(), |e| e.message);
+        McpResponse::ok(
+            id,
+            serde_json::json!({
+                "content": [{ "type": "text", "text": msg }],
+                "isError": true
+            }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn mcp_stdio_handles_initialize_tools_list_and_tools_call() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name": "mcp-demo", "dependencies": {"expo": "~58.0.26"}}"#,
+        )
+        .unwrap();
+        let mut state = XdevRpcState::new(
+            dir.path().to_path_buf(),
+            HostPlatform::Linux,
+            EnvSnapshot::default(),
+            RemoteCacheEnv::default(),
+        );
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"xdev_detect\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"xdev_metro_start\",\"arguments\":{\"dry_run\":true}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"xdev_metro_reload\",\"arguments\":{}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"xdev_metro_stop\",\"arguments\":{}}}\n"
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut out = Vec::new();
+        let rep = serve_mcp_stdio(&mut state, &mut reader, &mut out).unwrap();
+        assert_eq!(rep.messages_processed, 7);
+
+        let lines: Vec<&str> = std::str::from_utf8(&out).unwrap().lines().collect();
+        assert_eq!(lines.len(), 6);
+        let init: McpResponse = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(
+            init.result.unwrap()["protocolVersion"],
+            MCP_PROTOCOL_VERSION
+        );
+        let list: McpResponse = serde_json::from_str(lines[1]).unwrap();
+        assert_ne!(list.result.unwrap()["tools"].as_array().unwrap().len(), 0);
+        let detect_call: McpResponse = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(
+            detect_call.result.unwrap()["structuredContent"]["kind"],
+            "expo"
+        );
+        let reload_call: McpResponse = serde_json::from_str(lines[4]).unwrap();
+        assert_eq!(
+            reload_call.result.unwrap()["structuredContent"]["reloaded"],
+            true
+        );
+    }
+}

@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Core domain types, project detection, and CLI contract for StackFlip xdev"
 
 [dependencies]
+flate2 = { workspace = true }
 plist = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

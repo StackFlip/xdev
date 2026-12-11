@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod artifacts;
+pub mod automation;
 pub mod bare_rn;
 pub mod build_common;
 pub mod debug;
@@ -17,6 +18,7 @@ pub mod nitro_ui;
 pub mod passthrough;
 pub mod plan;
 pub mod pod_quirks;
+pub mod release;
 pub mod simctl;
 pub mod toolchain;
 pub mod usbmux;

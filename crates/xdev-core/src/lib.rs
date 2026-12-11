@@ -3,9 +3,11 @@
 #![forbid(unsafe_code)]
 
 pub mod autolinking;
+pub mod automation;
 pub mod cli;
 mod cli_debug;
 pub mod cli_ecosystem;
+mod cli_release;
 mod cli_run_ios;
 mod cli_sim;
 mod cli_start;
@@ -21,5 +23,6 @@ pub mod overlay;
 pub mod pbxproj;
 pub mod plist_util;
 pub mod podspec;
+pub mod release;
 pub mod simctl;
 pub mod spm_config;

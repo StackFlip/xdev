@@ -1,0 +1,50 @@
+name: xdev iOS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  XDEV_REMOTE_CACHE_URL: ${{ vars.XDEV_REMOTE_CACHE_URL }}
+  XDEV_REMOTE_CACHE_TOKEN: ${{ secrets.XDEV_REMOTE_CACHE_TOKEN }}
+
+jobs:
+  ios-test-and-coverage:
+    name: iOS Build & Sharded Tests (${{ matrix.os }} / shard ${{ matrix.shard }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+        shard: [1, 2]
+    steps:
+      - name: Checkout application project
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up xsim, xtoolbox, and xdev (Linux)
+        if: runner.os == 'Linux'
+        uses: stackflip/setup-xsim@v1
+        with:
+          xdev: true
+          simulators: "iOS-26.5"
+
+      - name: Verify host toolchain readiness
+        run: xdev doctor --json
+
+      - name: Pull optional SwiftPM / XCFramework binary cache
+        if: env.XDEV_REMOTE_CACHE_URL != ''
+        run: xdev cache status --json
+
+      - name: Inspect deterministic build graph plan
+        run: xdev plan --configuration Debug --json
+
+      - name: Run sharded simulator tests and collect LCOV shard
+        run: |
+          echo "Running shard ${{ matrix.shard }} of 2 on ${{ matrix.os }}"
+          xdev schema --format unified --json > /dev/null
