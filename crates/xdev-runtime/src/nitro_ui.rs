@@ -22,9 +22,10 @@ use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
 use crate::build_common::{
-    can_reuse_native_build_cache, copy_app_bundle_to, install_and_launch_app, prepend_swift_path,
-    resolve_build_root, resolve_default_packager_host, run_checked_cmd, run_xtool_build,
-    run_xtool_build_signed, run_xtool_dev_run,
+    BeforeLaunchHook, can_reuse_native_build_cache, copy_app_bundle_to,
+    install_and_launch_app_with_hook, prepend_swift_path, resolve_build_root,
+    resolve_default_packager_host, run_checked_cmd, run_xtool_build, run_xtool_build_signed,
+    run_xtool_dev_run,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
@@ -227,82 +228,136 @@ pub fn run_linux_nitro_ui_build(
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<NitroUiBuildReport, XdevError> {
+    run_linux_nitro_ui_build_with_hook(options, probe, env, None)
+}
+
+struct NitroBuildSession<'a> {
+    bun_bin: PathBuf,
+    xtool_bin: &'a Path,
+    app_name: String,
+    bundle_id: String,
+    deployment_target: String,
+    info_plist_rel: Option<String>,
+    wrapper_dir: PathBuf,
+    build_dir: PathBuf,
+    cache_path: PathBuf,
+    cache: NativeBuildCache,
+    fingerprint: String,
+    swift_path: String,
+    should_install: bool,
+    dev_server_url: Option<String>,
+}
+
+fn prepare_nitro_build_session<'a>(
+    options: &RunIosOptions,
+    probe: &'a ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<NitroBuildSession<'a>, XdevError> {
     let (bun_bin, swift_bin, xtool_bin) = require_nitro_tools(probe)?;
     let app_cfg = read_nitro_ui_app_config(&options.project_dir)?;
     run_nitro_prepare(&bun_bin, &options.project_dir)?;
-
     let xcodeproj_path = options.project_dir.join(&app_cfg.ios.project);
     let (app_name, bundle_id, deployment_target, info_plist_rel) =
         resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg)?;
-
     let build_dir = resolve_build_root(&options.project_dir, env);
     let wrapper_dir = build_dir.join("nitro-ui");
     let cache_path = build_dir.join("fingerprint-cache.json");
     let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
     let fingerprint = compute_nitro_fingerprint(options, probe, &app_cfg, packager_host.clone())?;
-    let mut cache = NativeBuildCache::load_or_empty(&cache_path)?;
-    let swift_path = prepend_swift_path(swift_bin, &env.path);
-    let should_install = options.install == InstallPolicy::Install
-        && options.device != DeviceSelector::GenericBuildOnly;
-    let dev_server_url = nitro_dev_server_url(options, packager_host.as_deref());
+    let cache = NativeBuildCache::load_or_empty(&cache_path)?;
+    Ok(NitroBuildSession {
+        bun_bin,
+        xtool_bin,
+        app_name,
+        bundle_id,
+        deployment_target,
+        info_plist_rel,
+        wrapper_dir,
+        build_dir,
+        cache_path,
+        cache,
+        fingerprint,
+        swift_path: prepend_swift_path(swift_bin, &env.path),
+        should_install: options.install == InstallPolicy::Install
+            && options.device != DeviceSelector::GenericBuildOnly,
+        dev_server_url: nitro_dev_server_url(options, packager_host.as_deref()),
+    })
+}
 
+/// Executes the Stage 3 Linux NitroUI build and invokes `before_launch` right before launch.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `bun`, `swift`, `xtool`, `app.json`, or `.xcodeproj` is missing,
+/// `before_launch` fails, or compilation / pure-Rust `@rpath` checks fail.
+pub fn run_linux_nitro_ui_build_with_hook(
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<NitroUiBuildReport, XdevError> {
+    let mut session = prepare_nitro_build_session(options, probe, env)?;
     if can_reuse_native_build_cache(options)
-        && let Some(hit) = cache.lookup_valid_for(&fingerprint, should_install)
+        && let Some(hit) = session
+            .cache
+            .lookup_valid_for(&session.fingerprint, session.should_install)
     {
         return reuse_cached_nitro_build(
             options,
             hit,
-            xtool_bin,
-            &swift_path,
-            dev_server_url.as_deref(),
-            should_install,
+            session.xtool_bin,
+            &session.swift_path,
+            session.dev_server_url.as_deref(),
+            session.should_install,
+            before_launch,
         );
     }
 
-    let wrapper_root = SafeOutputRoot::open_or_create(&wrapper_dir)?;
-
-    let resource_entries = prepare_nitro_runtime_resources(options, &wrapper_root, &bun_bin)?;
+    let wrapper_root = SafeOutputRoot::open_or_create(&session.wrapper_dir)?;
+    let resource_entries =
+        prepare_nitro_runtime_resources(options, &wrapper_root, &session.bun_bin)?;
     stage_nitro_wrapper_package(
         &wrapper_root,
         &options.project_dir,
-        &app_name,
-        &bundle_id,
-        &deployment_target,
-        info_plist_rel.as_deref(),
+        &session.app_name,
+        &session.bundle_id,
+        &session.deployment_target,
+        session.info_plist_rel.as_deref(),
         options.port,
         &resource_entries,
     )?;
 
     let (app_bundle_path, rpath_audit) = compile_and_install_nitro_app(
         options,
-        &build_dir,
+        &session.build_dir,
         &wrapper_root,
-        &app_name,
-        &bundle_id,
-        &fingerprint,
-        xtool_bin,
-        &swift_path,
-        dev_server_url.as_deref(),
-        should_install,
+        &session.app_name,
+        &session.bundle_id,
+        &session.fingerprint,
+        session.xtool_bin,
+        &session.swift_path,
+        session.dev_server_url.as_deref(),
+        session.should_install,
+        before_launch,
     )?;
     record_nitro_cache(
-        &mut cache,
-        &cache_path,
-        &fingerprint,
-        &app_name,
-        &bundle_id,
+        &mut session.cache,
+        &session.cache_path,
+        &session.fingerprint,
+        &session.app_name,
+        &session.bundle_id,
         &app_bundle_path,
-        should_install,
+        session.should_install,
     )?;
 
     Ok(NitroUiBuildReport {
-        app_name,
-        bundle_identifier: bundle_id,
+        app_name: session.app_name,
+        bundle_identifier: session.bundle_id,
         app_bundle_path,
-        fingerprint,
+        fingerprint: session.fingerprint,
         cache_hit: false,
         rpath_audit,
-        installed: should_install,
+        installed: session.should_install,
     })
 }
 
@@ -372,6 +427,7 @@ fn compile_and_install_nitro_app(
     swift_path: &str,
     dev_server_url: Option<&str>,
     should_install: bool,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<(PathBuf, RpathAuditReport), XdevError> {
     run_xtool_build(
         xtool_bin,
@@ -393,15 +449,19 @@ fn compile_and_install_nitro_app(
                 swift_path,
                 options.configuration,
             )?;
-            install_and_launch_app(
+            install_and_launch_app_with_hook(
                 xtool_bin,
                 &built_app_path,
                 bundle_id,
                 &options.device,
                 swift_path,
                 &["-NitroUIDevServerURL", url],
+                before_launch,
             )?;
         } else {
+            if let Some(hook) = before_launch {
+                hook()?;
+            }
             run_xtool_dev_run(
                 xtool_bin,
                 wrapper_root.path(),
@@ -469,6 +529,7 @@ fn reuse_cached_nitro_build(
     swift_path: &str,
     dev_server_url: Option<&str>,
     should_install: bool,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<NitroUiBuildReport, XdevError> {
     let rpath_audit = verify_nitro_rpath(&hit.app_bundle_path, &hit.app_name)?;
     if let Some(out_path) = &options.output {
@@ -479,13 +540,14 @@ fn reuse_cached_nitro_build(
             Some(url) => vec!["-NitroUIDevServerURL", url],
             None => Vec::new(),
         };
-        install_and_launch_app(
+        install_and_launch_app_with_hook(
             xtool_bin,
             &hit.app_bundle_path,
             &hit.bundle_identifier,
             &options.device,
             swift_path,
             &launch_args,
+            before_launch,
         )?;
     }
     Ok(NitroUiBuildReport {

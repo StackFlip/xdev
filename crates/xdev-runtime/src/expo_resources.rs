@@ -56,6 +56,10 @@ pub struct ResourceStageRequest<'a> {
     pub packager_host: Option<&'a str>,
     /// True when staging resources for an iOS Simulator bundle.
     pub is_simulator: bool,
+    /// Whether to copy/embed `main.jsbundle` and `assets/` inside `Resources/` (skip on Debug
+    /// simulator builds backed by a live Metro server so `RCTBundleURLProvider` never falls back to
+    /// an embedded `__DEV__` file bundle).
+    pub embed_js_bundle: bool,
 }
 
 /// Stages `Info.plist` and all runtime bundles/assets inside `app_root/Resources/`.
@@ -106,20 +110,31 @@ fn stage_core_bundle_files(
     res_dir: &Path,
     req: &ResourceStageRequest<'_>,
 ) -> Result<(), XdevError> {
-    if req.js_bundle_path.is_file() {
-        let js_bytes =
-            fs::read(req.js_bundle_path).map_err(|err| XdevError::io(req.js_bundle_path, &err))?;
-        app_root.write_if_changed(&res_dir.join("main.jsbundle"), &js_bytes)?;
+    let bundle_dst = res_dir.join("main.jsbundle");
+    let assets_dst = res_dir.join("assets");
+    if req.embed_js_bundle {
+        if req.js_bundle_path.is_file() {
+            let js_bytes = fs::read(req.js_bundle_path)
+                .map_err(|err| XdevError::io(req.js_bundle_path, &err))?;
+            app_root.write_if_changed(&bundle_dst, &js_bytes)?;
+        }
+        let exported_assets = req.bundle_assets_dir.join("assets");
+        if exported_assets.is_dir() {
+            copy_tree_into_safe_root(app_root, &exported_assets, &assets_dst)?;
+        }
+    } else {
+        if bundle_dst.is_file() {
+            fs::remove_file(&bundle_dst).map_err(|err| XdevError::io(&bundle_dst, &err))?;
+        }
+        if assets_dst.is_dir() {
+            fs::remove_dir_all(&assets_dst).map_err(|err| XdevError::io(&assets_dst, &err))?;
+        }
     }
     let ip_txt = res_dir.join("ip.txt");
     if let Some(host) = req.packager_host {
         app_root.write_if_changed(&ip_txt, format!("{host}\n").as_bytes())?;
     } else if ip_txt.is_file() {
         fs::remove_file(&ip_txt).map_err(|err| XdevError::io(&ip_txt, &err))?;
-    }
-    let exported_assets = req.bundle_assets_dir.join("assets");
-    if exported_assets.is_dir() {
-        copy_tree_into_safe_root(app_root, &exported_assets, &res_dir.join("assets"))?;
     }
     let expo_plist = req.app_ios_src.join("Supporting/Expo.plist");
     if expo_plist.is_file() {
@@ -445,6 +460,7 @@ mod tests {
             metro_port: 8081,
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
+            embed_js_bundle: true,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(
@@ -465,5 +481,18 @@ mod tests {
         );
         assert!(staged.entries.contains(&"Resources/ip.txt".to_owned()));
         assert!(staged.icon_path.is_some());
+
+        // Live-Metro Debug mode strips stale main.jsbundle while preserving ip.txt & Expo.plist.
+        let mut live_req = req;
+        live_req.embed_js_bundle = false;
+        let live_staged = stage_expo_app_resources(&out_root, &live_req).unwrap();
+        assert!(
+            !live_staged
+                .entries
+                .contains(&"Resources/main.jsbundle".to_owned())
+        );
+        assert!(!out_root.path().join("Resources/main.jsbundle").exists());
+        assert!(out_root.path().join("Resources/ip.txt").is_file());
+        assert!(out_root.path().join("Resources/Expo.plist").is_file());
     }
 }

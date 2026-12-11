@@ -12,10 +12,8 @@ mod cmd_release;
 
 use std::fs;
 use std::io::{self, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, emit_error, execute, parse_command};
 use xdev_core::detect::detect_project;
@@ -23,18 +21,22 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{NativeBuildCache, compute_native_fingerprint};
 use xdev_core::model::{
     BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform, InstallPolicy, OutputFormat,
-    ProjectKind, RunIosOptions, StartOptions,
+    ProjectKind, ProjectSummary, RunIosOptions, StartOptions,
 };
 use xdev_core::podspec::podspec_needs_ruby;
 use xdev_core::release::RedactedCacheToken;
-use xdev_runtime::bare_rn::run_linux_bare_rn_build;
+use xdev_runtime::bare_rn::run_linux_bare_rn_build_with_hook;
 use xdev_runtime::build_common::{
-    default_fingerprint_context, install_prebuilt_binary, is_simulator_run_ios, resolve_build_root,
+    BeforeLaunchHook, default_fingerprint_context, install_prebuilt_binary, is_simulator_run_ios,
+    resolve_build_root,
 };
 use xdev_runtime::debug::DebugEnvConfig;
-use xdev_runtime::expo_build::run_linux_expo_build;
-use xdev_runtime::metro::{run_dev_client_fast_path, run_linux_start, start_options_from_run_ios};
-use xdev_runtime::nitro_ui::run_linux_nitro_ui_build;
+use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
+use xdev_runtime::metro::{
+    ManagedDevServer, ensure_dev_server_ready_before_launch, run_dev_client_fast_path,
+    run_linux_start,
+};
+use xdev_runtime::nitro_ui::run_linux_nitro_ui_build_with_hook;
 use xdev_runtime::passthrough::{
     execute_passthrough, plan_run_ios_passthrough, plan_start_passthrough,
 };
@@ -643,21 +645,104 @@ fn run_ios_command(
         env,
         xdev_exe,
     };
-    let build_exit = run_linux_kind_build(summary.kind, options, &probe, &eco_ctx, stdout, stderr);
-    if build_exit != EXIT_OK || !should_auto_start_metro(summary.kind, options) {
+    run_linux_ios_build_and_metro(&summary, options, &probe, &eco_ctx, stdout, stderr)
+}
+
+fn run_linux_ios_build_and_metro(
+    summary: &ProjectSummary,
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    eco_ctx: &cmd_ecosystem::ExecContext<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let auto_metro = should_auto_start_metro(summary.kind, options);
+    let mut managed_metro: Option<ManagedDevServer> = None;
+    let build_exit = match summary.kind {
+        ProjectKind::Expo | ProjectKind::NitroUi | ProjectKind::BareReactNative => {
+            let build_res = {
+                let mut launch_hook = || -> Result<(), XdevError> {
+                    if auto_metro && managed_metro.is_none() {
+                        managed_metro = ensure_dev_server_ready_before_launch(
+                            summary.kind,
+                            options,
+                            summary.capabilities.has_expo_dev_client,
+                            probe,
+                            eco_ctx.env,
+                            stderr,
+                        )?;
+                    }
+                    Ok(())
+                };
+                let before_launch: Option<BeforeLaunchHook<'_>> =
+                    auto_metro.then_some(&mut launch_hook);
+                run_linux_metro_kind_build(
+                    summary.kind,
+                    options,
+                    probe,
+                    eco_ctx.env,
+                    before_launch,
+                    stdout,
+                )
+            };
+            match build_res {
+                Ok(code) => code,
+                Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+            }
+        }
+        _ => run_linux_non_metro_kind_build(summary.kind, options, probe, eco_ctx, stdout, stderr),
+    };
+    if build_exit != EXIT_OK {
         return build_exit;
     }
-    if metro_port_is_listening(options.port) {
-        return EXIT_OK;
+    if let Some(server) = managed_metro {
+        let _ = stdout.flush().ok();
+        return match server.wait_until_exit() {
+            Ok(code) => code,
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        };
     }
-    let start_opts = start_options_from_run_ios(options, summary.capabilities.has_expo_dev_client);
-    match run_linux_start(summary.kind, &start_opts, &probe, env, stderr) {
-        Ok(code) => code,
-        Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+    EXIT_OK
+}
+
+fn run_linux_metro_kind_build(
+    kind: ProjectKind,
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+    stdout: &mut dyn Write,
+) -> Result<u8, XdevError> {
+    match kind {
+        ProjectKind::Expo => {
+            let report = run_linux_expo_build_with_hook(options, probe, env, before_launch)?;
+            Ok(emit_json_or_human_build(
+                &report,
+                options.output_format,
+                stdout,
+            ))
+        }
+        ProjectKind::NitroUi => {
+            let report = run_linux_nitro_ui_build_with_hook(options, probe, env, before_launch)?;
+            Ok(emit_json_or_human_nitro_build(
+                &report,
+                options.output_format,
+                stdout,
+            ))
+        }
+        ProjectKind::BareReactNative => {
+            let report = run_linux_bare_rn_build_with_hook(options, probe, env, before_launch)?;
+            Ok(emit_json_or_human_bare_rn_build(
+                &report,
+                options.output_format,
+                stdout,
+            ))
+        }
+        _ => Ok(EXIT_OK),
     }
 }
 
-fn run_linux_kind_build(
+fn run_linux_non_metro_kind_build(
     kind: ProjectKind,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
@@ -666,22 +751,6 @@ fn run_linux_kind_build(
     stderr: &mut dyn Write,
 ) -> u8 {
     match kind {
-        ProjectKind::Expo => match run_linux_expo_build(options, probe, eco_ctx.env) {
-            Ok(report) => emit_json_or_human_build(&report, options.output_format, stdout),
-            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-        },
-        ProjectKind::NitroUi => match run_linux_nitro_ui_build(options, probe, eco_ctx.env) {
-            Ok(report) => emit_json_or_human_nitro_build(&report, options.output_format, stdout),
-            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-        },
-        ProjectKind::BareReactNative => {
-            match run_linux_bare_rn_build(options, probe, eco_ctx.env) {
-                Ok(report) => {
-                    emit_json_or_human_bare_rn_build(&report, options.output_format, stdout)
-                }
-                Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-            }
-        }
         ProjectKind::XcodeProject
         | ProjectKind::Flutter
         | ProjectKind::KotlinMultiplatform
@@ -689,7 +758,7 @@ fn run_linux_kind_build(
         | ProjectKind::DotnetIos => cmd_ecosystem::run_linux_ecosystem_run_ios(
             kind, options, probe, eco_ctx, stdout, stderr,
         ),
-        ProjectKind::SwiftPackage => {
+        _ => {
             let err = XdevError::new(
                 ErrorCode::StageUnimplemented,
                 "Linux `run:ios` for standalone SwiftPackage workspaces is handled directly by `xtool dev build`",
@@ -742,11 +811,6 @@ const fn should_auto_start_metro(kind: ProjectKind, options: &RunIosOptions) -> 
         && matches!(options.install, InstallPolicy::Install)
         && matches!(options.bundler, BundlerPolicy::Start)
         && !matches!(options.device, DeviceSelector::GenericBuildOnly)
-}
-
-fn metro_port_is_listening(port: u16) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
 }
 
 fn run_plan(

@@ -44,13 +44,13 @@ use crate::artifacts::{
     resolve_hermes_version, resolve_maven_base_url,
 };
 use crate::build_common::{
-    LinuxBuildTarget, artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd,
-    copy_app_bundle_to, copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app,
-    is_simulator_run_ios, prepend_swift_path, probe_usb_devices_best_effort, resolve_build_root,
-    resolve_default_packager_host, resolve_excluded_expo_modules, resolve_node_package_root,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
-    run_xtool_build_for_triple, run_xtool_dev_run, usb_device_udid_attached,
-    xtool_configuration_flag,
+    BeforeLaunchHook, LinuxBuildTarget, artifact_fetch_policy, can_reuse_native_build_cache,
+    capture_checked_cmd, copy_app_bundle_to, copy_root_swift_if_needed, discover_ios_app_target,
+    install_and_launch_app_with_hook, is_simulator_run_ios, prepend_swift_path,
+    probe_usb_devices_best_effort, resolve_build_root, resolve_default_packager_host,
+    resolve_excluded_expo_modules, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run,
+    usb_device_udid_attached, xtool_configuration_flag,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
@@ -102,6 +102,34 @@ struct SimInstallTarget {
     device: ResolvedSimDevice,
 }
 
+#[derive(Clone, Copy)]
+struct ExpoToolchain<'a> {
+    swift_bin: &'a Path,
+    swift_cpp_inc: &'a Path,
+    xtool_bin: &'a Path,
+    node_bin: &'a Path,
+    ruby_bin: Option<&'a Path>,
+    sdk: &'a DarwinSdkInfo,
+}
+
+#[derive(Clone, Copy)]
+enum InstallArtifactSource<'a> {
+    FreshBuild { app_pkg_dir: &'a Path },
+    Cached,
+}
+
+/// Returns `true` when `main.jsbundle` should be exported and embedded in the app bundle.
+///
+/// Live-Metro Debug simulator builds skip embedding a stale `__DEV__` `main.jsbundle` so
+/// `RCTBundleURLProvider` never falls back to a broken `file://` `__DEV__` bundle on startup;
+/// Release, `--no-bundler`, and physical USB device builds keep full embedded bundles.
+#[must_use]
+pub const fn should_embed_js_bundle(options: &RunIosOptions, target: LinuxBuildTarget) -> bool {
+    !(target.is_simulator()
+        && matches!(options.configuration, BuildConfiguration::Debug)
+        && matches!(options.bundler, BundlerPolicy::Start))
+}
+
 /// Runs the Stage 1 Linux Expo native build pipeline inside `<project_dir>/.xdev/build`.
 ///
 /// # Errors
@@ -113,7 +141,31 @@ pub fn run_linux_expo_build(
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
+    run_linux_expo_build_with_hook(options, probe, env, None)
+}
+
+/// Runs the Stage 1 Linux Expo native build pipeline and invokes `before_launch` after
+/// installation completes and strictly before launching the app.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if toolchain prerequisites are missing, `before_launch` fails, any build
+/// step fails, or a pure-Rust Link Verification Gate detects a missing library/component.
+pub fn run_linux_expo_build_with_hook(
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<LinuxExpoBuildReport, XdevError> {
     let (swift_bin, swift_cpp_inc, xtool_bin, node_bin, sdk) = require_linux_toolchain(probe)?;
+    let tc = ExpoToolchain {
+        swift_bin,
+        swift_cpp_inc,
+        xtool_bin,
+        node_bin,
+        ruby_bin: probe.ruby_bin.as_deref(),
+        sdk,
+    };
     let (build_root, cache_dir, frameworks_dir, fp_cache_path) =
         open_expo_build_dirs(&options.project_dir, env)?;
     let (expo_root, rn_root, autolinking_root) =
@@ -146,12 +198,12 @@ pub fn run_linux_expo_build(
             xtool_bin,
             swift_bin,
             env,
+            before_launch,
         );
     }
 
     build_and_record_expo_app(
         options,
-        probe,
         env,
         &build_root,
         &cache_dir,
@@ -161,15 +213,12 @@ pub fn run_linux_expo_build(
         &expo_root,
         &rn_root,
         autolinking_root.as_deref(),
-        swift_bin,
-        swift_cpp_inc,
-        xtool_bin,
-        node_bin,
-        sdk,
+        tc,
         target,
         sim_install.as_ref(),
         &fingerprint,
         packager_host.as_deref(),
+        before_launch,
     )
 }
 
@@ -179,7 +228,6 @@ pub fn run_linux_expo_build(
 )]
 fn build_and_record_expo_app(
     options: &RunIosOptions,
-    probe: &ToolchainProbe,
     env: &EnvSnapshot,
     build_root: &SafeOutputRoot,
     cache_dir: &Path,
@@ -189,20 +237,26 @@ fn build_and_record_expo_app(
     expo_root: &Path,
     rn_root: &Path,
     autolinking_root: Option<&Path>,
-    swift_bin: &Path,
-    swift_cpp_inc: &Path,
-    xtool_bin: &Path,
-    node_bin: &Path,
-    sdk: &DarwinSdkInfo,
+    tc: ExpoToolchain<'_>,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     packager_host: Option<&str>,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
     let rn_version = read_package_version(rn_root)?;
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
     let hermes_version = resolve_hermes_version(rn_root)?;
-    let js_stage = prepare_js_and_codegen(node_bin, build_root, expo_root, rn_root, options, env)?;
+    let embed_js_bundle = should_embed_js_bundle(options, target);
+    let js_stage = prepare_js_and_codegen(
+        tc.node_bin,
+        build_root,
+        expo_root,
+        rn_root,
+        options,
+        embed_js_bundle,
+        env,
+    )?;
     let base_fw = fetch_maven_core_frameworks(
         &rn_version,
         &hermes_version,
@@ -215,16 +269,13 @@ fn build_and_record_expo_app(
     let expo_core = build_and_verify_expo_core(
         build_root,
         frameworks_dir,
-        node_bin,
         expo_root,
         rn_root,
         &rn_version,
         &rn_minor,
         &base_fw,
         &header_bridge,
-        swift_bin,
-        swift_cpp_inc,
-        sdk,
+        tc,
         options.configuration,
         target,
         env,
@@ -243,17 +294,14 @@ fn build_and_record_expo_app(
         autolinking_root,
         &core_frameworks,
         &header_bridge,
-        swift_bin,
-        swift_cpp_inc,
-        xtool_bin,
-        node_bin,
-        probe.ruby_bin.as_deref(),
+        tc,
         &rn_minor,
         target,
         sim_install,
         fingerprint,
         packager_host,
         expo_core.jsi_abi,
+        before_launch,
         env,
     )?;
     record_expo_fingerprint(fp_cache, fp_cache_path, fingerprint, target, &mut report)?;
@@ -434,6 +482,10 @@ fn compute_expo_fingerprint(
     Ok(compute_native_fingerprint(project_dir, &ctx)?.sha256)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies, signs/strips cached .app bundle, and invokes install+launch flow"
+)]
 fn reuse_cached_expo_build(
     options: &RunIosOptions,
     hit: &CachedBuildEntry,
@@ -442,9 +494,15 @@ fn reuse_cached_expo_build(
     xtool_bin: &Path,
     swift_bin: &Path,
     env: &EnvSnapshot,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
     if target.is_simulator() {
-        prepare_simulator_app_bundle(&hit.app_bundle_path, &hit.app_name, target)?;
+        prepare_simulator_app_bundle(
+            &hit.app_bundle_path,
+            &hit.app_name,
+            target,
+            !should_embed_js_bundle(options, target),
+        )?;
     }
     let rpath_audit = verify_rpath_for_target(&hit.app_bundle_path, &hit.app_name, target)?;
     if let Some(out_path) = &options.output {
@@ -452,7 +510,9 @@ fn reuse_cached_expo_build(
     }
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
-    let sim_out = install_cached_expo_target(
+    let swift_path = prepend_swift_path(swift_bin, &env.path);
+    let sim_out = install_expo_artifact(
+        InstallArtifactSource::Cached,
         target,
         sim_install,
         should_install,
@@ -460,8 +520,8 @@ fn reuse_cached_expo_build(
         &hit.app_bundle_path,
         &hit.bundle_identifier,
         options,
-        swift_bin,
-        env,
+        &swift_path,
+        before_launch,
     )?;
     Ok(LinuxExpoBuildReport {
         app_name: hit.app_name.clone(),
@@ -496,6 +556,7 @@ fn prepare_js_and_codegen(
     expo_root: &Path,
     rn_root: &Path,
     options: &RunIosOptions,
+    embed_js_bundle: bool,
     env: &EnvSnapshot,
 ) -> Result<PreparedJsAndCodegen, XdevError> {
     let excludes = resolve_excluded_expo_modules(options.configuration, options.bundler, env);
@@ -517,15 +578,17 @@ fn prepare_js_and_codegen(
     let js_entry_path = resolve_js_entry_file(node_bin, &options.project_dir);
     let js_bundle_path = build_root.path().join("main.jsbundle");
     let bundle_assets_dir = build_root.path().join("bundle-assets");
-    export_js_bundle_if_needed(
-        node_bin,
-        &options.project_dir,
-        expo_root,
-        js_entry_path.as_deref(),
-        options,
-        &js_bundle_path,
-        &bundle_assets_dir,
-    )?;
+    if embed_js_bundle {
+        export_js_bundle_if_needed(
+            node_bin,
+            &options.project_dir,
+            expo_root,
+            js_entry_path.as_deref(),
+            options,
+            &js_bundle_path,
+            &bundle_assets_dir,
+        )?;
+    }
     Ok(PreparedJsAndCodegen {
         expo_manifest,
         rn_manifest,
@@ -575,24 +638,21 @@ fn assemble_and_compile_app(
     autolinking_root: Option<&Path>,
     core_frameworks: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    swift_bin: &Path,
-    swift_cpp_inc: &Path,
-    xtool_bin: &Path,
-    node_bin: &Path,
-    ruby_bin: Option<&Path>,
+    tc: ExpoToolchain<'_>,
     rn_minor: &str,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     packager_host: Option<&str>,
     jsi_abi: Option<ExpoJsiAbiReport>,
+    before_launch: Option<BeforeLaunchHook<'_>>,
     env: &EnvSnapshot,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
     let app_root = build_root.open_subdir(Path::new(target.app_subdir()))?;
     let project_ios = options.project_dir.join("ios");
     let (app_name, app_ios_src, pbx_bundle_id, deployment_target) =
         discover_app_target(&project_ios, options.scheme.as_deref())?;
-    let expo_public_cfg = read_expo_public_config(node_bin, &options.project_dir, expo_root);
+    let expo_public_cfg = read_expo_public_config(tc.node_bin, &options.project_dir, expo_root);
     let bundle_id = resolve_effective_bundle_id(expo_public_cfg.as_ref(), pbx_bundle_id);
 
     let merged = build_merged_expo_targets(
@@ -605,9 +665,7 @@ fn assemble_and_compile_app(
         autolinking_root,
         core_frameworks,
         header_bridge,
-        swift_cpp_inc,
-        node_bin,
-        ruby_bin,
+        tc,
         rn_minor,
         options.configuration,
         target,
@@ -625,14 +683,14 @@ fn assemble_and_compile_app(
         core_frameworks,
         header_bridge,
         merged,
-        node_bin,
+        tc.node_bin,
         target,
         packager_host,
     )?;
 
-    let swift_path_env = prepend_swift_path(swift_bin, &env.path);
+    let swift_path_env = prepend_swift_path(tc.swift_bin, &env.path);
     run_xtool_build_for_triple(
-        xtool_bin,
+        tc.xtool_bin,
         app_root.path(),
         &swift_path_env,
         options.configuration,
@@ -647,9 +705,10 @@ fn assemble_and_compile_app(
         target,
         sim_install,
         fingerprint,
-        xtool_bin,
+        tc.xtool_bin,
         &swift_path_env,
         jsi_abi,
+        before_launch,
     )
 }
 
@@ -700,6 +759,7 @@ fn stage_all_expo_manifests(
             metro_port: options.port,
             packager_host,
             is_simulator: target.is_simulator(),
+            embed_js_bundle: should_embed_js_bundle(options, target),
         },
     )?;
     write_app_manifests(
@@ -741,14 +801,12 @@ fn build_merged_expo_targets(
     autolinking_root: Option<&Path>,
     core_frameworks: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    swift_cpp_inc: &Path,
-    node_bin: &Path,
-    ruby_bin: Option<&Path>,
+    tc: ExpoToolchain<'_>,
     rn_minor: &str,
     configuration: BuildConfiguration,
     target: LinuxBuildTarget,
 ) -> Result<GeneratedTargetSet, XdevError> {
-    let macro_flags = resolve_expo_macro_plugin_flags(node_bin, expo_root);
+    let macro_flags = resolve_expo_macro_plugin_flags(tc.node_bin, expo_root);
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
     let installed_rn_packages: BTreeSet<String> =
         js_stage.rn_manifest.dependencies.keys().cloned().collect();
@@ -760,12 +818,12 @@ fn build_merged_expo_targets(
         header_bridge,
         react_header_subdirs: &react_header_subdirs,
         core_frameworks,
-        swift_cpp_include: swift_cpp_inc,
+        swift_cpp_include: tc.swift_cpp_inc,
         macro_plugin_flags: &macro_flags,
         rn_minor,
         configuration,
         project_ios_dir: Some(project_ios),
-        ruby_bin,
+        ruby_bin: tc.ruby_bin,
         platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
     };
@@ -902,13 +960,19 @@ fn verify_and_install_built_app(
     xtool_bin: &Path,
     swift_path_env: &str,
     jsi_abi: Option<ExpoJsiAbiReport>,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
     let built_app_path = app_root
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
     if target.is_simulator() {
-        prepare_simulator_app_bundle(&built_app_path, app_name, target)?;
+        prepare_simulator_app_bundle(
+            &built_app_path,
+            app_name,
+            target,
+            !should_embed_js_bundle(options, target),
+        )?;
     }
     let (rpath_audit, fabric_audit) =
         verify_expo_gates(app_root, &built_app_path, app_name, target)?;
@@ -921,16 +985,19 @@ fn verify_and_install_built_app(
         copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     }
 
-    let sim_out = install_expo_target_artifact(
+    let sim_out = install_expo_artifact(
+        InstallArtifactSource::FreshBuild {
+            app_pkg_dir: app_root.path(),
+        },
         target,
         sim_install,
         should_install,
         xtool_bin,
-        app_root.path(),
         &app_bundle_path,
         bundle_id,
         options,
         swift_path_env,
+        before_launch,
     )?;
 
     if !target.is_simulator() {
@@ -969,7 +1036,14 @@ fn prepare_simulator_app_bundle(
     app_bundle_path: &Path,
     app_name: &str,
     target: LinuxBuildTarget,
+    strip_dev_jsbundle: bool,
 ) -> Result<(), XdevError> {
+    if strip_dev_jsbundle {
+        let stale_js = app_bundle_path.join("main.jsbundle");
+        if stale_js.is_file() {
+            fs::remove_file(&stale_js).map_err(|err| XdevError::io(&stale_js, &err))?;
+        }
+    }
     let plist_path = app_bundle_path.join("Info.plist");
     let raw_plist = fs::read(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?;
     let patched =
@@ -985,6 +1059,7 @@ fn install_and_launch_on_simulator(
     sim_install: Option<&SimInstallTarget>,
     app_bundle_path: &Path,
     bundle_id: &str,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<SimLaunchOutcome, XdevError> {
     let Some(sim) = sim_install else {
         return Err(XdevError::new(
@@ -995,6 +1070,9 @@ fn install_and_launch_on_simulator(
     let _boot = sim.backend.boot_if_needed(&sim.device.device.udid)?;
     sim.backend
         .install_app(&sim.device.device.udid, app_bundle_path)?;
+    if let Some(hook) = before_launch {
+        hook()?;
+    }
     let launch =
         sim.backend
             .launch_app(&sim.device.device.udid, bundle_id, &[], &BTreeMap::new())?;
@@ -1007,65 +1085,56 @@ fn install_and_launch_on_simulator(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches between simctl simulator install and USB xtool dev run"
+    reason = "dispatches fresh and cached app installation across simctl and USB xtool"
 )]
-fn install_expo_target_artifact(
+fn install_expo_artifact(
+    source: InstallArtifactSource<'_>,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     should_install: bool,
     xtool_bin: &Path,
-    app_pkg_dir: &Path,
     app_bundle_path: &Path,
     bundle_id: &str,
     options: &RunIosOptions,
     swift_path_env: &str,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<SimLaunchOutcome, XdevError> {
     if !should_install {
         return Ok(SimLaunchOutcome::default());
     }
     if target.is_simulator() {
-        return install_and_launch_on_simulator(sim_install, app_bundle_path, bundle_id);
+        return install_and_launch_on_simulator(
+            sim_install,
+            app_bundle_path,
+            bundle_id,
+            before_launch,
+        );
     }
-    run_xtool_dev_run(
-        xtool_bin,
-        app_pkg_dir,
-        options.configuration,
-        &options.device,
-        swift_path_env,
-    )?;
-    Ok(SimLaunchOutcome::default())
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "dispatches cached bundle install across simctl and USB xtool"
-)]
-fn install_cached_expo_target(
-    target: LinuxBuildTarget,
-    sim_install: Option<&SimInstallTarget>,
-    should_install: bool,
-    xtool_bin: &Path,
-    app_bundle_path: &Path,
-    bundle_id: &str,
-    options: &RunIosOptions,
-    swift_bin: &Path,
-    env: &EnvSnapshot,
-) -> Result<SimLaunchOutcome, XdevError> {
-    if !should_install {
-        return Ok(SimLaunchOutcome::default());
+    match source {
+        InstallArtifactSource::FreshBuild { app_pkg_dir } => {
+            if let Some(hook) = before_launch {
+                hook()?;
+            }
+            run_xtool_dev_run(
+                xtool_bin,
+                app_pkg_dir,
+                options.configuration,
+                &options.device,
+                swift_path_env,
+            )?;
+        }
+        InstallArtifactSource::Cached => {
+            install_and_launch_app_with_hook(
+                xtool_bin,
+                app_bundle_path,
+                bundle_id,
+                &options.device,
+                swift_path_env,
+                &[],
+                before_launch,
+            )?;
+        }
     }
-    if target.is_simulator() {
-        return install_and_launch_on_simulator(sim_install, app_bundle_path, bundle_id);
-    }
-    let swift_path = prepend_swift_path(swift_bin, &env.path);
-    install_and_launch_app(
-        xtool_bin,
-        app_bundle_path,
-        bundle_id,
-        &options.device,
-        &swift_path,
-        &[],
-    )?;
     Ok(SimLaunchOutcome::default())
 }
 
@@ -1142,16 +1211,13 @@ struct ExpoCoreArtifacts {
 fn build_and_verify_expo_core(
     build_root: &SafeOutputRoot,
     frameworks_dir: &Path,
-    node_bin: &Path,
     expo_root: &Path,
     rn_root: &Path,
     rn_version: &str,
     rn_minor: &str,
     base_fw: &CoreFrameworkPaths,
     bridge: &xdev_core::overlay::ReactHeaderBridge,
-    swift_bin: &Path,
-    swift_cpp_inc: &Path,
-    sdk: &DarwinSdkInfo,
+    tc: ExpoToolchain<'_>,
     config: BuildConfiguration,
     target: LinuxBuildTarget,
     env: &EnvSnapshot,
@@ -1161,7 +1227,7 @@ fn build_and_verify_expo_core(
         BuildConfiguration::Release => "release",
     };
     let core_pkg =
-        resolve_node_package_root(node_bin, expo_root, "expo-modules-core/package.json")?;
+        resolve_node_package_root(tc.node_bin, expo_root, "expo-modules-core/package.json")?;
     let core_ver = read_package_version(&core_pkg).unwrap_or_else(|_| "0.0.0".to_owned());
     let core_archive = core_pkg
         .join("prebuilds/output")
@@ -1179,7 +1245,7 @@ fn build_and_verify_expo_core(
     };
 
     let Ok(jsi_pkg) =
-        resolve_node_package_root(node_bin, expo_root, "expo-modules-jsi/package.json")
+        resolve_node_package_root(tc.node_bin, expo_root, "expo-modules-jsi/package.json")
     else {
         return Ok(ExpoCoreArtifacts {
             jsi_xcfw: None,
@@ -1192,8 +1258,8 @@ fn build_and_verify_expo_core(
     let key = expo_jsi_cache_key(
         &jsi_ver,
         rn_version,
-        swift_cpp_inc,
-        &sdk.sdk_version,
+        tc.swift_cpp_inc,
+        &tc.sdk.sdk_version,
         flavor,
         target,
     );
@@ -1207,19 +1273,8 @@ fn build_and_verify_expo_core(
     };
     if !jsi_xcfw.join("Info.plist").is_file() {
         compile_expo_jsi_xcframework(
-            build_root,
-            &jsi_pkg,
-            &jsi_xcfw,
-            rn_root,
-            rn_minor,
-            base_fw,
-            bridge,
-            swift_bin,
-            swift_cpp_inc,
-            sdk,
-            config,
-            target,
-            env,
+            build_root, &jsi_pkg, &jsi_xcfw, rn_root, rn_minor, base_fw, bridge, tc, config,
+            target, env,
         )?;
     }
 
@@ -1343,9 +1398,7 @@ fn compile_expo_jsi_xcframework(
     rn_minor: &str,
     base_fw: &CoreFrameworkPaths,
     bridge: &xdev_core::overlay::ReactHeaderBridge,
-    swift_bin: &Path,
-    swift_cpp_inc: &Path,
-    sdk: &DarwinSdkInfo,
+    tc: ExpoToolchain<'_>,
     config: BuildConfiguration,
     target: LinuxBuildTarget,
     env: &EnvSnapshot,
@@ -1374,22 +1427,22 @@ fn compile_expo_jsi_xcframework(
         rn_minor,
         base_fw,
         bridge,
-        swift_cpp_inc,
+        tc.swift_cpp_inc,
         &modulemap_path,
         &products_dir,
         target,
     )?;
 
-    let toolset_bin = sdk.bundle_root.join("toolset/bin");
+    let toolset_bin = tc.sdk.bundle_root.join("toolset/bin");
     let combined_path = format!(
         "{}:{}:{}",
         toolset_bin.display(),
-        swift_bin.parent().unwrap_or(swift_bin).display(),
+        tc.swift_bin.parent().unwrap_or(tc.swift_bin).display(),
         env.path
     );
-    let extra_platforms = sdk.bundle_root.join("Developer/Platforms");
+    let extra_platforms = tc.sdk.bundle_root.join("Developer/Platforms");
     run_checked_cmd(
-        swift_bin,
+        tc.swift_bin,
         &[
             "build",
             "--configuration",
@@ -1399,7 +1452,7 @@ fn compile_expo_jsi_xcframework(
             "--triple",
             target.triple(),
             "--toolset",
-            &sdk.toolset_swb_json.to_string_lossy(),
+            &tc.sdk.toolset_swb_json.to_string_lossy(),
         ],
         pkg_dir.path(),
         &[
@@ -1411,7 +1464,7 @@ fn compile_expo_jsi_xcframework(
         ],
     )?;
 
-    relink_expo_jsi_dylib(&pkg_dir, &products_dir, sdk, target)?;
+    relink_expo_jsi_dylib(&pkg_dir, &products_dir, tc.sdk, target)?;
     package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw, target)
 }
 
@@ -2473,5 +2526,133 @@ mod tests {
         server.join().unwrap();
         assert_eq!(usb_target, LinuxBuildTarget::DeviceArm64);
         assert!(usb_sim.is_none());
+    }
+
+    #[test]
+    fn should_embed_js_bundle_skips_debug_simulator_with_live_metro() {
+        let mut opts = RunIosOptions {
+            project_dir: PathBuf::from("/tmp/proj"),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: 8081,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Start,
+            rebundle: RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: OutputFormat::Human,
+        };
+        assert!(!should_embed_js_bundle(
+            &opts,
+            LinuxBuildTarget::SimulatorX86_64
+        ));
+        assert!(!should_embed_js_bundle(
+            &opts,
+            LinuxBuildTarget::SimulatorArm64
+        ));
+        assert!(should_embed_js_bundle(&opts, LinuxBuildTarget::DeviceArm64));
+
+        opts.bundler = BundlerPolicy::Skip;
+        assert!(should_embed_js_bundle(
+            &opts,
+            LinuxBuildTarget::SimulatorX86_64
+        ));
+
+        opts.bundler = BundlerPolicy::Start;
+        opts.configuration = BuildConfiguration::Release;
+        assert!(should_embed_js_bundle(
+            &opts,
+            LinuxBuildTarget::SimulatorX86_64
+        ));
+    }
+
+    #[cfg(unix)]
+    fn write_recording_simctl(dir: &Path, inventory_json: &str, log_path: &Path) -> PathBuf {
+        let inv_path = dir.join("inventory.json");
+        fs::write(&inv_path, inventory_json).unwrap();
+        let simctl = dir.join("simctl");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nPATH=\"$PATH:/usr/bin:/bin\"\n\
+if [ \"${{1:-}}\" = \"list\" ]; then exec cat \"{}\"; fi\n\
+printf '%s\\n' \"$*\" >> \"{}\"\n\
+if [ \"${{1:-}}\" = \"launch\" ]; then printf '%s: 777\\n' \"${{3:-}}\"; fi\n\
+exit 0\n",
+            inv_path.display(),
+            log_path.display()
+        );
+        fs::write(&simctl, script).unwrap();
+        fs::set_permissions(&simctl, fs::Permissions::from_mode(0o755)).unwrap();
+        simctl
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simulator_install_invokes_before_launch_hook_between_install_and_launch() {
+        let dir = TempDir::new().unwrap();
+        let log_path = dir.path().join("simctl-events.log");
+        let simctl = write_recording_simctl(dir.path(), SAMPLE_SIM_INVENTORY, &log_path);
+        let env = env_with(Some(simctl), &dir.path().join("missing-usbmuxd.sock"));
+        let opts = base_options(dir.path());
+        let (_target, sim_install) = resolve_expo_build_target(&opts, true, &env).unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+
+        let mut hook = || -> Result<(), XdevError> {
+            use std::fs::OpenOptions;
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            writeln!(file, "metro-ready").unwrap();
+            Ok(())
+        };
+        let outcome = install_and_launch_on_simulator(
+            sim_install.as_ref(),
+            &app_dir,
+            "dev.stackflip.demo",
+            Some(&mut hook),
+        )
+        .unwrap();
+        assert_eq!(outcome.pid, Some(777));
+
+        let events: Vec<String> = fs::read_to_string(&log_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(events.len(), 5);
+        assert!(events[0].starts_with("boot "));
+        assert!(events[1].starts_with("bootstatus "));
+        assert!(events[2].starts_with("install "));
+        assert_eq!(events[3], "metro-ready");
+        assert!(events[4].starts_with("launch "));
+
+        // Hook error prevents simctl launch from executing.
+        let err_log = dir.path().join("simctl-abort.log");
+        let simctl_abort = write_recording_simctl(dir.path(), SAMPLE_SIM_INVENTORY, &err_log);
+        let env_abort = env_with(Some(simctl_abort), &dir.path().join("missing-usbmuxd.sock"));
+        let (_t2, sim_abort) = resolve_expo_build_target(&opts, true, &env_abort).unwrap();
+        let mut failing_hook = || -> Result<(), XdevError> {
+            Err(XdevError::new(ErrorCode::IoError, "metro timed out"))
+        };
+        let err = install_and_launch_on_simulator(
+            sim_abort.as_ref(),
+            &app_dir,
+            "dev.stackflip.demo",
+            Some(&mut failing_hook),
+        )
+        .err()
+        .expect("hook failure should abort before launch");
+        assert_eq!(err.code(), ErrorCode::IoError);
+        let aborted_events = fs::read_to_string(&err_log).unwrap();
+        assert!(aborted_events.contains("install "));
+        assert!(!aborted_events.contains("launch "));
     }
 }

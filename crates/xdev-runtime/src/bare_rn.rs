@@ -35,11 +35,11 @@ use crate::artifacts::{
     resolve_maven_base_url,
 };
 use crate::build_common::{
-    artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
-    copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app, prepend_swift_path,
-    resolve_build_root, resolve_default_packager_host, resolve_node_package_root,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build,
-    run_xtool_dev_run,
+    BeforeLaunchHook, artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd,
+    copy_app_bundle_to, copy_root_swift_if_needed, discover_ios_app_target,
+    install_and_launch_app_with_hook, prepend_swift_path, resolve_build_root,
+    resolve_default_packager_host, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build, run_xtool_dev_run,
 };
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
@@ -146,6 +146,21 @@ pub fn run_linux_bare_rn_build(
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<BareRnBuildReport, XdevError> {
+    run_linux_bare_rn_build_with_hook(options, probe, env, None)
+}
+
+/// Runs the Stage 3 Linux bare RN build and invokes `before_launch` right before app launch.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if required tools, `react-native`, `ios/` metadata, compilation,
+/// `before_launch`, or pure-Rust Mach-O Link Verification Gates fail.
+pub fn run_linux_bare_rn_build_with_hook(
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<BareRnBuildReport, XdevError> {
     let (swift_bin, swift_cpp_inc, xtool_bin, node_bin) = require_bare_rn_tools(probe)?;
     let build_dir = resolve_build_root(&options.project_dir, env);
     let build_root = SafeOutputRoot::open_or_create(&build_dir)?;
@@ -164,7 +179,14 @@ pub fn run_linux_bare_rn_build(
     if can_reuse_native_build_cache(options)
         && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, should_install)
     {
-        return reuse_cached_bare_rn_build(options, hit, xtool_bin, &swift_path, should_install);
+        return reuse_cached_bare_rn_build(
+            options,
+            hit,
+            xtool_bin,
+            &swift_path,
+            should_install,
+            before_launch,
+        );
     }
 
     build_and_record_bare_rn(
@@ -183,6 +205,7 @@ pub fn run_linux_bare_rn_build(
         &node_bin,
         &swift_path,
         should_install,
+        before_launch,
     )
 }
 
@@ -206,6 +229,7 @@ fn build_and_record_bare_rn(
     node_bin: &Path,
     swift_path: &str,
     should_install: bool,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     let rn_root =
         resolve_node_package_root(node_bin, &options.project_dir, "react-native/package.json")?;
@@ -261,6 +285,7 @@ fn build_and_record_bare_rn(
         &rn_minor,
         packager_host,
         should_install,
+        before_launch,
     )?;
     fingerprint.clone_into(&mut report.fingerprint);
     record_bare_rn_cache(fp_cache, fp_cache_path, &report)?;
@@ -289,6 +314,7 @@ fn assemble_and_build_bare_rn(
     rn_minor: &str,
     packager_host: Option<&str>,
     should_install: bool,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     let app_root = build_root.open_subdir(Path::new("app"))?;
     let project_ios = options.project_dir.join("ios");
@@ -360,6 +386,7 @@ fn assemble_and_build_bare_rn(
         xtool_bin,
         swift_path,
         should_install,
+        before_launch,
     )
 }
 
@@ -393,6 +420,7 @@ fn compile_verify_and_install_bare_rn(
     xtool_bin: &Path,
     swift_path: &str,
     should_install: bool,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     run_xtool_build(
         xtool_bin,
@@ -406,6 +434,9 @@ fn compile_verify_and_install_bare_rn(
         .join(format!("{app_name}.app"));
     let (rpath_audit, fabric_audit) = verify_bare_rn_gates(app_root, &built_app_path, app_name)?;
     if should_install {
+        if let Some(hook) = before_launch {
+            hook()?;
+        }
         run_xtool_dev_run(
             xtool_bin,
             app_root.path(),
@@ -507,6 +538,7 @@ fn reuse_cached_bare_rn_build(
     xtool_bin: &Path,
     swift_path: &str,
     should_install: bool,
+    before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     let rpath_audit = verify_app_rpath_dependencies(&hit.app_bundle_path, &hit.app_name)?;
     if !rpath_audit.missing_libraries.is_empty() {
@@ -522,13 +554,14 @@ fn reuse_cached_bare_rn_build(
         copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
     }
     if should_install {
-        install_and_launch_app(
+        install_and_launch_app_with_hook(
             xtool_bin,
             &hit.app_bundle_path,
             &hit.bundle_identifier,
             &options.device,
             swift_path,
             &[],
+            before_launch,
         )?;
     }
     Ok(BareRnBuildReport {

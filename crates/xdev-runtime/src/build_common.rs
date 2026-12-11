@@ -166,6 +166,10 @@ pub fn usb_device_udid_attached(env: &EnvSnapshot, udid: &str) -> bool {
         .any(|dev| dev.udid.eq_ignore_ascii_case(udid))
 }
 
+/// Optional callback invoked after app installation succeeds and strictly before launch
+/// (for example to wait for Metro HTTP `/status` readiness).
+pub type BeforeLaunchHook<'a> = &'a mut dyn FnMut() -> Result<(), XdevError>;
+
 /// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.
 pub const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
     "expo-dev-client",
@@ -623,6 +627,31 @@ pub fn install_and_launch_app(
     swift_path: &str,
     launch_args: &[&str],
 ) -> Result<(), XdevError> {
+    install_and_launch_app_with_hook(
+        xtool_bin,
+        artifact_path,
+        bundle_identifier,
+        device,
+        swift_path,
+        launch_args,
+        None,
+    )
+}
+
+/// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and launches `bundle_identifier`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if installation, `before_launch`, or launch fails.
+pub fn install_and_launch_app_with_hook(
+    xtool_bin: &Path,
+    artifact_path: &Path,
+    bundle_identifier: &str,
+    device: &DeviceSelector,
+    swift_path: &str,
+    launch_args: &[&str],
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<(), XdevError> {
     if *device == DeviceSelector::GenericBuildOnly {
         return Ok(());
     }
@@ -630,6 +659,9 @@ pub fn install_and_launch_app(
     for _ in 0..INSTALL_RETRIES_MAX {
         match run_xtool_install(xtool_bin, artifact_path, device, swift_path) {
             Ok(()) => {
+                if let Some(hook) = before_launch {
+                    hook()?;
+                }
                 return run_xtool_launch(
                     xtool_bin,
                     bundle_identifier,

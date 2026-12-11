@@ -5,13 +5,13 @@
 //! 112-byte fixed `CS_CodeDirectory` header) matching the target architecture without external tools.
 
 use std::fs::{self, DirEntry, File};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorCode, XdevError};
-use crate::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64};
+use crate::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64, inspect_macho_file_for_cputype};
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const MH_EXECUTE: u32 = 0x0000_0002;
@@ -349,6 +349,10 @@ fn ensure_file_adhoc_signed(
     identifier: &str,
     target_cputype: Option<u32>,
 ) -> Result<(bool, bool, u64), XdevError> {
+    if is_already_signed_thin_macho(path, target_cputype)? {
+        ensure_executable_mode(path)?;
+        return Ok((false, false, 0));
+    }
     let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
     let (updated, signed, thinned) = adhoc_sign_macho_bytes(&raw, identifier, target_cputype)?;
     if signed || thinned {
@@ -362,6 +366,26 @@ fn ensure_file_adhoc_signed(
         0
     };
     Ok((signed, thinned, bytes_saved))
+}
+
+/// Checks only the 64-bit Mach-O header and load commands so already-signed thin frameworks can
+/// skip reading multi-hundred-megabyte payloads into memory.
+fn is_already_signed_thin_macho(
+    path: &Path,
+    target_cputype: Option<u32>,
+) -> Result<bool, XdevError> {
+    let mut magic = [0u8; 4];
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    match file.read_exact(&mut magic) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(false),
+        Err(err) => return Err(XdevError::io(path, &err)),
+    }
+    if u32::from_le_bytes(magic) != MH_MAGIC_64 {
+        return Ok(false);
+    }
+    let info = inspect_macho_file_for_cputype(path, target_cputype, false)?;
+    Ok(info.has_code_signature && target_cputype.is_none_or(|req| info.cputype == req))
 }
 
 fn write_atomic_executable(path: &Path, bytes: &[u8]) -> Result<(), XdevError> {
@@ -379,6 +403,10 @@ fn ensure_executable_mode(path: &Path) -> Result<(), XdevError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let meta = fs::metadata(path).map_err(|err| XdevError::io(path, &err))?;
+        if (meta.permissions().mode() & 0o777) == 0o755 {
+            return Ok(());
+        }
         let perms = fs::Permissions::from_mode(0o755);
         fs::set_permissions(path, perms).map_err(|err| XdevError::io(path, &err))?;
     }
@@ -776,7 +804,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::macho::inspect_macho_file_for_cputype;
 
     fn build_synthetic_segment_macho(cputype: u32, signed: bool) -> Vec<u8> {
         let mut cmds = Vec::new();
@@ -1113,5 +1140,60 @@ mod tests {
             fs::read(outside.join("Headers/keep.h")).unwrap(),
             b"keep-outside-fw"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn already_signed_thin_macho_fast_path_preserves_file_and_fixes_non_exec_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("MusicApp.app");
+        let fw = app.join("Frameworks/React.framework");
+        fs::create_dir_all(&fw).unwrap();
+
+        let (signed_app, _, _) = adhoc_sign_macho_bytes(
+            &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
+            "MusicApp",
+            Some(CPU_TYPE_X86_64),
+        )
+        .unwrap();
+        let (signed_react, _, _) = adhoc_sign_macho_bytes(
+            &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
+            "React",
+            Some(CPU_TYPE_X86_64),
+        )
+        .unwrap();
+
+        let app_bin = app.join("MusicApp");
+        let react_bin = fw.join("React");
+        fs::write(&app_bin, &signed_app).unwrap();
+        fs::write(&react_bin, &signed_react).unwrap();
+        fs::set_permissions(&app_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&react_bin, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let before_meta = fs::metadata(&app_bin).unwrap();
+        let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
+        assert_eq!(report.binaries_checked, 2);
+        assert_eq!(report.binaries_signed, 0);
+        assert_eq!(report.thinned_binaries, 0);
+
+        let after_meta = fs::metadata(&app_bin).unwrap();
+        assert_eq!(before_meta.ino(), after_meta.ino());
+        assert_eq!(
+            before_meta.modified().unwrap(),
+            after_meta.modified().unwrap()
+        );
+        assert_eq!(after_meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(fs::read(&app_bin).unwrap(), signed_app);
+        assert_eq!(
+            fs::metadata(&react_bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(fs::read(&react_bin).unwrap(), signed_react);
+
+        let wrong_arch_err = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_ARM64).unwrap_err();
+        assert_eq!(wrong_arch_err.code(), ErrorCode::InvalidManifest);
+        assert!(wrong_arch_err.message().contains("architecture mismatch"));
     }
 }
