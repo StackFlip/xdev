@@ -140,7 +140,8 @@ pub fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String, XdevErro
 pub fn inspect_ecosystem_tools(project_dir: &Path) -> Result<EcosystemTools, XdevError> {
     let mut tools = EcosystemTools {
         has_cocoapods: project_dir.join("Podfile").is_file()
-            || project_dir.join("ios/Podfile").is_file(),
+            || project_dir.join("ios/Podfile").is_file()
+            || project_dir.join("ios/App/Podfile").is_file(),
         has_carthage: project_dir.join("Cartfile").is_file()
             || project_dir.join("Cartfile.resolved").is_file(),
         has_fastlane: project_dir.join("fastlane/Fastfile").is_file()
@@ -3906,24 +3907,28 @@ pub fn parse_podfile(
     })
 }
 
-/// Plans `CocoaPods` execution from `project_dir` (`Podfile` or `ios/Podfile`).
+/// Plans `CocoaPods` execution from `project_dir` (`Podfile`, `ios/Podfile`, or `ios/App/Podfile`).
 ///
 /// # Errors
 ///
 /// Returns [`XdevError`] when no `Podfile` is found or reading fails.
 pub fn plan_cocoapods(project_dir: &Path, shim_dir: &Path) -> Result<CocoaPodsPlan, XdevError> {
-    let podfile = [project_dir.join("Podfile"), project_dir.join("ios/Podfile")]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            XdevError::new(
-                ErrorCode::ProjectNotFound,
-                format!(
-                    "no Podfile or ios/Podfile found in {}",
-                    project_dir.display()
-                ),
-            )
-        })?;
+    let podfile = [
+        project_dir.join("Podfile"),
+        project_dir.join("ios/Podfile"),
+        project_dir.join("ios/App/Podfile"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "no Podfile, ios/Podfile, or ios/App/Podfile found in {}",
+                project_dir.display()
+            ),
+        )
+    })?;
     let text = read_bounded_utf8(&podfile, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
     parse_podfile(&text, &podfile, shim_dir)
 }
@@ -5075,5 +5080,24 @@ mod tests {
                 ":ios-framework:linkDebugFrameworkIosArm64"
             ]
         );
+    }
+
+    #[test]
+    fn discovers_capacitor_nested_podfile() {
+        let dir = TempDir::new().unwrap();
+        let cap_ios = dir.path().join("ios/App");
+        fs::create_dir_all(cap_ios.join("App.xcodeproj")).unwrap();
+        fs::write(cap_ios.join("App.xcodeproj/project.pbxproj"), "// pbx\n").unwrap();
+        fs::write(
+            cap_ios.join("Podfile"),
+            "platform :ios, '14.0'\ntarget 'App' do\n  pod 'Alamofire', '~> 5.5'\nend\n",
+        )
+        .unwrap();
+
+        let tools = inspect_ecosystem_tools(dir.path()).unwrap();
+        assert!(tools.has_cocoapods);
+        let plan = plan_cocoapods(dir.path(), &dir.path().join("shims/cocoapods")).unwrap();
+        assert_eq!(plan.working_dir, cap_ios);
+        assert_eq!(plan.platform_version.as_deref(), Some("14.0"));
     }
 }

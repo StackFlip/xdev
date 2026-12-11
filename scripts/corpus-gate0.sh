@@ -278,7 +278,11 @@ def run_aux_checks(app: dict, local_dir: Path, det: dict, xdev_bin: Path, timeou
     notes: list[str] = []
     eco = det.get("ecosystem") or {}
     for tool in aux_tools:
-        if tool == "cocoapods" and (local_dir / "Podfile").is_file() or (tool == "cocoapods" and (local_dir / "ios/Podfile").is_file()):
+        if tool == "cocoapods" and (
+            (local_dir / "Podfile").is_file()
+            or (local_dir / "ios/Podfile").is_file()
+            or (local_dir / "ios/App/Podfile").is_file()
+        ):
             rc, rep = run_xdev_json(xdev_bin, ["pods", "plan", str(local_dir), "--json"], timeout_secs)
             if rc != 0 or rep.get("executed") is not False:
                 raise RuntimeError(f"pods plan failed rc={rc}: {rep}")
