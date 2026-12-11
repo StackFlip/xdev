@@ -1,9 +1,6 @@
 # xdev roadmap
 
-`xdev` is delivered in five focused stages. **Expo is Priority #1** (Stages 1 and 2
-ship end-to-end Expo builds, USB install, and Metro Fast Refresh first), followed by
-**NitroUI**, bare React Native, and Native Fingerprint caching in Stage 3. Each stage
-has concrete exit criteria and stays offline-testable via `just check`.
+`xdev` is delivered in six focused stages (Stages 0–5, **all promoted to the v1.0 baseline** as of 2026-12-11). **Expo is Priority #1** (Stages 1 and 2 ship end-to-end Expo builds, USB install, and Metro Fast Refresh first), followed by **NitroUI**, bare React Native, and Native Fingerprint caching in Stage 3, `xtoolbox` & simulator integration in Stage 4, and full multi-framework Linux builders, LLDB/Tailnet/no-xcode, and release `.ipa` workflows in Stage 5. Each stage has concrete exit criteria and stays offline-testable via `just check`.
 
 ## Stage 0: Repo Bootstrap, Architecture & Empirical Inventory (Complete)
 
@@ -88,7 +85,7 @@ Refresh** over USB on a real device with zero native rebuild.
 `xdev-core`, `39` `xdev-runtime`), repeat `xdev run:ios` after JS edits takes `< 5 s`,
 and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
 
-## Stage 4: `xtoolbox` Integration (4.1 Complete) & Simulator Support (`4.2` Gated on `xsim`)
+## Stage 4: `xtoolbox` Integration (4.1 Complete) & Simulator Support (`4.2` Gated on `xsim` Stages A–I)
 
 - **4.1 Managed `xtoolbox` component (`Complete`):** Added deterministic Stage 4.1 release
   packaging (`scripts/build-release.sh`, `.github/workflows/release.yml`,
@@ -97,28 +94,27 @@ and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
   `XTOOLBOX_HOME` loopback rehearsal (`xtoolbox-release build-manifest` + `verify-release`,
   `xtoolbox install xdev`, `xtoolbox which xdev --json`, `xtoolbox xdev --version`,
   `xtoolbox xdev doctor`, and `xtoolbox xdev plan`).
-- **4.2 Apple `simctl` target backend (`Gated`):** Talk strictly through Apple's `simctl` CLI
-  contract (`xtoolbox simctl` on Linux once `xsim` Stages B to D complete; `xcrun
-  simctl` on macOS) to support `-d/--device` simulator boot, install, launch, and log
-  streaming with zero coupling to `xsim` internals (ADR-001).
+- **4.2 Apple `simctl` target backend (`v1.0 Baseline · Gated on xsim Stages A–I`):** Talk
+  strictly through Apple's `simctl` CLI contract (`xtoolbox simctl` on Linux once `xsim`
+  v1.0 baseline Stages A–I land; `xcrun simctl` on macOS) to support both `x86_64` and
+  `arm64` simulator slices (`-d/--device` boot, install, launch, XCTest/XCUITest, and log
+  streaming) with zero coupling to `xsim` internals (ADR-001).
 
-**Exit gate (4.2):** `xdev run:ios` targets a local simulator via `simctl` identically on
-macOS and Linux.
+**Exit gate (4.2):** `xdev run:ios` targets a local simulator (`x86_64` or `arm64`) via
+`simctl` identically on macOS and Linux.
 
-## Post-v1 Roadmap (Deferred Until After Stage 4.2)
+## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (v1.0 Baseline — Promoted 2026-12-11)
 
-- **P.1 — Release IPA Pipeline, Remote Build Cache & GUI Integration:** Add `xdev build --release`
-  producing signed App Store distribution `.ipa` bundles handed directly into `xtoolbox upload`
-  (TestFlight), an optional shared remote SwiftPM/XCFramework binary cache for teams, and live
-  Metro/device controls inside the post-v1 `xtoolbox` GUI.
-- **P.2 — Multi-Framework Linux iOS Builders Beyond Expo (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+All formerly Post-v1 tracks are promoted into Stage 5 of the v1.0 baseline (with unified CLI/RPC/MCP alignment and strict MIT clean-room provenance — zero code copied from `x86sim/*`):
+
+- **5.1 — Multi-Framework Linux iOS Builders Beyond Expo (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
   Expand `xdev`'s Linux iOS build engine beyond Expo, bare React Native, and NitroUI to support
   Apple `SwiftBuild` (`.xcodeproj` / `.xcworkspace` and `xcodebuild` stand-in), Flutter,
   Kotlin Multiplatform (KMP), Rust (`Tauri` / `Dioxus` / `Bevy`), .NET for iOS, CocoaPods,
   Carthage, and Fastlane — keeping transparent macOS passthrough and MIT-clean provenance.
-- **P.3 — Linux Device Debugging, Crash Symbolication & Experimental `no-xcode` Stub Mode (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
-  Managed Linux Swift/LLDB debugging setup (isolated private `libpython`), USB and iOS 27
-  Tailnet wireless device deployment/debugging, crash symbolication, and an optional experimental
-  `no-xcode` (`sdk-free`) link-stub mode cutting minimal stubs from Apple's public iOS update
-  or a connected device without a full `Xcode.xip` (never hosting, redistributing, or modifying
-  Apple files).
+- **5.2 — Linux Swift/LLDB Debugging, Tailnet, Crash Symbolication & Experimental `no-xcode` Stub Mode (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+  Managed Linux Swift/LLDB debugging setup (isolated private `libpython`, both USB/Tailnet physical devices and `xsim` simulator LLDB attach), USB and iOS 27 Tailnet wireless device deployment/debugging, crash symbolication, and an optional experimental `no-xcode` (`sdk-free`) link-stub mode cutting minimal stubs from Apple's public iOS update or a connected device without a full `Xcode.xip` (never hosting, redistributing, or modifying Apple files).
+- **5.3 — Release IPA Pipeline, Shared Remote Build Cache & `xtoolbox` GPUI Integration:**
+  Add `xdev build --release` producing signed App Store distribution `.ipa` bundles handed directly into `xtoolbox upload` (TestFlight), an optional shared remote SwiftPM/XCFramework binary cache for teams, unified CLI/RPC/MCP automation schemas aligned with `xsim` Stage I, and live Metro/device/simulator controls inside the v1.0 `xtoolbox` GPUI desktop app.
+
+**Exit gate (Stage 5):** `xdev` compiles, tests, debugs (`lldb`), and ships representative apps across SwiftBuild, Expo/RN/NitroUI, Flutter, KMP, Rust, and .NET from Linux (`x86_64`/`aarch64`) to USB/Tailnet devices and `xsim` simulators via `simctl`, while keeping identical macOS passthrough.
