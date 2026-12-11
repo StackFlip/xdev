@@ -28,6 +28,9 @@ use crate::expo_targets::{classify_expo_module, classify_rn_dependency, read_pod
 use crate::nitro_ui::{NitroUiAppConfig, read_nitro_ui_app_config};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe};
 
+/// Maximum ancestor directories inspected when resolving hoisted `node_modules/`.
+const NODE_MODULES_ANCESTOR_DEPTH_MAX: usize = 16;
+
 /// Complete read-only Build Graph plan emitted by `xdev plan`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BuildPlanReport {
@@ -327,6 +330,8 @@ fn populate_bare_rn_plan(
     let local_bin = project_dir.join("node_modules/.bin/react-native");
     let raw = if local_bin.is_file() {
         capture_node(&local_bin, &["config"], project_dir)?
+    } else if !has_ancestor_node_modules(project_dir) {
+        return Ok(());
     } else if let Ok(rn_root) = resolve_pkg(node_bin, project_dir, "react-native/package.json") {
         let cli_js = rn_root.join("cli.js");
         capture_node(
@@ -366,7 +371,35 @@ fn classify_rn_manifest(
     }
 }
 
+fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
+    for ancestor in base_dir.ancestors().take(NODE_MODULES_ANCESTOR_DEPTH_MAX) {
+        let candidate = ancestor.join("node_modules").join(spec);
+        if candidate.is_file()
+            && let Some(parent) = candidate.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
+    None
+}
+
+fn has_ancestor_node_modules(base_dir: &Path) -> bool {
+    base_dir
+        .ancestors()
+        .take(NODE_MODULES_ANCESTOR_DEPTH_MAX)
+        .any(|ancestor| ancestor.join("node_modules").is_dir())
+}
+
 fn resolve_pkg(node_bin: &Path, base_dir: &Path, spec: &str) -> Result<PathBuf, XdevError> {
+    if let Some(found) = find_pkg_in_ancestor_node_modules(base_dir, spec) {
+        return Ok(found);
+    }
+    if !has_ancestor_node_modules(base_dir) {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("no node_modules found for {spec}"),
+        ));
+    }
     let base_pkg = base_dir.join("package.json");
     let script = format!(
         "const p=require('node:path'); const r=require('node:module').createRequire({:?}); console.log(p.dirname(r.resolve({spec:?})));",
@@ -460,5 +493,94 @@ mod tests {
         );
         let expected_fp = compute_native_fingerprint(dir.path(), &expected_ctx).unwrap();
         assert_eq!(report.fingerprint.sha256, expected_fp.sha256);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_skips_node_spawn_when_no_node_modules_exists() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("clean-checkout");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(
+            proj.join("package.json"),
+            r#"{"name":"clean-expo","devEngines":{"runtime":{"name":"node","version":"^24.19.0","onFail":"download"}},"dependencies":{"expo":"57.0.8"}}"#,
+        )
+        .unwrap();
+
+        let marker = dir.path().join("node-was-spawned");
+        let poison_node = dir.path().join("poison-node");
+        fs::write(
+            &poison_node,
+            format!("#!/bin/sh\ntouch '{}'\nexit 99\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&poison_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe = ToolchainProbe {
+            host: HostPlatform::Linux,
+            swift_bin: None,
+            swift_version: None,
+            swift_cpp_include: None,
+            xtool_bin: None,
+            xtool_version: None,
+            xtool_meets_floor: false,
+            simctl_bin: None,
+            darwin_sdk: None,
+            ruby_bin: None,
+            node_bin: Some(poison_node),
+            bun_bin: None,
+            usbmuxd_socket: PathBuf::from("/var/run/usbmuxd"),
+            usbmuxd_available: false,
+            issues: Vec::new(),
+        };
+        let report = plan_project_build(
+            &proj,
+            BuildConfiguration::Debug,
+            HostPlatform::Linux,
+            &probe,
+            &EnvSnapshot::default(),
+        )
+        .unwrap();
+        assert_eq!(report.project.kind, ProjectKind::Expo);
+        assert!(
+            !marker.exists(),
+            "must not spawn node without node_modules/"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_pkg_finds_hoisted_node_modules_without_spawning_node() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let expo_pkg_dir = dir.path().join("node_modules/expo");
+        let mobile_dir = dir.path().join("apps/mobile");
+        fs::create_dir_all(&expo_pkg_dir).unwrap();
+        fs::create_dir_all(&mobile_dir).unwrap();
+        fs::write(expo_pkg_dir.join("package.json"), r#"{"name":"expo"}"#).unwrap();
+        fs::write(
+            mobile_dir.join("package.json"),
+            r#"{"name":"mobile","dependencies":{"expo":"58.0.26"}}"#,
+        )
+        .unwrap();
+
+        let marker = dir.path().join("node-was-spawned");
+        let poison_node = dir.path().join("poison-node");
+        fs::write(
+            &poison_node,
+            format!("#!/bin/sh\ntouch '{}'\nexit 99\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&poison_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved = resolve_pkg(&poison_node, &mobile_dir, "expo/package.json").unwrap();
+        assert_eq!(resolved, expo_pkg_dir);
+        assert!(
+            !marker.exists(),
+            "hoisted ancestor node_modules must resolve without spawning node"
+        );
     }
 }

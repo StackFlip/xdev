@@ -42,7 +42,7 @@ const NATIVE_PACKAGE_JSON_KEYS: [&str; 11] = [
 ];
 
 /// Root-level manifest and lockfile names that affect native iOS builds.
-const ROOT_NATIVE_FILES: [&str; 12] = [
+const ROOT_NATIVE_FILES: [&str; 13] = [
     "app.json",
     "app.config.js",
     "app.config.ts",
@@ -52,6 +52,7 @@ const ROOT_NATIVE_FILES: [&str; 12] = [
     "nitro.json",
     "Package.swift",
     "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
     "package-lock.json",
     "yarn.lock",
     "bun.lock",
@@ -68,8 +69,8 @@ const WORKSPACE_LOCKFILES: [&str; 4] = [
 /// Maximum parent directories traversed upward when searching for a monorepo lockfile.
 const WORKSPACE_PARENT_DEPTH_MAX: usize = 3;
 
-/// Directories skipped inside native trees (generated caches or CocoaPods artifacts).
-const SKIPPED_NATIVE_DIRS: [&str; 8] = [
+/// Directories skipped inside native trees (generated caches or non-iOS/PM subtrees).
+const SKIPPED_NATIVE_DIRS: [&str; 11] = [
     "Pods",
     "build",
     ".build",
@@ -78,6 +79,9 @@ const SKIPPED_NATIVE_DIRS: [&str; 8] = [
     "target",
     ".gradle",
     ".kotlin",
+    "node_modules",
+    "android",
+    ".git",
 ];
 
 /// Root-level manifest files relevant to Stage 5.1 multi-framework iOS builds.
@@ -492,12 +496,23 @@ fn append_ecosystem_scan_roots(
     scan_roots: &mut Vec<PathBuf>,
 ) {
     match kind {
+        ProjectKind::Expo | ProjectKind::BareReactNative => {
+            scan_roots.push(project_dir.join("modules"));
+            scan_roots.push(project_dir.join("plugins"));
+            scan_roots.push(project_dir.join("deps"));
+        }
+        ProjectKind::NitroUi => {
+            scan_roots.push(project_dir.join("Modules"));
+            scan_roots.push(project_dir.join("modules"));
+        }
         ProjectKind::Flutter => scan_roots.push(project_dir.join("lib")),
         ProjectKind::KotlinMultiplatform => {
             scan_roots.push(project_dir.join("shared"));
             scan_roots.push(project_dir.join("composeApp"));
             scan_roots.push(project_dir.join("gradle"));
             scan_roots.push(project_dir.join("iosApp"));
+            scan_roots.push(project_dir.join("ios-app"));
+            scan_roots.push(project_dir.join("common"));
         }
         ProjectKind::RustIos => {
             scan_roots.push(project_dir.join("src"));
@@ -511,10 +526,7 @@ fn append_ecosystem_scan_roots(
         ProjectKind::XcodeProject => {
             scan_roots.push(project_dir.join("fastlane"));
         }
-        ProjectKind::Expo
-        | ProjectKind::BareReactNative
-        | ProjectKind::NitroUi
-        | ProjectKind::SwiftPackage => {}
+        ProjectKind::SwiftPackage => {}
     }
 }
 
@@ -529,7 +541,14 @@ fn collect_parent_workspace_inputs(
         let Some(dir) = cursor else {
             break;
         };
-        let mut is_workspace = dir.join("pnpm-workspace.yaml").is_file();
+        let workspace_yaml = dir.join("pnpm-workspace.yaml");
+        let mut is_workspace = workspace_yaml.is_file();
+        if is_workspace {
+            files.push((
+                format!("workspace-up-{depth}/pnpm-workspace.yaml"),
+                workspace_yaml,
+            ));
+        }
         for lock_name in WORKSPACE_LOCKFILES {
             let candidate = dir.join(lock_name);
             if candidate.is_file() {
@@ -784,5 +803,123 @@ mod tests {
         // Removing Info.plist invalidates the cache hit automatically.
         fs::remove_file(app_dir.join("Info.plist")).unwrap();
         assert!(loaded.lookup_valid("abc123").is_none());
+    }
+
+    fn minimal_ctx(kind: ProjectKind) -> FingerprintContext {
+        FingerprintContext {
+            kind,
+            configuration: BuildConfiguration::Debug,
+            scheme: None,
+            metro_port: None,
+            packager_host: None,
+            bundler_policy: None,
+            swift_version: None,
+            darwin_sdk_version: None,
+            xdev_version: None,
+            xtool_version: None,
+            excluded_modules: Vec::new(),
+            extra_native_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn expo_fingerprint_hashes_local_modules_plugins_deps_and_pnpm_workspace_while_skipping_android()
+     {
+        let root = TempDir::new().unwrap();
+        let app = root.path().join("apps/mobile");
+        fs::create_dir_all(app.join("modules/local-mod/ios")).unwrap();
+        fs::create_dir_all(app.join("modules/local-mod/android")).unwrap();
+        fs::create_dir_all(app.join("modules/local-mod/node_modules/nested")).unwrap();
+        fs::create_dir_all(app.join("plugins")).unwrap();
+        fs::create_dir_all(app.join("deps")).unwrap();
+        fs::create_dir_all(app.join("src")).unwrap();
+
+        fs::write(
+            root.path().join("pnpm-workspace.yaml"),
+            "catalog:\n  react: 19.3.0\n",
+        )
+        .unwrap();
+        fs::write(
+            app.join("package.json"),
+            r#"{"name":"mobile","dependencies":{"expo":"58.0.26"}}"#,
+        )
+        .unwrap();
+        fs::write(app.join("modules/local-mod/ios/Mod.swift"), "// v1\n").unwrap();
+        fs::write(app.join("modules/local-mod/android/Mod.kt"), "// kt1\n").unwrap();
+        fs::write(
+            app.join("modules/local-mod/node_modules/nested/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        fs::write(app.join("plugins/withExt.js"), "module.exports = c => c;\n").unwrap();
+        fs::write(app.join("deps/fork.tgz"), b"tar-v1").unwrap();
+        fs::write(app.join("src/App.tsx"), "export default () => 1;\n").unwrap();
+
+        let ctx = minimal_ctx(ProjectKind::Expo);
+        let base = compute_native_fingerprint(&app, &ctx).unwrap();
+
+        // Android-only, nested node_modules, and JS screen edits must NOT invalidate.
+        fs::write(app.join("modules/local-mod/android/Mod.kt"), "// kt2\n").unwrap();
+        fs::write(
+            app.join("modules/local-mod/node_modules/nested/index.js"),
+            "module.exports = 2;\n",
+        )
+        .unwrap();
+        fs::write(app.join("src/App.tsx"), "export default () => 2;\n").unwrap();
+        assert_eq!(
+            compute_native_fingerprint(&app, &ctx).unwrap().sha256,
+            base.sha256
+        );
+
+        // Local native module, plugin, local .tgz fork, and pnpm-workspace catalog MUST invalidate.
+        fs::write(app.join("modules/local-mod/ios/Mod.swift"), "// v2\n").unwrap();
+        let after_mod = compute_native_fingerprint(&app, &ctx).unwrap();
+        assert_ne!(after_mod.sha256, base.sha256);
+
+        fs::write(
+            app.join("plugins/withExt.js"),
+            "module.exports = c => ({ ...c, v: 2 });\n",
+        )
+        .unwrap();
+        let after_plugin = compute_native_fingerprint(&app, &ctx).unwrap();
+        assert_ne!(after_plugin.sha256, after_mod.sha256);
+
+        fs::write(app.join("deps/fork.tgz"), b"tar-v2").unwrap();
+        let after_deps = compute_native_fingerprint(&app, &ctx).unwrap();
+        assert_ne!(after_deps.sha256, after_plugin.sha256);
+
+        fs::write(
+            root.path().join("pnpm-workspace.yaml"),
+            "catalog:\n  react: 19.3.1\n",
+        )
+        .unwrap();
+        let after_ws = compute_native_fingerprint(&app, &ctx).unwrap();
+        assert_ne!(after_ws.sha256, after_deps.sha256);
+    }
+
+    #[test]
+    fn nitro_ui_fingerprint_hashes_capitalized_modules_dir_and_skips_android() {
+        let dir = TempDir::new().unwrap();
+        let md = dir.path().join("Modules/T3Markdown");
+        fs::create_dir_all(md.join("android")).unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"nitro","dependencies":{"nitro-ui-cli":"0.4.0"}}"#,
+        )
+        .unwrap();
+        fs::write(md.join("Package.swift"), "// swift-tools-version: 6.0\n").unwrap();
+        fs::write(md.join("android/Stub.kt"), "// kt1\n").unwrap();
+
+        let ctx = minimal_ctx(ProjectKind::NitroUi);
+        let fp1 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        fs::write(md.join("android/Stub.kt"), "// kt2\n").unwrap();
+        assert_eq!(
+            compute_native_fingerprint(dir.path(), &ctx).unwrap().sha256,
+            fp1.sha256
+        );
+
+        fs::write(md.join("Package.swift"), "// swift-tools-version: 6.1\n").unwrap();
+        let fp2 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_ne!(fp2.sha256, fp1.sha256);
     }
 }
