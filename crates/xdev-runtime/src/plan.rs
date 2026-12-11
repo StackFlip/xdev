@@ -12,7 +12,7 @@ use xdev_core::autolinking::{parse_expo_autolinking, parse_rn_autolinking};
 use xdev_core::detect::detect_project;
 use xdev_core::ecosystem::{
     DotnetIosBuildPlan, FlutterBuildPlan, KmpBuildPlan, RustIosBuildPlan, SwiftBuildPlan,
-    XcodebuildCommand, plan_dotnet_ios_build, plan_flutter_build, plan_kmp_build,
+    XcodebuildCommand, inspect_dotnet_ios_plan, plan_flutter_build, plan_kmp_build,
     plan_rust_ios_build, plan_swift_build,
 };
 use xdev_core::error::{ErrorCode, XdevError};
@@ -182,15 +182,30 @@ fn populate_kind_specific_plan(
             report.rust_ios = Some(rp);
         }
         ProjectKind::DotnetIos => {
-            let stub_dir = build_dir.join("shims/dotnet/Xcode.app");
-            let dp = plan_dotnet_ios_build(project_dir, configuration, false, &stub_dir)?;
-            report.app_name.clone_from(&dp.application_title);
-            report.bundle_identifier.clone_from(&dp.application_id);
-            report.deployment_target.clone_from(&dp.min_os_version);
-            report.dotnet_ios = Some(dp);
+            populate_dotnet_ios_plan(project_dir, configuration, build_dir, report)?;
         }
         ProjectKind::SwiftPackage => {}
     }
+    Ok(())
+}
+
+fn populate_dotnet_ios_plan(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    build_dir: &Path,
+    report: &mut BuildPlanReport,
+) -> Result<(), XdevError> {
+    let stub_dir = build_dir.join("shims/dotnet/Xcode.app");
+    let dp = inspect_dotnet_ios_plan(project_dir, configuration, false, &stub_dir)?;
+    if !dp.publish_aot {
+        report
+            .pending_packages
+            .push("dotnet:PublishAot=true".to_owned());
+    }
+    report.app_name.clone_from(&dp.application_title);
+    report.bundle_identifier.clone_from(&dp.application_id);
+    report.deployment_target.clone_from(&dp.min_os_version);
+    report.dotnet_ios = Some(dp);
     Ok(())
 }
 

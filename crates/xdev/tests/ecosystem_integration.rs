@@ -812,7 +812,23 @@ mod tests {
             run_json_ok(&env, &["detect", no_aot.to_str().unwrap(), "--json"])["kind"],
             "dotnet_ios"
         );
-        let aot_err = env.cmd(&["plan", no_aot.to_str().unwrap(), "--json"]);
+        let aot_plan = run_json_ok(&env, &["plan", no_aot.to_str().unwrap(), "--json"]);
+        assert_eq!(aot_plan["dotnet_ios"]["publish_aot"], false);
+        assert!(
+            aot_plan["pending_packages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some("dotnet:PublishAot=true"))
+        );
+        let aot_err = env.cmd(&[
+            "run:ios",
+            no_aot.to_str().unwrap(),
+            "--device",
+            "generic",
+            "--no-install",
+            "--json",
+        ]);
         assert!(!aot_err.status.success());
         assert!(String::from_utf8_lossy(&aot_err.stdout).contains("PublishAot"));
     }

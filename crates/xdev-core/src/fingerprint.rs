@@ -484,18 +484,109 @@ fn collect_ecosystem_root_files(
     if kind == ProjectKind::XcodeProject {
         collect_xcode_generator_specs(project_dir, files);
     }
-    if kind == ProjectKind::DotnetIos
-        && let Ok(entries) = fs::read_dir(project_dir)
-    {
+    if kind == ProjectKind::DotnetIos {
+        collect_dotnet_fingerprint_files(project_dir, files);
+    } else if kind == ProjectKind::RustIos {
+        collect_rust_root_files(project_dir, files);
+    }
+}
+
+fn collect_dotnet_fingerprint_files(project_dir: &Path, files: &mut Vec<(String, PathBuf)>) {
+    collect_bounded_matching_files(
+        project_dir,
+        project_dir,
+        0,
+        2,
+        &["csproj", "cs"],
+        &[
+            "Info.plist",
+            "Entitlements.plist",
+            "Directory.Build.props",
+            "Directory.Build.targets",
+            "Directory.Packages.props",
+            "global.json",
+        ],
+        files,
+    );
+    let mut cursor = project_dir.parent();
+    for depth in 1..=WORKSPACE_PARENT_DEPTH_MAX {
+        let Some(dir) = cursor else {
+            break;
+        };
+        for name in [
+            "Directory.Build.props",
+            "Directory.Build.targets",
+            "Directory.Packages.props",
+        ] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                files.push((format!("dotnet-up-{depth}/{name}"), candidate));
+            }
+        }
+        cursor = dir.parent();
+    }
+}
+
+fn collect_rust_root_files(project_dir: &Path, files: &mut Vec<(String, PathBuf)>) {
+    if let Ok(entries) = fs::read_dir(project_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.is_file()
-                && p.extension().is_some_and(|e| {
-                    e.eq_ignore_ascii_case("csproj") || e.eq_ignore_ascii_case("cs")
-                })
-            {
+            if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("rs")) {
                 let key = entry.file_name().to_string_lossy().into_owned();
                 files.push((key, p));
+            }
+        }
+    }
+}
+
+fn collect_bounded_matching_files(
+    base_dir: &Path,
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    exts: &[&str],
+    exact_names: &[&str],
+    files: &mut Vec<(String, PathBuf)>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if files.len() >= FINGERPRINT_FILES_MAX {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if depth < max_depth
+                && !SKIPPED_NATIVE_DIRS.contains(&name_str.as_ref())
+                && name_str != "bin"
+                && name_str != "obj"
+            {
+                collect_bounded_matching_files(
+                    base_dir,
+                    &path,
+                    depth + 1,
+                    max_depth,
+                    exts,
+                    exact_names,
+                    files,
+                );
+            }
+        } else if path.is_file() {
+            let matches_ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.iter().any(|want| e.eq_ignore_ascii_case(want)));
+            let matches_name = exact_names.contains(&name_str.as_ref());
+            if matches_ext || matches_name {
+                let rel = path
+                    .strip_prefix(base_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((rel, path));
             }
         }
     }
@@ -529,6 +620,11 @@ fn append_ecosystem_scan_roots(
             scan_roots.push(project_dir.join("src"));
             scan_roots.push(project_dir.join("src-tauri"));
             scan_roots.push(project_dir.join("assets"));
+            if let Some(crate_dir) = crate::ecosystem::resolve_rust_ios_crate_dir(project_dir)
+                && crate_dir != project_dir
+            {
+                scan_roots.push(crate_dir);
+            }
         }
         ProjectKind::DotnetIos => {
             scan_roots.push(project_dir.join("Platforms"));
@@ -984,5 +1080,56 @@ mod tests {
         fs::write(dir.path().join("Tuist/Package.swift"), "// pkg v2\n").unwrap();
         let fp3 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
         assert_ne!(fp3.sha256, fp2.sha256);
+    }
+
+    #[test]
+    fn fingerprint_covers_dotnet_subdirs_props_and_rust_workspace_examples() {
+        let dir = TempDir::new().unwrap();
+
+        // DotnetIos with parent Directory.Build.props and depth-2 csproj.
+        let dn_root = dir.path().join("dn_ws");
+        let dn_sub = dn_root.join("samples/ControlCatalog.iOS");
+        fs::create_dir_all(&dn_sub).unwrap();
+        fs::write(dn_root.join("Directory.Build.props"), "<Project />\n").unwrap();
+        fs::write(
+            dn_sub.join("ControlCatalog.iOS.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\" />\n",
+        )
+        .unwrap();
+        let dn_ctx = minimal_ctx(ProjectKind::DotnetIos);
+        let dn1 = compute_native_fingerprint(&dn_sub, &dn_ctx).unwrap();
+        assert!(dn1.files_hashed >= 2);
+        fs::write(
+            dn_root.join("Directory.Build.props"),
+            "<Project><PropertyGroup/></Project>\n",
+        )
+        .unwrap();
+        let dn2 = compute_native_fingerprint(&dn_sub, &dn_ctx).unwrap();
+        assert_ne!(dn1.sha256, dn2.sha256);
+
+        // RustIos Cargo workspace resolving examples/app.
+        let rs_ws = dir.path().join("rs_ws");
+        fs::create_dir_all(rs_ws.join("examples/app")).unwrap();
+        fs::write(
+            rs_ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"examples/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            rs_ws.join("examples/app/Cargo.toml"),
+            "[package]\nname = \"ex\"\nversion = \"0.1.0\"\n[target.'cfg(target_os = \"ios\")'.dependencies]\nlibc = \"0.2\"\n",
+        )
+        .unwrap();
+        fs::write(rs_ws.join("examples/app/main.rs"), "fn main() {}\n").unwrap();
+        let rs_ctx = minimal_ctx(ProjectKind::RustIos);
+        let rs1 = compute_native_fingerprint(&rs_ws, &rs_ctx).unwrap();
+        assert!(rs1.files_hashed >= 3);
+        fs::write(
+            rs_ws.join("examples/app/main.rs"),
+            "fn main() { let _ = 1; }\n",
+        )
+        .unwrap();
+        let rs2 = compute_native_fingerprint(&rs_ws, &rs_ctx).unwrap();
+        assert_ne!(rs1.sha256, rs2.sha256);
     }
 }

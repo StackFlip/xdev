@@ -375,20 +375,122 @@ fn detect_flutter_pubspec(project_dir: &Path) -> Result<Option<PathBuf>, XdevErr
 }
 
 fn detect_kmp_gradle_path(project_dir: &Path) -> Result<Option<PathBuf>, XdevError> {
+    Ok(detect_kmp_gradle_candidate(project_dir)?.map(|c| c.rel_path))
+}
+
+struct KmpGradleCandidate {
+    rel_path: PathBuf,
+    inherited_kmp: bool,
+    inherited_ios_targets: Vec<String>,
+    inherited_compose: bool,
+    score: u8,
+}
+
+#[derive(Default)]
+struct KmpConventionCatalog {
+    ios_plugin_ids: BTreeSet<String>,
+    compose_plugin_ids: BTreeSet<String>,
+    ios_targets: Vec<String>,
+}
+
+fn detect_kmp_gradle_candidate(
+    project_dir: &Path,
+) -> Result<Option<KmpGradleCandidate>, XdevError> {
     let mut candidates = discover_gradle_candidates(project_dir)?;
     candidates.sort();
     candidates.dedup();
+    let catalog = discover_kmp_convention_catalog(project_dir)?;
+    let aliases = read_gradle_version_catalog_plugins(project_dir)?;
+
+    let mut best: Option<KmpGradleCandidate> = None;
     for rel in candidates {
         let abs = project_dir.join(&rel);
         if !abs.is_file() {
             continue;
         }
         let text = read_bounded_utf8(&abs, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
-        if has_kmp_ios_declarations(&text) {
-            return Ok(Some(rel));
+        if let Some(cand) = score_kmp_gradle_candidate(&rel, &text, &catalog, &aliases) {
+            let replace = best.as_ref().is_none_or(|cur| cand.score > cur.score);
+            if replace {
+                best = Some(cand);
+            }
         }
     }
-    Ok(None)
+    Ok(best)
+}
+
+fn is_external_kmp_plugin_id(plugin_id: &str) -> bool {
+    let lower = plugin_id.to_ascii_lowercase();
+    if lower.contains("android") {
+        return false;
+    }
+    let last_seg_matches = plugin_id.rsplit('.').next().is_some_and(|seg| {
+        seg.eq_ignore_ascii_case("multiplatform") || seg.eq_ignore_ascii_case("kmp")
+    });
+    lower == "org.jetbrains.kotlin.multiplatform" || last_seg_matches || lower.contains(".kmp.")
+}
+
+fn has_ios_framework_signal(text: &str) -> bool {
+    has_ios_target_declaration(text)
+        || text.contains("addIosTargets")
+        || text.contains("XCFramework")
+        || text.contains("KotlinNativeTarget")
+        || text.contains("iosMain")
+        || text.contains("iosTest")
+}
+
+fn score_kmp_gradle_candidate(
+    rel: &Path,
+    text: &str,
+    catalog: &KmpConventionCatalog,
+    aliases: &BTreeMap<String, String>,
+) -> Option<KmpGradleCandidate> {
+    let is_root = rel == Path::new("build.gradle.kts") || rel == Path::new("build.gradle");
+    let has_framework = text.contains("binaries.framework")
+        || text.contains("KotlinNativeTarget")
+        || text.contains("baseName")
+        || text.contains("frameworkName")
+        || text.contains("addIosTargets")
+        || text.contains("XCFramework");
+    let rel_str = rel.to_string_lossy();
+    let preferred_dir = u8::from(
+        rel_str.contains("shared")
+            || rel_str.contains("composeApp")
+            || rel_str.contains("common")
+            || rel_str.contains("ios-framework")
+            || rel_str.contains("iosFramework"),
+    );
+
+    if has_kmp_ios_declarations_with_aliases(text, aliases) {
+        let score = 10 + u8::from(has_framework) * 5 + u8::from(!is_root) * 2 + preferred_dir;
+        return Some(KmpGradleCandidate {
+            rel_path: rel.to_path_buf(),
+            inherited_kmp: false,
+            inherited_ios_targets: Vec::new(),
+            inherited_compose: false,
+            score,
+        });
+    }
+
+    let applied = extract_applied_gradle_plugins(text, aliases);
+    let uses_kmp_conv = applied.iter().any(|p| catalog.ios_plugin_ids.contains(p));
+    let uses_external_kmp =
+        applied.iter().any(|p| is_external_kmp_plugin_id(p)) && has_ios_framework_signal(text);
+    if !uses_kmp_conv && !uses_external_kmp {
+        return None;
+    }
+    let inherited_compose = applied
+        .iter()
+        .any(|p| catalog.compose_plugin_ids.contains(p));
+    let base = if uses_kmp_conv { 5 } else { 8 };
+    let score = base + u8::from(has_framework) * 5 + u8::from(!is_root) * 2 + preferred_dir;
+    Some(KmpGradleCandidate {
+        rel_path: rel.to_path_buf(),
+        inherited_kmp: true,
+        inherited_ios_targets: catalog.ios_targets.clone(),
+        inherited_compose,
+        score,
+    })
 }
 
 fn discover_gradle_candidates(project_dir: &Path) -> Result<Vec<PathBuf>, XdevError> {
@@ -398,7 +500,7 @@ fn discover_gradle_candidates(project_dir: &Path) -> Result<Vec<PathBuf>, XdevEr
             candidates.push(PathBuf::from(root_file));
         }
     }
-    for sub in ["shared", "composeApp", "app", "kmp"] {
+    for sub in ["shared", "composeApp", "app", "kmp", "common"] {
         for name in ["build.gradle.kts", "build.gradle"] {
             let rel = Path::new(sub).join(name);
             if project_dir.join(&rel).is_file() {
@@ -434,87 +536,624 @@ fn append_settings_gradle_candidates(
 
 fn parse_settings_gradle_modules(text: &str) -> Vec<PathBuf> {
     let mut modules = Vec::new();
+    let mut in_include_block = false;
+    let mut in_block_comment = false;
     for line in text.lines().take(MANIFEST_LINES_MAX) {
-        let trimmed = line.trim();
-        if trimmed.starts_with("//") || !trimmed.contains("include") {
+        let clean = strip_kotlin_comments(line, &mut in_block_comment);
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let starts_include = is_gradle_include_stmt(trimmed);
+        if !in_include_block && !starts_include {
             continue;
         }
         for quoted in extract_quoted_tokens(trimmed) {
-            let clean = quoted.trim_start_matches(':').replace(':', "/");
-            if !clean.is_empty() && !clean.contains("..") && !clean.starts_with('/') {
-                modules.push(PathBuf::from(clean));
+            let clean_mod = quoted.trim_start_matches(':').replace(':', "/");
+            if !clean_mod.is_empty()
+                && !clean_mod.contains("..")
+                && !clean_mod.starts_with('/')
+                && !clean_mod.contains('*')
+            {
+                modules.push(PathBuf::from(clean_mod));
             }
         }
+        in_include_block = starts_include && trimmed.contains('(') && !trimmed.contains(')')
+            || (in_include_block && !trimmed.contains(')'));
     }
     modules
 }
 
-fn detect_dotnet_ios_csproj(project_dir: &Path) -> Result<Option<PathBuf>, XdevError> {
-    let entries = fs::read_dir(project_dir).map_err(|err| XdevError::io(project_dir, &err))?;
-    let mut csproj_files = Vec::new();
-    let mut count = 0usize;
-    for entry_res in entries {
-        count = count.saturating_add(1);
-        if count > PROJECT_SCAN_ENTRIES_MAX {
+fn is_gradle_include_stmt(trimmed: &str) -> bool {
+    for kw in ["include", "includeFlat"] {
+        if let Some(rest) = trimmed.strip_prefix(kw)
+            && (rest.is_empty() || rest.starts_with('(') || rest.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_kotlin_comments(line: &str, in_block: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let cur = chars.get(idx).copied();
+        let next = chars.get(idx + 1).copied();
+        if *in_block {
+            if cur == Some('*') && next == Some('/') {
+                *in_block = false;
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        if cur == Some('/') && next == Some('*') {
+            *in_block = true;
+            idx += 2;
+            continue;
+        }
+        if cur == Some('/') && next == Some('/') {
             break;
         }
-        let entry = entry_res.map_err(|err| XdevError::io(project_dir, &err))?;
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("csproj") {
-            csproj_files.push(PathBuf::from(entry.file_name()));
+        if let Some(ch) = cur {
+            out.push(ch);
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn discover_kmp_convention_catalog(project_dir: &Path) -> Result<KmpConventionCatalog, XdevError> {
+    let mut dirs = vec![
+        project_dir.join("buildSrc"),
+        project_dir.join("build-logic"),
+        project_dir.join("gradle/build-logic"),
+        project_dir.join("app-gradle-plugins"),
+    ];
+    for settings_name in ["settings.gradle.kts", "settings.gradle"] {
+        let settings_path = project_dir.join(settings_name);
+        if settings_path.is_file() {
+            let text = read_bounded_utf8(&settings_path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
+            for rel in parse_settings_include_builds(&text) {
+                dirs.push(project_dir.join(rel));
+            }
         }
     }
-    csproj_files.sort();
-    for rel in csproj_files {
-        let abs = project_dir.join(&rel);
+    let mut catalog = KmpConventionCatalog::default();
+    let mut seen_dirs = BTreeSet::new();
+    for dir in dirs {
+        if dir.is_dir() && seen_dirs.insert(dir.clone()) {
+            scan_convention_dir(&dir, &mut catalog);
+        }
+    }
+    Ok(catalog)
+}
+
+fn parse_settings_include_builds(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut in_block = false;
+    for line in text.lines().take(MANIFEST_LINES_MAX) {
+        let clean = strip_kotlin_comments(line, &mut in_block);
+        let trimmed = clean.trim();
+        if trimmed.starts_with("includeBuild") {
+            for tok in extract_quoted_tokens(trimmed) {
+                if !tok.is_empty() && !tok.contains("..") && !tok.starts_with('/') {
+                    out.push(PathBuf::from(tok));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn scan_convention_dir(dir: &Path, catalog: &mut KmpConventionCatalog) {
+    let files = collect_bounded_files(dir, &["kt", "kts"], &["build", ".gradle", ".git"], 12, 256);
+    let mut class_to_id: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut kmp_files: Vec<(PathBuf, String)> = Vec::new();
+    let mut compose_files: Vec<(PathBuf, String)> = Vec::new();
+
+    for file in files {
+        let Ok(text) = read_bounded_utf8(&file, ECOSYSTEM_MANIFEST_BYTES_MAX) else {
+            continue;
+        };
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "build.gradle.kts" || n == "build.gradle")
+        {
+            collect_registered_gradle_plugins(&text, &mut class_to_id);
+        }
+        if has_kmp_ios_declarations(&text) {
+            kmp_files.push((file.clone(), text.clone()));
+            for target in ["iosArm64", "iosSimulatorArm64", "iosX64"] {
+                if text.contains(target) && !catalog.ios_targets.iter().any(|t| t == target) {
+                    catalog.ios_targets.push(target.to_owned());
+                }
+            }
+        }
+        if has_compose_declarations(&text) {
+            compose_files.push((file, text));
+        }
+    }
+
+    register_matching_convention_ids(&kmp_files, &class_to_id, &mut catalog.ios_plugin_ids);
+    register_matching_convention_ids(
+        &compose_files,
+        &class_to_id,
+        &mut catalog.compose_plugin_ids,
+    );
+}
+
+fn collect_registered_gradle_plugins(text: &str, class_to_id: &mut BTreeMap<String, Vec<String>>) {
+    let mut pending_id: Option<String> = None;
+    for line in text.lines().take(MANIFEST_LINES_MAX) {
+        let trimmed = line.trim();
+        if trimmed.contains("id")
+            && trimmed.contains('=')
+            && let Some(id_val) = extract_quoted_tokens(trimmed).into_iter().next()
+        {
+            pending_id = Some(id_val);
+        } else if trimmed.contains("implementationClass")
+            && let Some(cls) = extract_quoted_tokens(trimmed).into_iter().next()
+            && let Some(id_val) = pending_id.take()
+        {
+            let short = cls.rsplit('.').next().unwrap_or(&cls).to_owned();
+            class_to_id.entry(short).or_default().push(id_val);
+        } else if trimmed.starts_with('}') {
+            pending_id = None;
+        }
+    }
+}
+
+fn register_matching_convention_ids(
+    files: &[(PathBuf, String)],
+    class_to_id: &BTreeMap<String, Vec<String>>,
+    out_ids: &mut BTreeSet<String>,
+) {
+    for (path, text) in files {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(stem) = name.strip_suffix(".gradle.kts")
+            && stem != "build"
+            && stem != "settings"
+        {
+            out_ids.insert(stem.to_owned());
+            continue;
+        }
+        if let Some(stem) = name.strip_suffix(".kt") {
+            if let Some(ids) = class_to_id.get(stem) {
+                out_ids.extend(ids.iter().cloned());
+            }
+            for (cls_name, ids) in class_to_id {
+                if text.contains(&format!("class {cls_name}")) {
+                    out_ids.extend(ids.iter().cloned());
+                }
+            }
+        }
+    }
+}
+
+fn read_gradle_version_catalog_plugins(
+    project_dir: &Path,
+) -> Result<BTreeMap<String, String>, XdevError> {
+    let mut map = BTreeMap::new();
+    let toml_path = project_dir.join("gradle/libs.versions.toml");
+    if !toml_path.is_file() {
+        return Ok(map);
+    }
+    let text = read_bounded_utf8(&toml_path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
+    let mut in_plugins = false;
+    for line in text.lines().take(MANIFEST_LINES_MAX) {
+        let clean = strip_toml_comment(line).trim();
+        if clean.starts_with('[') && clean.ends_with(']') {
+            in_plugins = clean == "[plugins]";
+            continue;
+        }
+        if !in_plugins {
+            continue;
+        }
+        if let Some((alias_raw, val)) = clean.split_once('=')
+            && let Some(plugin_id) = extract_toml_plugin_id(val)
+        {
+            let normalized = alias_raw.trim().replace(['-', '_'], ".");
+            map.insert(normalized, plugin_id);
+        }
+    }
+    Ok(map)
+}
+
+fn extract_toml_plugin_id(val: &str) -> Option<String> {
+    if let Some(pos) = val.find("id")
+        && let Some(after) = val.get(pos + 2..)
+        && after.trim_start().starts_with('=')
+    {
+        return extract_quoted_tokens(after).into_iter().next();
+    }
+    let trimmed = val.trim();
+    if trimmed.starts_with('"') || trimmed.starts_with('\'') {
+        let tok = extract_quoted_tokens(trimmed).into_iter().next()?;
+        return tok.split(':').next().map(str::to_owned);
+    }
+    None
+}
+
+fn extract_applied_gradle_plugins(
+    text: &str,
+    aliases: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut plugins = BTreeSet::new();
+    let mut in_block = false;
+    for line in text.lines().take(MANIFEST_LINES_MAX) {
+        let clean = strip_kotlin_comments(line, &mut in_block);
+        let trimmed = clean.trim();
+        if trimmed.contains("apply false") {
+            continue;
+        }
+        if trimmed.contains("id(") || trimmed.contains("id ") {
+            for tok in extract_quoted_tokens(trimmed) {
+                if !tok.is_empty() {
+                    plugins.insert(tok);
+                }
+            }
+        }
+        if let Some(pos) = trimmed.find("libs.plugins.")
+            && let Some(after) = trimmed.get(pos + "libs.plugins.".len()..)
+        {
+            let key: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+                .collect();
+            let norm = key.replace(['-', '_'], ".");
+            if let Some(resolved) = aliases.get(&norm) {
+                plugins.insert(resolved.clone());
+            } else if !norm.is_empty() {
+                plugins.insert(norm);
+            }
+        }
+    }
+    plugins
+}
+
+fn collect_bounded_files(
+    root: &Path,
+    exts: &[&str],
+    skip_dirs: &[&str],
+    max_depth: usize,
+    max_files: usize,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if out.len() >= max_files {
+                return out;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if path.is_dir() {
+                if depth < max_depth && !skip_dirs.contains(&name) {
+                    stack.push((path, depth + 1));
+                }
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| exts.iter().any(|want| e.eq_ignore_ascii_case(want)))
+            {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn detect_dotnet_ios_csproj(project_dir: &Path) -> Result<Option<PathBuf>, XdevError> {
+    let abs_files = collect_bounded_files(
+        project_dir,
+        &["csproj"],
+        &["bin", "obj", ".git", "node_modules", ".xdev", "build"],
+        2,
+        PROJECT_SCAN_ENTRIES_MAX,
+    );
+    let mut best: Option<(u8, PathBuf)> = None;
+    for abs in abs_files {
+        let rel = abs.strip_prefix(project_dir).unwrap_or(&abs).to_path_buf();
         let text = read_bounded_utf8(&abs, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
-        if extract_dotnet_ios_tfm(&text).is_some() {
-            return Ok(Some(rel));
+        let props = collect_msbuild_properties(&abs);
+        if extract_dotnet_ios_tfm_resolved(&text, &abs, &props).is_none() {
+            continue;
+        }
+        let score = score_dotnet_csproj(&text);
+        if best
+            .as_ref()
+            .is_none_or(|(bs, br)| score > *bs || (score == *bs && rel < *br))
+        {
+            best = Some((score, rel));
         }
     }
-    Ok(None)
+    Ok(best.map(|(_, rel)| rel))
+}
+
+fn score_dotnet_csproj(xml_text: &str) -> u8 {
+    let is_binding = extract_xml_element_text(xml_text, "IsBindingProject")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let is_exe = extract_xml_element_text(xml_text, "OutputType")
+        .is_some_and(|v| v.eq_ignore_ascii_case("exe"));
+    let is_maui = extract_xml_element_text(xml_text, "UseMaui")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if (is_exe || is_maui) && !is_binding {
+        3
+    } else if !is_binding {
+        2
+    } else {
+        1
+    }
+}
+
+struct ResolvedRustCrate {
+    crate_dir: PathBuf,
+    cargo_toml: PathBuf,
+    tauri_conf: Option<PathBuf>,
+    framework: RustIosFramework,
 }
 
 fn detect_rust_ios_framework(project_dir: &Path) -> Result<Option<RustIosFramework>, XdevError> {
-    let src_tauri_conf = project_dir.join("src-tauri/tauri.conf.json");
+    Ok(resolve_rust_ios_crate(project_dir)?.map(|c| c.framework))
+}
+
+pub(crate) fn resolve_rust_ios_crate_dir(project_dir: &Path) -> Option<PathBuf> {
+    resolve_rust_ios_crate(project_dir)
+        .ok()
+        .flatten()
+        .map(|c| c.crate_dir)
+}
+
+fn resolve_rust_ios_crate(project_dir: &Path) -> Result<Option<ResolvedRustCrate>, XdevError> {
+    let src_tauri_dir = project_dir.join("src-tauri");
+    let src_tauri_conf = src_tauri_dir.join("tauri.conf.json");
     let root_tauri_conf = project_dir.join("tauri.conf.json");
-    let src_tauri_cargo = project_dir.join("src-tauri/Cargo.toml");
+    let src_tauri_cargo = src_tauri_dir.join("Cargo.toml");
     let root_cargo = project_dir.join("Cargo.toml");
 
     if src_tauri_conf.is_file() || root_tauri_conf.is_file() {
         let conf_path = if src_tauri_conf.is_file() {
-            &src_tauri_conf
+            src_tauri_conf
         } else {
-            &root_tauri_conf
+            root_tauri_conf
         };
-        let _ = read_bounded_utf8(conf_path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
-        if src_tauri_cargo.is_file() {
+        let _ = read_bounded_utf8(&conf_path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
+        let (crate_dir, cargo_toml) = if src_tauri_cargo.is_file() {
             let _ = read_bounded_utf8(&src_tauri_cargo, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
-        }
-        return Ok(Some(RustIosFramework::Tauri));
+            (src_tauri_dir, src_tauri_cargo)
+        } else {
+            (project_dir.to_path_buf(), root_cargo)
+        };
+        return Ok(Some(ResolvedRustCrate {
+            crate_dir,
+            cargo_toml,
+            tauri_conf: Some(conf_path),
+            framework: RustIosFramework::Tauri,
+        }));
     }
 
-    let cargo_path = if src_tauri_cargo.is_file() {
-        Some(src_tauri_cargo)
-    } else if root_cargo.is_file() {
-        Some(root_cargo)
-    } else {
-        None
-    };
-
-    let Some(cargo) = cargo_path else {
+    if src_tauri_cargo.is_file()
+        && let Some(framework) = classify_single_rust_crate(project_dir, &src_tauri_cargo, false)?
+    {
+        return Ok(Some(ResolvedRustCrate {
+            crate_dir: src_tauri_dir,
+            cargo_toml: src_tauri_cargo,
+            tauri_conf: None,
+            framework,
+        }));
+    }
+    if !root_cargo.is_file() {
         return Ok(None);
-    };
-    let text = read_bounded_utf8(&cargo, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
+    }
+    let root_text = read_bounded_utf8(&root_cargo, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
     let has_dioxus_toml = project_dir.join("Dioxus.toml").is_file();
-    if let Ok(meta) = parse_rust_ios_cargo_toml(&text, false, has_dioxus_toml)
-        && (meta.framework != RustIosFramework::GenericCargo
-            || meta.has_ios_metadata
-            || has_ios_target_section(&text))
+    if let Ok(meta) = parse_rust_ios_cargo_toml(&root_text, false, has_dioxus_toml)
+        && is_rust_ios_crate(&meta, &root_text)
+    {
+        return Ok(Some(ResolvedRustCrate {
+            crate_dir: project_dir.to_path_buf(),
+            cargo_toml: root_cargo,
+            tauri_conf: None,
+            framework: meta.framework,
+        }));
+    }
+    if root_text.contains("[workspace]") {
+        return find_rust_workspace_ios_crate(project_dir, &root_text);
+    }
+    Ok(None)
+}
+
+fn classify_single_rust_crate(
+    project_dir: &Path,
+    cargo_path: &Path,
+    has_tauri_conf: bool,
+) -> Result<Option<RustIosFramework>, XdevError> {
+    let text = read_bounded_utf8(cargo_path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
+    let has_dioxus = project_dir.join("Dioxus.toml").is_file();
+    if let Ok(meta) = parse_rust_ios_cargo_toml(&text, has_tauri_conf, has_dioxus)
+        && is_rust_ios_crate(&meta, &text)
     {
         return Ok(Some(meta.framework));
     }
     Ok(None)
+}
+
+fn is_rust_ios_crate(meta: &RustIosCargoMetadata, text: &str) -> bool {
+    meta.framework != RustIosFramework::GenericCargo
+        || meta.has_ios_metadata
+        || has_ios_target_section(text)
+}
+
+fn find_rust_workspace_ios_crate(
+    project_dir: &Path,
+    root_toml: &str,
+) -> Result<Option<ResolvedRustCrate>, XdevError> {
+    let (members, excludes) = parse_cargo_workspace_members(root_toml);
+    let member_dirs = expand_cargo_workspace_dirs(project_dir, &members, &excludes);
+    let mut best: Option<(u8, ResolvedRustCrate)> = None;
+
+    for dir in member_dirs {
+        let cargo = dir.join("Cargo.toml");
+        if !cargo.is_file() {
+            continue;
+        }
+        let text = read_bounded_utf8(&cargo, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
+        let tauri_conf = dir
+            .join("tauri.conf.json")
+            .is_file()
+            .then(|| dir.join("tauri.conf.json"));
+        let has_dioxus = dir.join("Dioxus.toml").is_file();
+        let Ok(meta) = parse_rust_ios_cargo_toml(&text, tauri_conf.is_some(), has_dioxus) else {
+            continue;
+        };
+        if !is_rust_ios_crate(&meta, &text) {
+            continue;
+        }
+        let is_app = text.contains("[[bin]]")
+            || text.contains("[[example]]")
+            || dir.join("src/main.rs").is_file();
+        let score = if meta.framework != RustIosFramework::GenericCargo || meta.has_ios_metadata {
+            3
+        } else if is_app {
+            2
+        } else {
+            1
+        };
+        if best.as_ref().is_none_or(|(bs, _)| score > *bs) {
+            best = Some((
+                score,
+                ResolvedRustCrate {
+                    crate_dir: dir,
+                    cargo_toml: cargo,
+                    tauri_conf,
+                    framework: meta.framework,
+                },
+            ));
+        }
+    }
+    Ok(best.map(|(_, resolved)| resolved))
+}
+
+fn parse_cargo_workspace_members(toml_text: &str) -> (Vec<String>, Vec<String>) {
+    let mut members = Vec::new();
+    let mut excludes = Vec::new();
+    let mut in_workspace = false;
+    let mut active_key: Option<&str> = None;
+
+    for raw_line in toml_text.lines().take(MANIFEST_LINES_MAX) {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_workspace = line.trim_matches(['[', ']']).trim() == "workspace";
+            active_key = None;
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let k = key.trim();
+            active_key = match k {
+                "members" => Some("members"),
+                "exclude" => Some("exclude"),
+                _ => None,
+            };
+            push_toml_array_tokens(val, active_key, &mut members, &mut excludes);
+            if val.contains(']') {
+                active_key = None;
+            }
+        } else if active_key.is_some() {
+            push_toml_array_tokens(line, active_key, &mut members, &mut excludes);
+            if line.contains(']') {
+                active_key = None;
+            }
+        }
+    }
+    (members, excludes)
+}
+
+fn push_toml_array_tokens(
+    fragment: &str,
+    active_key: Option<&str>,
+    members: &mut Vec<String>,
+    excludes: &mut Vec<String>,
+) {
+    let target = match active_key {
+        Some("members") => members,
+        Some("exclude") => excludes,
+        _ => return,
+    };
+    for tok in extract_quoted_tokens(fragment) {
+        if !tok.is_empty() && !tok.contains("..") && !tok.starts_with('/') {
+            target.push(tok);
+        }
+    }
+}
+
+fn expand_cargo_workspace_dirs(
+    project_dir: &Path,
+    members: &[String],
+    excludes: &[String],
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let exclude_set: BTreeSet<String> = excludes.iter().cloned().collect();
+    for pat in members {
+        if dirs.len() >= 512 {
+            break;
+        }
+        if let Some(prefix) = pat.strip_suffix("/*") {
+            let parent = if prefix.is_empty() {
+                project_dir.to_path_buf()
+            } else {
+                project_dir.join(prefix)
+            };
+            let Ok(entries) = fs::read_dir(parent) else {
+                continue;
+            };
+            let mut subdirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            subdirs.sort();
+            for sub in subdirs {
+                let rel = sub
+                    .strip_prefix(project_dir)
+                    .unwrap_or(&sub)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if !exclude_set.contains(&rel) {
+                    dirs.push(sub);
+                }
+                if dirs.len() >= 512 {
+                    break;
+                }
+            }
+        } else if !pat.contains('*') && !exclude_set.contains(pat.as_str()) {
+            let abs = project_dir.join(pat);
+            if abs.is_dir() {
+                dirs.push(abs);
+            }
+        }
+    }
+    dirs
 }
 
 // ---------------------------------------------------------------------------
@@ -1909,14 +2548,50 @@ pub struct KmpBuildPlan {
 /// Returns `true` when Gradle script text declares `Kotlin` Multiplatform iOS targets.
 #[must_use]
 pub fn has_kmp_ios_declarations(text: &str) -> bool {
-    let has_kmp_plugin = text.contains("kotlin(\"multiplatform\")")
-        || text.contains("org.jetbrains.kotlin.multiplatform")
-        || text.contains("kotlinMultiplatform");
-    let has_ios = text.contains("iosArm64")
+    has_kmp_plugin_declaration(text) && has_ios_target_declaration(text)
+}
+
+fn has_kmp_ios_declarations_with_aliases(text: &str, aliases: &BTreeMap<String, String>) -> bool {
+    let has_plugin = has_kmp_plugin_declaration(text)
+        || extract_applied_gradle_plugins(text, aliases)
+            .iter()
+            .any(|p| p == "org.jetbrains.kotlin.multiplatform");
+    has_plugin && has_ios_target_declaration(text)
+}
+
+fn has_kmp_plugin_declaration(text: &str) -> bool {
+    let mut in_block = false;
+    for line in text.lines().take(MANIFEST_LINES_MAX) {
+        let clean = strip_kotlin_comments(line, &mut in_block);
+        let trimmed = clean.trim();
+        if trimmed.contains("apply false") {
+            continue;
+        }
+        if trimmed.contains("kotlin(\"multiplatform\")")
+            || trimmed.contains("kotlin('multiplatform')")
+            || trimmed.contains("org.jetbrains.kotlin.multiplatform")
+            || trimmed.contains("kotlinMultiplatform")
+            || trimmed.contains("kotlin.multiplatform")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_ios_target_declaration(text: &str) -> bool {
+    text.contains("iosArm64")
         || text.contains("iosSimulatorArm64")
         || text.contains("iosX64")
-        || text.contains("ios()");
-    has_kmp_plugin && has_ios
+        || text.contains("ios()")
+}
+
+fn has_compose_declarations(text: &str) -> bool {
+    text.contains("org.jetbrains.compose")
+        || text.contains("jetbrainsCompose")
+        || text.contains("composeMultiplatform")
+        || text.contains("compose.multiplatform")
+        || text.contains("compose.components.resources")
 }
 
 /// Parses `build.gradle.kts` / `build.gradle` text for `KMP` iOS targets and `Compose` metadata.
@@ -1929,18 +2604,36 @@ pub fn parse_kmp_gradle(
     gradle_file: &Path,
     module_path: &str,
 ) -> Result<KmpGradleMetadata, XdevError> {
-    let has_kotlin_multiplatform = text.contains("kotlin(\"multiplatform\")")
-        || text.contains("org.jetbrains.kotlin.multiplatform")
-        || text.contains("kotlinMultiplatform");
+    parse_kmp_gradle_with_context(text, gradle_file, module_path, false, &[], false)
+}
+
+fn parse_kmp_gradle_with_context(
+    text: &str,
+    gradle_file: &Path,
+    module_path: &str,
+    inherited_kmp: bool,
+    inherited_ios_targets: &[String],
+    inherited_compose: bool,
+) -> Result<KmpGradleMetadata, XdevError> {
+    let has_kotlin_multiplatform = inherited_kmp || has_kmp_plugin_declaration(text);
     let mut ios_targets = Vec::new();
     for target in ["iosArm64", "iosSimulatorArm64", "iosX64"] {
         if text.contains(target) {
             ios_targets.push(target.to_owned());
         }
     }
-    if ios_targets.is_empty() && text.contains("ios()") {
+    if ios_targets.is_empty()
+        && (text.contains("ios()")
+            || text.contains("addIosTargets")
+            || text.contains("XCFramework")
+            || text.contains("iosTest")
+            || text.contains("iosMain"))
+    {
         ios_targets.push("iosArm64".to_owned());
-        ios_targets.push("iosX64".to_owned());
+        ios_targets.push("iosSimulatorArm64".to_owned());
+    }
+    if ios_targets.is_empty() {
+        ios_targets.extend(inherited_ios_targets.iter().cloned());
     }
     if !has_kotlin_multiplatform || ios_targets.is_empty() {
         return Err(XdevError::new(
@@ -1951,9 +2644,7 @@ pub fn parse_kmp_gradle(
             ),
         ));
     }
-    let is_compose_multiplatform = text.contains("org.jetbrains.compose")
-        || text.contains("jetbrainsCompose")
-        || text.contains("compose.components.resources");
+    let is_compose_multiplatform = inherited_compose || has_compose_declarations(text);
     let is_static_declared = text.contains("isStatic = true") || text.contains("isStatic=true");
     let framework_base_name =
         extract_gradle_framework_base_name(text).unwrap_or_else(|| "Shared".to_owned());
@@ -1972,7 +2663,7 @@ pub fn parse_kmp_gradle(
 fn extract_gradle_framework_base_name(text: &str) -> Option<String> {
     for line in text.lines().take(MANIFEST_LINES_MAX) {
         let trimmed = line.trim();
-        if trimmed.contains("baseName")
+        if (trimmed.contains("baseName") || trimmed.contains("frameworkName"))
             && let Some(tok) = extract_quoted_tokens(trimmed).into_iter().next()
             && !tok.is_empty()
         {
@@ -1991,7 +2682,7 @@ pub fn plan_kmp_build(
     project_dir: &Path,
     configuration: BuildConfiguration,
 ) -> Result<KmpBuildPlan, XdevError> {
-    let Some(rel_gradle) = detect_kmp_gradle_path(project_dir)? else {
+    let Some(cand) = detect_kmp_gradle_candidate(project_dir)? else {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
             format!(
@@ -2000,10 +2691,17 @@ pub fn plan_kmp_build(
             ),
         ));
     };
-    let abs_gradle = project_dir.join(&rel_gradle);
+    let abs_gradle = project_dir.join(&cand.rel_path);
     let text = read_bounded_utf8(&abs_gradle, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
-    let module_path = gradle_module_path_from_rel(&rel_gradle);
-    let meta = parse_kmp_gradle(&text, &abs_gradle, &module_path)?;
+    let module_path = gradle_module_path_from_rel(&cand.rel_path);
+    let meta = parse_kmp_gradle_with_context(
+        &text,
+        &abs_gradle,
+        &module_path,
+        cand.inherited_kmp,
+        &cand.inherited_ios_targets,
+        cand.inherited_compose,
+    )?;
 
     let cfg_pascal = match configuration {
         BuildConfiguration::Debug => "Debug",
@@ -2023,12 +2721,14 @@ pub fn plan_kmp_build(
         format!("{prefix}:compileKotlin{primary_target}"),
         format!("{prefix}:link{cfg_pascal}Framework{primary_target}"),
     ];
-    let ios_app_dir = project_dir
-        .join("iosApp")
-        .is_dir()
-        .then(|| project_dir.join("iosApp"));
+    let ios_app_dir = ["iosApp", "ios-app", "ios"]
+        .into_iter()
+        .map(|d| project_dir.join(d))
+        .find(|p| p.is_dir());
 
-    let link_kind = if meta.is_compose_multiplatform || meta.is_static_declared {
+    let explicit_dynamic = text.contains("isStatic = false") || text.contains("isStatic=false");
+    let link_kind = if meta.is_compose_multiplatform || meta.is_static_declared || explicit_dynamic
+    {
         KmpFrameworkLinkKind::Dynamic
     } else {
         KmpFrameworkLinkKind::Static
@@ -2145,7 +2845,9 @@ pub struct RustIosBuildPlan {
 #[must_use]
 pub fn has_ios_target_section(toml_text: &str) -> bool {
     toml_text.contains("target_os = \"ios\"")
+        || toml_text.contains("target_os=\"ios\"")
         || toml_text.contains("target_os = 'ios'")
+        || toml_text.contains("target_os='ios'")
         || toml_text.contains("aarch64-apple-ios")
 }
 
@@ -2311,6 +3013,11 @@ pub fn plan_rust_ios_build(
     let needs_staticlib_entry = meta.framework == RustIosFramework::Tauri
         || meta.entry_symbol.is_some()
         || meta.is_staticlib;
+    let examples_only = cargo_raw.contains("[[example]]")
+        && !cargo_raw.contains("[[bin]]")
+        && !cargo_raw.contains("[lib]")
+        && !crate_dir.join("src/main.rs").is_file()
+        && !crate_dir.join("src/lib.rs").is_file();
     let (needs_scene_adapter, scene_delegate_class) =
         resolve_rust_scene_lifecycle(meta.framework, meta.scene_adapter_override);
 
@@ -2333,6 +3040,7 @@ pub fn plan_rust_ios_build(
             target_triple,
             configuration,
             needs_staticlib_entry,
+            examples_only,
             &meta.features,
             meta.framework,
         ),
@@ -2371,6 +3079,9 @@ fn resolve_rust_app_identity(
 fn resolve_rust_crate_paths(
     project_dir: &Path,
 ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), XdevError> {
+    if let Some(resolved) = resolve_rust_ios_crate(project_dir)? {
+        return Ok((resolved.crate_dir, resolved.cargo_toml, resolved.tauri_conf));
+    }
     let src_tauri = project_dir.join("src-tauri");
     let src_tauri_cargo = src_tauri.join("Cargo.toml");
     let src_tauri_conf = src_tauri.join("tauri.conf.json");
@@ -2485,6 +3196,7 @@ fn build_rust_cargo_args(
     target_triple: &str,
     configuration: BuildConfiguration,
     needs_staticlib_entry: bool,
+    examples_only: bool,
     features: &[String],
     framework: RustIosFramework,
 ) -> Vec<String> {
@@ -2495,6 +3207,13 @@ fn build_rust_cargo_args(
             target_triple.to_owned(),
             "--crate-type".to_owned(),
             "staticlib".to_owned(),
+        ]
+    } else if examples_only {
+        vec![
+            "build".to_owned(),
+            "--examples".to_owned(),
+            "--target".to_owned(),
+            target_triple.to_owned(),
         ]
     } else {
         vec![
@@ -2587,7 +3306,7 @@ pub struct DotnetIosBuildPlan {
     pub runtime_identifier: String,
     /// Active build configuration (`Debug` or `Release`).
     pub configuration: BuildConfiguration,
-    /// Verified `PublishAot` flag (`true`).
+    /// Whether `<PublishAot>true</PublishAot>` is enabled (`NativeAOT` required for Linux builds).
     pub publish_aot: bool,
     /// Whether `.NET MAUI` is enabled.
     pub is_maui: bool,
@@ -2607,19 +3326,210 @@ pub struct DotnetIosBuildPlan {
 #[must_use]
 pub fn extract_dotnet_ios_tfm(xml_text: &str) -> Option<String> {
     for tag in ["TargetFramework", "TargetFrameworks"] {
-        if let Some(raw) = extract_xml_element_text(xml_text, tag) {
-            for item in raw.split(';') {
-                let tfm = item.trim();
-                if tfm.starts_with("net")
-                    && tfm.ends_with("-ios")
-                    && tfm.chars().nth(3).is_some_and(|c| c.is_ascii_digit())
-                {
-                    return Some(tfm.to_owned());
-                }
+        for (_, raw) in extract_all_xml_element_texts(xml_text, tag) {
+            if let Some(found) = first_ios_tfm_in_semicolon_list(&raw) {
+                return Some(found);
             }
         }
     }
     None
+}
+
+fn first_ios_tfm_in_semicolon_list(raw: &str) -> Option<String> {
+    for item in raw.split(';') {
+        let tfm = item.trim();
+        if tfm.starts_with("net")
+            && tfm.ends_with("-ios")
+            && tfm.chars().nth(3).is_some_and(|c| c.is_ascii_digit())
+        {
+            return Some(tfm.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_dotnet_ios_tfm_resolved(
+    xml_text: &str,
+    csproj_path: &Path,
+    props: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut saw_ios_prop_expr = false;
+    for tag in ["TargetFramework", "TargetFrameworks"] {
+        for (_, raw) in extract_all_xml_element_texts(xml_text, tag) {
+            let expanded = expand_msbuild_properties(&raw, props);
+            if let Some(found) = first_ios_tfm_in_semicolon_list(&expanded) {
+                return Some(found);
+            }
+            if raw.contains("$(") && raw.to_ascii_lowercase().contains("ios") {
+                saw_ios_prop_expr = true;
+            }
+        }
+    }
+    if saw_ios_prop_expr && csproj_has_ios_signals(xml_text, csproj_path) {
+        return Some("net10.0-ios".to_owned());
+    }
+    None
+}
+
+fn csproj_has_ios_signals(xml_text: &str, csproj_path: &Path) -> bool {
+    if csproj_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().contains(".ios."))
+    {
+        return true;
+    }
+    if let Some(dir) = csproj_path.parent() {
+        let plist = dir.join("Info.plist");
+        if plist.is_file()
+            && let Ok(plist_text) = read_bounded_utf8(&plist, ECOSYSTEM_MANIFEST_BYTES_MAX)
+            && (plist_text.contains("LSRequiresIPhoneOS") || plist_text.contains("UIDeviceFamily"))
+        {
+            return true;
+        }
+    }
+    extract_all_xml_element_texts(xml_text, "SupportedOSPlatformVersion")
+        .iter()
+        .any(|(attrs, val)| {
+            attrs.to_ascii_lowercase().contains("ios") || val.to_ascii_lowercase().contains("ios")
+        })
+}
+
+fn collect_msbuild_properties(csproj_path: &Path) -> BTreeMap<String, String> {
+    let mut props = BTreeMap::new();
+    let mut props_files = Vec::new();
+    let mut cursor = csproj_path.parent();
+    for _ in 0..4 {
+        let Some(dir) = cursor else {
+            break;
+        };
+        for name in ["Directory.Build.props", "Directory.Build.targets"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                props_files.push(candidate);
+            }
+        }
+        cursor = dir.parent();
+    }
+    // Apply outer directory props first so inner Directory.Build.props overrides cleanly.
+    props_files.reverse();
+    let mut visited = BTreeSet::new();
+    for file in props_files {
+        load_msbuild_props_file(&file, 0, &mut visited, &mut props);
+    }
+    props
+}
+
+fn load_msbuild_props_file(
+    path: &Path,
+    depth: usize,
+    visited: &mut BTreeSet<PathBuf>,
+    props: &mut BTreeMap<String, String>,
+) {
+    if depth > 3 || visited.len() >= 16 || !visited.insert(path.to_path_buf()) {
+        return;
+    }
+    let Ok(xml) = read_bounded_utf8(path, ECOSYSTEM_MANIFEST_BYTES_MAX) else {
+        return;
+    };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    for import_rel in extract_msbuild_imports(&xml) {
+        let slash_rel = import_rel.replace('\\', "/");
+        let normalized = if let Some(after) = slash_rel.strip_prefix("$(MSBuildThisFileDirectory)")
+        {
+            after.trim_start_matches('/')
+        } else if slash_rel.starts_with('/') {
+            continue;
+        } else {
+            slash_rel.as_str()
+        };
+        if normalized.is_empty() || normalized.contains("$(") {
+            continue;
+        }
+        let target = base_dir.join(normalized);
+        if target.is_file() {
+            load_msbuild_props_file(&target, depth + 1, visited, props);
+        }
+    }
+    extract_property_group_entries(&xml, props);
+}
+
+fn extract_msbuild_imports(xml: &str) -> Vec<String> {
+    let mut imports = Vec::new();
+    let mut idx = 0usize;
+    while let Some(off) = xml.get(idx..).and_then(|s| s.find("<Import")) {
+        let start = idx + off;
+        let Some(end_off) = xml.get(start..).and_then(|s| s.find('>')) else {
+            break;
+        };
+        if let Some(tag) = xml.get(start..start + end_off + 1)
+            && let Some(proj) = extract_xml_attr(tag, "Project")
+        {
+            imports.push(proj);
+        }
+        idx = start + end_off + 1;
+        if imports.len() >= 32 {
+            break;
+        }
+    }
+    imports
+}
+
+fn extract_property_group_entries(xml: &str, props: &mut BTreeMap<String, String>) {
+    for (_, block) in extract_all_xml_element_texts(xml, "PropertyGroup") {
+        let mut idx = 0usize;
+        while let Some(lt_off) = block.get(idx..).and_then(|s| s.find('<')) {
+            let lt = idx + lt_off;
+            if block.get(lt..).is_some_and(|s| s.starts_with("<!--")) {
+                if let Some(end) = block.get(lt + 4..).and_then(|s| s.find("-->")) {
+                    idx = lt + 4 + end + 3;
+                    continue;
+                }
+                break;
+            }
+            let Some(gt_off) = block.get(lt + 1..).and_then(|s| s.find('>')) else {
+                break;
+            };
+            let header = block.get(lt + 1..lt + 1 + gt_off).unwrap_or("").trim();
+            let after = lt + 1 + gt_off + 1;
+            idx = after;
+            let tag_name = header.split_whitespace().next().unwrap_or("");
+            if header.ends_with('/') || tag_name.is_empty() || tag_name.starts_with('/') {
+                continue;
+            }
+            let close = format!("</{tag_name}>");
+            if let Some(end_off) = block.get(after..).and_then(|s| s.find(&close))
+                && let Some(raw_val) = block.get(after..after + end_off)
+            {
+                let trimmed = raw_val.trim();
+                if !trimmed.is_empty() && !trimmed.contains('<') {
+                    let expanded = expand_msbuild_properties(trimmed, props);
+                    props.insert(tag_name.to_owned(), expanded);
+                }
+                idx = after + end_off + close.len();
+            }
+        }
+    }
+}
+
+fn expand_msbuild_properties(raw: &str, props: &BTreeMap<String, String>) -> String {
+    let mut current = raw.to_owned();
+    for _ in 0..8 {
+        let Some(open) = current.find("$(") else {
+            break;
+        };
+        let Some(close_off) = current.get(open + 2..).and_then(|s| s.find(')')) else {
+            break;
+        };
+        let key = current.get(open + 2..open + 2 + close_off).unwrap_or("");
+        let Some(val) = props.get(key) else {
+            break;
+        };
+        let prefix = current.get(..open).unwrap_or("");
+        let suffix = current.get(open + 2 + close_off + 1..).unwrap_or("");
+        current = format!("{prefix}{val}{suffix}");
+    }
+    current
 }
 
 /// Parses `.csproj` XML text into [`DotnetCsprojMetadata`].
@@ -2631,31 +3541,47 @@ pub fn parse_dotnet_csproj(
     xml_text: &str,
     csproj_path: &Path,
 ) -> Result<DotnetCsprojMetadata, XdevError> {
+    parse_dotnet_csproj_with_props(xml_text, csproj_path, &BTreeMap::new())
+}
+
+fn parse_dotnet_csproj_with_props(
+    xml_text: &str,
+    csproj_path: &Path,
+    props: &BTreeMap<String, String>,
+) -> Result<DotnetCsprojMetadata, XdevError> {
     let mut target_frameworks = Vec::new();
     for tag in ["TargetFramework", "TargetFrameworks"] {
-        if let Some(raw) = extract_xml_element_text(xml_text, tag) {
-            for item in raw.split(';') {
+        for (_, raw) in extract_all_xml_element_texts(xml_text, tag) {
+            let expanded = expand_msbuild_properties(&raw, props);
+            for item in expanded.split(';') {
                 let clean = item.trim();
-                if !clean.is_empty() {
+                if !clean.is_empty() && !clean.starts_with("$(") {
                     target_frameworks.push(clean.to_owned());
                 }
             }
         }
     }
-    let ios_tfm = extract_dotnet_ios_tfm(xml_text).ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "{} does not declare a net*-ios TargetFramework",
-                csproj_path.display()
-            ),
-        )
-    })?;
+    let ios_tfm =
+        extract_dotnet_ios_tfm_resolved(xml_text, csproj_path, props).ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "{} does not declare a net*-ios TargetFramework",
+                    csproj_path.display()
+                ),
+            )
+        })?;
+    if !target_frameworks.iter().any(|t| t == &ios_tfm) {
+        target_frameworks.push(ios_tfm.clone());
+    }
 
     let publish_aot = extract_xml_element_text(xml_text, "PublishAot")
+        .or_else(|| props.get("PublishAot").cloned())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
     let is_maui = extract_xml_element_text(xml_text, "UseMaui")
+        .or_else(|| props.get("UseMaui").cloned())
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let min_os_version = extract_ios_min_os_version(xml_text, props);
 
     Ok(DotnetCsprojMetadata {
         csproj_path: csproj_path.to_path_buf(),
@@ -2663,11 +3589,47 @@ pub fn parse_dotnet_csproj(
         ios_tfm,
         publish_aot,
         is_maui,
-        application_id: extract_xml_element_text(xml_text, "ApplicationId"),
-        application_title: extract_xml_element_text(xml_text, "ApplicationTitle"),
-        assembly_name: extract_xml_element_text(xml_text, "AssemblyName"),
-        min_os_version: extract_xml_element_text(xml_text, "SupportedOSPlatformVersion"),
+        application_id: extract_xml_element_text(xml_text, "ApplicationId")
+            .map(|v| expand_msbuild_properties(&v, props)),
+        application_title: extract_xml_element_text(xml_text, "ApplicationTitle")
+            .map(|v| expand_msbuild_properties(&v, props)),
+        assembly_name: extract_xml_element_text(xml_text, "AssemblyName")
+            .map(|v| expand_msbuild_properties(&v, props)),
+        min_os_version,
     })
+}
+
+fn extract_ios_min_os_version(xml_text: &str, props: &BTreeMap<String, String>) -> Option<String> {
+    let entries = extract_all_xml_element_texts(xml_text, "SupportedOSPlatformVersion");
+    let chosen = entries
+        .iter()
+        .find(|(attrs, _)| attrs.to_ascii_lowercase().contains("ios"))
+        .or_else(|| entries.first())?;
+    let expanded = expand_msbuild_properties(&chosen.1, props);
+    (!expanded.starts_with("$(")).then_some(expanded)
+}
+
+/// Inspects a `.NET` for `iOS` project read-only without enforcing `PublishAot=true` upfront.
+///
+/// Used by `xdev plan` so upstream `.csproj` manifests can be inspected even before `PublishAot` is
+/// added, while actual Linux builds via [`plan_dotnet_ios_build`] continue enforcing `PublishAot`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when no `net*-ios` `.csproj` exists or reading/parsing fails.
+pub fn inspect_dotnet_ios_plan(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    is_simulator: bool,
+    xcode_stub_dir: &Path,
+) -> Result<DotnetIosBuildPlan, XdevError> {
+    build_dotnet_ios_plan_internal(
+        project_dir,
+        configuration,
+        is_simulator,
+        xcode_stub_dir,
+        false,
+    )
 }
 
 /// Plans a `.NET` for `iOS` Linux build, strictly enforcing `PublishAot=true` (`NativeAOT`).
@@ -2682,6 +3644,22 @@ pub fn plan_dotnet_ios_build(
     is_simulator: bool,
     xcode_stub_dir: &Path,
 ) -> Result<DotnetIosBuildPlan, XdevError> {
+    build_dotnet_ios_plan_internal(
+        project_dir,
+        configuration,
+        is_simulator,
+        xcode_stub_dir,
+        true,
+    )
+}
+
+fn build_dotnet_ios_plan_internal(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    is_simulator: bool,
+    xcode_stub_dir: &Path,
+    require_publish_aot: bool,
+) -> Result<DotnetIosBuildPlan, XdevError> {
     let Some(rel_csproj) = detect_dotnet_ios_csproj(project_dir)? else {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
@@ -2690,8 +3668,9 @@ pub fn plan_dotnet_ios_build(
     };
     let abs_csproj = project_dir.join(&rel_csproj);
     let xml = read_bounded_utf8(&abs_csproj, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
-    let meta = parse_dotnet_csproj(&xml, &abs_csproj)?;
-    if !meta.publish_aot {
+    let props = collect_msbuild_properties(&abs_csproj);
+    let meta = parse_dotnet_csproj_with_props(&xml, &abs_csproj, &props)?;
+    if require_publish_aot && !meta.publish_aot {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
             format!(
@@ -2728,7 +3707,7 @@ pub fn plan_dotnet_ios_build(
         target_framework: meta.ios_tfm,
         runtime_identifier: rid.to_owned(),
         configuration,
-        publish_aot: true,
+        publish_aot: meta.publish_aot,
         is_maui: meta.is_maui,
         application_id: meta.application_id,
         application_title: meta.application_title,
@@ -2770,13 +3749,65 @@ fn build_dotnet_args(
 }
 
 fn extract_xml_element_text(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
+    extract_all_xml_element_texts(xml, tag)
+        .into_iter()
+        .map(|(_, text)| text)
+        .next()
+}
+
+fn extract_all_xml_element_texts(xml: &str, tag: &str) -> Vec<(String, String)> {
+    let mut results = Vec::new();
+    let needle = format!("<{tag}");
     let close = format!("</{tag}>");
-    let start = xml.find(&open)?;
-    let rest = xml.get(start + open.len()..)?;
-    let end = rest.find(&close)?;
-    let val = rest.get(..end)?.trim();
-    (!val.is_empty()).then(|| val.to_owned())
+    let mut idx = 0usize;
+
+    while idx < xml.len() && results.len() < 256 {
+        let Some(hit_off) = xml.get(idx..).and_then(|s| s.find(&needle)) else {
+            break;
+        };
+        let lt = idx + hit_off;
+        if let Some(comment_end) = skip_if_xml_comment_before(xml, idx, lt) {
+            idx = comment_end;
+            continue;
+        }
+        let after_tag = lt + needle.len();
+        let next_ch = xml.get(after_tag..).and_then(|s| s.chars().next());
+        if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
+            idx = after_tag;
+            continue;
+        }
+        let Some(gt_off) = xml.get(after_tag..).and_then(|s| s.find('>')) else {
+            break;
+        };
+        let attrs = xml.get(after_tag..after_tag + gt_off).unwrap_or("").trim();
+        let content_start = after_tag + gt_off + 1;
+        if attrs.ends_with('/') {
+            idx = content_start;
+            continue;
+        }
+        let Some(end_off) = xml.get(content_start..).and_then(|s| s.find(&close)) else {
+            idx = content_start;
+            continue;
+        };
+        let val = xml
+            .get(content_start..content_start + end_off)
+            .unwrap_or("")
+            .trim();
+        if !val.is_empty() {
+            results.push((attrs.to_owned(), val.to_owned()));
+        }
+        idx = content_start + end_off + close.len();
+    }
+    results
+}
+
+fn skip_if_xml_comment_before(xml: &str, start: usize, target: usize) -> Option<usize> {
+    let slice = xml.get(start..target)?;
+    let c_off = slice.rfind("<!--")?;
+    let c_abs = start + c_off;
+    let close_rel = xml.get(c_abs + 4..).and_then(|s| s.find("-->"))?;
+    let close_abs = c_abs + 4 + close_rel + 3;
+    (close_abs > target).then_some(close_abs)
 }
 
 // ---------------------------------------------------------------------------
@@ -3253,7 +4284,8 @@ pub fn plan_fastlane(
 /// # Errors
 ///
 /// Returns [`XdevError`] with `ErrorCode::StageUnimplemented` when `WORKSPACE`, `WORKSPACE.bazel`,
-/// `MODULE.bazel`, `BUILD.bazel`, or `BUILD` loads `rules_apple`.
+/// `MODULE.bazel`, `BUILD.bazel`, or `BUILD` loads `rules_apple` (directly, in-tree via
+/// `//apple:ios.bzl`, or in an ancestor Bazel workspace manifest above a package `BUILD` file).
 pub fn check_bazel_rules_apple_unsupported(project_dir: &Path) -> Result<(), XdevError> {
     const BAZEL_FILES: [&str; 5] = [
         "WORKSPACE",
@@ -3268,8 +4300,53 @@ pub fn check_bazel_rules_apple_unsupported(project_dir: &Path) -> Result<(), Xde
             continue;
         }
         let text = read_bounded_utf8(&path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
-        if text.contains("rules_apple") || text.contains("build_bazel_rules_apple") {
+        if bazel_manifest_uses_rules_apple(name, &text) {
             return Err(bazel_rules_apple_refusal_error(&path));
+        }
+    }
+    let has_package_build =
+        project_dir.join("BUILD").is_file() || project_dir.join("BUILD.bazel").is_file();
+    if has_package_build {
+        check_bazel_ancestor_workspaces(project_dir)?;
+    }
+    Ok(())
+}
+
+fn bazel_manifest_uses_rules_apple(file_name: &str, text: &str) -> bool {
+    if text.contains("rules_apple") || text.contains("build_bazel_rules_apple") {
+        return true;
+    }
+    if matches!(file_name, "BUILD" | "BUILD.bazel") {
+        let loads_apple_bzl = [
+            "//apple:ios.bzl",
+            "//apple:macos.bzl",
+            "//apple:tvos.bzl",
+            "//apple:watchos.bzl",
+            "//apple:visionos.bzl",
+        ]
+        .iter()
+        .any(|pat| text.contains(pat));
+        let uses_apple_rule = text.contains("ios_application(") || text.contains("ios_unit_test(");
+        return loads_apple_bzl && uses_apple_rule;
+    }
+    false
+}
+
+fn check_bazel_ancestor_workspaces(project_dir: &Path) -> Result<(), XdevError> {
+    const WORKSPACE_FILES: [&str; 3] = ["WORKSPACE", "WORKSPACE.bazel", "MODULE.bazel"];
+    for ancestor in project_dir.ancestors().skip(1).take(6) {
+        for name in WORKSPACE_FILES {
+            let path = ancestor.join(name);
+            if !path.is_file() {
+                continue;
+            }
+            let text = read_bounded_utf8(&path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
+            if text.contains("rules_apple") || text.contains("build_bazel_rules_apple") {
+                return Err(bazel_rules_apple_refusal_error(&path));
+            }
+        }
+        if ancestor.join(".git").exists() {
+            break;
         }
     }
     Ok(())
@@ -3704,5 +4781,299 @@ mod tests {
         )
         .unwrap();
         assert_eq!(xg_plan.container_kind, XcodeContainerKind::XcodeGenSpec);
+    }
+
+    #[test]
+    fn detects_and_plans_kmp_alias_dot_and_convention_plugin_multiline_settings() {
+        let dir = TempDir::new().unwrap();
+
+        // Shape 1: KaMPKit-style `alias(libs.plugins.kotlin.multiplatform)` + `ios/*.xcodeproj`.
+        let kamp = dir.path().join("kamp");
+        fs::create_dir_all(kamp.join("shared")).unwrap();
+        fs::create_dir_all(kamp.join("ios/KaMP.xcodeproj")).unwrap();
+        fs::write(
+            kamp.join("ios/KaMP.xcodeproj/project.pbxproj"),
+            "// !$*UTF8*$!\n{ objects = {}; }\n",
+        )
+        .unwrap();
+        fs::write(
+            kamp.join("build.gradle.kts"),
+            "plugins {\n  alias(libs.plugins.kotlin.multiplatform) apply false\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            kamp.join("shared/build.gradle.kts"),
+            "plugins {\n  alias(libs.plugins.kotlin.multiplatform)\n}\nkotlin {\n  listOf(iosX64(), iosArm64(), iosSimulatorArm64()).forEach {\n    it.binaries.framework { isStatic = false }\n  }\n}\n",
+        )
+        .unwrap();
+        let kamp_tools = inspect_ecosystem_tools(&kamp).unwrap();
+        assert_eq!(
+            kamp_tools.kmp_gradle.as_deref(),
+            Some(Path::new("shared/build.gradle.kts"))
+        );
+        let kamp_plan = plan_kmp_build(&kamp, BuildConfiguration::Debug).unwrap();
+        assert_eq!(kamp_plan.module_path, ":shared");
+        assert_eq!(kamp_plan.link_kind, KmpFrameworkLinkKind::Dynamic);
+        assert_eq!(kamp_plan.ios_app_dir, Some(kamp.join("ios")));
+
+        // Shape 2: Tivi-style convention plugin + multiline `include(...)` + `includeGroupByRegex`.
+        let conv = dir.path().join("tivi");
+        let conv_pkg = conv.join("gradle/build-logic/convention/src/main/kotlin/app/demo/gradle");
+        fs::create_dir_all(&conv_pkg).unwrap();
+        fs::create_dir_all(conv.join("core/base")).unwrap();
+        fs::create_dir_all(conv.join("shared/prod")).unwrap();
+        fs::create_dir_all(conv.join("ios-app")).unwrap();
+        fs::write(
+            conv.join("settings.gradle.kts"),
+            "pluginManagement { includeBuild(\"gradle/build-logic\"); repositories { google { content { includeGroupByRegex(\"com\\\\.android.*\") } } } }\ninclude(\n  \":core:base\",\n  \":shared:prod\",\n)\n",
+        )
+        .unwrap();
+        fs::write(
+            conv.join("gradle/build-logic/convention/build.gradle.kts"),
+            "gradlePlugin {\n  plugins {\n    register(\"kmp\") {\n      id = \"app.demo.kotlin.multiplatform\"\n      implementationClass = \"app.demo.gradle.KmpConvPlugin\"\n    }\n    register(\"cmp\") {\n      id = \"app.demo.compose\"\n      implementationClass = \"app.demo.gradle.ComposeConvPlugin\"\n    }\n  }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            conv_pkg.join("KmpConvPlugin.kt"),
+            "class KmpConvPlugin {\n  fun apply() { apply(\"org.jetbrains.kotlin.multiplatform\"); iosArm64(); iosSimulatorArm64() }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            conv_pkg.join("ComposeConvPlugin.kt"),
+            "class ComposeConvPlugin {\n  fun apply() { apply(\"org.jetbrains.compose\") }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            conv.join("core/base/build.gradle.kts"),
+            "plugins { id(\"app.demo.kotlin.multiplatform\") }\n",
+        )
+        .unwrap();
+        fs::write(
+            conv.join("shared/prod/build.gradle.kts"),
+            "plugins {\n  id(\"app.demo.kotlin.multiplatform\")\n  id(\"app.demo.compose\")\n}\nkotlin {\n  targets.withType<KotlinNativeTarget>().configureEach {\n    binaries.framework { isStatic = true; baseName = \"DemoKt\" }\n  }\n}\n",
+        )
+        .unwrap();
+        let conv_plan = plan_kmp_build(&conv, BuildConfiguration::Debug).unwrap();
+        assert_eq!(conv_plan.module_path, ":shared:prod");
+        assert_eq!(conv_plan.framework_name, "DemoKt");
+        assert!(conv_plan.is_compose_multiplatform);
+        assert_eq!(conv_plan.link_kind, KmpFrameworkLinkKind::Dynamic);
+        assert_eq!(conv_plan.ios_app_dir, Some(conv.join("ios-app")));
+    }
+
+    #[test]
+    fn detects_and_plans_cargo_workspace_with_cfg_ios_examples() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("objc2_ws");
+        fs::create_dir_all(ws.join("crates/core-lib/src")).unwrap();
+        fs::create_dir_all(ws.join("examples/app")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\n  \"crates/*\",\n  \"examples/*\",\n]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/core-lib/Cargo.toml"),
+            "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n[target.'cfg(target_os = \"ios\")'.dependencies]\nlibc = \"0.2\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("crates/core-lib/src/lib.rs"), "").unwrap();
+        fs::write(
+            ws.join("examples/app/Cargo.toml"),
+            "[package]\nname = \"examples-app\"\nversion = \"0.0.0\"\n[[example]]\nname = \"hello\"\npath = \"hello.rs\"\n[target.'cfg(any(target_os = \"ios\", target_os = \"tvos\"))'.dependencies]\nobjc2-ui-kit = \"0.3\"\n",
+        )
+        .unwrap();
+        fs::write(ws.join("examples/app/hello.rs"), "fn main() {}\n").unwrap();
+
+        let tools = inspect_ecosystem_tools(&ws).unwrap();
+        assert_eq!(tools.rust_framework, Some(RustIosFramework::GenericCargo));
+
+        let plan = plan_rust_ios_build(
+            &ws,
+            BuildConfiguration::Debug,
+            false,
+            &ws.join("shims"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.crate_dir, ws.join("examples/app"));
+        assert_eq!(plan.package_name, "examples-app");
+        assert_eq!(
+            plan.cargo_args,
+            vec!["build", "--examples", "--target", "aarch64-apple-ios"]
+        );
+    }
+
+    #[test]
+    fn detects_and_inspects_dotnet_subdirs_and_conditional_tfms() {
+        let dir = TempDir::new().unwrap();
+        let multi = dir.path().join("maui_samples");
+        fs::create_dir_all(multi.join("AppIntents/Sample")).unwrap();
+        fs::create_dir_all(multi.join("AppIntents/Sample.Binding")).unwrap();
+        fs::write(
+            multi.join("AppIntents/Sample.Binding/Sample.Binding.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0-ios</TargetFramework><IsBindingProject>true</IsBindingProject></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+        fs::write(
+            multi.join("AppIntents/Sample/Sample.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n    <UseMaui>true</UseMaui>\n    <TargetFrameworks>net10.0-android</TargetFrameworks>\n    <TargetFrameworks Condition=\"!$([MSBuild]::IsOSPlatform('linux'))\">$(TargetFrameworks);net10.0-ios;net10.0-maccatalyst</TargetFrameworks>\n    <SupportedOSPlatformVersion Condition=\"$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'ios'\">15.0</SupportedOSPlatformVersion>\n    <SupportedOSPlatformVersion Condition=\"$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'android'\">21.0</SupportedOSPlatformVersion>\n  </PropertyGroup>\n</Project>\n",
+        )
+        .unwrap();
+        let tools = inspect_ecosystem_tools(&multi).unwrap();
+        assert_eq!(
+            tools.dotnet_csproj.as_deref(),
+            Some(Path::new("AppIntents/Sample/Sample.csproj"))
+        );
+        let plan = inspect_dotnet_ios_plan(
+            &multi,
+            BuildConfiguration::Debug,
+            false,
+            &multi.join("Xcode"),
+        )
+        .unwrap();
+        assert_eq!(plan.target_framework, "net10.0-ios");
+        assert_eq!(plan.min_os_version.as_deref(), Some("15.0"));
+        assert!(!plan.publish_aot);
+        assert!(plan.is_maui);
+        assert_eq!(
+            plan_dotnet_ios_build(
+                &multi,
+                BuildConfiguration::Debug,
+                false,
+                &multi.join("Xcode")
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn detects_and_inspects_dotnet_msbuild_props_and_sparse_ios_fallback() {
+        let dir = TempDir::new().unwrap();
+        let avalonia = dir.path().join("avalonia");
+        fs::create_dir_all(avalonia.join("build")).unwrap();
+        fs::create_dir_all(avalonia.join("samples/Control.iOS")).unwrap();
+        fs::write(
+            avalonia.join("Directory.Build.props"),
+            "<Project><Import Project=\"$(MSBuildThisFileDirectory)/build/TargetFrameworks.props\"/></Project>\n",
+        )
+        .unwrap();
+        fs::write(
+            avalonia.join("build/TargetFrameworks.props"),
+            "<Project><PropertyGroup><AvsIOSTfm>net10.0-ios</AvsIOSTfm><AvsMinIOS>14.0</AvsMinIOS></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+        fs::write(
+            avalonia.join("samples/Control.iOS/Control.iOS.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$(AvsIOSTfm)</TargetFramework><SupportedOSPlatformVersion>$(AvsMinIOS)</SupportedOSPlatformVersion></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+        let av_plan = inspect_dotnet_ios_plan(
+            &avalonia.join("samples/Control.iOS"),
+            BuildConfiguration::Release,
+            false,
+            &avalonia.join("Xcode"),
+        )
+        .unwrap();
+        assert_eq!(av_plan.target_framework, "net10.0-ios");
+        assert_eq!(av_plan.min_os_version.as_deref(), Some("14.0"));
+
+        let sparse = dir.path().join("sparse_ios");
+        fs::create_dir_all(&sparse).unwrap();
+        fs::write(
+            sparse.join("Demo.iOS.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>$(AvsCurrentIOSTargetFramework)</TargetFramework></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+        fs::write(
+            sparse.join("Info.plist"),
+            "<plist><dict><key>LSRequiresIPhoneOS</key><true/></dict></plist>\n",
+        )
+        .unwrap();
+        let sp_plan = inspect_dotnet_ios_plan(
+            &sparse,
+            BuildConfiguration::Debug,
+            false,
+            &sparse.join("Xcode"),
+        )
+        .unwrap();
+        assert_eq!(sp_plan.target_framework, "net10.0-ios");
+    }
+
+    #[test]
+    fn rejects_in_tree_and_nested_bazel_rules_apple() {
+        let dir = TempDir::new().unwrap();
+        let pkg = dir.path().join("examples/ios/HelloWorldSwift");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(
+            pkg.join("BUILD"),
+            "load(\"//apple:ios.bzl\", \"ios_application\")\nios_application(name = \"HelloWorldSwift\")\n",
+        )
+        .unwrap();
+        let err = check_bazel_rules_apple_unsupported(&pkg).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::StageUnimplemented);
+
+        let nested = dir.path().join("workspace_root/submodules/App");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(
+            dir.path().join("workspace_root/MODULE.bazel"),
+            "module(name = \"rules_apple\", version = \"0\")\n",
+        )
+        .unwrap();
+        fs::write(nested.join("BUILD.bazel"), "cc_library(name = \"lib\")\n").unwrap();
+        let nested_err = check_bazel_rules_apple_unsupported(&nested).unwrap_err();
+        assert_eq!(nested_err.code(), ErrorCode::StageUnimplemented);
+    }
+
+    #[test]
+    fn detects_and_plans_external_kmp_convention_plugin() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("gradle")).unwrap();
+        fs::create_dir_all(dir.path().join("core/base")).unwrap();
+        fs::create_dir_all(dir.path().join("ios-framework")).unwrap();
+        fs::create_dir_all(dir.path().join("ios/App.xcodeproj")).unwrap();
+        fs::write(
+            dir.path().join("gradle/libs.versions.toml"),
+            "[plugins]\nmultiplatform = { id = \"org.jetbrains.kotlin.multiplatform\", version = \"2.1\" }\napp-kmp = { id = \"io.example.gradle.plugins.multiplatform\", version = \"1.0\" }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("settings.gradle.kts"),
+            "include(\n  \":core:base\",\n  \":ios-framework\",\n)\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("build.gradle.kts"),
+            "plugins {\n  alias(libs.plugins.multiplatform) apply false\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("core/base/build.gradle.kts"),
+            "plugins { alias(libs.plugins.app.kmp) }\nscaffold { addAndroidTarget() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("ios-framework/build.gradle.kts"),
+            "plugins { alias(libs.plugins.app.kmp) }\nscaffold { addIosTargetsWithXcFramework(frameworkName = \"TvManiac\") }\n",
+        )
+        .unwrap();
+
+        let tools = inspect_ecosystem_tools(dir.path()).unwrap();
+        assert_eq!(
+            tools.kmp_gradle.as_deref(),
+            Some(Path::new("ios-framework/build.gradle.kts"))
+        );
+        let plan = plan_kmp_build(dir.path(), BuildConfiguration::Debug).unwrap();
+        assert_eq!(plan.framework_name, "TvManiac");
+        assert_eq!(plan.module_path, ":ios-framework");
+        assert_eq!(
+            plan.gradle_tasks,
+            vec![
+                ":ios-framework:compileKotlinIosArm64",
+                ":ios-framework:linkDebugFrameworkIosArm64"
+            ]
+        );
     }
 }
