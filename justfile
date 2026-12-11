@@ -19,6 +19,13 @@ scripts-check:
     sh -n scripts/build-release.sh
     sh -n scripts/corpus-gate0.sh
     scripts/corpus-gate0.sh --validate-only
+    sh -n scripts/corpus-gate1.sh
+    sh -n scripts/corpus-gates-2-3.sh
+
+# Run hermetic offline Stage 6 Gates 2-3 qualification rehearsal
+corpus-rehearsal *args:
+    cargo build --offline --bin xdev
+    scripts/corpus-gates-2-3.sh --xdev-bin ./target/debug/xdev {{args}}
 
 # Run full offline verification suite
 check: rust-check hygiene-check scripts-check
