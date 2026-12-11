@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+mod cmd_ecosystem;
+
 use std::fs;
 use std::io::{self, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -44,12 +46,13 @@ mod cmd_sim;
     clippy::disallowed_methods,
     reason = "binary entry point boundary captures argv, working directory, and EnvSnapshot once"
 )]
-fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot) {
+fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot, Option<PathBuf>) {
     let args = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let xdev_exe = std::env::current_exe().ok();
     let env = EnvSnapshot {
         path: std::env::var("PATH").unwrap_or_default(),
         home: std::env::var_os("HOME").map(PathBuf::from),
@@ -73,12 +76,15 @@ fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot) {
         xdev_build_dir: std::env::var_os("XDEV_BUILD_DIR").map(PathBuf::from),
         xdev_cache_dir: std::env::var_os("XDEV_CACHE_DIR").map(PathBuf::from),
     };
-    (args, cwd, env)
+    (args, cwd, env, xdev_exe)
 }
 
 fn main() -> ExitCode {
-    let (args, cwd, env) = collect_process_inputs();
-    let wants_json = args.iter().any(|arg| arg == "--json");
+    let (args, cwd, env, xdev_exe) = collect_process_inputs();
+    let wants_json = args.iter().any(|arg| {
+        arg == "--json"
+            || (args.first().map(String::as_str) == Some("xcodebuild") && arg == "-json")
+    });
     let output_format = if wants_json {
         OutputFormat::Json
     } else {
@@ -87,66 +93,90 @@ fn main() -> ExitCode {
     let host = HostPlatform::current();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
+    let eco_ctx = cmd_ecosystem::ExecContext {
+        host,
+        env: &env,
+        xdev_exe: xdev_exe.as_deref(),
+    };
 
     let code = match parse_command(&args, &cwd) {
-        Ok(Command::Doctor {
-            project_dir,
-            output_format: fmt,
-        }) => run_doctor(
-            project_dir.as_deref(),
-            &cwd,
-            host,
-            &env,
-            fmt,
-            &mut stdout,
-            &mut stderr,
-        ),
-        Ok(Command::Devices { output_format: fmt }) => {
-            run_devices(&env, fmt, &mut stdout, &mut stderr)
+        Ok(command) => {
+            if let Some(eco_code) = cmd_ecosystem::try_dispatch_ecosystem_command(
+                &command,
+                &eco_ctx,
+                &mut stdout,
+                &mut stderr,
+            ) {
+                eco_code
+            } else {
+                dispatch_core_command(&command, &cwd, &eco_ctx, &mut stdout, &mut stderr)
+            }
         }
-        Ok(Command::Fingerprint {
-            project_dir,
-            configuration,
-            output_format: fmt,
-        }) => run_fingerprint(
-            &project_dir,
-            configuration,
-            host,
-            &env,
-            fmt,
-            &mut stdout,
-            &mut stderr,
-        ),
-        Ok(Command::Plan {
-            project_dir,
-            configuration,
-            output_format: fmt,
-        }) => run_plan(
-            &project_dir,
-            configuration,
-            host,
-            &env,
-            fmt,
-            &mut stdout,
-            &mut stderr,
-        ),
-        Ok(Command::RunIos(options)) => {
-            run_ios_command(&options, host, &env, &mut stdout, &mut stderr)
-        }
-        Ok(Command::Start(options)) => {
-            run_start_command(&options, host, &env, &mut stdout, &mut stderr)
-        }
-        Ok(Command::Sim(sim_cmd)) => {
-            cmd_sim::run_sim_command(&sim_cmd, host, &env, &mut stdout, &mut stderr)
-        }
-        Ok(Command::Test(test_opts)) => {
-            cmd_sim::run_test_command(&test_opts, host, &env, &mut stdout, &mut stderr)
-        }
-        Ok(other) => execute(&other, host, &mut stdout, &mut stderr),
         Err(err) => emit_error(&err, output_format, &mut stdout, &mut stderr),
     };
 
     ExitCode::from(code)
+}
+
+fn dispatch_core_command(
+    command: &Command,
+    cwd: &Path,
+    ctx: &cmd_ecosystem::ExecContext<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match command {
+        Command::Doctor {
+            project_dir,
+            output_format: fmt,
+        } => run_doctor(
+            project_dir.as_deref(),
+            cwd,
+            ctx.host,
+            ctx.env,
+            *fmt,
+            stdout,
+            stderr,
+        ),
+        Command::Devices { output_format: fmt } => run_devices(ctx.env, *fmt, stdout, stderr),
+        Command::Fingerprint {
+            project_dir,
+            configuration,
+            output_format: fmt,
+        } => run_fingerprint(
+            project_dir,
+            *configuration,
+            ctx.host,
+            ctx.env,
+            *fmt,
+            stdout,
+            stderr,
+        ),
+        Command::Plan {
+            project_dir,
+            configuration,
+            output_format: fmt,
+        } => run_plan(
+            project_dir,
+            *configuration,
+            ctx.host,
+            ctx.env,
+            *fmt,
+            stdout,
+            stderr,
+        ),
+        Command::RunIos(options) => {
+            run_ios_command(options, ctx.host, ctx.env, ctx.xdev_exe, stdout, stderr)
+        }
+        Command::Start(options) => run_start_command(options, ctx.host, ctx.env, stdout, stderr),
+        Command::Sim(sim_cmd) => {
+            cmd_sim::run_sim_command(sim_cmd, ctx.host, ctx.env, stdout, stderr)
+        }
+        Command::Test(test_opts) => {
+            cmd_sim::run_test_command(test_opts, ctx.host, ctx.env, stdout, stderr)
+        }
+        other => execute(other, ctx.host, stdout, stderr),
+    }
 }
 
 fn run_doctor(
@@ -197,7 +227,14 @@ fn evaluate_doctor_readiness(
 }
 
 fn project_podspecs_need_ruby(project_dir: &Path, kind: ProjectKind) -> bool {
-    if matches!(kind, ProjectKind::NitroUi | ProjectKind::SwiftPackage) {
+    if matches!(
+        kind,
+        ProjectKind::NitroUi
+            | ProjectKind::SwiftPackage
+            | ProjectKind::KotlinMultiplatform
+            | ProjectKind::RustIos
+            | ProjectKind::DotnetIos
+    ) {
         return false;
     }
     let ios_dir = project_dir.join("ios");
@@ -446,6 +483,7 @@ fn run_ios_command(
     options: &RunIosOptions,
     host: HostPlatform,
     env: &EnvSnapshot,
+    xdev_exe: Option<&Path>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
@@ -494,7 +532,12 @@ fn run_ios_command(
         return run_dev_client_cli(summary.kind, ipa_path, options, host, env, stdout, stderr);
     }
 
-    let build_exit = run_linux_kind_build(summary.kind, options, &probe, env, stdout, stderr);
+    let eco_ctx = cmd_ecosystem::ExecContext {
+        host,
+        env,
+        xdev_exe,
+    };
+    let build_exit = run_linux_kind_build(summary.kind, options, &probe, &eco_ctx, stdout, stderr);
     if build_exit != EXIT_OK || !should_auto_start_metro(summary.kind, options) {
         return build_exit;
     }
@@ -512,23 +555,34 @@ fn run_linux_kind_build(
     kind: ProjectKind,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
-    env: &EnvSnapshot,
+    eco_ctx: &cmd_ecosystem::ExecContext<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
     match kind {
-        ProjectKind::Expo => match run_linux_expo_build(options, probe, env) {
+        ProjectKind::Expo => match run_linux_expo_build(options, probe, eco_ctx.env) {
             Ok(report) => emit_json_or_human_build(&report, options.output_format, stdout),
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
         },
-        ProjectKind::NitroUi => match run_linux_nitro_ui_build(options, probe, env) {
+        ProjectKind::NitroUi => match run_linux_nitro_ui_build(options, probe, eco_ctx.env) {
             Ok(report) => emit_json_or_human_nitro_build(&report, options.output_format, stdout),
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
         },
-        ProjectKind::BareReactNative => match run_linux_bare_rn_build(options, probe, env) {
-            Ok(report) => emit_json_or_human_bare_rn_build(&report, options.output_format, stdout),
-            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-        },
+        ProjectKind::BareReactNative => {
+            match run_linux_bare_rn_build(options, probe, eco_ctx.env) {
+                Ok(report) => {
+                    emit_json_or_human_bare_rn_build(&report, options.output_format, stdout)
+                }
+                Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+            }
+        }
+        ProjectKind::XcodeProject
+        | ProjectKind::Flutter
+        | ProjectKind::KotlinMultiplatform
+        | ProjectKind::RustIos
+        | ProjectKind::DotnetIos => cmd_ecosystem::run_linux_ecosystem_run_ios(
+            kind, options, probe, eco_ctx, stdout, stderr,
+        ),
         ProjectKind::SwiftPackage => {
             let err = XdevError::new(
                 ErrorCode::StageUnimplemented,

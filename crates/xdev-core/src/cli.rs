@@ -3,10 +3,14 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::cli_ecosystem::{
+    PodsAction, parse_carthage_args, parse_fastlane_args, parse_pods_args, parse_xcodebuild_command,
+};
 use crate::cli_run_ios::parse_run_ios_args;
 use crate::cli_sim::{parse_sim_command, parse_test_args};
 use crate::cli_start::parse_start_args;
 use crate::detect::detect_project;
+use crate::ecosystem::{CarthageAction, XcodebuildCommand};
 use crate::error::{ErrorCode, XdevError};
 use crate::model::{
     BuildConfiguration, HostPlatform, OutputFormat, ProjectSummary, RunIosOptions, StartOptions,
@@ -88,6 +92,42 @@ pub enum Command {
     Sim(SimCommand),
     /// Run `XCTest` / `XCUITest` suites on a simulator with optional coverage and `JUnit` reports.
     Test(TestOptions),
+    /// Run `xcodebuild` stand-in (`SwiftBuild` on Linux, `/usr/bin/xcodebuild` on macOS).
+    Xcodebuild {
+        /// Raw command-line arguments preserved for transparent macOS passthrough.
+        raw_args: Vec<String>,
+        /// Working directory for resolving `.xcworkspace` / `.xcodeproj`.
+        cwd: PathBuf,
+        /// Parsed `xcodebuild` flags and actions.
+        parsed: XcodebuildCommand,
+    },
+    /// Run a `Fastlane` lane with `xcodebuild` stand-in shims on Linux or passthrough on macOS.
+    Fastlane {
+        /// Lane name inside `fastlane/Fastfile`.
+        lane: String,
+        /// Project directory containing `fastlane/Fastfile`.
+        project_dir: PathBuf,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Run `Carthage` (`bootstrap`, `update`, or `plan`) with isolated shims on Linux or passthrough.
+    Carthage {
+        /// `Carthage` action (`bootstrap`, `update`, or `plan`).
+        action: CarthageAction,
+        /// Project directory containing `Cartfile` / `Cartfile.resolved`.
+        project_dir: PathBuf,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Run `CocoaPods` (`install` or `plan`) with isolated shims on Linux or passthrough on macOS.
+    Pods {
+        /// `CocoaPods` action (`install` or `plan`).
+        action: PodsAction,
+        /// Project directory containing `Podfile` or `ios/Podfile`.
+        project_dir: PathBuf,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) without reading ambient process globals.
@@ -133,12 +173,16 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         }
         "sim" => parse_sim_command(rest),
         "test" => parse_test_args(rest, default_dir),
+        "xcodebuild" => parse_xcodebuild_command(rest, default_dir),
+        "fastlane" => parse_fastlane_args(rest, default_dir),
+        "carthage" => parse_carthage_args(rest, default_dir),
+        "pods" => parse_pods_args(rest, default_dir),
         unknown => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, --help, --version",
+            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, --help, --version",
         )),
     }
 }
@@ -421,19 +465,6 @@ pub fn execute(
             project_dir,
             output_format,
         } => run_detect(project_dir, host, *output_format, stdout, stderr),
-        Command::Doctor { output_format, .. }
-        | Command::Devices { output_format }
-        | Command::Test(TestOptions { output_format, .. }) => {
-            let subcmd = match command {
-                Command::Doctor { .. } => "doctor",
-                Command::Devices { .. } => "devices",
-                _ => "test",
-            };
-            emit_runtime_only_error(subcmd, *output_format, stdout, stderr)
-        }
-        Command::Sim(sim_cmd) => {
-            emit_runtime_only_error("sim", sim_cmd.output_format(), stdout, stderr)
-        }
         Command::Fingerprint {
             project_dir,
             configuration,
@@ -446,9 +477,6 @@ pub fn execute(
             stdout,
             stderr,
         ),
-        Command::Plan { .. } | Command::RunIos(_) | Command::Start(_) => {
-            execute_stage_gated_command(command, host, stdout, stderr)
-        }
         Command::VerifyBundle {
             app_bundle,
             executable_name,
@@ -462,16 +490,29 @@ pub fn execute(
             stdout,
             stderr,
         ),
+        other => execute_runtime_or_stage_gated(other, host, stdout, stderr),
     }
 }
 
-fn execute_stage_gated_command(
+fn execute_runtime_or_stage_gated(
     command: &Command,
     host: HostPlatform,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
     match command {
+        Command::Doctor { output_format, .. } => {
+            emit_runtime_only_error("doctor", *output_format, stdout, stderr)
+        }
+        Command::Devices { output_format } => {
+            emit_runtime_only_error("devices", *output_format, stdout, stderr)
+        }
+        Command::Sim(sim_cmd) => {
+            emit_runtime_only_error("sim", sim_cmd.output_format(), stdout, stderr)
+        }
+        Command::Test(TestOptions { output_format, .. }) => {
+            emit_runtime_only_error("test", *output_format, stdout, stderr)
+        }
         Command::Plan {
             project_dir,
             output_format,
@@ -503,7 +544,30 @@ fn execute_stage_gated_command(
             stdout,
             stderr,
         ),
-        _ => EXIT_ERROR,
+        Command::Xcodebuild { parsed, .. } => emit_runtime_only_error(
+            "xcodebuild",
+            if parsed.json {
+                OutputFormat::Json
+            } else {
+                OutputFormat::Human
+            },
+            stdout,
+            stderr,
+        ),
+        Command::Fastlane { output_format, .. } => {
+            emit_runtime_only_error("fastlane", *output_format, stdout, stderr)
+        }
+        Command::Carthage { output_format, .. } => {
+            emit_runtime_only_error("carthage", *output_format, stdout, stderr)
+        }
+        Command::Pods { output_format, .. } => {
+            emit_runtime_only_error("pods", *output_format, stdout, stderr)
+        }
+        Command::Help
+        | Command::Version
+        | Command::Detect { .. }
+        | Command::Fingerprint { .. }
+        | Command::VerifyBundle { .. } => EXIT_OK,
     }
 }
 
@@ -816,6 +880,10 @@ USAGE:\n\
   xdev start [dir] [options]\n\
   xdev sim <list|boot|shutdown|clone|pair|unpair|install|launch|logs> ... [--json]\n\
   xdev test [dir] [--device <sim>] [--os <os>] [--arch x86_64|arm64] [--xctest-bundle <path>] [--coverage] [--profdata-out <path>] [--lcov-out <path>] [--junit-out <path>] [--json]\n\
+  xdev xcodebuild [args...]\n\
+  xdev fastlane <lane> [dir] [--json]\n\
+  xdev carthage <bootstrap|update|plan> [dir] [--json]\n\
+  xdev pods <install|plan> [dir] [--json]\n\
   xdev --help | --version\n\
 \n\
 RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path):\n\

@@ -59,9 +59,14 @@ pub fn plan_linux_dev_server(
             let bun = require_bin(bun_bin, "bun")?;
             Ok(plan_nitro_ui_dev_server(bun, options, advertise_host))
         }
-        ProjectKind::SwiftPackage => Err(XdevError::new(
+        ProjectKind::SwiftPackage
+        | ProjectKind::XcodeProject
+        | ProjectKind::Flutter
+        | ProjectKind::KotlinMultiplatform
+        | ProjectKind::RustIos
+        | ProjectKind::DotnetIos => Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            "SwiftPackage projects do not have a JavaScript dev server",
+            format!("{kind:?} projects do not have a JavaScript dev server"),
         )),
     }
 }

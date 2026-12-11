@@ -11,6 +11,11 @@ use std::process::{Command, Stdio};
 
 use xdev_core::autolinking::{parse_expo_autolinking, parse_rn_autolinking};
 use xdev_core::detect::detect_project;
+use xdev_core::ecosystem::{
+    DotnetIosBuildPlan, FlutterBuildPlan, KmpBuildPlan, RustIosBuildPlan, SwiftBuildPlan,
+    XcodebuildCommand, plan_dotnet_ios_build, plan_flutter_build, plan_kmp_build,
+    plan_rust_ios_build, plan_swift_build,
+};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{NativeBuildCache, NativeFingerprint, compute_native_fingerprint};
 use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
@@ -48,6 +53,21 @@ pub struct BuildPlanReport {
     pub remote_packages: Vec<String>,
     /// Any native packages lacking a valid build strategy (empty when 100% covered).
     pub pending_packages: Vec<String>,
+    /// Resolved `SwiftBuild` plan when `project.kind == ProjectKind::XcodeProject`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swift_build: Option<SwiftBuildPlan>,
+    /// Resolved `Flutter` build plan when `project.kind == ProjectKind::Flutter`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flutter: Option<FlutterBuildPlan>,
+    /// Resolved `Kotlin` Multiplatform plan when `project.kind == ProjectKind::KotlinMultiplatform`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kmp: Option<KmpBuildPlan>,
+    /// Resolved `Rust` iOS plan when `project.kind == ProjectKind::RustIos`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rust_ios: Option<RustIosBuildPlan>,
+    /// Resolved `.NET` for `iOS` plan when `project.kind == ProjectKind::DotnetIos`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dotnet_ios: Option<DotnetIosBuildPlan>,
 }
 
 /// Computes a 100% read-only Build Graph plan for `project_dir`.
@@ -85,28 +105,91 @@ pub fn plan_project_build(
         nitro_ui: None,
         remote_packages: Vec::new(),
         pending_packages: Vec::new(),
+        swift_build: None,
+        flutter: None,
+        kmp: None,
+        rust_ios: None,
+        dotnet_ios: None,
     };
 
+    populate_kind_specific_plan(project_dir, configuration, probe, &build_dir, &mut report)?;
+
+    Ok(report)
+}
+
+fn populate_kind_specific_plan(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    probe: &ToolchainProbe,
+    build_dir: &Path,
+    report: &mut BuildPlanReport,
+) -> Result<(), XdevError> {
     match report.project.kind {
         ProjectKind::Expo => {
-            populate_pbx_metadata(&project_dir.join("ios"), &mut report);
+            populate_pbx_metadata(&project_dir.join("ios"), report);
             if let Some(node) = probe.node_bin.as_deref() {
-                populate_expo_plan(node, project_dir, configuration, &mut report)?;
+                populate_expo_plan(node, project_dir, configuration, report)?;
             }
         }
         ProjectKind::BareReactNative => {
-            populate_pbx_metadata(&project_dir.join("ios"), &mut report);
+            populate_pbx_metadata(&project_dir.join("ios"), report);
             if let Some(node) = probe.node_bin.as_deref() {
-                populate_bare_rn_plan(node, project_dir, &mut report)?;
+                populate_bare_rn_plan(node, project_dir, report)?;
             }
         }
         ProjectKind::NitroUi => {
-            populate_nitro_ui_plan(project_dir, &mut report)?;
+            populate_nitro_ui_plan(project_dir, report)?;
+        }
+        ProjectKind::XcodeProject => {
+            populate_pbx_metadata(project_dir, report);
+            let toolset = probe
+                .darwin_sdk
+                .as_ref()
+                .map(|s| s.toolset_swb_json.as_path());
+            let cfg_str = match configuration {
+                BuildConfiguration::Debug => "Debug",
+                BuildConfiguration::Release => "Release",
+            };
+            let cmd = XcodebuildCommand {
+                configuration: Some(cfg_str.to_owned()),
+                sdk: Some("iphoneos".to_owned()),
+                ..XcodebuildCommand::default()
+            };
+            report.swift_build = Some(plan_swift_build(project_dir, &cmd, build_dir, toolset)?);
+        }
+        ProjectKind::Flutter => {
+            populate_pbx_metadata(&project_dir.join("ios"), report);
+            let fp = plan_flutter_build(project_dir, configuration)?;
+            if report.app_name.is_none() {
+                report.app_name = Some(fp.app_name.clone());
+            }
+            report.flutter = Some(fp);
+        }
+        ProjectKind::KotlinMultiplatform => {
+            let kp = plan_kmp_build(project_dir, configuration)?;
+            report.app_name = Some(kp.framework_name.clone());
+            report.kmp = Some(kp);
+        }
+        ProjectKind::RustIos => {
+            let shim_dir = build_dir.join("shims/rust");
+            let sdk_root = probe.darwin_sdk.as_ref().map(|s| s.sdk_root.as_path());
+            let rp = plan_rust_ios_build(project_dir, configuration, false, &shim_dir, sdk_root)?;
+            report.app_name = Some(rp.display_name.clone());
+            report.bundle_identifier = Some(rp.bundle_identifier.clone());
+            report.deployment_target = Some(rp.min_ios.clone());
+            report.rust_ios = Some(rp);
+        }
+        ProjectKind::DotnetIos => {
+            let stub_dir = build_dir.join("shims/dotnet/Xcode.app");
+            let dp = plan_dotnet_ios_build(project_dir, configuration, false, &stub_dir)?;
+            report.app_name.clone_from(&dp.application_title);
+            report.bundle_identifier.clone_from(&dp.application_id);
+            report.deployment_target.clone_from(&dp.min_os_version);
+            report.dotnet_ios = Some(dp);
         }
         ProjectKind::SwiftPackage => {}
     }
-
-    Ok(report)
+    Ok(())
 }
 
 fn populate_pbx_metadata(search_dir: &Path, report: &mut BuildPlanReport) {

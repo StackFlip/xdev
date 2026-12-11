@@ -1,0 +1,819 @@
+#![forbid(unsafe_code)]
+//! Hermetic integration tests for Stage 5.1 multi-framework builders, `xcodebuild` stand-in,
+//! `Fastlane` / `Carthage` / `CocoaPods` isolated shims, `macOS` passthrough plans, and
+//! negative-space security / manifest rejections.
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    use serde_json::Value;
+    use tempfile::TempDir;
+    use xdev_core::cli_ecosystem::PodsAction;
+    use xdev_core::ecosystem::CarthageAction;
+    use xdev_core::model::{
+        BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
+        InstallPolicy, OutputFormat, ProjectKind, RebundlePolicy, RunIosOptions,
+    };
+    use xdev_runtime::ecosystem::{
+        plan_carthage_macos_passthrough, plan_cocoapods_macos_passthrough,
+        plan_fastlane_macos_passthrough, plan_xcodebuild_macos_passthrough,
+    };
+    use xdev_runtime::passthrough::plan_run_ios_passthrough;
+    use xdev_runtime::toolchain::{EnvSnapshot, probe_toolchain};
+
+    fn xdev_bin() -> &'static str {
+        env!("CARGO_BIN_EXE_xdev")
+    }
+
+    struct HermeticEnv {
+        root: TempDir,
+        bin_dir: PathBuf,
+        sdk_bundle: PathBuf,
+        macho_fixture: PathBuf,
+    }
+
+    impl HermeticEnv {
+        fn new() -> Self {
+            let root = TempDir::new().unwrap();
+            let bin_dir = root.path().join("bin");
+            let sdk_bundle = root.path().join("darwin.artifactbundle");
+            let macho_fixture = root.path().join("minimal-arm64.macho");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::create_dir_all(root.path().join("home")).unwrap();
+            create_synthetic_darwin_sdk(&sdk_bundle);
+            fs::write(&macho_fixture, minimal_arm64_macho()).unwrap();
+            Self {
+                root,
+                bin_dir,
+                sdk_bundle,
+                macho_fixture,
+            }
+        }
+
+        fn cmd(&self, args: &[&str]) -> Output {
+            let path_val = format!("{}:/usr/bin:/bin", self.bin_dir.display());
+            Command::new(xdev_bin())
+                .args(args)
+                .env_clear()
+                .env("HOME", self.root.path().join("home"))
+                .env("XDG_DATA_HOME", self.root.path().join("xdg-data"))
+                .env("XDG_CACHE_HOME", self.root.path().join("xdg-cache"))
+                .env("XTOOLBOX_DARWIN_SDK", &self.sdk_bundle)
+                .env("XDEV_OFFLINE", "1")
+                .env("FIXTURE_MACHO", &self.macho_fixture)
+                .env("PATH", path_val)
+                .output()
+                .unwrap()
+        }
+
+        fn write_tool(&self, name: &str, body: &str) {
+            write_exec(&self.bin_dir, name, body);
+        }
+    }
+
+    fn write_exec(dir: &Path, name: &str, body: &str) {
+        fs::create_dir_all(dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    const fn minimal_arm64_macho() -> [u8; 32] {
+        [
+            0xcf, 0xfa, 0xed, 0xfe, // MH_MAGIC_64
+            0x0c, 0x00, 0x00, 0x01, // CPU_TYPE_ARM64
+            0x00, 0x00, 0x00, 0x00, // CPU_SUBTYPE_ARM64_ALL
+            0x02, 0x00, 0x00, 0x00, // MH_EXECUTE
+            0x00, 0x00, 0x00, 0x00, // ncmds = 0
+            0x00, 0x00, 0x00, 0x00, // sizeofcmds = 0
+            0x00, 0x00, 0x00, 0x00, // flags = 0
+            0x00, 0x00, 0x00, 0x00, // reserved = 0
+        ]
+    }
+
+    fn create_synthetic_darwin_sdk(bundle: &Path) {
+        fs::create_dir_all(bundle.join("toolset/bin")).unwrap();
+        fs::write(bundle.join("toolset-swb.json"), "{}").unwrap();
+        fs::write(bundle.join("toolset/bin/ld64.lld"), "").unwrap();
+        let sdk = bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk");
+        fs::create_dir_all(&sdk).unwrap();
+        fs::write(sdk.join("SDKSettings.json"), r#"{"Version": "27.0"}"#).unwrap();
+        let crt = bundle.join("usr/lib/clang/17/lib/darwin/libclang_rt.ios.a");
+        fs::create_dir_all(crt.parent().unwrap()).unwrap();
+        fs::create_dir_all(bundle.join("usr/lib/swift/iphoneos")).unwrap();
+        fs::write(crt, b"!<arch>\n").unwrap();
+        fs::write(
+            bundle.join("swift-sdk.json"),
+            r#"{"targetTriples":{"arm64-apple-ios":{"sdkRootPath":"Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk","swiftResourcesPath":"usr/lib/swift","librarySearchPaths":["usr/lib/swift/iphoneos"]}}}"#,
+        )
+        .unwrap();
+    }
+
+    fn run_json_ok(env: &HermeticEnv, args: &[&str]) -> Value {
+        let out = env.cmd(args);
+        assert!(
+            out.status.success(),
+            "xdev {args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stderr,
+            Vec::<u8>::new(),
+            "unexpected stderr for {args:?}"
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn create_xcode_project_fixture(dir: &Path, name: &str) {
+        let pbx = dir.join(format!("{name}.xcodeproj"));
+        fs::create_dir_all(&pbx).unwrap();
+        fs::write(
+            pbx.join("project.pbxproj"),
+            format!(
+                r#"// !$*UTF8*$!
+{{
+  rootObject = ROOT1;
+  objects = {{
+    ROOT1 = {{ isa = PBXProject; buildConfigurationList = CFGLIST; targets = (TGT1); }};
+    TGT1 = {{ isa = PBXNativeTarget; name = "{name}"; productType = "com.apple.product-type.application"; buildConfigurationList = TGTCFG; }};
+    CFGLIST = {{ isa = XCConfigurationList; buildConfigurations = (DBG1, REL1); }};
+    TGTCFG = {{ isa = XCConfigurationList; buildConfigurations = (DBG1, REL1); }};
+    DBG1 = {{ isa = XCBuildConfiguration; name = Debug; buildSettings = {{ PRODUCT_BUNDLE_IDENTIFIER = "dev.stackflip.{name}"; IPHONEOS_DEPLOYMENT_TARGET = "16.0"; }}; }};
+    REL1 = {{ isa = XCBuildConfiguration; name = Release; buildSettings = {{ PRODUCT_BUNDLE_IDENTIFIER = "dev.stackflip.{name}"; IPHONEOS_DEPLOYMENT_TARGET = "16.0"; }}; }};
+  }};
+}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn create_flutter_fixture(dir: &Path) {
+        fs::create_dir_all(dir.join("ios/Runner.xcodeproj")).unwrap();
+        fs::create_dir_all(dir.join("lib")).unwrap();
+        fs::write(
+            dir.join("pubspec.yaml"),
+            "name: shop_app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        fs::write(dir.join("lib/main.dart"), "void main() {}\n").unwrap();
+        fs::write(
+            dir.join("ios/Runner.xcodeproj/project.pbxproj"),
+            r#"PRODUCT_BUNDLE_IDENTIFIER = "dev.stackflip.shopapp";"#,
+        )
+        .unwrap();
+    }
+
+    fn create_kmp_fixture(dir: &Path) {
+        fs::create_dir_all(dir.join("shared/src/iosMain/kotlin")).unwrap();
+        fs::write(
+            dir.join("settings.gradle.kts"),
+            "rootProject.name = \"KmpDemo\"\ninclude(\":shared\")\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("shared/build.gradle.kts"),
+            "plugins { kotlin(\"multiplatform\"); id(\"org.jetbrains.compose\") }\nkotlin { iosArm64(); iosSimulatorArm64() }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("shared/src/iosMain/kotlin/App.kt"),
+            "fun hello() = \"hi\"\n",
+        )
+        .unwrap();
+    }
+
+    fn create_rust_ios_fixture(dir: &Path, framework: &str) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        match framework {
+            "tauri" => {
+                fs::write(dir.join("package.json"), "{\"name\":\"tauri-web\"}\n").unwrap();
+                fs::create_dir_all(dir.join("src-tauri/src")).unwrap();
+                fs::write(
+                    dir.join("src-tauri/Cargo.toml"),
+                    "[package]\nname = \"tauri_app\"\nversion = \"0.2.0\"\n",
+                )
+                .unwrap();
+                fs::write(dir.join("src-tauri/src/main.rs"), "fn main() {}\n").unwrap();
+                fs::write(
+                    dir.join("src-tauri/tauri.conf.json"),
+                    "{\"productName\":\"TauriApp\",\"identifier\":\"dev.stackflip.tauriapp\",\"version\":\"0.2.0\"}\n",
+                )
+                .unwrap();
+            }
+            "dioxus" => {
+                fs::write(
+                    dir.join("Cargo.toml"),
+                    "[package]\nname = \"dx_app\"\nversion = \"0.3.0\"\n[dependencies]\ndioxus = \"0.6\"\n",
+                )
+                .unwrap();
+                fs::write(
+                    dir.join("Dioxus.toml"),
+                    "[application]\nname = \"DioxusApp\"\n[bundle]\nidentifier = \"dev.stackflip.dxapp\"\n",
+                )
+                .unwrap();
+            }
+            _ => {
+                fs::write(
+                    dir.join("Cargo.toml"),
+                    "[package]\nname = \"bevy_game\"\nversion = \"0.4.0\"\n[dependencies]\nbevy = \"0.15\"\n",
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    fn create_dotnet_fixture(dir: &Path, publish_aot: bool) {
+        let aot_line = if publish_aot {
+            "    <PublishAot>true</PublishAot>\n"
+        } else {
+            ""
+        };
+        fs::write(
+            dir.join("SampleApp.csproj"),
+            format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net9.0-ios</TargetFramework>\n    <ApplicationId>dev.stackflip.dotnet</ApplicationId>\n    <ApplicationTitle>DotnetApp</ApplicationTitle>\n    <SupportedOSPlatformVersion>16.0</SupportedOSPlatformVersion>\n{aot_line}  </PropertyGroup>\n</Project>\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("Program.cs"), "Console.WriteLine(\"hi\");\n").unwrap();
+    }
+
+    fn make_run_ios_opts(project_dir: &Path, configuration: BuildConfiguration) -> RunIosOptions {
+        RunIosOptions {
+            project_dir: project_dir.to_path_buf(),
+            configuration,
+            device: DeviceSelector::GenericBuildOnly,
+            port: 8081,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: BuildCachePolicy::Reuse,
+            install: InstallPolicy::SkipInstall,
+            bundler: BundlerPolicy::Skip,
+            rebundle: RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: OutputFormat::Json,
+        }
+    }
+
+    #[test]
+    fn detect_and_plan_xcode_flutter_and_kmp() {
+        let env = HermeticEnv::new();
+
+        let xc = env.root.path().join("xc");
+        create_xcode_project_fixture(&xc, "Wave");
+        let ws = xc.join("Wave.xcworkspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("contents.xcworkspacedata"),
+            "<Workspace version=\"1.0\"><FileRef location=\"group:Wave.xcodeproj\"/></Workspace>",
+        )
+        .unwrap();
+        fs::write(xc.join("Podfile"), "platform :ios, '16.0'\n").unwrap();
+        fs::write(
+            xc.join("Cartfile"),
+            "github \"Alamofire/Alamofire\" ~> 5.9\n",
+        )
+        .unwrap();
+        fs::create_dir_all(xc.join("fastlane")).unwrap();
+        fs::write(xc.join("fastlane/Fastfile"), "lane :beta do\n  gym\nend\n").unwrap();
+
+        let det_xc = run_json_ok(&env, &["detect", xc.to_str().unwrap(), "--json"]);
+        assert_eq!(det_xc["kind"], "xcode_project");
+        assert_eq!(det_xc["ecosystem"]["has_cocoapods"], true);
+        assert_eq!(det_xc["ecosystem"]["has_carthage"], true);
+        assert_eq!(det_xc["ecosystem"]["has_fastlane"], true);
+        assert_eq!(
+            run_json_ok(&env, &["plan", xc.to_str().unwrap(), "--json"])["project"]["kind"],
+            "xcode_project"
+        );
+
+        let fl = env.root.path().join("flutter_proj");
+        create_flutter_fixture(&fl);
+        assert_eq!(
+            run_json_ok(&env, &["detect", fl.to_str().unwrap(), "--json"])["kind"],
+            "flutter"
+        );
+        assert_eq!(
+            run_json_ok(&env, &["plan", fl.to_str().unwrap(), "--json"])["flutter"]["app_name"],
+            "shop_app"
+        );
+
+        let kmp = env.root.path().join("kmp_proj");
+        create_kmp_fixture(&kmp);
+        assert_eq!(
+            run_json_ok(&env, &["detect", kmp.to_str().unwrap(), "--json"])["kind"],
+            "kotlin_multiplatform"
+        );
+        assert_eq!(
+            run_json_ok(&env, &["plan", kmp.to_str().unwrap(), "--json"])["kmp"]["requires_cadisable_min_frame_duration"],
+            true
+        );
+    }
+
+    #[test]
+    fn detect_and_plan_rust_and_dotnet() {
+        let env = HermeticEnv::new();
+
+        for (sub, fw) in [("tauri_p", "tauri"), ("dx_p", "dioxus"), ("bevy_p", "bevy")] {
+            let p = env.root.path().join(sub);
+            create_rust_ios_fixture(&p, fw);
+            let det = run_json_ok(&env, &["detect", p.to_str().unwrap(), "--json"]);
+            assert_eq!(det["kind"], "rust_ios");
+            assert_eq!(det["ecosystem"]["rust_framework"], fw);
+            assert_eq!(
+                run_json_ok(&env, &["plan", p.to_str().unwrap(), "--json"])["project"]["kind"],
+                "rust_ios"
+            );
+        }
+
+        let dn = env.root.path().join("dn_proj");
+        fs::create_dir_all(&dn).unwrap();
+        create_dotnet_fixture(&dn, true);
+        assert_eq!(
+            run_json_ok(&env, &["detect", dn.to_str().unwrap(), "--json"])["kind"],
+            "dotnet_ios"
+        );
+        assert_eq!(
+            run_json_ok(&env, &["plan", dn.to_str().unwrap(), "--json"])["dotnet_ios"]["publish_aot"],
+            true
+        );
+    }
+
+    #[test]
+    fn fingerprint_covers_ecosystem_source_roots() {
+        let env = HermeticEnv::new();
+        let fl = env.root.path().join("fl_fp");
+        create_flutter_fixture(&fl);
+        let fp1 = run_json_ok(&env, &["fingerprint", fl.to_str().unwrap(), "--json"]);
+        let fp2 = run_json_ok(&env, &["fingerprint", fl.to_str().unwrap(), "--json"]);
+        assert_eq!(fp1["sha256"], fp2["sha256"]);
+
+        fs::write(fl.join("lib/main.dart"), "void main() { print(42); }\n").unwrap();
+        let fp3 = run_json_ok(&env, &["fingerprint", fl.to_str().unwrap(), "--json"]);
+        assert_ne!(fp1["sha256"], fp3["sha256"]);
+
+        let rs = env.root.path().join("rs_fp");
+        create_rust_ios_fixture(&rs, "dioxus");
+        let rfp1 = run_json_ok(&env, &["fingerprint", rs.to_str().unwrap(), "--json"]);
+        fs::write(rs.join("src/main.rs"), "fn main() { let _ = 1; }\n").unwrap();
+        let rfp2 = run_json_ok(&env, &["fingerprint", rs.to_str().unwrap(), "--json"]);
+        assert_ne!(rfp1["sha256"], rfp2["sha256"]);
+    }
+
+    #[test]
+    fn xcodebuild_standin_queries_and_swbuild_execution() {
+        let env = HermeticEnv::new();
+        let proj = env.root.path().join("xc_app");
+        create_xcode_project_fixture(&proj, "Wave");
+        let pbx_str = proj.join("Wave.xcodeproj");
+
+        let ver = env.cmd(&["xcodebuild", "-version"]);
+        assert!(ver.status.success());
+        assert!(String::from_utf8_lossy(&ver.stdout).contains("Xcode 27.0"));
+
+        let sdks = run_json_ok(&env, &["xcodebuild", "-showsdks", "-json"]);
+        assert_eq!(sdks["mode"], "show_sdks");
+        assert_eq!(sdks["sdks"][0]["canonicalName"], "iphoneos27.0");
+
+        let list = run_json_ok(
+            &env,
+            &[
+                "xcodebuild",
+                "-project",
+                pbx_str.to_str().unwrap(),
+                "-list",
+                "-json",
+            ],
+        );
+        assert_eq!(list["list_report"]["targets"][0], "Wave");
+
+        let settings = run_json_ok(
+            &env,
+            &[
+                "xcodebuild",
+                "-project",
+                pbx_str.to_str().unwrap(),
+                "-showBuildSettings",
+                "-json",
+            ],
+        );
+        assert_eq!(
+            settings["build_settings"][0]["buildSettings"]["PRODUCT_BUNDLE_IDENTIFIER"],
+            "dev.stackflip.Wave"
+        );
+
+        let swb_log = env.root.path().join("swb.log");
+        env.write_tool(
+            "swbuild",
+            &format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$DARWIN_SDK_BUNDLE\" \"$PATH\" > \"{}\"\n",
+                swb_log.display()
+            ),
+        );
+        let build_res = run_json_ok(
+            &env,
+            &[
+                "xcodebuild",
+                "-project",
+                pbx_str.to_str().unwrap(),
+                "-scheme",
+                "Wave",
+                "build",
+                "-json",
+            ],
+        );
+        assert_eq!(build_res["executed_swbuild"], true);
+        let logged = fs::read_to_string(&swb_log).unwrap();
+        assert!(logged.contains("darwin.artifactbundle"));
+        assert!(logged.contains(".xdev/build/shims/swiftbuild"));
+    }
+
+    #[test]
+    fn fastlane_carthage_and_cocoapods_inject_isolated_shims() {
+        let env = HermeticEnv::new();
+        let proj = env.root.path().join("aux_app");
+        create_xcode_project_fixture(&proj, "AuxApp");
+        fs::create_dir_all(proj.join("fastlane")).unwrap();
+        fs::write(
+            proj.join("fastlane/Fastfile"),
+            "lane :beta do\n  gym\nend\n",
+        )
+        .unwrap();
+        fs::write(proj.join("Cartfile"), "github \"SnapKit/SnapKit\" ~> 5.7\n").unwrap();
+        fs::write(
+            proj.join("Podfile"),
+            "platform :ios, '16.0'\ntarget 'AuxApp' do\nend\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            run_json_ok(
+                &env,
+                &["carthage", "plan", proj.to_str().unwrap(), "--json"]
+            )["executed"],
+            false
+        );
+        assert_eq!(
+            run_json_ok(&env, &["pods", "plan", proj.to_str().unwrap(), "--json"])["executed"],
+            false
+        );
+
+        let log = env.root.path().join("aux.log");
+        let script = |label: &str| {
+            format!(
+                "#!/bin/sh\nxb=$(command -v xcodebuild)\nxc=$(command -v xcrun)\npl=$(command -v plutil)\nprintf '{label}|%s|%s|%s|%s|%s\\n' \"$XDEV_BIN\" \"$FL_SKIP_UPDATE_CHECK\" \"$xb\" \"$xc\" \"$pl\" >> \"{}\"\n",
+                log.display()
+            )
+        };
+        env.write_tool("fastlane", &script("fastlane"));
+        env.write_tool("carthage", &script("carthage"));
+        env.write_tool("pod", &script("pod"));
+
+        assert_eq!(
+            run_json_ok(
+                &env,
+                &["fastlane", "beta", proj.to_str().unwrap(), "--json"]
+            )["executed"],
+            true
+        );
+        assert_eq!(
+            run_json_ok(
+                &env,
+                &["carthage", "bootstrap", proj.to_str().unwrap(), "--json"]
+            )["executed"],
+            true
+        );
+        assert_eq!(
+            run_json_ok(&env, &["pods", "install", proj.to_str().unwrap(), "--json"])["executed"],
+            true
+        );
+
+        let recorded = fs::read_to_string(&log).unwrap();
+        assert!(recorded.contains(".xdev/build/shims/fastlane/xcodebuild"));
+        assert!(recorded.contains(".xdev/build/shims/carthage/xcrun"));
+        assert!(recorded.contains(".xdev/build/shims/cocoapods/plutil"));
+        assert!(!proj.join("node_modules").exists());
+    }
+
+    #[test]
+    fn run_ios_linux_xcode_project_with_cache_hit() {
+        let env = HermeticEnv::new();
+        let xc = env.root.path().join("run_xc");
+        create_xcode_project_fixture(&xc, "Wave");
+        env.write_tool(
+            "swbuild",
+            "#!/bin/sh\ndd=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--derived-data-path\" ]; then dd=\"$2\"; shift 2; else shift; fi\ndone\napp=\"$dd/Build/Products/Debug-iphoneos/Wave.app\"\nmkdir -p \"$app\"\ncp \"$FIXTURE_MACHO\" \"$app/Wave\"\nprintf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.Wave</string></dict></plist>' > \"$app/Info.plist\"\n",
+        );
+        let r1 = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                xc.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+        );
+        assert_eq!(r1["kind"], "xcode_project");
+        assert_eq!(r1["cache_hit"], false);
+        assert_eq!(r1["rpath_audit"]["binaries_checked"], 1);
+        let r2 = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                xc.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+        );
+        assert_eq!(r2["cache_hit"], true);
+    }
+
+    #[test]
+    fn run_ios_linux_flutter_with_cache_hit() {
+        let env = HermeticEnv::new();
+        let fl = env.root.path().join("run_fl");
+        create_flutter_fixture(&fl);
+        env.write_tool(
+            "flutter",
+            &format!(
+                "#!/bin/sh\napp=\"{}/build/ios/iphoneos/Runner.app\"\nmkdir -p \"$app\"\ncp \"$FIXTURE_MACHO\" \"$app/shop_app\"\nprintf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.shopapp</string></dict></plist>' > \"$app/Info.plist\"\n",
+                fl.display()
+            ),
+        );
+        let fr1 = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                fl.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+        );
+        assert_eq!(fr1["kind"], "flutter");
+        assert_eq!(fr1["rpath_audit"]["binaries_checked"], 1);
+        assert_ne!(fr1["notes"].as_array().unwrap().len(), 0);
+        let fr2 = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                fl.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+        );
+        assert_eq!(fr2["cache_hit"], true);
+    }
+
+    #[test]
+    fn run_ios_linux_kmp_and_rust_with_mock_tools() {
+        let env = HermeticEnv::new();
+
+        let kmp = env.root.path().join("run_kmp");
+        create_kmp_fixture(&kmp);
+        write_exec(
+            &kmp,
+            "gradlew",
+            "#!/bin/sh\n[ \"$KONAN_USE_INTERNAL_SERVER\" = \"true\" ] || exit 2\nmkdir -p build/bin/iosArm64\n",
+        );
+        let kr = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                kmp.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+        );
+        assert_eq!(kr["kind"], "kotlin_multiplatform");
+        assert_ne!(kr["notes"].as_array().unwrap().len(), 0);
+
+        let rs = env.root.path().join("run_rs");
+        create_rust_ios_fixture(&rs, "bevy");
+        env.write_tool(
+            "cargo",
+            "#!/bin/sh\nmkdir -p target/aarch64-apple-ios/debug\ncp \"$FIXTURE_MACHO\" target/aarch64-apple-ios/debug/bevy_game\n",
+        );
+        let rr = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                rs.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+        );
+        assert_eq!(rr["kind"], "rust_ios");
+        assert_eq!(rr["rpath_audit"]["binaries_checked"], 1);
+        let plist_text =
+            fs::read_to_string(Path::new(rr["artifact_path"].as_str().unwrap()).join("Info.plist"))
+                .unwrap();
+        assert!(plist_text.contains("RustSceneAdapter"));
+    }
+
+    #[test]
+    fn run_ios_linux_dotnet_with_mock_tool() {
+        let env = HermeticEnv::new();
+        let dn = env.root.path().join("run_dn");
+        fs::create_dir_all(&dn).unwrap();
+        create_dotnet_fixture(&dn, true);
+        env.write_tool(
+            "dotnet",
+            &format!(
+                "#!/bin/sh\napp=\"{}/bin/Release/net9.0-ios/ios-arm64/DotnetApp.app\"\nmkdir -p \"$app\"\ncp \"$FIXTURE_MACHO\" \"$app/DotnetApp\"\nprintf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.dotnet</string></dict></plist>' > \"$app/Info.plist\"\n",
+                dn.display()
+            ),
+        );
+        let dr = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                dn.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+        );
+        assert_eq!(dr["kind"], "dotnet_ios");
+        assert_eq!(dr["rpath_audit"]["binaries_checked"], 1);
+        assert!(
+            dn.join(".xdev/build/shims/dotnet/Xcode.app/Contents/Info.plist")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn macos_passthrough_and_readiness_cover_all_five_frameworks() {
+        let dir = TempDir::new().unwrap();
+        create_xcode_project_fixture(dir.path(), "Wave");
+        create_flutter_fixture(dir.path());
+        create_kmp_fixture(dir.path());
+        create_rust_ios_fixture(dir.path(), "tauri");
+        create_dotnet_fixture(dir.path(), true);
+
+        assert_eq!(
+            plan_run_ios_passthrough(
+                ProjectKind::XcodeProject,
+                &make_run_ios_opts(dir.path(), BuildConfiguration::Debug)
+            )
+            .unwrap()
+            .program,
+            "xcodebuild"
+        );
+        assert_eq!(
+            plan_run_ios_passthrough(
+                ProjectKind::Flutter,
+                &make_run_ios_opts(dir.path(), BuildConfiguration::Release)
+            )
+            .unwrap()
+            .program,
+            "flutter"
+        );
+        assert_eq!(
+            plan_run_ios_passthrough(
+                ProjectKind::KotlinMultiplatform,
+                &make_run_ios_opts(dir.path(), BuildConfiguration::Debug)
+            )
+            .unwrap()
+            .program,
+            "gradle"
+        );
+        let tauri_inv = plan_run_ios_passthrough(
+            ProjectKind::RustIos,
+            &make_run_ios_opts(dir.path(), BuildConfiguration::Debug),
+        )
+        .unwrap();
+        assert_eq!(tauri_inv.program, "cargo");
+        assert_eq!(tauri_inv.args.first().map(String::as_str), Some("tauri"));
+        assert_eq!(
+            plan_run_ios_passthrough(
+                ProjectKind::DotnetIos,
+                &make_run_ios_opts(dir.path(), BuildConfiguration::Release)
+            )
+            .unwrap()
+            .program,
+            "dotnet"
+        );
+
+        let xb_mac = plan_xcodebuild_macos_passthrough(dir.path(), &["-list".to_owned()]);
+        assert_eq!(xb_mac.program, "/usr/bin/xcodebuild");
+
+        let hermetic = HermeticEnv::new();
+        let sdk_snap = EnvSnapshot {
+            xtoolbox_darwin_sdk: Some(hermetic.sdk_bundle),
+            ..EnvSnapshot::default()
+        };
+        let mut probe = probe_toolchain(HostPlatform::Linux, &sdk_snap);
+        probe.swift_bin = Some(PathBuf::from("/usr/local/bin/swift"));
+        probe.swift_cpp_include = Some(dir.path().to_path_buf());
+        probe.xtool_bin = Some(PathBuf::from("/usr/local/bin/xtool"));
+        probe.xtool_meets_floor = true;
+        assert!(probe.ready_for_project_linux_build(ProjectKind::XcodeProject, false));
+        assert!(probe.ready_for_project_linux_build(ProjectKind::DotnetIos, false));
+    }
+
+    #[test]
+    fn macos_passthrough_plans_cover_auxiliary_tools_without_creating_shims() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path();
+        fs::create_dir_all(proj.join("fastlane")).unwrap();
+        fs::write(
+            proj.join("fastlane/Fastfile"),
+            "lane :beta do\n  gym\nend\n",
+        )
+        .unwrap();
+        fs::write(proj.join("Cartfile"), "github \"SnapKit/SnapKit\" ~> 5.7\n").unwrap();
+        fs::create_dir_all(proj.join("ios")).unwrap();
+        fs::write(proj.join("ios/Podfile"), "platform :ios, '16.0'\n").unwrap();
+
+        let fl_direct = plan_fastlane_macos_passthrough(proj, "beta").unwrap();
+        assert_eq!(fl_direct.program, "fastlane");
+        assert_eq!(fl_direct.args, vec!["beta"]);
+        fs::write(proj.join("Gemfile"), "source \"https://rubygems.org\"\n").unwrap();
+        let fl_bundle = plan_fastlane_macos_passthrough(proj, "beta").unwrap();
+        assert_eq!(fl_bundle.program, "bundle");
+        assert_eq!(fl_bundle.args, vec!["exec", "fastlane", "beta"]);
+
+        let cg_boot = plan_carthage_macos_passthrough(proj, CarthageAction::Bootstrap).unwrap();
+        assert_eq!(cg_boot.program, "carthage");
+        assert!(cg_boot.args.contains(&"--use-xcframeworks".to_owned()));
+        assert!(plan_carthage_macos_passthrough(proj, CarthageAction::Plan).is_err());
+
+        let pod_inst = plan_cocoapods_macos_passthrough(proj, PodsAction::Install).unwrap();
+        assert_eq!(pod_inst.program, "pod");
+        assert_eq!(pod_inst.args, vec!["install"]);
+        assert_eq!(pod_inst.cwd, proj.join("ios"));
+        assert!(plan_cocoapods_macos_passthrough(proj, PodsAction::Plan).is_err());
+
+        assert!(!proj.join(".xdev/build/shims").exists());
+    }
+
+    #[test]
+    fn negative_space_rejects_traversal_oversized_bazel_and_missing_publish_aot() {
+        let env = HermeticEnv::new();
+
+        let trav = env.root.path().join("trav");
+        create_xcode_project_fixture(&trav, "Bad");
+        fs::create_dir_all(trav.join("Bad.xcworkspace")).unwrap();
+        fs::write(
+            trav.join("Bad.xcworkspace/contents.xcworkspacedata"),
+            "<Workspace><FileRef location=\"group:../escape.xcodeproj\"/></Workspace>",
+        )
+        .unwrap();
+        let trav_err = env.cmd(&["plan", trav.to_str().unwrap(), "--json"]);
+        assert!(!trav_err.status.success());
+        assert!(String::from_utf8_lossy(&trav_err.stdout).contains("traversal"));
+
+        let big_fl = env.root.path().join("big_fl");
+        create_flutter_fixture(&big_fl);
+        fs::write(big_fl.join("pubspec.yaml"), " ".repeat(2_200_000)).unwrap();
+        let big_err = env.cmd(&["detect", big_fl.to_str().unwrap(), "--json"]);
+        assert!(!big_err.status.success());
+        assert!(String::from_utf8_lossy(&big_err.stdout).contains("manifest_too_large"));
+
+        let bazel = env.root.path().join("bazel");
+        fs::create_dir_all(&bazel).unwrap();
+        fs::write(bazel.join("WORKSPACE"), "workspace(name = \"ios\")\n").unwrap();
+        fs::write(
+            bazel.join("BUILD.bazel"),
+            "load(\"@build_bazel_rules_apple//apple:ios.bzl\", \"ios_application\")\n",
+        )
+        .unwrap();
+        let bzl_err = env.cmd(&["detect", bazel.to_str().unwrap(), "--json"]);
+        assert!(!bzl_err.status.success());
+        assert!(String::from_utf8_lossy(&bzl_err.stdout).contains("/usr/bin/xcrun"));
+
+        let no_aot = env.root.path().join("no_aot");
+        fs::create_dir_all(&no_aot).unwrap();
+        create_dotnet_fixture(&no_aot, false);
+        assert_eq!(
+            run_json_ok(&env, &["detect", no_aot.to_str().unwrap(), "--json"])["kind"],
+            "dotnet_ios"
+        );
+        let aot_err = env.cmd(&["plan", no_aot.to_str().unwrap(), "--json"]);
+        assert!(!aot_err.status.success());
+        assert!(String::from_utf8_lossy(&aot_err.stdout).contains("PublishAot"));
+    }
+}

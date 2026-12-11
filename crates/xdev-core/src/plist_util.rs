@@ -194,7 +194,12 @@ pub fn build_xcframework_info_plist(framework_name: &str) -> Result<Vec<u8>, Xde
     encode_xml_plist(&Value::Dictionary(root))
 }
 
-fn encode_xml_plist(value: &Value) -> Result<Vec<u8>, XdevError> {
+/// Serializes a `plist::Value` as formatted XML plist bytes ending with a newline.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if XML plist serialization fails.
+pub fn encode_xml_plist(value: &Value) -> Result<Vec<u8>, XdevError> {
     let mut out = Vec::new();
     value.to_writer_xml(&mut out).map_err(|err| {
         XdevError::new(

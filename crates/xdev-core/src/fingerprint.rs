@@ -69,7 +69,37 @@ const WORKSPACE_LOCKFILES: [&str; 4] = [
 const WORKSPACE_PARENT_DEPTH_MAX: usize = 3;
 
 /// Directories skipped inside native trees (generated caches or CocoaPods artifacts).
-const SKIPPED_NATIVE_DIRS: [&str; 5] = ["Pods", "build", ".build", "DerivedData", "xcuserdata"];
+const SKIPPED_NATIVE_DIRS: [&str; 8] = [
+    "Pods",
+    "build",
+    ".build",
+    "DerivedData",
+    "xcuserdata",
+    "target",
+    ".gradle",
+    ".kotlin",
+];
+
+/// Root-level manifest files relevant to Stage 5.1 multi-framework iOS builds.
+const ECOSYSTEM_ROOT_FILES: [&str; 17] = [
+    "pubspec.yaml",
+    "pubspec.lock",
+    "Podfile",
+    "Podfile.lock",
+    "Cartfile",
+    "Cartfile.resolved",
+    "Cargo.toml",
+    "Cargo.lock",
+    "Dioxus.toml",
+    "tauri.conf.json",
+    "build.gradle.kts",
+    "build.gradle",
+    "settings.gradle.kts",
+    "settings.gradle",
+    "gradle.properties",
+    "project.yml",
+    "Project.swift",
+];
 
 /// Non-file inputs folded into a [`NativeFingerprint`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,7 +282,7 @@ pub fn compute_native_fingerprint(
     let mut hasher = Sha256::new();
     hash_context_header(&mut hasher, ctx);
 
-    let files = collect_native_input_files(project_dir, &ctx.extra_native_dirs)?;
+    let files = collect_native_input_files(project_dir, ctx.kind, &ctx.extra_native_dirs)?;
     let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
     let mut files_hashed = 0usize;
     let pkg_json = project_dir.join("package.json");
@@ -371,6 +401,7 @@ fn canonicalize_json(val: &serde_json::Value) -> serde_json::Value {
 
 fn collect_native_input_files(
     project_dir: &Path,
+    kind: ProjectKind,
     extra_dirs: &[PathBuf],
 ) -> Result<Vec<(String, PathBuf)>, XdevError> {
     let mut files = Vec::new();
@@ -384,6 +415,7 @@ fn collect_native_input_files(
             files.push((name.to_owned(), p));
         }
     }
+    collect_ecosystem_root_files(project_dir, kind, &mut files);
     collect_parent_workspace_inputs(project_dir, has_local_lockfile, &mut files)?;
 
     let mut scan_roots = vec![
@@ -392,6 +424,7 @@ fn collect_native_input_files(
         project_dir.join(".nitro/native"),
         project_dir.join("patches"),
     ];
+    append_ecosystem_scan_roots(project_dir, kind, &mut scan_roots);
     discover_root_xcode_native_dirs(project_dir, &mut scan_roots)?;
     for extra in extra_dirs {
         let abs = if extra.is_absolute() {
@@ -417,6 +450,72 @@ fn collect_native_input_files(
         ));
     }
     Ok(files)
+}
+
+fn collect_ecosystem_root_files(
+    project_dir: &Path,
+    kind: ProjectKind,
+    files: &mut Vec<(String, PathBuf)>,
+) {
+    for name in ECOSYSTEM_ROOT_FILES {
+        let p = project_dir.join(name);
+        if p.is_file() {
+            files.push((name.to_owned(), p));
+        }
+    }
+    if project_dir.join("fastlane/Fastfile").is_file() {
+        files.push((
+            "fastlane/Fastfile".to_owned(),
+            project_dir.join("fastlane/Fastfile"),
+        ));
+    }
+    if kind == ProjectKind::DotnetIos
+        && let Ok(entries) = fs::read_dir(project_dir)
+    {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension().is_some_and(|e| {
+                    e.eq_ignore_ascii_case("csproj") || e.eq_ignore_ascii_case("cs")
+                })
+            {
+                let key = entry.file_name().to_string_lossy().into_owned();
+                files.push((key, p));
+            }
+        }
+    }
+}
+
+fn append_ecosystem_scan_roots(
+    project_dir: &Path,
+    kind: ProjectKind,
+    scan_roots: &mut Vec<PathBuf>,
+) {
+    match kind {
+        ProjectKind::Flutter => scan_roots.push(project_dir.join("lib")),
+        ProjectKind::KotlinMultiplatform => {
+            scan_roots.push(project_dir.join("shared"));
+            scan_roots.push(project_dir.join("composeApp"));
+            scan_roots.push(project_dir.join("gradle"));
+            scan_roots.push(project_dir.join("iosApp"));
+        }
+        ProjectKind::RustIos => {
+            scan_roots.push(project_dir.join("src"));
+            scan_roots.push(project_dir.join("src-tauri"));
+            scan_roots.push(project_dir.join("assets"));
+        }
+        ProjectKind::DotnetIos => {
+            scan_roots.push(project_dir.join("Platforms"));
+            scan_roots.push(project_dir.join("Resources"));
+        }
+        ProjectKind::XcodeProject => {
+            scan_roots.push(project_dir.join("fastlane"));
+        }
+        ProjectKind::Expo
+        | ProjectKind::BareReactNative
+        | ProjectKind::NitroUi
+        | ProjectKind::SwiftPackage => {}
+    }
 }
 
 fn collect_parent_workspace_inputs(
@@ -461,9 +560,9 @@ fn discover_root_xcode_native_dirs(
         let entry = entry_res.map_err(|err| XdevError::io(project_dir, &err))?;
         let path = entry.path();
         if path.is_dir()
-            && path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("xcodeproj"))
+            && path.extension().is_some_and(|e| {
+                e.eq_ignore_ascii_case("xcodeproj") || e.eq_ignore_ascii_case("xcworkspace")
+            })
         {
             if let Some(stem) = path.file_stem() {
                 let sibling_src = project_dir.join(stem);

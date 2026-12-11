@@ -5,6 +5,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
+use crate::ecosystem::{
+    EcosystemTools, RustIosFramework, check_bazel_rules_apple_unsupported, inspect_ecosystem_tools,
+};
 use crate::error::{ErrorCode, XdevError};
 use crate::model::{HostPlatform, NativeCapabilities, ProjectKind, ProjectLayout, ProjectSummary};
 
@@ -71,44 +74,77 @@ pub fn detect_project(project_dir: &Path, host: HostPlatform) -> Result<ProjectS
 
     if package_json_path.is_file() {
         let manifest = read_package_manifest(&package_json_path)?;
+        let tools = inspect_ecosystem_tools(project_dir)?;
         return summarize_js_project(
             project_dir,
             &manifest,
             layout,
             has_package_swift,
             has_nitro_dir,
+            tools,
             host,
         );
     }
 
-    if has_package_swift {
-        return Ok(ProjectSummary {
-            project_dir: project_dir.to_path_buf(),
-            kind: ProjectKind::SwiftPackage,
-            package_name: None,
-            expo_version: None,
-            react_native_version: None,
-            nitro_ui_version: None,
-            layout,
-            capabilities: NativeCapabilities {
-                has_expo_dev_client: false,
-                has_expo_updates: false,
-                has_nitro_modules: false,
-            },
-            has_package_swift: true,
-            has_nitro_dir,
-            recommended_backend: host.recommended_backend(),
-        });
+    let tools = inspect_ecosystem_tools(project_dir)?;
+    let kind = detect_non_js_kind(project_dir, &tools, has_package_swift)?;
+    let ecosystem = (!tools.is_empty()).then_some(tools);
+
+    Ok(ProjectSummary {
+        project_dir: project_dir.to_path_buf(),
+        kind,
+        package_name: None,
+        expo_version: None,
+        react_native_version: None,
+        nitro_ui_version: None,
+        layout,
+        capabilities: NativeCapabilities {
+            has_expo_dev_client: false,
+            has_expo_updates: false,
+            has_nitro_modules: false,
+        },
+        has_package_swift,
+        has_nitro_dir,
+        recommended_backend: host.recommended_backend(),
+        ecosystem,
+    })
+}
+
+fn detect_non_js_kind(
+    project_dir: &Path,
+    tools: &EcosystemTools,
+    has_package_swift: bool,
+) -> Result<ProjectKind, XdevError> {
+    if tools.flutter_pubspec.is_some() {
+        return Ok(ProjectKind::Flutter);
     }
+    if tools.kmp_gradle.is_some() {
+        return Ok(ProjectKind::KotlinMultiplatform);
+    }
+    if tools.dotnet_csproj.is_some() {
+        return Ok(ProjectKind::DotnetIos);
+    }
+    if tools.rust_framework.is_some() {
+        return Ok(ProjectKind::RustIos);
+    }
+    if !tools.xcworkspace_paths.is_empty() || !tools.xcodeproj_paths.is_empty() {
+        return Ok(ProjectKind::XcodeProject);
+    }
+    if has_package_swift {
+        return Ok(ProjectKind::SwiftPackage);
+    }
+    check_bazel_rules_apple_unsupported(project_dir)?;
 
     Err(XdevError::new(
         ErrorCode::ProjectNotFound,
         format!(
-            "no Expo, React Native, NitroUI, or SwiftPM project found in {}",
+            "no Expo, React Native, NitroUI, SwiftPM, Xcode, Flutter, KMP, Rust, or .NET project found in {}",
             project_dir.display()
         ),
     )
-    .with_hint("expected package.json (expo, react-native, or nitro-ui-*) or Package.swift"))
+    .with_hint(
+        "expected package.json, Package.swift, .xcodeproj/.xcworkspace, pubspec.yaml, KMP Gradle, Cargo.toml, or net*-ios .csproj",
+    ))
 }
 
 fn inspect_layout(project_dir: &Path) -> ProjectLayout {
@@ -192,6 +228,7 @@ fn summarize_js_project(
     layout: ProjectLayout,
     has_package_swift: bool,
     has_nitro_dir: bool,
+    tools: EcosystemTools,
     host: HostPlatform,
 ) -> Result<ProjectSummary, XdevError> {
     let expo_version = manifest.dependency_version("expo").map(str::to_owned);
@@ -204,24 +241,14 @@ fn summarize_js_project(
         .map(str::to_owned);
 
     // Check NitroUI before Expo because NitroUI projects also ship `app.json`.
-    let kind = if nitro_ui_version.is_some() {
-        ProjectKind::NitroUi
-    } else if expo_version.is_some() || has_expo_app_config(project_dir) {
-        ProjectKind::Expo
-    } else if react_native_version.is_some() {
-        ProjectKind::BareReactNative
-    } else if has_package_swift {
-        ProjectKind::SwiftPackage
-    } else {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!(
-                "package.json in {} does not declare expo, react-native, or nitro-ui",
-                project_dir.display()
-            ),
-        )
-        .with_hint("run inside an Expo, React Native, or NitroUI app package directory"));
-    };
+    let kind = classify_js_or_hybrid_kind(
+        project_dir,
+        nitro_ui_version.as_deref(),
+        expo_version.as_deref(),
+        react_native_version.as_deref(),
+        &tools,
+        has_package_swift,
+    )?;
 
     let capabilities = NativeCapabilities {
         has_expo_dev_client: manifest.dependency_version("expo-dev-client").is_some(),
@@ -243,7 +270,60 @@ fn summarize_js_project(
         has_package_swift,
         has_nitro_dir,
         recommended_backend: host.recommended_backend(),
+        ecosystem: (!tools.is_empty()).then_some(tools),
     })
+}
+
+fn classify_js_or_hybrid_kind(
+    project_dir: &Path,
+    nitro_ui_version: Option<&str>,
+    expo_version: Option<&str>,
+    react_native_version: Option<&str>,
+    tools: &EcosystemTools,
+    has_package_swift: bool,
+) -> Result<ProjectKind, XdevError> {
+    let has_tauri_hybrid = tools.rust_framework == Some(RustIosFramework::Tauri)
+        && (project_dir.join("src-tauri/tauri.conf.json").is_file()
+            || project_dir.join("tauri.conf.json").is_file());
+    if nitro_ui_version.is_some() {
+        return Ok(ProjectKind::NitroUi);
+    }
+    if expo_version.is_some() || has_expo_app_config(project_dir) {
+        return Ok(ProjectKind::Expo);
+    }
+    if react_native_version.is_some() {
+        return Ok(ProjectKind::BareReactNative);
+    }
+    if has_tauri_hybrid {
+        return Ok(ProjectKind::RustIos);
+    }
+    if tools.flutter_pubspec.is_some() {
+        return Ok(ProjectKind::Flutter);
+    }
+    if tools.kmp_gradle.is_some() {
+        return Ok(ProjectKind::KotlinMultiplatform);
+    }
+    if tools.dotnet_csproj.is_some() {
+        return Ok(ProjectKind::DotnetIos);
+    }
+    if tools.rust_framework.is_some() {
+        return Ok(ProjectKind::RustIos);
+    }
+    if !tools.xcworkspace_paths.is_empty() || !tools.xcodeproj_paths.is_empty() {
+        return Ok(ProjectKind::XcodeProject);
+    }
+    if has_package_swift {
+        return Ok(ProjectKind::SwiftPackage);
+    }
+    check_bazel_rules_apple_unsupported(project_dir)?;
+    Err(XdevError::new(
+        ErrorCode::ProjectNotFound,
+        format!(
+            "package.json in {} does not declare expo, react-native, or nitro-ui",
+            project_dir.display()
+        ),
+    )
+    .with_hint("run inside an Expo, React Native, or NitroUI app package directory"))
 }
 
 #[cfg(test)]

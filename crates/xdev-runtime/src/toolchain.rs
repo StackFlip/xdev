@@ -180,7 +180,12 @@ impl ToolchainProbe {
             return false;
         }
         let js_ok = match kind {
-            ProjectKind::SwiftPackage => true,
+            ProjectKind::SwiftPackage
+            | ProjectKind::XcodeProject
+            | ProjectKind::Flutter
+            | ProjectKind::KotlinMultiplatform
+            | ProjectKind::RustIos
+            | ProjectKind::DotnetIos => true,
             ProjectKind::Expo | ProjectKind::BareReactNative | ProjectKind::NitroUi => {
                 resolve_js_runtime(kind, self).is_ok()
             }
@@ -230,9 +235,14 @@ pub fn resolve_js_runtime(
                 )
                 .with_hint("install Bun (https://bun.sh)")
             }),
-        ProjectKind::SwiftPackage => Err(XdevError::new(
+        ProjectKind::SwiftPackage
+        | ProjectKind::XcodeProject
+        | ProjectKind::Flutter
+        | ProjectKind::KotlinMultiplatform
+        | ProjectKind::RustIos
+        | ProjectKind::DotnetIos => Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            "SwiftPackage project does not use a JavaScript runtime",
+            format!("{kind:?} project does not use a JavaScript runtime"),
         )),
     }
 }

@@ -67,6 +67,16 @@ pub enum ProjectKind {
     NitroUi,
     /// Native Swift Package (`Package.swift` without a JavaScript mobile app manifest).
     SwiftPackage,
+    /// Native `Xcode` project or workspace (`.xcodeproj` / `.xcworkspace`).
+    XcodeProject,
+    /// `Flutter` iOS application (`pubspec.yaml` declaring `flutter` SDK).
+    Flutter,
+    /// `Kotlin` Multiplatform (`KMP` / `Compose` Multiplatform) iOS project.
+    KotlinMultiplatform,
+    /// `Rust` iOS application (`Tauri`, `Dioxus`, `Bevy`, or generic `Cargo` crate).
+    RustIos,
+    /// `.NET` for `iOS` application (`*.csproj` with `net*-ios` target framework).
+    DotnetIos,
 }
 
 /// Xcode-compatible build configuration name.
@@ -348,4 +358,7 @@ pub struct ProjectSummary {
     pub has_nitro_dir: bool,
     /// Execution backend selected for the active host platform.
     pub recommended_backend: ExecutionBackend,
+    /// Optional Stage 5.1 multi-framework and auxiliary ecosystem tool indicators.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecosystem: Option<crate::ecosystem::EcosystemTools>,
 }

@@ -35,6 +35,11 @@ pub fn plan_run_ios_passthrough(
         ProjectKind::Expo => Ok(plan_expo_run_ios(options)),
         ProjectKind::BareReactNative => Ok(plan_rn_run_ios(options)),
         ProjectKind::NitroUi => Ok(plan_nitro_ui_run_ios(options)),
+        ProjectKind::XcodeProject => Ok(plan_xcode_project_run_ios(options)),
+        ProjectKind::Flutter => Ok(plan_flutter_run_ios(options)),
+        ProjectKind::KotlinMultiplatform => Ok(plan_kmp_run_ios(options)),
+        ProjectKind::RustIos => Ok(plan_rust_ios_run_ios(options)),
+        ProjectKind::DotnetIos => Ok(plan_dotnet_ios_run_ios(options)),
         ProjectKind::SwiftPackage => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             "SwiftPM packages do not have an upstream JS CLI for macOS passthrough",
@@ -47,7 +52,7 @@ pub fn plan_run_ios_passthrough(
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] for `ProjectKind::SwiftPackage`.
+/// Returns [`XdevError`] for `ProjectKind::SwiftPackage` and non-JS frameworks.
 pub fn plan_start_passthrough(
     kind: ProjectKind,
     options: &StartOptions,
@@ -60,9 +65,14 @@ pub fn plan_start_passthrough(
             args: vec!["nitro-ui".to_owned(), "start".to_owned()],
             cwd: options.project_dir.clone(),
         }),
-        ProjectKind::SwiftPackage => Err(XdevError::new(
+        ProjectKind::SwiftPackage
+        | ProjectKind::XcodeProject
+        | ProjectKind::Flutter
+        | ProjectKind::KotlinMultiplatform
+        | ProjectKind::RustIos
+        | ProjectKind::DotnetIos => Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            "SwiftPM packages do not have a JavaScript dev server",
+            format!("{kind:?} projects do not have a JavaScript Metro/NitroUI dev server"),
         )),
     }
 }
@@ -288,6 +298,164 @@ fn plan_rn_start(options: &StartOptions) -> PassthroughInvocation {
     }
     PassthroughInvocation {
         program: "npx".to_owned(),
+        args,
+        cwd: options.project_dir.clone(),
+    }
+}
+
+fn plan_xcode_project_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
+    let mut args = vec![
+        "-configuration".to_owned(),
+        match options.configuration {
+            BuildConfiguration::Debug => "Debug".to_owned(),
+            BuildConfiguration::Release => "Release".to_owned(),
+        },
+    ];
+    if let Some(scheme) = &options.scheme {
+        args.push("-scheme".to_owned());
+        args.push(scheme.clone());
+    }
+    match &options.device {
+        DeviceSelector::GenericBuildOnly => {
+            args.push("-destination".to_owned());
+            args.push("generic/platform=iOS".to_owned());
+        }
+        DeviceSelector::Named(name) => {
+            args.push("-destination".to_owned());
+            args.push(format!("name={name}"));
+        }
+        DeviceSelector::Auto => {
+            args.push("-sdk".to_owned());
+            args.push("iphoneos".to_owned());
+        }
+    }
+    args.push("build".to_owned());
+    PassthroughInvocation {
+        program: "xcodebuild".to_owned(),
+        args,
+        cwd: options.project_dir.clone(),
+    }
+}
+
+fn plan_flutter_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
+    let build_only = options.install == InstallPolicy::SkipInstall
+        || options.device == DeviceSelector::GenericBuildOnly;
+    let mut args = if build_only {
+        vec![
+            "build".to_owned(),
+            "ios".to_owned(),
+            "--no-codesign".to_owned(),
+        ]
+    } else {
+        vec!["run".to_owned()]
+    };
+    args.push(match options.configuration {
+        BuildConfiguration::Debug => "--debug".to_owned(),
+        BuildConfiguration::Release => "--release".to_owned(),
+    });
+    if let Some(flavor) = &options.scheme {
+        args.push("--flavor".to_owned());
+        args.push(flavor.clone());
+    }
+    if !build_only && let DeviceSelector::Named(dev) = &options.device {
+        args.push("-d".to_owned());
+        args.push(dev.clone());
+    }
+    PassthroughInvocation {
+        program: "flutter".to_owned(),
+        args,
+        cwd: options.project_dir.clone(),
+    }
+}
+
+fn plan_kmp_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
+    let program = if options.project_dir.join("gradlew").is_file() {
+        "./gradlew".to_owned()
+    } else {
+        "gradle".to_owned()
+    };
+    let task = match options.configuration {
+        BuildConfiguration::Debug => "linkDebugFrameworkIosArm64",
+        BuildConfiguration::Release => "linkReleaseFrameworkIosArm64",
+    };
+    PassthroughInvocation {
+        program,
+        args: vec![task.to_owned()],
+        cwd: options.project_dir.clone(),
+    }
+}
+
+fn plan_rust_ios_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
+    let has_tauri = options
+        .project_dir
+        .join("src-tauri/tauri.conf.json")
+        .is_file()
+        || options.project_dir.join("tauri.conf.json").is_file();
+    if has_tauri {
+        let mut args = vec!["tauri".to_owned(), "ios".to_owned()];
+        if options.install == InstallPolicy::SkipInstall
+            || options.device == DeviceSelector::GenericBuildOnly
+        {
+            args.push("build".to_owned());
+        } else {
+            args.push("dev".to_owned());
+        }
+        return PassthroughInvocation {
+            program: "cargo".to_owned(),
+            args,
+            cwd: options.project_dir.clone(),
+        };
+    }
+    if options.project_dir.join("Dioxus.toml").is_file() {
+        let mut args = vec![
+            "build".to_owned(),
+            "--platform".to_owned(),
+            "ios".to_owned(),
+        ];
+        if options.configuration == BuildConfiguration::Release {
+            args.push("--release".to_owned());
+        }
+        return PassthroughInvocation {
+            program: "dx".to_owned(),
+            args,
+            cwd: options.project_dir.clone(),
+        };
+    }
+    let mut args = vec![
+        "build".to_owned(),
+        "--target".to_owned(),
+        "aarch64-apple-ios".to_owned(),
+    ];
+    if options.configuration == BuildConfiguration::Release {
+        args.push("--release".to_owned());
+    }
+    PassthroughInvocation {
+        program: "cargo".to_owned(),
+        args,
+        cwd: options.project_dir.clone(),
+    }
+}
+
+fn plan_dotnet_ios_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
+    let cfg = match options.configuration {
+        BuildConfiguration::Debug => "Debug",
+        BuildConfiguration::Release => "Release",
+    };
+    let mut args = vec![
+        "build".to_owned(),
+        "-c".to_owned(),
+        cfg.to_owned(),
+        "-r".to_owned(),
+        "ios-arm64".to_owned(),
+        "-p:_IsPublishing=true".to_owned(),
+    ];
+    if options.install == InstallPolicy::Install
+        && options.device != DeviceSelector::GenericBuildOnly
+    {
+        args.push("-t:Run".to_owned());
+    }
+    PassthroughInvocation {
+        program: "dotnet".to_owned(),
         args,
         cwd: options.project_dir.clone(),
     }
