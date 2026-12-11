@@ -96,12 +96,13 @@ and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
   `xtoolbox xdev doctor`, and `xtoolbox xdev plan`).
 - **4.2 Apple `simctl` target backend (`v1.0 Baseline · Gated on xsim Stages A–I`):** Talk
   strictly through Apple's `simctl` CLI contract (`xtoolbox simctl` on Linux once `xsim`
-  v1.0 baseline Stages A–I land; `xcrun simctl` on macOS) to support both `x86_64` and
-  `arm64` simulator slices (`-d/--device` boot, install, launch, XCTest/XCUITest, and log
-  streaming) with zero coupling to `xsim` internals (ADR-001).
+  v1.0 baseline Stages A–I land; `xcrun simctl` on macOS) to support `x86_64` and
+  `arm64` simulator slices across Apple OSes (`-d/--device` boot/clone/pair, install,
+  launch, XCTest/XCUITest + coverage, and log streaming) with zero coupling to `xsim`
+  internals (ADR-001).
 
-**Exit gate (4.2):** `xdev run:ios` targets a local simulator (`x86_64` or `arm64`) via
-`simctl` identically on macOS and Linux.
+**Exit gate (4.2):** `xdev run:ios` and test invocations target local simulators (`x86_64` or
+`arm64`, single or pooled) via `simctl` identically on macOS and Linux.
 
 ## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (v1.0 Baseline — Promoted 2026-12-11)
 
@@ -112,9 +113,9 @@ All formerly Post-v1 tracks are promoted into Stage 5 of the v1.0 baseline (with
   Apple `SwiftBuild` (`.xcodeproj` / `.xcworkspace` and `xcodebuild` stand-in), Flutter,
   Kotlin Multiplatform (KMP), Rust (`Tauri` / `Dioxus` / `Bevy`), .NET for iOS, CocoaPods,
   Carthage, and Fastlane — keeping transparent macOS passthrough and MIT-clean provenance.
-- **5.2 — Linux Swift/LLDB Debugging, Tailnet, Crash Symbolication & Experimental `no-xcode` Stub Mode (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
-  Managed Linux Swift/LLDB debugging setup (isolated private `libpython`, both USB/Tailnet physical devices and `xsim` simulator LLDB attach), USB and iOS 27 Tailnet wireless device deployment/debugging, crash symbolication, and an optional experimental `no-xcode` (`sdk-free`) link-stub mode cutting minimal stubs from Apple's public iOS update or a connected device without a full `Xcode.xip` (never hosting, redistributing, or modifying Apple files).
-- **5.3 — Release IPA Pipeline, Shared Remote Build Cache & `xtoolbox` GPUI Integration:**
-  Add `xdev build --release` producing signed App Store distribution `.ipa` bundles handed directly into `xtoolbox upload` (TestFlight), an optional shared remote SwiftPM/XCFramework binary cache for teams, unified CLI/RPC/MCP automation schemas aligned with `xsim` Stage I, and live Metro/device/simulator controls inside the v1.0 `xtoolbox` GPUI desktop app.
+- **5.2 — Linux Swift/LLDB Debugging, Profiling, Web Inspector, Tailnet & Experimental `no-xcode` Stub Mode (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+  Managed Linux Swift/LLDB debugging setup (isolated private `libpython`, both USB/Tailnet physical devices and `xsim` simulator LLDB attach), USB and iOS 27 Tailnet wireless device deployment/debugging, crash symbolication, workflow integration with `xsim` Stage I tooling (WebKit Remote Web Inspector for Safari/`WKWebView`/RN, guest `perf_event_open` CPU profiler flamegraphs, and zero-proxy network capture/mocking), and an optional experimental `no-xcode` (`sdk-free`) link-stub mode cutting minimal stubs from Apple's public iOS update or a connected device without a full `Xcode.xip` (never hosting, redistributing, or modifying Apple files).
+- **5.3 — Release IPA Pipeline, Test Sharding, Shared Remote Cache, Hosted CI Action & GPUI Controls:**
+  Add `xdev build --release` producing signed App Store distribution `.ipa` bundles handed directly into `xtoolbox upload` (TestFlight), XCTest/XCUITest `.profdata`/lcov code coverage + multi-device sharding across Stage G pools, live-verified **`stackflip/setup-xsim`** CI Action workflows, an optional shared remote SwiftPM/XCFramework binary cache for teams, unified CLI/RPC/MCP automation schemas aligned with `xsim` Stage I, and live Metro/device/simulator controls inside the v1.0 `xtoolbox` GPUI desktop app.
 
-**Exit gate (Stage 5):** `xdev` compiles, tests, debugs (`lldb`), and ships representative apps across SwiftBuild, Expo/RN/NitroUI, Flutter, KMP, Rust, and .NET from Linux (`x86_64`/`aarch64`) to USB/Tailnet devices and `xsim` simulators via `simctl`, while keeping identical macOS passthrough.
+**Exit gate (Stage 5):** `xdev` compiles, tests (with coverage/sharding vs Mac-ref baseline), debugs (`lldb`/Web Inspector/profiler), and ships representative apps across SwiftBuild, Expo/RN/NitroUI, Flutter, KMP, Rust, and .NET from Linux (`x86_64`/`aarch64`) + hosted CI to USB/Tailnet devices and `xsim` simulators via `simctl`, while keeping identical macOS passthrough.
