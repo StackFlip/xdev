@@ -157,21 +157,34 @@ def probe_host_toolchains(xdev_bin: Path, base_env: dict[str, str], timeout_secs
     path_tuist = shutil.which("tuist", path=base_env.get("PATH"))
     path_cmake = shutil.which("cmake", path=base_env.get("PATH"))
 
-    swbuild_bin = shutil.which("swbuild", path=base_env.get("PATH")) or shutil.which(
-        "swift-build", path=base_env.get("PATH")
-    )
+    swbuild_bin = shutil.which("swbuild", path=base_env.get("PATH"))
     if not swbuild_bin:
+        def _is_standalone_swbuild(cand: Path) -> bool:
+            def _allowed(target: Path) -> bool:
+                return target.name not in ("swift-package", "swift", "swift-driver")
+
+            try:
+                if cand.is_symlink() and not _allowed(Path(os.readlink(cand))):
+                    return False
+                if not _allowed(cand.resolve()):
+                    return False
+            except OSError:
+                pass
+            return True
+
+        search_dirs = [Path(p) for p in base_env.get("PATH", "").split(":") if p]
         xdg_data = base_env.get("XDG_DATA_HOME")
         home_dir = base_env.get("HOME")
-        candidates: list[Path] = []
         if xdg_data:
-            candidates.append(Path(xdg_data) / "swiftbuild" / "current")
+            search_dirs.append(Path(xdg_data) / "swiftbuild" / "current")
         if home_dir:
-            candidates.append(Path(home_dir) / ".local" / "share" / "swiftbuild" / "current")
-        for cdir in candidates:
+            search_dirs.append(Path(home_dir) / ".local" / "share" / "swiftbuild" / "current")
+        for cdir in search_dirs:
             for name in ("swbuild", "swift-build"):
                 cand = cdir / name
                 if cand.is_file() and os.access(cand, os.X_OK):
+                    if name == "swift-build" and not _is_standalone_swbuild(cand):
+                        continue
                     swbuild_bin = str(cand)
                     break
             if swbuild_bin:
@@ -495,6 +508,7 @@ def classify_build_failure(kind: str, payload: dict, aux_tools: list[str]) -> tu
 
     quarantine_markers = (
         "node_modules",
+        "cannot find module",
         "npm install",
         "pnpm install",
         "yarn install",

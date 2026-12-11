@@ -41,8 +41,8 @@ use crate::build_common::{
     artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
     copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app, prepend_swift_path,
     resolve_build_root, resolve_default_packager_host, resolve_excluded_expo_modules,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build,
-    run_xtool_dev_run, xtool_configuration_flag,
+    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
+    run_checked_cmd, run_xtool_build, run_xtool_dev_run, xtool_configuration_flag,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
@@ -510,7 +510,7 @@ fn stage_all_expo_manifests(
         &js_stage.codegen_dir,
     )?;
     let expo_updates_root =
-        resolve_node_pkg_from_base(node_bin, expo_root, "expo-updates/package.json").ok();
+        resolve_node_package_root(node_bin, expo_root, "expo-updates/package.json").ok();
     let staged = stage_expo_app_resources(
         app_root,
         &ResourceStageRequest {
@@ -826,7 +826,7 @@ fn build_and_verify_expo_core(
         BuildConfiguration::Release => "release",
     };
     let core_pkg =
-        resolve_node_pkg_from_base(node_bin, expo_root, "expo-modules-core/package.json")?;
+        resolve_node_package_root(node_bin, expo_root, "expo-modules-core/package.json")?;
     let core_ver = read_package_version(&core_pkg).unwrap_or_else(|_| "0.0.0".to_owned());
     let core_archive = core_pkg
         .join("prebuilds/output")
@@ -844,7 +844,7 @@ fn build_and_verify_expo_core(
     };
 
     let Ok(jsi_pkg) =
-        resolve_node_pkg_from_base(node_bin, expo_root, "expo-modules-jsi/package.json")
+        resolve_node_package_root(node_bin, expo_root, "expo-modules-jsi/package.json")
     else {
         return Ok(ExpoCoreArtifacts {
             jsi_xcfw: None,
@@ -1453,39 +1453,15 @@ fn resolve_expo_and_rn_roots(
     node_bin: &Path,
     project_dir: &Path,
 ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), XdevError> {
-    let expo_root = resolve_node_pkg_from_base(node_bin, project_dir, "expo/package.json")?;
-    let rn_root = resolve_node_pkg_from_base(node_bin, project_dir, "react-native/package.json")?;
-    let autolinking_root = resolve_node_pkg_from_base(
+    let expo_root = resolve_node_package_root(node_bin, project_dir, "expo/package.json")?;
+    let rn_root = resolve_node_package_root(node_bin, project_dir, "react-native/package.json")?;
+    let autolinking_root = resolve_node_package_root(
         node_bin,
         &expo_root,
         "expo-modules-autolinking/package.json",
     )
     .ok();
     Ok((expo_root, rn_root, autolinking_root))
-}
-
-fn resolve_node_pkg_from_base(
-    node_bin: &Path,
-    base_dir: &Path,
-    spec: &str,
-) -> Result<PathBuf, XdevError> {
-    let base_pkg = base_dir.join("package.json");
-    let script = format!(
-        "const p=require('node:path'); const r=require('node:module').createRequire({:?}); console.log(p.dirname(r.resolve({spec:?})));",
-        base_pkg.to_string_lossy()
-    );
-    let out = capture_checked_cmd(node_bin, &["-e", &script], base_dir)?;
-    let trimmed = String::from_utf8_lossy(&out).trim().to_owned();
-    if trimmed.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!(
-                "unable to resolve npm package '{spec}' from {}",
-                base_dir.display()
-            ),
-        ));
-    }
-    Ok(PathBuf::from(trimmed))
 }
 
 fn read_package_version(pkg_dir: &Path) -> Result<String, XdevError> {
@@ -1560,7 +1536,7 @@ fn run_expo_autolinking_resolve(
     excludes: &[String],
 ) -> Result<ExpoAutolinkingManifest, XdevError> {
     let autolinking_bin =
-        resolve_node_pkg_from_base(node_bin, expo_root, "expo-modules-autolinking/package.json")?
+        resolve_node_package_root(node_bin, expo_root, "expo-modules-autolinking/package.json")?
             .join("bin/expo-modules-autolinking.js");
     let mut args = vec![
         autolinking_bin.to_string_lossy().into_owned(),
@@ -1584,7 +1560,7 @@ fn run_rn_autolinking_config(
     expo_root: &Path,
 ) -> Result<(RnAutolinkingManifest, Vec<u8>), XdevError> {
     let autolinking_bin =
-        resolve_node_pkg_from_base(node_bin, expo_root, "expo-modules-autolinking/package.json")?
+        resolve_node_package_root(node_bin, expo_root, "expo-modules-autolinking/package.json")?
             .join("bin/expo-modules-autolinking.js");
     let stdout = capture_checked_cmd(
         node_bin,

@@ -37,8 +37,9 @@ use crate::artifacts::{
 use crate::build_common::{
     artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
     copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app, prepend_swift_path,
-    resolve_build_root, resolve_default_packager_host, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build, run_xtool_dev_run,
+    resolve_build_root, resolve_default_packager_host, resolve_node_package_root,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build,
+    run_xtool_dev_run,
 };
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
@@ -206,7 +207,8 @@ fn build_and_record_bare_rn(
     swift_path: &str,
     should_install: bool,
 ) -> Result<BareRnBuildReport, XdevError> {
-    let rn_root = resolve_rn_root(node_bin, &options.project_dir)?;
+    let rn_root =
+        resolve_node_package_root(node_bin, &options.project_dir, "react-native/package.json")?;
     let rn_version = read_pkg_version(&rn_root)?;
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
     let hermes_version = resolve_hermes_version(&rn_root)?;
@@ -558,16 +560,6 @@ fn record_bare_rn_cache(
     cache.save_atomic(cache_path)
 }
 
-fn resolve_rn_root(node_bin: &Path, project_dir: &Path) -> Result<PathBuf, XdevError> {
-    let pkg = project_dir.join("package.json");
-    let script = format!(
-        "const p=require('node:path'); const r=require('node:module').createRequire({:?}); console.log(p.dirname(r.resolve('react-native/package.json')));",
-        pkg.to_string_lossy()
-    );
-    let out = capture_checked_cmd(node_bin, &["-e", &script], project_dir)?;
-    Ok(PathBuf::from(String::from_utf8_lossy(&out).trim()))
-}
-
 fn read_pkg_version(pkg_dir: &Path) -> Result<String, XdevError> {
     let path = pkg_dir.join("package.json");
     let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
@@ -596,7 +588,8 @@ fn run_rn_cli_config(
     let stdout = if local_bin.is_file() {
         capture_checked_cmd(&local_bin, &["config"], project_dir)?
     } else {
-        let cli_js = resolve_rn_root(node_bin, project_dir)?.join("cli.js");
+        let cli_js = resolve_node_package_root(node_bin, project_dir, "react-native/package.json")?
+            .join("cli.js");
         capture_checked_cmd(
             node_bin,
             &[&cli_js.to_string_lossy(), "config"],
@@ -677,7 +670,8 @@ fn bundle_bare_rn_js(
             &[],
         )
     } else {
-        let cli_js = resolve_rn_root(node_bin, project_dir)?.join("cli.js");
+        let cli_js = resolve_node_package_root(node_bin, project_dir, "react-native/package.json")?
+            .join("cli.js");
         run_checked_cmd(
             node_bin,
             &[

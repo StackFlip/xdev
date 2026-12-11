@@ -249,6 +249,79 @@ pub fn capture_checked_cmd(
     Ok(output.stdout)
 }
 
+/// Maximum ancestor directories inspected when resolving hoisted `node_modules/`.
+const NODE_MODULES_ANCESTOR_DEPTH_MAX: usize = 16;
+
+/// Returns whether any ancestor directory within depth 16 contains a `node_modules/` directory.
+#[must_use]
+pub fn has_ancestor_node_modules(base_dir: &Path) -> bool {
+    base_dir
+        .ancestors()
+        .take(NODE_MODULES_ANCESTOR_DEPTH_MAX)
+        .any(|ancestor| ancestor.join("node_modules").is_dir())
+}
+
+fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
+    for ancestor in base_dir.ancestors().take(NODE_MODULES_ANCESTOR_DEPTH_MAX) {
+        let candidate = ancestor.join("node_modules").join(spec);
+        if candidate.is_file()
+            && let Some(parent) = candidate.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Resolves an installed npm package directory from `base_dir` without mutating `node_modules/`,
+/// fast-failing before spawning `node` when no ancestor `node_modules/` exists.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if no `node_modules/` exists, `node` cannot resolve `spec`, or output is
+/// empty.
+pub fn resolve_node_package_root(
+    node_bin: &Path,
+    base_dir: &Path,
+    spec: &str,
+) -> Result<PathBuf, XdevError> {
+    if let Some(found) = find_pkg_in_ancestor_node_modules(base_dir, spec) {
+        return Ok(found);
+    }
+    if !has_ancestor_node_modules(base_dir) {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("no node_modules found for {spec} in {}", base_dir.display()),
+        )
+        .with_hint("install JS dependencies (npm/yarn/pnpm/bun install) before building"));
+    }
+    let base_pkg = base_dir.join("package.json");
+    let script = format!(
+        "const p=require('node:path'); const r=require('node:module').createRequire({:?}); console.log(p.dirname(r.resolve({spec:?})));",
+        base_pkg.to_string_lossy()
+    );
+    let out = capture_checked_cmd(node_bin, &["-e", &script], base_dir).map_err(|err| {
+        if err.message().contains("Cannot find module") {
+            err.with_hint(
+                "install JS dependencies (npm/yarn/pnpm/bun install) so node_modules resolves",
+            )
+        } else {
+            err
+        }
+    })?;
+    let trimmed = String::from_utf8_lossy(&out).trim().to_owned();
+    if trimmed.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "unable to resolve npm package '{spec}' from {}",
+                base_dir.display()
+            ),
+        ));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
 /// Runs `xtool dev build --configuration <debug|release> --sign` inside `pkg_dir`.
 ///
 /// # Errors
@@ -1040,5 +1113,37 @@ mod tests {
         assert_eq!(target.app_name, "demo-app");
         assert_eq!(target.bundle_id, "org.demo.app");
         assert_eq!(target.app_ios_src, ios.join("app/src"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_node_package_root_fast_fails_without_node_modules_and_adds_hint_on_missing_mod() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("app");
+        fs::create_dir_all(&proj).unwrap();
+
+        let marker = dir.path().join("spawned");
+        let fake_node = dir.path().join("fake-node");
+        fs::write(
+            &fake_node,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho \"Error: Cannot find module 'expo/package.json'\" >&2\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = resolve_node_package_root(&fake_node, &proj, "expo/package.json").unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+        assert!(err.message().contains("no node_modules found"));
+        assert!(!marker.exists(), "must not spawn node without node_modules");
+
+        fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        let err2 = resolve_node_package_root(&fake_node, &proj, "expo/package.json").unwrap_err();
+        assert!(marker.exists());
+        assert!(err2.hint().is_some_and(|h| h.contains("node_modules")));
     }
 }

@@ -5,8 +5,7 @@
 //! SwiftPM dependencies, and Native Fingerprint cache status.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 
 use xdev_core::autolinking::{parse_expo_autolinking, parse_rn_autolinking};
 use xdev_core::detect::detect_project;
@@ -15,20 +14,20 @@ use xdev_core::ecosystem::{
     XcodebuildCommand, inspect_dotnet_ios_plan, plan_flutter_build, plan_kmp_build,
     plan_rust_ios_build, plan_swift_build,
 };
-use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::error::XdevError;
 use xdev_core::fingerprint::{NativeBuildCache, NativeFingerprint, compute_native_fingerprint};
 use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
 use xdev_core::pbxproj::read_pbxproj;
 
-use crate::build_common::default_fingerprint_context;
+use crate::build_common::{
+    capture_checked_cmd, default_fingerprint_context, has_ancestor_node_modules,
+    resolve_node_package_root,
+};
 
 pub use crate::expo_targets::{ModuleResolutionStrategy, PlannedModule};
 use crate::expo_targets::{classify_expo_module, classify_rn_dependency, read_podfile_properties};
 use crate::nitro_ui::{NitroUiAppConfig, read_nitro_ui_app_config};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe};
-
-/// Maximum ancestor directories inspected when resolving hoisted `node_modules/`.
-const NODE_MODULES_ANCESTOR_DEPTH_MAX: usize = 16;
 
 /// Complete read-only Build Graph plan emitted by `xdev plan`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -273,10 +272,11 @@ fn populate_expo_plan(
     configuration: BuildConfiguration,
     report: &mut BuildPlanReport,
 ) -> Result<(), XdevError> {
-    let Ok(expo_root) = resolve_pkg(node_bin, project_dir, "expo/package.json") else {
+    let Ok(expo_root) = resolve_node_package_root(node_bin, project_dir, "expo/package.json")
+    else {
         return Ok(());
     };
-    let Ok(al_root) = resolve_pkg(
+    let Ok(al_root) = resolve_node_package_root(
         node_bin,
         &expo_root,
         "expo-modules-autolinking/package.json",
@@ -291,7 +291,7 @@ fn populate_expo_plan(
 
     let podfile_props = read_podfile_properties(Some(&project_dir.join("ios")));
     let mut remotes = BTreeSet::new();
-    let expo_stdout = capture_node(
+    let expo_stdout = capture_checked_cmd(
         node_bin,
         &[
             &al_bin.to_string_lossy(),
@@ -311,7 +311,7 @@ fn populate_expo_plan(
         report.expo_modules.push(planned);
     }
 
-    let rn_stdout = capture_node(
+    let rn_stdout = capture_checked_cmd(
         node_bin,
         &[
             &al_bin.to_string_lossy(),
@@ -341,12 +341,14 @@ fn populate_bare_rn_plan(
 ) -> Result<(), XdevError> {
     let local_bin = project_dir.join("node_modules/.bin/react-native");
     let raw = if local_bin.is_file() {
-        capture_node(&local_bin, &["config"], project_dir)?
+        capture_checked_cmd(&local_bin, &["config"], project_dir)?
     } else if !has_ancestor_node_modules(project_dir) {
         return Ok(());
-    } else if let Ok(rn_root) = resolve_pkg(node_bin, project_dir, "react-native/package.json") {
+    } else if let Ok(rn_root) =
+        resolve_node_package_root(node_bin, project_dir, "react-native/package.json")
+    {
         let cli_js = rn_root.join("cli.js");
-        capture_node(
+        capture_checked_cmd(
             node_bin,
             &[&cli_js.to_string_lossy(), "config"],
             project_dir,
@@ -383,72 +385,10 @@ fn classify_rn_manifest(
     }
 }
 
-fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
-    for ancestor in base_dir.ancestors().take(NODE_MODULES_ANCESTOR_DEPTH_MAX) {
-        let candidate = ancestor.join("node_modules").join(spec);
-        if candidate.is_file()
-            && let Some(parent) = candidate.parent()
-        {
-            return Some(parent.to_path_buf());
-        }
-    }
-    None
-}
-
-fn has_ancestor_node_modules(base_dir: &Path) -> bool {
-    base_dir
-        .ancestors()
-        .take(NODE_MODULES_ANCESTOR_DEPTH_MAX)
-        .any(|ancestor| ancestor.join("node_modules").is_dir())
-}
-
-fn resolve_pkg(node_bin: &Path, base_dir: &Path, spec: &str) -> Result<PathBuf, XdevError> {
-    if let Some(found) = find_pkg_in_ancestor_node_modules(base_dir, spec) {
-        return Ok(found);
-    }
-    if !has_ancestor_node_modules(base_dir) {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!("no node_modules found for {spec}"),
-        ));
-    }
-    let base_pkg = base_dir.join("package.json");
-    let script = format!(
-        "const p=require('node:path'); const r=require('node:module').createRequire({:?}); console.log(p.dirname(r.resolve({spec:?})));",
-        base_pkg.to_string_lossy()
-    );
-    let out = capture_node(node_bin, &["-e", &script], base_dir)?;
-    Ok(PathBuf::from(String::from_utf8_lossy(&out).trim()))
-}
-
-fn capture_node(program: &Path, args: &[&str], cwd: &Path) -> Result<Vec<u8>, XdevError> {
-    let out = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed running {}: {err}", program.display()),
-            )
-        })?;
-    if !out.status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!(
-                "{} failed: {}",
-                program.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
-            ),
-        ));
-    }
-    Ok(out.stdout)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use tempfile::TempDir;
 
@@ -590,7 +530,8 @@ mod tests {
         .unwrap();
         fs::set_permissions(&poison_node, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let resolved = resolve_pkg(&poison_node, &mobile_dir, "expo/package.json").unwrap();
+        let resolved =
+            resolve_node_package_root(&poison_node, &mobile_dir, "expo/package.json").unwrap();
         assert_eq!(resolved, expo_pkg_dir);
         assert!(
             !marker.exists(),
