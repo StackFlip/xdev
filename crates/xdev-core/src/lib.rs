@@ -4,10 +4,12 @@
 
 pub mod autolinking;
 pub mod cli;
+mod cli_debug;
 pub mod cli_ecosystem;
 mod cli_run_ios;
 mod cli_sim;
 mod cli_start;
+pub mod debug;
 pub mod detect;
 pub mod ecosystem;
 pub mod error;

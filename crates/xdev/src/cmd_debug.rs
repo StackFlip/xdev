@@ -1,0 +1,197 @@
+//! CLI execution handler for `xdev debug <subcommand>`.
+
+use std::io::Write;
+
+use xdev_core::cli::{EXIT_ERROR, EXIT_OK, emit_error};
+use xdev_core::debug::{
+    DebugCommand, format_symbolication_report_human, format_symbolication_report_json,
+};
+use xdev_core::model::{HostPlatform, OutputFormat};
+use xdev_runtime::debug::{
+    CpuProfileReport, DebugEnvConfig, LldbAttachReport, NetworkHookReport, NoXcodeWorkspaceReport,
+    TailnetDeployReport, WebInspectorReport, deploy_over_tailnet, prepare_no_xcode_workspace,
+    run_cpu_profiler_hook, run_lldb_attach, run_network_hook, run_web_inspector_hook,
+    symbolicate_ips_file,
+};
+use xdev_runtime::toolchain::{EnvSnapshot, probe_toolchain};
+
+/// Executes a parsed [`DebugCommand`], routing `--json` output strictly to `stdout` without
+/// touching `stderr`.
+#[must_use]
+pub fn run_debug_command(
+    command: &DebugCommand,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    debug_env: &DebugEnvConfig,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let probe = probe_toolchain(host, env);
+    match command {
+        DebugCommand::Lldb(opts) => match run_lldb_attach(opts, &probe, env, debug_env) {
+            Ok(rep) => emit_lldb(&rep, opts.output_format, stdout),
+            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+        },
+        DebugCommand::Tailnet(opts) => match deploy_over_tailnet(opts, &probe, env, debug_env) {
+            Ok(rep) => emit_tailnet(&rep, opts.output_format, stdout),
+            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+        },
+        DebugCommand::Symbolicate(opts) => match symbolicate_ips_file(opts, &probe, env, debug_env)
+        {
+            Ok(rep) => emit_symbolicate(&rep, opts.output_format, stdout, stderr),
+            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+        },
+        DebugCommand::Inspector(opts) => match run_web_inspector_hook(opts, &probe, env, debug_env)
+        {
+            Ok(rep) => emit_inspector(&rep, opts.output_format, stdout),
+            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+        },
+        DebugCommand::Profile(opts) => match run_cpu_profiler_hook(opts, &probe, env, debug_env) {
+            Ok(rep) => emit_profile(&rep, opts.output_format, stdout),
+            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+        },
+        DebugCommand::Network(opts) => match run_network_hook(opts, &probe, env, debug_env) {
+            Ok(rep) => emit_network(&rep, opts.output_format, stdout),
+            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+        },
+        DebugCommand::NoXcode(opts) => {
+            match prepare_no_xcode_workspace(opts, &probe, env, debug_env) {
+                Ok(rep) => emit_no_xcode(&rep, opts.output_format, stdout),
+                Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+            }
+        }
+    }
+}
+
+fn write_json_str(res: serde_json::Result<String>, stdout: &mut dyn Write) -> u8 {
+    match res {
+        Ok(json) if writeln!(stdout, "{json}").is_ok() => EXIT_OK,
+        _ => EXIT_ERROR,
+    }
+}
+
+fn emit_lldb(rep: &LldbAttachReport, fmt: OutputFormat, stdout: &mut dyn Write) -> u8 {
+    match fmt {
+        OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
+        OutputFormat::Human => {
+            let py_note = rep.plan.private_python.as_ref().map_or_else(
+                || "none".to_owned(),
+                |p| p.python_home.display().to_string(),
+            );
+            let res = writeln!(
+                stdout,
+                "lldb [executed: {}, script: {}, private_python: {py_note}]",
+                rep.executed,
+                rep.plan.init_script_path.display()
+            );
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}
+
+fn emit_tailnet(rep: &TailnetDeployReport, fmt: OutputFormat, stdout: &mut dyn Write) -> u8 {
+    match fmt {
+        OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
+        OutputFormat::Human => {
+            let res = writeln!(
+                stdout,
+                "tailnet {} iOS {} port {} [executed: {}, pairing: {}, credentials: {}]",
+                rep.device.tailnet_host,
+                rep.device.ios_version,
+                rep.device.remote_pairing_port,
+                rep.executed,
+                rep.device.pairing_record_path.display(),
+                rep.device.pairing_credentials
+            );
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}
+
+fn emit_symbolicate(
+    rep: &xdev_core::debug::SymbolicationReport,
+    fmt: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match fmt {
+        OutputFormat::Json => match format_symbolication_report_json(rep) {
+            Ok(json) if writeln!(stdout, "{json}").is_ok() => EXIT_OK,
+            Ok(_) => EXIT_ERROR,
+            Err(err) => emit_error(&err, OutputFormat::Json, stdout, stderr),
+        },
+        OutputFormat::Human => {
+            let text = format_symbolication_report_human(rep);
+            if write!(stdout, "{text}").is_ok() {
+                EXIT_OK
+            } else {
+                EXIT_ERROR
+            }
+        }
+    }
+}
+
+fn emit_inspector(rep: &WebInspectorReport, fmt: OutputFormat, stdout: &mut dyn Write) -> u8 {
+    match fmt {
+        OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
+        OutputFormat::Human => {
+            let res = writeln!(
+                stdout,
+                "inspector {:?} {} -> {} [executed: {}]",
+                rep.plan.target_kind, rep.plan.device_udid, rep.plan.devtools_ws_url, rep.executed
+            );
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}
+
+fn emit_profile(rep: &CpuProfileReport, fmt: OutputFormat, stdout: &mut dyn Write) -> u8 {
+    match fmt {
+        OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
+        OutputFormat::Human => {
+            let res = writeln!(
+                stdout,
+                "profile [executed: {}, svg_written: {}, svg: {}, samples: {}]",
+                rep.executed,
+                rep.svg_written,
+                rep.plan.svg_output_path.display(),
+                rep.total_samples.unwrap_or(0)
+            );
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}
+
+fn emit_network(rep: &NetworkHookReport, fmt: OutputFormat, stdout: &mut dyn Write) -> u8 {
+    match fmt {
+        OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
+        OutputFormat::Human => {
+            let res = writeln!(
+                stdout,
+                "network {} [executed: {}, rules: {}, config: {}]",
+                rep.config.device_udid,
+                rep.executed,
+                rep.config.mock_rules.len(),
+                rep.config_json_path.display()
+            );
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}
+
+fn emit_no_xcode(rep: &NoXcodeWorkspaceReport, fmt: OutputFormat, stdout: &mut dyn Write) -> u8 {
+    match fmt {
+        OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
+        OutputFormat::Human => {
+            let res = writeln!(
+                stdout,
+                "no-xcode [executed: {}, stubs: {}, sysroot: {}, manifest: {}]",
+                rep.executed,
+                rep.manifest.stubs.len(),
+                rep.manifest.sysroot_dir.display(),
+                rep.manifest_path.display()
+            );
+            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+        }
+    }
+}

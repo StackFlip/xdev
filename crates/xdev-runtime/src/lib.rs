@@ -6,6 +6,7 @@
 pub mod artifacts;
 pub mod bare_rn;
 pub mod build_common;
+pub mod debug;
 pub mod dev_client;
 pub mod ecosystem;
 pub mod expo_build;

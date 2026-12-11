@@ -3,12 +3,14 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::cli_debug::parse_debug_args;
 use crate::cli_ecosystem::{
     PodsAction, parse_carthage_args, parse_fastlane_args, parse_pods_args, parse_xcodebuild_command,
 };
 use crate::cli_run_ios::parse_run_ios_args;
 use crate::cli_sim::{parse_sim_command, parse_test_args};
 use crate::cli_start::parse_start_args;
+use crate::debug::DebugCommand;
 use crate::detect::detect_project;
 use crate::ecosystem::{CarthageAction, XcodebuildCommand};
 use crate::error::{ErrorCode, XdevError};
@@ -128,6 +130,8 @@ pub enum Command {
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
+    /// Stage 5.2 debugging, `Tailnet`, symbolication, `xsim` hooks, and `no-xcode` tools.
+    Debug(DebugCommand),
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) without reading ambient process globals.
@@ -177,12 +181,13 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         "fastlane" => parse_fastlane_args(rest, default_dir),
         "carthage" => parse_carthage_args(rest, default_dir),
         "pods" => parse_pods_args(rest, default_dir),
+        "debug" => parse_debug_args(rest, default_dir),
         unknown => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, --help, --version",
+            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, --help, --version",
         )),
     }
 }
@@ -500,19 +505,10 @@ fn execute_runtime_or_stage_gated(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if let Some((subcmd, fmt)) = runtime_only_subcommand_info(command) {
+        return emit_runtime_only_error(subcmd, fmt, stdout, stderr);
+    }
     match command {
-        Command::Doctor { output_format, .. } => {
-            emit_runtime_only_error("doctor", *output_format, stdout, stderr)
-        }
-        Command::Devices { output_format } => {
-            emit_runtime_only_error("devices", *output_format, stdout, stderr)
-        }
-        Command::Sim(sim_cmd) => {
-            emit_runtime_only_error("sim", sim_cmd.output_format(), stdout, stderr)
-        }
-        Command::Test(TestOptions { output_format, .. }) => {
-            emit_runtime_only_error("test", *output_format, stdout, stderr)
-        }
         Command::Plan {
             project_dir,
             output_format,
@@ -544,30 +540,29 @@ fn execute_runtime_or_stage_gated(
             stdout,
             stderr,
         ),
-        Command::Xcodebuild { parsed, .. } => emit_runtime_only_error(
+        _ => EXIT_OK,
+    }
+}
+
+fn runtime_only_subcommand_info(command: &Command) -> Option<(&'static str, OutputFormat)> {
+    match command {
+        Command::Doctor { output_format, .. } => Some(("doctor", *output_format)),
+        Command::Devices { output_format } => Some(("devices", *output_format)),
+        Command::Sim(sim_cmd) => Some(("sim", sim_cmd.output_format())),
+        Command::Test(TestOptions { output_format, .. }) => Some(("test", *output_format)),
+        Command::Debug(debug_cmd) => Some(("debug", debug_cmd.output_format())),
+        Command::Xcodebuild { parsed, .. } => Some((
             "xcodebuild",
             if parsed.json {
                 OutputFormat::Json
             } else {
                 OutputFormat::Human
             },
-            stdout,
-            stderr,
-        ),
-        Command::Fastlane { output_format, .. } => {
-            emit_runtime_only_error("fastlane", *output_format, stdout, stderr)
-        }
-        Command::Carthage { output_format, .. } => {
-            emit_runtime_only_error("carthage", *output_format, stdout, stderr)
-        }
-        Command::Pods { output_format, .. } => {
-            emit_runtime_only_error("pods", *output_format, stdout, stderr)
-        }
-        Command::Help
-        | Command::Version
-        | Command::Detect { .. }
-        | Command::Fingerprint { .. }
-        | Command::VerifyBundle { .. } => EXIT_OK,
+        )),
+        Command::Fastlane { output_format, .. } => Some(("fastlane", *output_format)),
+        Command::Carthage { output_format, .. } => Some(("carthage", *output_format)),
+        Command::Pods { output_format, .. } => Some(("pods", *output_format)),
+        _ => None,
     }
 }
 
@@ -884,7 +879,17 @@ USAGE:\n\
   xdev fastlane <lane> [dir] [--json]\n\
   xdev carthage <bootstrap|update|plan> [dir] [--json]\n\
   xdev pods <install|plan> [dir] [--json]\n\
+  xdev debug <lldb|tailnet|symbolicate|inspector|profile|network|no-xcode> [options]\n\
   xdev --help | --version\n\
+\n\
+DEBUG SUBCOMMANDS (Stage 5.2):\n\
+  xdev debug lldb         Managed LLDB with isolated libpython (usb|tailnet|simulator)\n\
+  xdev debug tailnet      iOS >= 27 wireless RemotePairing deploy with 0600 pairing check\n\
+  xdev debug symbolicate  Local .ips/.crash symbolication via Mach-O UUID + llvm-symbolizer\n\
+  xdev debug inspector    WebKit/WKWebView/RN loopback Web Inspector hook (127.0.0.1)\n\
+  xdev debug profile      Guest perf_event_open hook or folded stacks -> SVG flamegraph\n\
+  xdev debug network      Zero-proxy loopback network capture & fault/mock rule validation\n\
+  xdev debug no-xcode     Experimental sdk-free TBD v4 link-stub workspace inside .xdev/build\n\
 \n\
 RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path):\n\
   -d, --device [name|generic]   Target device/simulator or generic build\n\

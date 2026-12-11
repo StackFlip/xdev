@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod cmd_debug;
 mod cmd_ecosystem;
 
 use std::fs;
@@ -28,6 +29,7 @@ use xdev_runtime::bare_rn::run_linux_bare_rn_build;
 use xdev_runtime::build_common::{
     default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
 };
+use xdev_runtime::debug::DebugEnvConfig;
 use xdev_runtime::expo_build::run_linux_expo_build;
 use xdev_runtime::metro::{run_dev_client_fast_path, run_linux_start, start_options_from_run_ios};
 use xdev_runtime::nitro_ui::run_linux_nitro_ui_build;
@@ -42,11 +44,19 @@ use xdev_runtime::usbmux::list_usb_devices;
 
 mod cmd_sim;
 
+struct ProcessInputs {
+    args: Vec<String>,
+    cwd: PathBuf,
+    env: EnvSnapshot,
+    xdev_exe: Option<PathBuf>,
+    debug_env: DebugEnvConfig,
+}
+
 #[expect(
     clippy::disallowed_methods,
-    reason = "binary entry point boundary captures argv, working directory, and EnvSnapshot once"
+    reason = "binary entry point boundary captures argv, working directory, EnvSnapshot, and DebugEnvConfig once"
 )]
-fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot, Option<PathBuf>) {
+fn collect_process_inputs() -> ProcessInputs {
     let args = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
@@ -76,14 +86,27 @@ fn collect_process_inputs() -> (Vec<String>, PathBuf, EnvSnapshot, Option<PathBu
         xdev_build_dir: std::env::var_os("XDEV_BUILD_DIR").map(PathBuf::from),
         xdev_cache_dir: std::env::var_os("XDEV_CACHE_DIR").map(PathBuf::from),
     };
-    (args, cwd, env, xdev_exe)
+    let debug_env = DebugEnvConfig {
+        lldb: std::env::var_os("XDEV_LLDB").map(PathBuf::from),
+        llvm_symbolizer: std::env::var_os("XDEV_LLVM_SYMBOLIZER").map(PathBuf::from),
+        private_python_home: std::env::var_os("XDEV_PRIVATE_PYTHON_HOME").map(PathBuf::from),
+        tailnet_pairing_dir: std::env::var_os("XDEV_TAILNET_PAIRING_DIR").map(PathBuf::from),
+        no_xcode_stubs_dir: std::env::var_os("XDEV_NO_XCODE_STUBS_DIR").map(PathBuf::from),
+    };
+    ProcessInputs {
+        args,
+        cwd,
+        env,
+        xdev_exe,
+        debug_env,
+    }
 }
 
 fn main() -> ExitCode {
-    let (args, cwd, env, xdev_exe) = collect_process_inputs();
-    let wants_json = args.iter().any(|arg| {
+    let inputs = collect_process_inputs();
+    let wants_json = inputs.args.iter().any(|arg| {
         arg == "--json"
-            || (args.first().map(String::as_str) == Some("xcodebuild") && arg == "-json")
+            || (inputs.args.first().map(String::as_str) == Some("xcodebuild") && arg == "-json")
     });
     let output_format = if wants_json {
         OutputFormat::Json
@@ -95,11 +118,11 @@ fn main() -> ExitCode {
     let mut stderr = io::stderr().lock();
     let eco_ctx = cmd_ecosystem::ExecContext {
         host,
-        env: &env,
-        xdev_exe: xdev_exe.as_deref(),
+        env: &inputs.env,
+        xdev_exe: inputs.xdev_exe.as_deref(),
     };
 
-    let code = match parse_command(&args, &cwd) {
+    let code = match parse_command(&inputs.args, &inputs.cwd) {
         Ok(command) => {
             if let Some(eco_code) = cmd_ecosystem::try_dispatch_ecosystem_command(
                 &command,
@@ -109,7 +132,14 @@ fn main() -> ExitCode {
             ) {
                 eco_code
             } else {
-                dispatch_core_command(&command, &cwd, &eco_ctx, &mut stdout, &mut stderr)
+                dispatch_core_command(
+                    &command,
+                    &inputs.cwd,
+                    &eco_ctx,
+                    &inputs.debug_env,
+                    &mut stdout,
+                    &mut stderr,
+                )
             }
         }
         Err(err) => emit_error(&err, output_format, &mut stdout, &mut stderr),
@@ -122,6 +152,7 @@ fn dispatch_core_command(
     command: &Command,
     cwd: &Path,
     ctx: &cmd_ecosystem::ExecContext<'_>,
+    debug_env: &DebugEnvConfig,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
@@ -174,6 +205,9 @@ fn dispatch_core_command(
         }
         Command::Test(test_opts) => {
             cmd_sim::run_test_command(test_opts, ctx.host, ctx.env, stdout, stderr)
+        }
+        Command::Debug(debug_cmd) => {
+            cmd_debug::run_debug_command(debug_cmd, ctx.host, ctx.env, debug_env, stdout, stderr)
         }
         other => execute(other, ctx.host, stdout, stderr),
     }
