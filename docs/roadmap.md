@@ -2,9 +2,9 @@
 
 `xdev` is delivered in six focused stages (Stages 0–5, **all promoted to the v1.0 baseline** as of 2026-12-11). **Expo is Priority #1** (Stages 1 and 2 ship end-to-end Expo builds, USB install, and Metro Fast Refresh first), followed by **NitroUI**, bare React Native, and Native Fingerprint caching in Stage 3, `xtoolbox` & simulator integration in Stage 4, and full multi-framework Linux builders, LLDB/Tailnet/no-xcode, and release `.ipa` workflows in Stage 5. Each stage has concrete exit criteria and stays offline-testable via `just check`.
 
-## Stage 0: Repo Bootstrap, Architecture & Empirical Inventory (Complete)
+## Stage 0: Repository Bootstrap, Architecture & Empirical Inventory (Complete)
 
-- **0.1 Repo bootstrap & TigerStyle parity:** MIT repo at `/home/sal/dev/stackflip/xdev`,
+- **0.1 Repository bootstrap & TigerStyle parity:** MIT repository at `/home/sal/dev/stackflip/xdev`,
   Rust `1.100.1` workspace matching `xsim` and `xtoolbox` lints/profiles, `GLOSSARY.md`,
   `docs/STYLE.md`, `docs/dependencies.md`, ADRs `0001`–`0003`, Stage 0 CLI (`detect`,
   `run:ios` & `start` flag parity, `--json` contract), and offline `just check`.
@@ -142,3 +142,17 @@ All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (wit
 `8` `cli_integration`, `12` `simctl_integration`, `12` `ecosystem_integration`, `13`
 `debug_integration`, `11` `release_automation_integration`, `78` `xdev-core`, `48`
 `xdev-runtime`); live device/simulator and hosted `setup-xsim` CI runner runs remain parked.
+
+## Stage 6: 72-App Real-World Corpus Qualification & Bug-Hunt (Complete Offline · Live Hardware/xsim Parked)
+
+Qualified `xdev` against the curated **72-app** open-source iOS corpus ([docs/inventory/open-source-ios-corpus.md](inventory/open-source-ios-corpus.md), [corpus/corpus.toml](../corpus/corpus.toml)) using repeatable harness scripts under `scripts/`:
+
+- **Gate 0 (`scripts/corpus-gate0.sh`):** **72 / 72 PASS** (`0` failed) across all pinned commits and local anchor checkouts (`C01`–`C72`: `detect`, deterministic `fingerprint`, read-only `plan`, auxiliary tool validation, and refusal/pre-generation boundary contracts).
+- **Gate 1 (`scripts/corpus-gate1.sh`):** **0 FAIL** across the 14-target Linux host build matrix (`2 PASS` on `C44`/`C45`, `4 QUARANTINE` for unhydrated JS `node_modules/` per ADR-002, `8 SKIP_TOOLCHAIN` after `detect` + `xcodebuild -list` verification where host lacks standalone `swbuild`, `flutter`, `gradle`, `dotnet`, or `aarch64-apple-ios` `rustup` target).
+- **Gates 2–3 (`scripts/corpus-gates-2-3.sh`):** **15 / 15 PASS** (`720 ms`) hermetic rehearsal covering `Simulator Interface` parity across all 5 Apple OSes and `x86_64`/`arm64`, `XCTest` + `LCOV`, `MCP`/`RPC`/`GPUI` schemas, `LLDB` private `libpython`, `iOS 27` `Tailnet`, `.ips` symbolication, `.ipa` validation, and `no-xcode` TBD v4 stubs.
+- **Bug-Hunt Ledger:** Fixed real-world discovery, `.pbxproj` watchOS priority, `.podspec` preamble/platform parsing, Tuist/XcodeGen pre-generation, `.xcworkspace` spacing, Swift `6.4` `swift-build -> swift-package` filtering, KMP dotted aliases & convention catalogs, Cargo workspace `cfg(ios)` members, depth-2 `.NET` MSBuild property resolution, Capacitor `ios/App/Podfile` discovery, and unified `build_common` Node package fast-fail/hint handling — locking every fix with minimized `tempfile::TempDir` regression tests ([docs/inventory/corpus-qualification-report.md](inventory/corpus-qualification-report.md)).
+
+**Exit gate (Stage 6):** `just check` passes 100% offline with zero warnings (**`205` tests**:
+`8` `cli_integration`, `12` `simctl_integration`, `13` `ecosystem_integration`, `13`
+`debug_integration`, `11` `release_automation_integration`, `94` `xdev-core`, `54`
+`xdev-runtime`), **72/72** Gate 0 PASS, **15/15** hermetic Gates 2–3 PASS, and **0 FAIL** in Gate 1; live `xsim` container/GPU boots, macOS passthrough execution, and physical USB/`Tailnet` hardware sessions remain parked.

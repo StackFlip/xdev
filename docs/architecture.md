@@ -40,7 +40,7 @@ resolved without invoking `ruby` whenever possible:
 
 All generated SwiftPM manifests (`Package.swift`, `xtool.yml`), header VFS overlays, codegen
 artifacts, and downloaded Maven XCFrameworks (React, ReactNativeDependencies, Hermes) live
-strictly inside `.xdev/build` (or `XDEV_BUILD_DIR`) via `SafeOutputRoot` so target git repos
+strictly inside `.xdev/build` (or `XDEV_BUILD_DIR`) via `SafeOutputRoot` so target git repositories
 stay untouched.
 
 For Nitrogen-based C++/Swift hybrid modules, `xdev` splits each module into three SwiftPM
@@ -122,3 +122,15 @@ and `LC_BUILD_VERSION` / `LC_RPATH` consistency.
   `MCP` JSON-RPC 2.0 stdio (`xdev mcp`), a `0600` UNIX socket `RPC` server (`xdev rpc serve`)
   matching `xtoolbox` protocol `v1` with live `Metro` / device / simulator controls for `GPUI`,
   and local parked `stackflip/setup-xsim@v1` workflow generation (`xdev ci init`, `templates/ci/`).
+
+## Stage 6 Corpus Hardening & Verification Boundary
+
+- Real-world qualification (`corpus/corpus.toml`, `scripts/corpus-gate{0,1}.sh`,
+  `scripts/corpus-gates-2-3.sh`) exercises all 72 open-source **Application Projects** under
+  the zero-mutation rule (`ADR-002`): **72/72** Gate 0 PASS, **0 FAIL** in Linux Gate 1, and
+  **15/15** hermetic Gates 2–3 PASS, with every discovered layout edge case (`pbxproj` watchOS
+  priority, nested `.xcodeproj` / Capacitor `ios/App/Podfile`, Tuist/XcodeGen pre-generation,
+  `swift-build -> swift-package` symlink exclusion, KMP convention catalogs, Cargo workspace
+  members, `.NET` MSBuild properties, and unified `build_common::resolve_node_package_root`)
+  permanently locked under offline `just check` (`205` tests). See
+  [docs/inventory/corpus-qualification-report.md](inventory/corpus-qualification-report.md).
