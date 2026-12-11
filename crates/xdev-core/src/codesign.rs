@@ -4,8 +4,8 @@
 //! linker-style ad-hoc code signatures (`CS_ADHOC | CS_LINKER_SIGNED`, SHA-256 page digests,
 //! 112-byte fixed `CS_CodeDirectory` header) matching the target architecture without external tools.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, DirEntry, File};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -30,6 +30,7 @@ const CD_FIXED_HEADER_LEN_U32: u32 = 112;
 const SUPERBLOB_HEADER_LEN: usize = 20;
 const CODE_PAGE_SIZE: usize = 4096;
 const CODE_PAGE_SHIFT: u8 = 12;
+const STRIP_WALK_ENTRIES_MAX: usize = 250_000;
 
 /// Summary returned by [`adhoc_sign_app_bundle`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -40,6 +41,10 @@ pub struct AdhocSignReport {
     pub binaries_signed: usize,
     /// Number of universal fat frameworks thinned to the target slice before signing.
     pub thinned_binaries: usize,
+    /// Number of build-only entries stripped from embedded `.framework` directories.
+    pub stripped_entries: usize,
+    /// Total bytes saved by stripping framework build artifacts and thinning fat binaries.
+    pub bytes_saved: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,8 +69,9 @@ struct ThinLayout {
 /// Ensures every Mach-O executable and embedded framework/dylib in `app_bundle_dir` has an
 /// ad-hoc `LC_CODE_SIGNATURE` for `target_cputype` and executable `0o755` permissions on Unix.
 ///
-/// Only mutates files strictly inside `app_bundle_dir`. Universal frameworks whose target slice
-/// lacks `LC_CODE_SIGNATURE` are thinned in-place inside `app_bundle_dir` and signed.
+/// Only mutates files strictly inside `app_bundle_dir`. Strips build-only framework artifacts via
+/// [`strip_embedded_framework_dev_files`], thins all universal fat binaries to the single
+/// `target_cputype` slice in place, and ad-hoc signs any slice lacking `LC_CODE_SIGNATURE`.
 ///
 /// # Errors
 ///
@@ -76,15 +82,8 @@ pub fn adhoc_sign_app_bundle(
     executable_name: &str,
     target_cputype: u32,
 ) -> Result<AdhocSignReport, XdevError> {
-    let canonical_bundle = fs::canonicalize(app_bundle_dir).map_err(|err| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!(
-                "cannot resolve app bundle {}: {err}",
-                app_bundle_dir.display()
-            ),
-        )
-    })?;
+    let canonical_bundle = canonicalize_bundle(app_bundle_dir)?;
+    let (stripped_entries, stripped_bytes) = strip_embedded_framework_dev_files(app_bundle_dir)?;
     let main_bin = app_bundle_dir.join(executable_name);
     if !main_bin.is_file() {
         return Err(XdevError::new(
@@ -99,10 +98,14 @@ pub fn adhoc_sign_app_bundle(
         collect_bundle_frameworks(&frameworks_dir, &mut targets)?;
     }
 
-    let mut report = AdhocSignReport::default();
+    let mut report = AdhocSignReport {
+        stripped_entries,
+        bytes_saved: stripped_bytes,
+        ..AdhocSignReport::default()
+    };
     for (ident, path) in &targets {
         assert_inside_bundle(&canonical_bundle, path)?;
-        let (signed, thinned) = ensure_file_adhoc_signed(path, ident, Some(target_cputype))?;
+        let (signed, thinned, saved) = ensure_file_adhoc_signed(path, ident, Some(target_cputype))?;
         report.binaries_checked = report.binaries_checked.saturating_add(1);
         if signed {
             report.binaries_signed = report.binaries_signed.saturating_add(1);
@@ -110,14 +113,58 @@ pub fn adhoc_sign_app_bundle(
         if thinned {
             report.thinned_binaries = report.thinned_binaries.saturating_add(1);
         }
+        report.bytes_saved = report.bytes_saved.saturating_add(saved);
     }
     Ok(report)
 }
 
-/// Ad-hoc signs thin 64-bit Mach-O bytes (or extracts/signs `target_cputype` from a universal fat
-/// archive when that slice lacks `LC_CODE_SIGNATURE`).
+/// Strips build-only framework artifacts (`Headers`, `PrivateHeaders`, `Modules`, `_CodeSignature`,
+/// and `._*` `AppleDouble` files) directly inside `<app_bundle_dir>/Frameworks/*.framework/`.
 ///
-/// Returns `(output_bytes, was_signed, was_thinned)`. Already-signed inputs are returned verbatim.
+/// Preserves `Info.plist`, framework executables, and runtime resource bundles (`*.bundle`,
+/// `Assets.car`, `.nib`, `.lproj`, etc.). Uses `symlink_metadata` so symlinks are never traversed
+/// outside `app_bundle_dir`; matched symlinks are unlinked directly without touching their targets.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `app_bundle_dir` cannot be resolved or filesystem reads/removals fail.
+pub fn strip_embedded_framework_dev_files(
+    app_bundle_dir: &Path,
+) -> Result<(usize, u64), XdevError> {
+    let canonical_bundle = canonicalize_bundle(app_bundle_dir)?;
+    let frameworks_dir = app_bundle_dir.join("Frameworks");
+    let meta = match fs::symlink_metadata(&frameworks_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok((0, 0)),
+        Err(err) => return Err(XdevError::io(&frameworks_dir, &err)),
+    };
+    if !meta.file_type().is_dir() {
+        return Ok((0, 0));
+    }
+    let canonical_fws =
+        fs::canonicalize(&frameworks_dir).map_err(|err| XdevError::io(&frameworks_dir, &err))?;
+    if !canonical_fws.starts_with(&canonical_bundle) {
+        return Ok((0, 0));
+    }
+
+    let mut stripped_entries = 0usize;
+    let mut bytes_removed = 0u64;
+    let entries =
+        fs::read_dir(&frameworks_dir).map_err(|err| XdevError::io(&frameworks_dir, &err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| XdevError::io(&frameworks_dir, &err))?;
+        let (count, bytes) = strip_single_framework_dir(&canonical_bundle, &entry)?;
+        stripped_entries = stripped_entries.saturating_add(count);
+        bytes_removed = bytes_removed.saturating_add(bytes);
+    }
+    Ok((stripped_entries, bytes_removed))
+}
+
+/// Ad-hoc signs thin 64-bit Mach-O bytes or thins a universal fat archive to `target_cputype`
+/// (signing the extracted slice only when it lacks `LC_CODE_SIGNATURE`).
+///
+/// Returns `(output_bytes, was_signed, was_thinned)`. Already-signed thin inputs are returned
+/// verbatim.
 ///
 /// # Errors
 ///
@@ -132,7 +179,7 @@ pub fn adhoc_sign_macho_bytes(
         let slice = extract_fat_slice(bytes, target_cputype)?;
         let layout = scan_thin_macho(slice, target_cputype)?;
         if layout.has_code_signature {
-            return Ok((bytes.to_vec(), false, false));
+            return Ok((slice.to_vec(), false, true));
         }
         let signed = append_adhoc_signature(slice, &layout, identifier)?;
         return Ok((signed, true, true));
@@ -144,6 +191,116 @@ pub fn adhoc_sign_macho_bytes(
     }
     let signed = append_adhoc_signature(bytes, &layout, identifier)?;
     Ok((signed, true, false))
+}
+
+fn canonicalize_bundle(app_bundle_dir: &Path) -> Result<PathBuf, XdevError> {
+    fs::canonicalize(app_bundle_dir).map_err(|err| {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "cannot resolve app bundle {}: {err}",
+                app_bundle_dir.display()
+            ),
+        )
+    })
+}
+
+fn strip_single_framework_dir(
+    canonical_bundle: &Path,
+    entry: &DirEntry,
+) -> Result<(usize, u64), XdevError> {
+    let name = entry.file_name();
+    if !name.to_string_lossy().ends_with(".framework") {
+        return Ok((0, 0));
+    }
+    let fw_path = entry.path();
+    let ft = entry
+        .file_type()
+        .map_err(|err| XdevError::io(&fw_path, &err))?;
+    if !ft.is_dir() {
+        return Ok((0, 0));
+    }
+    let canonical_fw = fs::canonicalize(&fw_path).map_err(|err| XdevError::io(&fw_path, &err))?;
+    if !canonical_fw.starts_with(canonical_bundle) {
+        return Ok((0, 0));
+    }
+
+    let mut stripped = 0usize;
+    let mut bytes = 0u64;
+    let children = fs::read_dir(&fw_path).map_err(|err| XdevError::io(&fw_path, &err))?;
+    for child in children {
+        let child = child.map_err(|err| XdevError::io(&fw_path, &err))?;
+        let (count, size) = maybe_strip_framework_entry(&child)?;
+        stripped = stripped.saturating_add(count);
+        bytes = bytes.saturating_add(size);
+    }
+    Ok((stripped, bytes))
+}
+
+fn maybe_strip_framework_entry(entry: &DirEntry) -> Result<(usize, u64), XdevError> {
+    let name = entry.file_name();
+    if !is_dev_artifact_name(&name.to_string_lossy()) {
+        return Ok((0, 0));
+    }
+    let path = entry.path();
+    let meta = fs::symlink_metadata(&path).map_err(|err| XdevError::io(&path, &err))?;
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        fs::remove_file(&path).map_err(|err| XdevError::io(&path, &err))?;
+        return Ok((1, 0));
+    }
+    if ft.is_file() {
+        let len = meta.len();
+        fs::remove_file(&path).map_err(|err| XdevError::io(&path, &err))?;
+        return Ok((1, len));
+    }
+    if ft.is_dir() {
+        let bytes = sum_dir_regular_bytes(&path)?;
+        fs::remove_dir_all(&path).map_err(|err| XdevError::io(&path, &err))?;
+        return Ok((1, bytes));
+    }
+    Ok((0, 0))
+}
+
+fn is_dev_artifact_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Headers" | "PrivateHeaders" | "Modules" | "_CodeSignature"
+    ) || name.starts_with("._")
+}
+
+fn sum_dir_regular_bytes(root: &Path) -> Result<u64, XdevError> {
+    let mut stack = vec![root.to_path_buf()];
+    let mut total = 0u64;
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > STRIP_WALK_ENTRIES_MAX {
+                return Err(XdevError::new(
+                    ErrorCode::ManifestTooLarge,
+                    format!(
+                        "framework directory exceeds {STRIP_WALK_ENTRIES_MAX} entries: {}",
+                        root.display()
+                    ),
+                ));
+            }
+            let entry = entry.map_err(|err| XdevError::io(&dir, &err))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|err| XdevError::io(&path, &err))?;
+            let ft = meta.file_type();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if ft.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn collect_bundle_frameworks(
@@ -191,15 +348,20 @@ fn ensure_file_adhoc_signed(
     path: &Path,
     identifier: &str,
     target_cputype: Option<u32>,
-) -> Result<(bool, bool), XdevError> {
+) -> Result<(bool, bool, u64), XdevError> {
     let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
     let (updated, signed, thinned) = adhoc_sign_macho_bytes(&raw, identifier, target_cputype)?;
-    if signed {
+    if signed || thinned {
         write_atomic_executable(path, &updated)?;
     } else {
         ensure_executable_mode(path)?;
     }
-    Ok((signed, thinned))
+    let bytes_saved = if thinned {
+        u64::try_from(raw.len().saturating_sub(updated.len())).unwrap_or(0)
+    } else {
+        0
+    };
+    Ok((signed, thinned, bytes_saved))
 }
 
 fn write_atomic_executable(path: &Path, bytes: &[u8]) -> Result<(), XdevError> {
@@ -715,6 +877,29 @@ mod tests {
         assert_eq!(second, signed);
     }
 
+    fn build_fat_binary(slice_a: (u32, &[u8]), slice_b: (u32, &[u8])) -> Vec<u8> {
+        let off1 = 4096u32;
+        let off2 = off1 + u32::try_from(slice_a.1.len()).unwrap() + 16;
+        let mut fat = Vec::new();
+        fat.extend_from_slice(&FAT_MAGIC_BE.to_be_bytes());
+        fat.extend_from_slice(&2u32.to_be_bytes());
+        fat.extend_from_slice(&slice_a.0.to_be_bytes());
+        fat.extend_from_slice(&0u32.to_be_bytes());
+        fat.extend_from_slice(&off1.to_be_bytes());
+        fat.extend_from_slice(&u32::try_from(slice_a.1.len()).unwrap().to_be_bytes());
+        fat.extend_from_slice(&12u32.to_be_bytes());
+        fat.extend_from_slice(&slice_b.0.to_be_bytes());
+        fat.extend_from_slice(&3u32.to_be_bytes());
+        fat.extend_from_slice(&off2.to_be_bytes());
+        fat.extend_from_slice(&u32::try_from(slice_b.1.len()).unwrap().to_be_bytes());
+        fat.extend_from_slice(&12u32.to_be_bytes());
+        fat.resize(off1 as usize, 0);
+        fat.extend_from_slice(slice_a.1);
+        fat.resize(off2 as usize, 0);
+        fat.extend_from_slice(slice_b.1);
+        fat
+    }
+
     #[test]
     fn thins_and_signs_universal_framework_when_target_slice_unsigned() {
         let dir = TempDir::new().unwrap();
@@ -730,36 +915,203 @@ mod tests {
 
         let signed_arm64 = build_synthetic_segment_macho(CPU_TYPE_ARM64, true);
         let unsigned_x64 = build_synthetic_segment_macho(CPU_TYPE_X86_64, false);
-        let off1 = 4096u32;
-        let off2 = off1 + u32::try_from(signed_arm64.len()).unwrap() + 16;
-        let mut fat = Vec::new();
-        fat.extend_from_slice(&FAT_MAGIC_BE.to_be_bytes());
-        fat.extend_from_slice(&2u32.to_be_bytes());
-        fat.extend_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
-        fat.extend_from_slice(&0u32.to_be_bytes());
-        fat.extend_from_slice(&off1.to_be_bytes());
-        fat.extend_from_slice(&u32::try_from(signed_arm64.len()).unwrap().to_be_bytes());
-        fat.extend_from_slice(&12u32.to_be_bytes());
-        fat.extend_from_slice(&CPU_TYPE_X86_64.to_be_bytes());
-        fat.extend_from_slice(&3u32.to_be_bytes());
-        fat.extend_from_slice(&off2.to_be_bytes());
-        fat.extend_from_slice(&u32::try_from(unsigned_x64.len()).unwrap().to_be_bytes());
-        fat.extend_from_slice(&12u32.to_be_bytes());
-        fat.resize(off1 as usize, 0);
-        fat.extend_from_slice(&signed_arm64);
-        fat.resize(off2 as usize, 0);
-        fat.extend_from_slice(&unsigned_x64);
+        let fat = build_fat_binary(
+            (CPU_TYPE_ARM64, &signed_arm64),
+            (CPU_TYPE_X86_64, &unsigned_x64),
+        );
+        let fat_len = fat.len();
         fs::write(fws.join("hermesvm"), &fat).unwrap();
 
         let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
         assert_eq!(report.binaries_checked, 2);
         assert_eq!(report.binaries_signed, 2);
         assert_eq!(report.thinned_binaries, 1);
+        assert!(report.bytes_saved > 0);
+        assert!(fs::read(fws.join("hermesvm")).unwrap().len() < fat_len);
 
         let fw_info =
             inspect_macho_file_for_cputype(&fws.join("hermesvm"), Some(CPU_TYPE_X86_64), false)
                 .unwrap();
         assert_eq!(fw_info.cputype, CPU_TYPE_X86_64);
         assert!(fw_info.has_code_signature);
+    }
+
+    #[test]
+    fn thins_universal_framework_when_both_slices_already_signed() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("MusicApp.app");
+        let fws = app.join("Frameworks/React.framework");
+        fs::create_dir_all(&fws).unwrap();
+
+        let (signed_app, _, _) = adhoc_sign_macho_bytes(
+            &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
+            "MusicApp",
+            Some(CPU_TYPE_X86_64),
+        )
+        .unwrap();
+        fs::write(app.join("MusicApp"), &signed_app).unwrap();
+
+        let (signed_arm64, _, _) = adhoc_sign_macho_bytes(
+            &build_synthetic_segment_macho(CPU_TYPE_ARM64, false),
+            "React",
+            Some(CPU_TYPE_ARM64),
+        )
+        .unwrap();
+        let (signed_x64, _, _) = adhoc_sign_macho_bytes(
+            &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
+            "React",
+            Some(CPU_TYPE_X86_64),
+        )
+        .unwrap();
+        let fat = build_fat_binary(
+            (CPU_TYPE_ARM64, &signed_arm64),
+            (CPU_TYPE_X86_64, &signed_x64),
+        );
+        let fat_len = fat.len();
+        fs::write(fws.join("React"), &fat).unwrap();
+
+        let (direct, direct_signed, direct_thinned) =
+            adhoc_sign_macho_bytes(&fat, "React", Some(CPU_TYPE_X86_64)).unwrap();
+        assert!(!direct_signed);
+        assert!(direct_thinned);
+        assert_eq!(direct, signed_x64);
+
+        let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
+        assert_eq!(report.binaries_checked, 2);
+        assert_eq!(report.binaries_signed, 0);
+        assert_eq!(report.thinned_binaries, 1);
+        assert_eq!(report.stripped_entries, 0);
+        let expected_saved = u64::try_from(fat_len - signed_x64.len()).unwrap();
+        assert!(expected_saved > 0);
+        assert_eq!(report.bytes_saved, expected_saved);
+
+        let react_path = fws.join("React");
+        let thinned = fs::read(&react_path).unwrap();
+        assert!(thinned.len() < fat_len);
+        assert_eq!(thinned, signed_x64);
+
+        let fw_info =
+            inspect_macho_file_for_cputype(&react_path, Some(CPU_TYPE_X86_64), false).unwrap();
+        assert_eq!(fw_info.cputype, CPU_TYPE_X86_64);
+        assert!(fw_info.has_code_signature);
+
+        // Verify page 0 SHA-256 digest inside LC_CODE_SIGNATURE remained valid after thinning.
+        let sig_off = usize::try_from(read_le_u32(&thinned, 32 + 152 + 72 + 8).unwrap()).unwrap();
+        assert_eq!(
+            read_be_u32(&thinned, sig_off).unwrap(),
+            CSMAGIC_EMBEDDED_SIGNATURE
+        );
+        let cd_off =
+            sig_off + usize::try_from(read_be_u32(&thinned, sig_off + 16).unwrap()).unwrap();
+        assert_eq!(
+            read_be_u32(&thinned, cd_off).unwrap(),
+            CSMAGIC_CODEDIRECTORY
+        );
+        let hash_off = usize::try_from(read_be_u32(&thinned, cd_off + 16).unwrap()).unwrap();
+        let expected_page0 = Sha256::digest(&thinned[..CODE_PAGE_SIZE.min(sig_off)]);
+        assert_eq!(
+            &thinned[cd_off + hash_off..cd_off + hash_off + 32],
+            expected_page0.as_slice()
+        );
+    }
+
+    #[test]
+    fn strips_embedded_framework_dev_files_while_preserving_runtime_resources() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("MusicApp.app");
+        let fw = app.join("Frameworks/React.framework");
+        fs::create_dir_all(fw.join("Headers/nested")).unwrap();
+        fs::create_dir_all(fw.join("PrivateHeaders")).unwrap();
+        fs::create_dir_all(fw.join("Modules")).unwrap();
+        fs::create_dir_all(fw.join("_CodeSignature")).unwrap();
+        fs::create_dir_all(fw.join("Demo.bundle")).unwrap();
+        fs::create_dir_all(fw.join("en.lproj")).unwrap();
+
+        let (signed_app, _, _) = adhoc_sign_macho_bytes(
+            &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
+            "MusicApp",
+            Some(CPU_TYPE_X86_64),
+        )
+        .unwrap();
+        let (signed_react, _, _) = adhoc_sign_macho_bytes(
+            &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
+            "React",
+            Some(CPU_TYPE_X86_64),
+        )
+        .unwrap();
+        fs::write(app.join("MusicApp"), &signed_app).unwrap();
+        fs::write(fw.join("React"), &signed_react).unwrap();
+        fs::write(fw.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(fw.join("Demo.bundle/data.txt"), b"runtime-asset").unwrap();
+        fs::write(fw.join("Assets.car"), b"car-data").unwrap();
+        fs::write(fw.join("en.lproj/Localizable.strings"), b"\"ok\"=\"ok\";").unwrap();
+
+        // Build-only artifacts to strip (120 + 80 + 60 + 40 + 50 + 30 + 15 = 395 bytes).
+        fs::write(fw.join("Headers/React.h"), vec![b'h'; 120]).unwrap();
+        fs::write(fw.join("Headers/nested/Sub.h"), vec![b's'; 80]).unwrap();
+        fs::write(fw.join("PrivateHeaders/Priv.h"), vec![b'p'; 60]).unwrap();
+        fs::write(fw.join("Modules/module.modulemap"), vec![b'm'; 40]).unwrap();
+        fs::write(fw.join("_CodeSignature/CodeResources"), vec![b'c'; 50]).unwrap();
+        fs::write(fw.join("._Info.plist"), vec![b'a'; 30]).unwrap();
+        fs::write(fw.join("._Headers"), vec![b'd'; 15]).unwrap();
+
+        let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
+        assert_eq!(report.binaries_checked, 2);
+        assert_eq!(report.binaries_signed, 0);
+        assert_eq!(report.thinned_binaries, 0);
+        assert_eq!(report.stripped_entries, 6);
+        assert_eq!(report.bytes_saved, 395);
+
+        assert!(!fw.join("Headers").exists());
+        assert!(!fw.join("PrivateHeaders").exists());
+        assert!(!fw.join("Modules").exists());
+        assert!(!fw.join("_CodeSignature").exists());
+        assert!(!fw.join("._Info.plist").exists());
+        assert!(!fw.join("._Headers").exists());
+
+        assert!(fw.join("React").is_file());
+        assert_eq!(fs::read(fw.join("Info.plist")).unwrap(), b"<plist/>");
+        assert_eq!(
+            fs::read(fw.join("Demo.bundle/data.txt")).unwrap(),
+            b"runtime-asset"
+        );
+        assert_eq!(fs::read(fw.join("Assets.car")).unwrap(), b"car-data");
+        assert!(fw.join("en.lproj/Localizable.strings").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_embedded_framework_dev_files_removes_symlink_without_touching_outside_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let outside = dir.path().join("outside_headers");
+        fs::create_dir_all(outside.join("Headers")).unwrap();
+        fs::write(outside.join("secret.h"), b"keep-outside-secret").unwrap();
+        fs::write(outside.join("Headers/keep.h"), b"keep-outside-fw").unwrap();
+
+        let app = dir.path().join("MusicApp.app");
+        let react_fw = app.join("Frameworks/React.framework");
+        fs::create_dir_all(react_fw.join("PrivateHeaders")).unwrap();
+        fs::write(react_fw.join("Info.plist"), b"<plist/>").unwrap();
+        fs::write(react_fw.join("PrivateHeaders/priv.h"), vec![b'p'; 25]).unwrap();
+        symlink(&outside, react_fw.join("Headers")).unwrap();
+        symlink(&outside, react_fw.join("PrivateHeaders/nested_escape")).unwrap();
+        symlink(&outside, app.join("Frameworks/Escape.framework")).unwrap();
+
+        let (stripped, bytes) = strip_embedded_framework_dev_files(&app).unwrap();
+        assert_eq!(stripped, 2);
+        assert_eq!(bytes, 25);
+        assert!(fs::symlink_metadata(react_fw.join("Headers")).is_err());
+        assert!(fs::symlink_metadata(react_fw.join("PrivateHeaders")).is_err());
+        assert!(react_fw.join("Info.plist").is_file());
+        assert_eq!(
+            fs::read(outside.join("secret.h")).unwrap(),
+            b"keep-outside-secret"
+        );
+        assert_eq!(
+            fs::read(outside.join("Headers/keep.h")).unwrap(),
+            b"keep-outside-fw"
+        );
     }
 }
