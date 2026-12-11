@@ -1,0 +1,981 @@
+# Verified 72-app Open-Source iOS Mobile Corpus (`C01`–`C72`).
+# Companion documentation: docs/inventory/open-source-ios-corpus.md
+#
+# Strict isolation:
+# - Zero developer-local filesystem paths or private apps.
+# - Read by `scripts/corpus-gate0.sh` (validated offline via `--validate-only`),
+#   never read by Cargo unit/integration tests so `just check` stays fast & hermetic.
+
+schema_version = 1
+
+# ==============================================================================
+# Bucket A — Expo (`ProjectKind::Expo`, 14 apps: C01–C14)
+# ==============================================================================
+
+[[app]]
+id = "C01"
+name = "Bluesky"
+repository = "https://github.com/bluesky-social/social-app"
+subdir = ""
+license = "MIT"
+project_kind = "expo"
+aux_tools = []
+tier = 1
+os_targets = ["ios"]
+expected_gate = "gate_3"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C02"
+name = "T3 Code Mobile"
+repository = "https://github.com/pingdotgg/t3code"
+subdir = "apps/mobile"
+license = "MIT"
+project_kind = "expo"
+aux_tools = []
+tier = 1
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_3"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C03"
+name = "Bare Expo"
+repository = "https://github.com/expo/expo"
+subdir = "apps/bare-expo"
+license = "MIT"
+project_kind = "expo"
+aux_tools = ["cocoapods"]
+tier = 1
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_3"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C04"
+name = "Streamyfin"
+repository = "https://github.com/streamyfin/streamyfin"
+subdir = ""
+license = "MPL-2.0"
+project_kind = "expo"
+aux_tools = []
+tier = 3
+os_targets = ["ios", "ipados", "tvos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C05"
+name = "Karakeep Mobile"
+repository = "https://github.com/karakeep-app/karakeep"
+subdir = "apps/mobile"
+license = "AGPL-3.0"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C06"
+name = "Alby Go"
+repository = "https://github.com/getAlby/go"
+subdir = ""
+license = "MIT"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C07"
+name = "Graysky"
+repository = "https://github.com/mozzius/graysky"
+subdir = "apps/expo"
+license = "MIT"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C08"
+name = "Uniswap Mobile"
+repository = "https://github.com/Uniswap/interface"
+subdir = "apps/mobile"
+license = "GPL-3.0-or-later"
+project_kind = "expo"
+aux_tools = []
+tier = 3
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C09"
+name = "Ota-Log"
+repository = "https://github.com/KurageZ/ota-log"
+subdir = ""
+license = "MIT"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C10"
+name = "Substreamer"
+repository = "https://github.com/ghenry22/substreamer"
+subdir = ""
+license = "GPL-3.0"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C11"
+name = "Skulpt"
+repository = "https://github.com/skulptapp/skulpt"
+subdir = ""
+license = "GPL-3.0"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios", "watchos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C12"
+name = "React Native Skia Example"
+repository = "https://github.com/Shopify/react-native-skia"
+subdir = "apps/example"
+license = "MIT"
+project_kind = "expo"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C13"
+name = "Obytes Expo Template"
+repository = "https://github.com/obytes/react-native-template-obytes"
+subdir = ""
+license = "MIT"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C14"
+name = "Expo Local-First Starter"
+repository = "https://github.com/expo-starter/expo-local-first-template"
+subdir = ""
+license = "MIT"
+project_kind = "expo"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+# ==============================================================================
+# Bucket B — Bare React Native & Nitro Modules (9 apps: C15–C23)
+# ==============================================================================
+
+[[app]]
+id = "C15"
+name = "New Expensify"
+repository = "https://github.com/Expensify/App"
+subdir = ""
+license = "MIT"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C16"
+name = "Mattermost Mobile"
+repository = "https://github.com/mattermost/mattermost-mobile"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods", "fastlane"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C17"
+name = "Rocket.Chat React Native"
+repository = "https://github.com/RocketChat/Rocket.Chat.ReactNative"
+subdir = ""
+license = "MIT"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C18"
+name = "Joplin Mobile"
+repository = "https://github.com/laurent22/joplin"
+subdir = "packages/app-mobile"
+license = "AGPL-3.0"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C19"
+name = "Jitsi Meet iOS"
+repository = "https://github.com/jitsi/jitsi-meet"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C20"
+name = "React Native Firebase Test App"
+repository = "https://github.com/invertase/react-native-firebase"
+subdir = "tests"
+license = "Apache-2.0"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C21"
+name = "Rainbow Wallet"
+repository = "https://github.com/rainbow-me/rainbow"
+subdir = ""
+license = "GPL-3.0"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C22"
+name = "Nitro Modules Example"
+repository = "https://github.com/margelo/nitro"
+subdir = "example"
+license = "MIT"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 1
+os_targets = ["ios"]
+expected_gate = "gate_3"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C23"
+name = "MMKV v4 Nitro Example"
+repository = "https://github.com/mrousavy/react-native-mmkv"
+subdir = "example"
+license = "MIT"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+# ==============================================================================
+# Bucket C — NitroUI (`ProjectKind::NitroUi`, 2 apps: C24–C25)
+# ==============================================================================
+
+[[app]]
+id = "C24"
+name = "T3 Code NitroUI"
+repository = "https://github.com/pingdotgg/t3code"
+subdir = "apps/mobile-nitro"
+license = "MIT"
+project_kind = "nitro_ui"
+aux_tools = []
+tier = 1
+os_targets = ["ios"]
+expected_gate = "gate_3"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C25"
+name = "NitroUI Example"
+repository = "https://github.com/margelo/nitro-ui"
+subdir = "apps/example"
+license = "MIT"
+project_kind = "nitro_ui"
+aux_tools = []
+tier = 1
+os_targets = ["ios"]
+expected_gate = "gate_3"
+expected_gate0 = "pass"
+
+# ==============================================================================
+# Bucket D — Native XcodeProject & SwiftPackage (20 apps: C26–C45)
+# ==============================================================================
+
+[[app]]
+id = "C26"
+name = "IceCubesApp"
+repository = "https://github.com/Dimillian/IceCubesApp"
+subdir = ""
+license = "AGPL-3.0"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 3
+os_targets = ["ios", "ipados", "macos", "visionos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C27"
+name = "NetNewsWire"
+repository = "https://github.com/Ranchero-Software/NetNewsWire"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 3
+os_targets = ["ios", "ipados", "macos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C28"
+name = "Mastodon iOS"
+repository = "https://github.com/mastodon/mastodon-ios"
+subdir = ""
+license = "GPL-3.0"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 2
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C29"
+name = "Clean Architecture SwiftUI"
+repository = "https://github.com/nalexn/clean-architecture-swiftui"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 1
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C30"
+name = "OpenScanner"
+repository = "https://github.com/pencilresearch/OpenScanner"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 1
+os_targets = ["ios", "visionos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C31"
+name = "Cronica"
+repository = "https://github.com/eggerco/cronica"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 3
+os_targets = ["ios", "ipados", "macos", "tvos", "watchos", "visionos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C32"
+name = "DGCharts / ChartsDemo"
+repository = "https://github.com/ChartsOrg/Charts"
+subdir = "ChartsDemo"
+license = "Apache-2.0"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 2
+os_targets = ["ios", "tvos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C33"
+name = "Overland GPS"
+repository = "https://github.com/aaronpk/Overland-iOS"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C34"
+name = "RDVTabBarController Demo"
+repository = "https://github.com/robbdimitrov/RDVTabBarController"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C35"
+name = "BLKFlexibleHeightBar Demo"
+repository = "https://github.com/bryankeller/BLKFlexibleHeightBar"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C36"
+name = "Movies UIKit"
+repository = "https://github.com/demolaf/movies-uikit"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = ["carthage"]
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C37"
+name = "MensaDresden"
+repository = "https://github.com/kiliankoe/MensaDresden"
+subdir = ""
+license = "MIT"
+project_kind = "xcode_project"
+aux_tools = ["tuist"]
+tier = 2
+os_targets = ["ios", "watchos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C38"
+name = "Signal iOS"
+repository = "https://github.com/signalapp/Signal-iOS"
+subdir = ""
+license = "AGPL-3.0"
+project_kind = "xcode_project"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C39"
+name = "Firefox iOS"
+repository = "https://github.com/mozilla-mobile/firefox-ios"
+subdir = ""
+license = "MPL-2.0"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C40"
+name = "Element X iOS"
+repository = "https://github.com/element-hq/element-x-ios"
+subdir = ""
+license = "AGPL-3.0"
+project_kind = "xcode_project"
+aux_tools = ["xcodegen", "fastlane"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C41"
+name = "Swiftfin"
+repository = "https://github.com/jellyfin/Swiftfin"
+subdir = ""
+license = "MPL-2.0"
+project_kind = "xcode_project"
+aux_tools = []
+tier = 3
+os_targets = ["ios", "ipados", "tvos"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C42"
+name = "Organic Maps"
+repository = "https://github.com/organicmaps/organicmaps"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "xcode_project"
+aux_tools = ["cmake"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_1"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C43"
+name = "Bitwarden iOS"
+repository = "https://github.com/bitwarden/ios"
+subdir = ""
+license = "GPL-3.0"
+project_kind = "xcode_project"
+aux_tools = ["xcodegen", "fastlane"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C44"
+name = "SwiftCrossUI Examples"
+repository = "https://github.com/moreSwift/swift-cross-ui"
+subdir = "Examples/CounterExample"
+license = "MIT"
+project_kind = "swift_package"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C45"
+name = "Experimental no-xcode SwiftUI Stub"
+repository = "https://github.com/joshuaswarren/omarchy-apple-dev"
+subdir = "sdk-free/swiftui"
+license = "MIT"
+project_kind = "no_xcode_stub"
+aux_tools = []
+tier = 3
+os_targets = ["ios"]
+expected_gate = "gate_1"
+expected_gate0 = "no_xcode_direct"
+
+# ==============================================================================
+# Bucket E — Flutter (`ProjectKind::Flutter`, 8 apps: C46–C53)
+# ==============================================================================
+
+[[app]]
+id = "C46"
+name = "Immich Mobile"
+repository = "https://github.com/immich-app/immich"
+subdir = "mobile"
+license = "AGPL-3.0"
+project_kind = "flutter"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C47"
+name = "Ente Mobile"
+repository = "https://github.com/ente-io/ente"
+subdir = "mobile"
+license = "AGPL-3.0"
+project_kind = "flutter"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C48"
+name = "AppFlowy"
+repository = "https://github.com/AppFlowy-IO/AppFlowy"
+subdir = "frontend/appflowy_flutter"
+license = "AGPL-3.0"
+project_kind = "flutter"
+aux_tools = ["cocoapods", "cargo"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C49"
+name = "Zulip Flutter"
+repository = "https://github.com/zulip/zulip-flutter"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "flutter"
+aux_tools = ["cocoapods"]
+tier = 1
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C50"
+name = "Open Food Facts (smooth-app)"
+repository = "https://github.com/openfoodfacts/smooth-app"
+subdir = "packages/smooth_app"
+license = "Apache-2.0"
+project_kind = "flutter"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C51"
+name = "LocalSend"
+repository = "https://github.com/localsend/localsend"
+subdir = "app"
+license = "Apache-2.0"
+project_kind = "flutter"
+aux_tools = ["cocoapods", "cargo"]
+tier = 2
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C52"
+name = "FluffyChat"
+repository = "https://github.com/krille-chan/fluffychat"
+subdir = ""
+license = "AGPL-3.0-or-later"
+project_kind = "flutter"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C53"
+name = "Finamp"
+repository = "https://github.com/finamp-app/finamp"
+subdir = ""
+license = "MPL-2.0"
+project_kind = "flutter"
+aux_tools = ["cocoapods"]
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+# ==============================================================================
+# Bucket F — Kotlin Multiplatform & Compose Multiplatform (8 apps: C54–C61)
+# ==============================================================================
+
+[[app]]
+id = "C54"
+name = "KotlinConf App"
+repository = "https://github.com/JetBrains/kotlinconf-app"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = []
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C55"
+name = "Tivi"
+repository = "https://github.com/chrisbanes/tivi"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C56"
+name = "PeopleInSpace"
+repository = "https://github.com/joreilly/PeopleInSpace"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C57"
+name = "Confetti"
+repository = "https://github.com/joreilly/Confetti"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C58"
+name = "KaMPKit"
+repository = "https://github.com/touchlab/KaMPKit"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = []
+tier = 1
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C59"
+name = "FeedFlow"
+repository = "https://github.com/prof18/feed-flow"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = ["xcodegen"]
+tier = 2
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C60"
+name = "Tv-Maniac"
+repository = "https://github.com/Thomaskioko/tv-maniac"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C61"
+name = "Fruitties"
+repository = "https://github.com/android/kotlin-multiplatform-samples"
+subdir = "Fruitties"
+license = "Apache-2.0"
+project_kind = "kotlin_multiplatform"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+# ==============================================================================
+# Bucket G — Rust iOS (`ProjectKind::RustIos`, 5 apps: C62–C66)
+# ==============================================================================
+
+[[app]]
+id = "C62"
+name = "HuLa"
+repository = "https://github.com/HuLaSpark/HuLa"
+subdir = ""
+license = "Apache-2.0"
+project_kind = "rust_ios"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C63"
+name = "Tauri API Testbed"
+repository = "https://github.com/tauri-apps/tauri"
+subdir = "examples/api"
+license = "MIT OR Apache-2.0"
+project_kind = "rust_ios"
+aux_tools = []
+tier = 1
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C64"
+name = "Furtherance Mobile"
+repository = "https://github.com/unobserved-io/furtherance-mobile"
+subdir = ""
+license = "GPL-3.0"
+project_kind = "rust_ios"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C65"
+name = "Bevy Mobile Example"
+repository = "https://github.com/bevyengine/bevy"
+subdir = "examples/mobile"
+license = "MIT OR Apache-2.0"
+project_kind = "rust_ios"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C66"
+name = "ObjC2 UIKit/wgpu Examples"
+repository = "https://github.com/madsmtm/objc2"
+subdir = ""
+license = "MIT OR Apache-2.0 OR Zlib"
+project_kind = "rust_ios"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+# ==============================================================================
+# Bucket H — .NET for iOS / MAUI (`ProjectKind::DotnetIos`, 3 apps: C67–C69)
+# ==============================================================================
+
+[[app]]
+id = "C67"
+name = ".NET MAUI 10 Samples"
+repository = "https://github.com/dotnet/maui-samples"
+subdir = "10.0"
+license = "MIT"
+project_kind = "dotnet_ios"
+aux_tools = []
+tier = 1
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C68"
+name = "MAUI Apple Platform Features"
+repository = "https://github.com/Redth/Maui.Apple.PlatformFeature.Samples"
+subdir = ""
+license = "MIT"
+project_kind = "dotnet_ios"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
+id = "C69"
+name = "Avalonia ControlCatalog iOS"
+repository = "https://github.com/AvaloniaUI/Avalonia"
+subdir = "samples/ControlCatalog.iOS"
+license = "MIT"
+project_kind = "dotnet_ios"
+aux_tools = []
+tier = 2
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+# ==============================================================================
+# Bucket I — Boundary & Refusal Targets (3 targets: C70–C72)
+# ==============================================================================
+
+[[app]]
+id = "C70"
+name = "Telegram iOS"
+repository = "https://github.com/TelegramMessenger/Telegram-iOS"
+subdir = ""
+license = "GPL-2.0-or-later"
+project_kind = "bazel_refusal"
+aux_tools = ["bazel"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_0"
+expected_gate0 = "expected_refusal"
+
+[[app]]
+id = "C71"
+name = "Audiobookshelf App"
+repository = "https://github.com/advplyr/audiobookshelf-app"
+subdir = ""
+license = "GPL-3.0"
+project_kind = "capacitor_boundary"
+aux_tools = ["capacitor"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_1"
+expected_gate0 = "pre_generate_not_found"
+
+[[app]]
+id = "C72"
+name = "Godot Dodge the Creeps"
+repository = "https://github.com/godotengine/godot-demo-projects"
+subdir = "2d/dodge_the_creeps"
+license = "MIT"
+project_kind = "godot_boundary"
+aux_tools = ["godot"]
+tier = 3
+os_targets = ["ios", "ipados"]
+expected_gate = "gate_1"
+expected_gate0 = "pre_generate_not_found"
