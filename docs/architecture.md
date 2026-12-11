@@ -68,4 +68,57 @@ and `LC_BUILD_VERSION` / `LC_RPATH` consistency.
   bundles over LAN or `REACT_NATIVE_PACKAGER_HOSTNAME`.
 - **Hard Boundary with `xsim`**: `xdev` never touches `xsim-linux` containers, Darling
   prefixes, or raw host storage paths. Simulator integration uses strictly the Apple `simctl`
-  CLI interface once Stage 4 unlocks.
+  CLI interface (`XTOOLBOX_SIMCTL`, `xtoolbox simctl`, `simctl` on `PATH`, or
+  `/usr/bin/xcrun simctl` on macOS).
+
+## Stage 4.2–5.3 Subsystems
+
+### Apple `Simulator Interface` (`simctl` Contract)
+
+- `xdev-core::simctl` parses `simctl list --json` inventory with a bounded `16 MiB` limit,
+  resolves devices across `iOS`, `iPadOS`, `tvOS`, `watchOS` (paired pairs), and `visionOS`,
+  enforces architecture slices (`x86_64`, `arm64`, `universal`) while rejecting `x86_64` on
+  `arm64`-only `iOS 27+` runtimes, and classifies Apple exit codes (`0`, `2`, `64`, `149`, `164`).
+- `xdev-runtime::simctl` executes `boot_if_needed` (idempotent exit `149` + `bootstatus -b`),
+  `clone`, `pair`/`unpair`, `install`, bounded transient-retry `launch`, bounded log streaming,
+  and `xdev test` (`XCTest`/`XCUITest` with `SIMCTL_CHILD_LLVM_PROFILE_FILE` coverage and
+  `JUnit` output), verified offline via hermetic mock `simctl` CLI fixtures.
+
+### Multi-Framework Linux Builders & `xcodebuild` Stand-In (Stage 5.1)
+
+- `xdev-core::ecosystem` and `xdev-runtime::ecosystem` extend `xdev detect`, `xdev plan`,
+  `xdev fingerprint`, `xdev run:ios`, and `xdev build` to `XcodeProject` (`.xcodeproj` /
+  `.xcworkspace` via Apple open-source `SwiftBuild` and `xdev xcodebuild`), `Flutter`,
+  `KotlinMultiplatform`, `RustIos` (`Tauri` / `Dioxus` / `Bevy` / `Cargo`), and `DotnetIos`
+  (requiring `PublishAot=true` `NativeAOT`), plus `xdev fastlane`, `xdev carthage`, and
+  `xdev pods`.
+- Linux helper stand-ins (`xcrun`, `xcodebuild`, `plutil`) are generated strictly inside
+  `SafeOutputRoot` under `.xdev/build/shims/` without mutating `node_modules/` or system paths,
+  while `HostPlatform::MacOs` preserves transparent passthrough to native macOS tools.
+  Unsupported Bazel `rules_apple` workspaces fail closed with an explicit diagnostic.
+
+### Debugging, Tailnet, Symbolication, Stage I Hooks & `no-xcode` Stubs (Stage 5.2)
+
+- `xdev debug` provides isolated private `libpython` (`PYTHONHOME`/`LD_LIBRARY_PATH`) LLDB
+  attach plans (`usb`, `tailnet`, `simulator`), `iOS >= 27` `Tailnet` wireless deployment with
+  `0600` pairing-record permission verification and strict secret redaction, pure-Rust `.ips`/`.crash`
+  symbolication (`llvm-symbolizer` + local Mach-O `LC_SYMTAB`), `xsim` Stage I CLI hooks
+  (loopback WebKit Remote Web Inspector, folded-stack XML-escaped SVG flamegraph CPU profiling,
+  zero-proxy network fault/mock validation), and experimental `SafeOutputRoot`-contained
+  `no-xcode` (`sdk-free`) TBD v4 link-stub staging without bundling or modifying Apple files.
+
+### Release IPA, Coverage Sharding, Remote Cache & Unified Automation (Stage 5.3)
+
+- `xdev build --release` packages `.app` bundles into `.ipa` archives using pure-Rust CRC32 +
+  `flate2` deflate with path-traversal containment and atomic rename, validates `Info.plist`,
+  provisioning, entitlements (`get-task-allow`), and Mach-O `@rpath` gates offline, and hands
+  off `--upload` directly to `xtoolbox upload`.
+- `xdev test` sharding partitions test suites disjointly across multiple devices and merges
+  `LCOV` reports against `--min-coverage`.
+- `xdev cache` (`RemoteBinaryCacheClient`) transfers `.tar.gz` artifacts over `ureq` with
+  streaming SHA-256 verification, `rustix` advisory `flock` atomicity, `--offline` bypass,
+  and a redacted `XDEV_REMOTE_CACHE_TOKEN` wrapper.
+- `xdev-core::automation` and `xdev-runtime::automation` drive CLI schema export (`xdev schema`),
+  `MCP` JSON-RPC 2.0 stdio (`xdev mcp`), a `0600` UNIX socket `RPC` server (`xdev rpc serve`)
+  matching `xtoolbox` protocol `v1` with live `Metro` / device / simulator controls for `GPUI`,
+  and local parked `stackflip/setup-xsim@v1` workflow generation (`xdev ci init`, `templates/ci/`).

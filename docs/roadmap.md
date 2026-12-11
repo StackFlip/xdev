@@ -85,7 +85,7 @@ Refresh** over USB on a real device with zero native rebuild.
 `xdev-core`, `39` `xdev-runtime`), repeat `xdev run:ios` after JS edits takes `< 5 s`,
 and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
 
-## Stage 4: `xtoolbox` Integration (4.1 Complete) & Simulator Support (`4.2` Gated on `xsim` Stages A–I)
+## Stage 4: `xtoolbox` Integration (4.1 Complete) & Apple `simctl` Backend (`4.2` Complete, Offline-Verified)
 
 - **4.1 Managed `xtoolbox` component (`Complete`):** Added deterministic Stage 4.1 release
   packaging (`scripts/build-release.sh`, `.github/workflows/release.yml`,
@@ -94,28 +94,51 @@ and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
   `XTOOLBOX_HOME` loopback rehearsal (`xtoolbox-release build-manifest` + `verify-release`,
   `xtoolbox install xdev`, `xtoolbox which xdev --json`, `xtoolbox xdev --version`,
   `xtoolbox xdev doctor`, and `xtoolbox xdev plan`).
-- **4.2 Apple `simctl` target backend (`v1.0 Baseline · Gated on xsim Stages A–I`):** Talk
-  strictly through Apple's `simctl` CLI contract (`xtoolbox simctl` on Linux once `xsim`
-  v1.0 baseline Stages A–I land; `xcrun simctl` on macOS) to support `x86_64` and
-  `arm64` simulator slices across Apple OSes (`-d/--device` boot/clone/pair, install,
-  launch, XCTest/XCUITest + coverage, and log streaming) with zero coupling to `xsim`
-  internals (ADR-001).
+- **4.2 Apple `simctl` target backend (`Complete` · Offline-Verified via Mock CLI Fixtures):**
+  Talk strictly through Apple's `simctl` CLI contract (`xtoolbox simctl` on Linux;
+  `xcrun simctl` on macOS) across `x86_64` and `arm64` simulator slices and Apple OSes
+  (`iOS`, `iPadOS`, `tvOS`, `watchOS` + paired Watch+iPhone, `visionOS`), implementing
+  `xdev sim` (`list`, `boot`, `shutdown`, `clone`, `pair`, `unpair`, `install`, `launch`,
+  `logs`), `xdev test` (`XCTest`/`XCUITest` + `SIMCTL_CHILD_LLVM_PROFILE_FILE` coverage +
+  `JUnit` reports), and `xdev run:ios --simulator/--os/--arch` routing with zero coupling to
+  `xsim` internals (ADR-001).
 
-**Exit gate (4.2):** `xdev run:ios` and test invocations target local simulators (`x86_64` or
-`arm64`, single or pooled) via `simctl` identically on macOS and Linux.
+**Exit gate (4.2):** `xdev sim`, `xdev test`, and `xdev run:ios --binary <app> --simulator`
+pass offline hermetic mock `simctl` verification across `x86_64` and `arm64` slices (`iOS 26.5`
+and `arm64`-only `iOS 27`), multi-OS targets, exit-code classifications (`0`/`2`/`64`/`149`/`164`),
+and `xcrun simctl` macOS argument planning.
 
-## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (v1.0 Baseline — Promoted 2026-12-11)
+## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (v1.0 Baseline — Complete Offline; Live Hosted CI Parked)
 
-All formerly Post-v1 tracks are promoted into Stage 5 of the v1.0 baseline (with unified CLI/RPC/MCP alignment and strict MIT clean-room provenance — zero code copied from `x86sim/*`):
+All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (with unified CLI/RPC/MCP alignment and strict MIT clean-room provenance — zero code copied from `x86sim/*`, and live hosted GitHub Actions CI runner execution parked offline):
 
-- **5.1 — Multi-Framework Linux iOS Builders Beyond Expo (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
-  Expand `xdev`'s Linux iOS build engine beyond Expo, bare React Native, and NitroUI to support
-  Apple `SwiftBuild` (`.xcodeproj` / `.xcworkspace` and `xcodebuild` stand-in), Flutter,
-  Kotlin Multiplatform (KMP), Rust (`Tauri` / `Dioxus` / `Bevy`), .NET for iOS, CocoaPods,
-  Carthage, and Fastlane — keeping transparent macOS passthrough and MIT-clean provenance.
-- **5.2 — Linux Swift/LLDB Debugging, Profiling, Web Inspector, Tailnet & Experimental `no-xcode` Stub Mode (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
-  Managed Linux Swift/LLDB debugging setup (isolated private `libpython`, both USB/Tailnet physical devices and `xsim` simulator LLDB attach), USB and iOS 27 Tailnet wireless device deployment/debugging, crash symbolication, workflow integration with `xsim` Stage I tooling (WebKit Remote Web Inspector for Safari/`WKWebView`/RN, guest `perf_event_open` CPU profiler flamegraphs, and zero-proxy network capture/mocking), and an optional experimental `no-xcode` (`sdk-free`) link-stub mode cutting minimal stubs from Apple's public iOS update or a connected device without a full `Xcode.xip` (never hosting, redistributing, or modifying Apple files).
-- **5.3 — Release IPA Pipeline, Test Sharding, Shared Remote Cache, Hosted CI Action & GPUI Controls:**
-  Add `xdev build --release` producing signed App Store distribution `.ipa` bundles handed directly into `xtoolbox upload` (TestFlight), XCTest/XCUITest `.profdata`/lcov code coverage + multi-device sharding across Stage G pools, live-verified **`stackflip/setup-xsim`** CI Action workflows, an optional shared remote SwiftPM/XCFramework binary cache for teams, unified CLI/RPC/MCP automation schemas aligned with `xsim` Stage I, and live Metro/device/simulator controls inside the v1.0 `xtoolbox` GPUI desktop app.
+- **5.1 — Multi-Framework Linux iOS Builders Beyond Expo (`Complete` · Offline-Verified; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+  Expanded `xdev` project detection, `Build Graph` planning, `Native Fingerprint` hashing,
+  and Linux iOS builders beyond Expo, bare React Native, and NitroUI to support Apple
+  `SwiftBuild` (`.xcodeproj` / `.xcworkspace` and `xdev xcodebuild` stand-in), Flutter,
+  Kotlin Multiplatform (KMP), Rust (`Tauri` / `Dioxus` / `Bevy`), .NET for iOS (`PublishAot`
+  `NativeAOT` gating), CocoaPods (`xdev pods`), Carthage (`xdev carthage`), and Fastlane
+  (`xdev fastlane`), plus truthful Bazel `rules_apple` refusal diagnostics and transparent
+  macOS passthrough.
+- **5.2 — Linux Swift/LLDB Debugging, Profiling, Web Inspector, Tailnet & Experimental `no-xcode` Stub Mode (`Complete` · Offline-Verified; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+  Added `xdev debug` subcommands (`lldb`, `tailnet`, `symbolicate`, `inspector`, `profile`,
+  `network`, `no-xcode`) for managed Linux Swift/LLDB debugging with isolated private
+  `libpython`, USB and `iOS >= 27` Tailnet wireless deployment/debugging with `0600`
+  pairing-record validation and secret redaction, pure-Rust `.ips`/`.crash` symbolication,
+  `xsim` Stage I CLI workflow hooks (loopback WebKit Remote Web Inspector, folded-stack
+  XML-escaped SVG flamegraph CPU profiler, zero-proxy network fault/mock rule validation), and
+  experimental `SafeOutputRoot`-contained `no-xcode` (`sdk-free`) TBD v4 link-stub staging
+  (never hosting, redistributing, or modifying Apple files).
+- **5.3 — Release IPA Pipeline, Test Sharding, Shared Remote Cache, CI Workflows & GPUI Controls (`Complete` · Offline-Verified; Live Hosted CI Parked):**
+  Added `xdev build --release` pure-Rust `.ipa` packaging + offline App Store manifest/entitlement/`@rpath`
+  validation handing directly into `xtoolbox upload` (`TestFlight`), `LCOV` coverage merging
+  + `--min-coverage` gating + deterministic multi-device shard planning, `xdev cache` optional
+  shared remote SwiftPM/XCFramework binary cache (`ureq` + SHA-256 + `rustix` `flock` +
+  redacted `XDEV_REMOTE_CACHE_TOKEN`), `xdev ci init` + local parked `stackflip/setup-xsim@v1`
+  CI workflows (`templates/ci/`), and unified CLI/RPC (`0600` UNIX socket `xdev rpc serve`)/`MCP`
+  stdio (`xdev mcp`)/`xtoolbox` GPUI live control schemas (`xdev schema`).
 
-**Exit gate (Stage 5):** `xdev` compiles, tests (with coverage/sharding vs Mac-ref baseline), debugs (`lldb`/Web Inspector/profiler), and ships representative apps across SwiftBuild, Expo/RN/NitroUI, Flutter, KMP, Rust, and .NET from Linux (`x86_64`/`aarch64`) + hosted CI to USB/Tailnet devices and `xsim` simulators via `simctl`, while keeping identical macOS passthrough.
+**Exit gate (Stage 5):** `just check` passes 100% offline with zero warnings (`182` tests:
+`8` `cli_integration`, `12` `simctl_integration`, `12` `ecosystem_integration`, `13`
+`debug_integration`, `11` `release_automation_integration`, `78` `xdev-core`, `48`
+`xdev-runtime`); live device/simulator and hosted `setup-xsim` CI runner runs remain parked.

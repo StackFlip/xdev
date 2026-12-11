@@ -7,9 +7,12 @@ must not appear in new code or docs.
 ## Application Project
 
 A mobile application workspace targeted by `xdev`. An **Application Project** is
-classified as one of four kinds: an Expo project (`expo` dependency or Expo app
+classified as one of nine kinds: an Expo project (`expo` dependency or Expo app
 config), a bare React Native project (`react-native` without `expo`), a **NitroUI**
-project (`nitro-ui-renderer`, `nitro-ui-cli`, or `nitro-ui-core`), or a native Swift
+project (`nitro-ui-renderer`, `nitro-ui-cli`, or `nitro-ui-core`), an Xcode project
+(`.xcodeproj` / `.xcworkspace`), a Flutter project (`pubspec.yaml`), a Kotlin
+Multiplatform project (Gradle iOS targets), a Rust iOS project (`Tauri` / `Dioxus` /
+`Bevy` / `Cargo.toml`), a .NET iOS project (`net*-ios` `NativeAOT`), or a native Swift
 Package (`Package.swift`).
 
 _Avoid:_ repo, workspace (when meaning the specific app package inside a monorepo),
