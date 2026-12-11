@@ -1036,6 +1036,8 @@ fn is_harmless_preamble(stmt: &str) -> bool {
             | "require \"json\""
             | "package = JSON.parse(File.read(File.join(__dir__, 'package.json')))"
             | "package = JSON.parse(File.read(File.join(__dir__, \"package.json\")))"
+            | "package = JSON.parse(File.read(File.join(__dir__, '..', 'package.json')))"
+            | "package = JSON.parse(File.read(File.join(__dir__, \"..\", \"package.json\")))"
     )
 }
 
@@ -1056,6 +1058,14 @@ fn apply_declarative_stmt(
     let Some(rest) = stmt.strip_prefix(var).and_then(|s| s.strip_prefix('.')) else {
         return false;
     };
+    if let Some(other_plat) = ["osx.", "tvos.", "visionos.", "watchos."]
+        .iter()
+        .find_map(|prefix| rest.strip_prefix(prefix))
+    {
+        return other_plat
+            .split_once('=')
+            .is_some_and(|(_, rhs)| is_safe_ignored_rhs(rhs));
+    }
     let (rest, additive) = match rest.strip_prefix("ios.") {
         Some(ios_rest) => (ios_rest, true),
         None => (rest, false),
@@ -1114,6 +1124,7 @@ fn apply_declarative_assignment(
             | "source"
             | "platform"
             | "platforms"
+            | "deployment_target"
             | "static_framework"
             | "social_media_url"
             | "documentation_url"
@@ -1895,5 +1906,26 @@ end
         assert_eq!(resolved.name, "Demo");
         assert!(cache.join("podspecs.lock.json").is_file());
         assert!(!proj.join(".xdev").exists());
+    }
+
+    #[test]
+    fn parses_declarative_podspec_with_parent_package_json_and_platform_deployment_targets() {
+        let src = r#"
+require 'json'
+package = JSON.parse(File.read(File.join(__dir__, '..', 'package.json')))
+Pod::Spec.new do |s|
+  s.name = "NitroModules"
+  s.version = package["version"]
+  s.ios.deployment_target = "16.0"
+  s.osx.deployment_target = "13.0"
+  s.tvos.deployment_target = "16.0"
+  s.visionos.deployment_target = "1.0"
+  s.source_files = "**/*.swift"
+end
+"#;
+        let parsed = try_parse_declarative_podspec(src, Some("1.0.0-alpha.0")).unwrap();
+        assert_eq!(parsed.name, "NitroModules");
+        assert_eq!(parsed.version.as_deref(), Some("1.0.0-alpha.0"));
+        assert_eq!(parsed.source_files, vec!["**/*.swift"]);
     }
 }

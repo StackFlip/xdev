@@ -36,6 +36,8 @@ pub struct PbxBuildConfig {
     pub entitlements_file: Option<String>,
     /// `PRODUCT_NAME` override when declared.
     pub product_name: Option<String>,
+    /// `SDKROOT` override when declared (for example `iphoneos` or `watchos`).
+    pub sdkroot: Option<String>,
 }
 
 /// Extracted iOS application target from `project.pbxproj`.
@@ -56,6 +58,49 @@ pub struct PbxProjectMetadata {
     pub app_targets: Vec<PbxAppTarget>,
     /// Project-level default deployment target if set on the `PBXProject` config list.
     pub project_deployment_target: Option<String>,
+}
+
+impl PbxProjectMetadata {
+    /// Selects the primary `iOS` application target, ignoring non-`iOS` companion targets
+    /// (such as `watchOS`, `tvOS`, `visionOS`, or `macOS`) unless `requested_scheme` matches them.
+    #[must_use]
+    pub fn primary_ios_app_target(&self, requested_scheme: Option<&str>) -> Option<&PbxAppTarget> {
+        if let Some(req) = requested_scheme {
+            return self.app_targets.iter().find(|t| t.name == req);
+        }
+        self.app_targets
+            .iter()
+            .find(|t| !is_non_ios_app_target(t))
+            .or_else(|| self.app_targets.first())
+    }
+}
+
+fn is_non_ios_app_target(target: &PbxAppTarget) -> bool {
+    if target.configurations.is_empty() {
+        return false;
+    }
+    let has_explicit_ios_sdk = target.configurations.values().any(|cfg| {
+        cfg.sdkroot
+            .as_deref()
+            .is_some_and(|sdk| sdk.starts_with("iphone"))
+    });
+    if has_explicit_ios_sdk {
+        return false;
+    }
+    target.configurations.values().any(|cfg| {
+        cfg.sdkroot.as_deref().is_some_and(|sdk| {
+            matches!(
+                sdk,
+                "watchos"
+                    | "watchsimulator"
+                    | "appletvos"
+                    | "appletvsimulator"
+                    | "xros"
+                    | "xrsimulator"
+                    | "macosx"
+            )
+        })
+    })
 }
 
 /// Reads and parses a `.pbxproj` file with a strict [`PBXPROJ_BYTES_MAX`] bound.
@@ -192,6 +237,7 @@ fn parse_build_config(body: &str) -> Option<PbxBuildConfig> {
         targeted_device_family: extract_scalar_field(settings, "TARGETED_DEVICE_FAMILY"),
         entitlements_file: extract_scalar_field(settings, "CODE_SIGN_ENTITLEMENTS"),
         product_name: extract_scalar_field(settings, "PRODUCT_NAME"),
+        sdkroot: extract_scalar_field(settings, "SDKROOT"),
     })
 }
 
@@ -572,5 +618,57 @@ mod tests {
     fn rejects_pbxproj_without_objects_block() {
         let err = parse_pbxproj("{ archiveVersion = 1; }").unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidManifest);
+    }
+
+    #[test]
+    fn prefers_ios_app_target_over_watchos_companion_target() {
+        let raw = r#"// !$*UTF8*$!
+{
+  objects = {
+    WATCH = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = WLIST;
+      name = DemoWatch;
+      productType = "com.apple.product-type.application";
+    };
+    IOS = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = ILIST;
+      name = DemoApp;
+      productType = "com.apple.product-type.application";
+    };
+    WLIST = { isa = XCConfigurationList; buildConfigurations = (WDBG); };
+    ILIST = { isa = XCConfigurationList; buildConfigurations = (IDBG); };
+    WDBG = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        IPHONEOS_DEPLOYMENT_TARGET = 16.4;
+        PRODUCT_BUNDLE_IDENTIFIER = "dev.demo.watchkitapp";
+        SDKROOT = watchos;
+        WATCHOS_DEPLOYMENT_TARGET = 9.0;
+      };
+      name = Debug;
+    };
+    IDBG = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        IPHONEOS_DEPLOYMENT_TARGET = 16.4;
+        PRODUCT_BUNDLE_IDENTIFIER = "dev.demo.ios";
+      };
+      name = Debug;
+    };
+  };
+}
+"#;
+        let meta = parse_pbxproj(raw).unwrap();
+        assert_eq!(meta.app_targets.len(), 2);
+        let primary = meta.primary_ios_app_target(None).unwrap();
+        assert_eq!(primary.name, "DemoApp");
+        assert_eq!(
+            primary.configurations["Debug"].bundle_identifier.as_deref(),
+            Some("dev.demo.ios")
+        );
+        let explicit = meta.primary_ios_app_target(Some("DemoWatch")).unwrap();
+        assert_eq!(explicit.name, "DemoWatch");
     }
 }

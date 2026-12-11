@@ -406,7 +406,7 @@ pub fn plan_fastlane_macos_passthrough(
     let plan = plan_fastlane(project_dir, lane, project_dir)?;
     let mut program = "fastlane".to_owned();
     let mut args = plan.fastlane_args;
-    if project_dir.join("Gemfile").is_file() {
+    if plan.working_dir.join("Gemfile").is_file() || project_dir.join("Gemfile").is_file() {
         "bundle".clone_into(&mut program);
         args.insert(0, "exec".to_owned());
         args.insert(1, "fastlane".to_owned());
@@ -414,7 +414,7 @@ pub fn plan_fastlane_macos_passthrough(
     Ok(PassthroughInvocation {
         program,
         args,
-        cwd: project_dir.to_path_buf(),
+        cwd: plan.working_dir,
     })
 }
 
@@ -1209,7 +1209,7 @@ pub fn run_fastlane(
         ("XDEV_BIN", xdev_str.as_str()),
         ("FL_SKIP_UPDATE_CHECK", "1"),
     ];
-    run_checked_ecosystem_cmd(&prog, &arg_refs, project_dir, &extra_env)?;
+    run_checked_ecosystem_cmd(&prog, &arg_refs, &plan.working_dir, &extra_env)?;
 
     Ok(AuxiliaryRunReport {
         tool: "fastlane".to_owned(),
@@ -1226,7 +1226,7 @@ fn resolve_fastlane_invocation(
     plan: &xdev_core::ecosystem::FastlanePlan,
     eco_probe: &EcosystemToolProbe,
 ) -> Result<(PathBuf, Vec<String>), XdevError> {
-    if project_dir.join("Gemfile").is_file()
+    if (plan.working_dir.join("Gemfile").is_file() || project_dir.join("Gemfile").is_file())
         && let Some(bundle) = &eco_probe.bundle
     {
         let mut args = vec!["exec".to_owned(), "fastlane".to_owned()];

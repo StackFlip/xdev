@@ -42,7 +42,7 @@ const NATIVE_PACKAGE_JSON_KEYS: [&str; 11] = [
 ];
 
 /// Root-level manifest and lockfile names that affect native iOS builds.
-const ROOT_NATIVE_FILES: [&str; 13] = [
+const ROOT_NATIVE_FILES: [&str; 17] = [
     "app.json",
     "app.config.js",
     "app.config.ts",
@@ -51,6 +51,10 @@ const ROOT_NATIVE_FILES: [&str; 13] = [
     "eas.json",
     "nitro.json",
     "Package.swift",
+    "react-native.config.js",
+    "react-native.config.ts",
+    "react-native.config.cjs",
+    "react-native.config.mjs",
     "pnpm-lock.yaml",
     "pnpm-workspace.yaml",
     "package-lock.json",
@@ -895,6 +899,14 @@ mod tests {
         .unwrap();
         let after_ws = compute_native_fingerprint(&app, &ctx).unwrap();
         assert_ne!(after_ws.sha256, after_deps.sha256);
+
+        fs::write(
+            app.join("react-native.config.js"),
+            "module.exports = { dependencies: {} };\n",
+        )
+        .unwrap();
+        let after_rn_cfg = compute_native_fingerprint(&app, &ctx).unwrap();
+        assert_ne!(after_rn_cfg.sha256, after_ws.sha256);
     }
 
     #[test]

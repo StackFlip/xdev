@@ -28,7 +28,6 @@ use xdev_core::overlay::{
     SafeOutputRoot, prepare_react_header_bridge, relative_path, render_app_package_swift,
     render_xtool_yml, write_swift_interop_headers,
 };
-use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
 use crate::artifacts::{
@@ -37,9 +36,9 @@ use crate::artifacts::{
 };
 use crate::build_common::{
     artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
-    install_and_launch_app, prepend_swift_path, resolve_build_root, resolve_default_packager_host,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build,
-    run_xtool_dev_run,
+    copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app, prepend_swift_path,
+    resolve_build_root, resolve_default_packager_host, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build, run_xtool_dev_run,
 };
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
@@ -319,6 +318,7 @@ fn assemble_and_build_bare_rn(
     let nitro_modules = stage_nitro_interop_bridges(&app_root, rn_manifest)?;
     copy_app_sources_and_objc_helper(
         &app_root,
+        &project_ios,
         &app_ios_src,
         &app_name,
         header_bridge,
@@ -725,42 +725,18 @@ fn discover_bare_rn_target(
     project_ios: &Path,
     requested_scheme: Option<&str>,
 ) -> Result<(String, PathBuf, String, String), XdevError> {
-    let mut pbx_meta = None;
-    if let Ok(entries) = fs::read_dir(project_ios) {
-        for entry in entries.flatten() {
-            let pbx = entry.path().join("project.pbxproj");
-            if pbx.is_file() {
-                pbx_meta = Some(read_pbxproj(&pbx)?);
-                break;
-            }
-        }
-    }
-    let chosen = pbx_meta.as_ref().and_then(|m| {
-        requested_scheme
-            .and_then(|req| m.app_targets.iter().find(|t| t.name == req))
-            .or_else(|| m.app_targets.first())
-    });
-    let app_name = chosen.map_or_else(|| "App".to_owned(), |t| t.name.clone());
-    let debug = chosen.and_then(|t| t.configurations.get("Debug"));
-    let bundle_id = debug
-        .and_then(|c| c.bundle_identifier.clone())
-        .unwrap_or_else(|| format!("dev.stackflip.{}", app_name.to_ascii_lowercase()));
-    let deployment = debug
-        .and_then(|c| c.deployment_target.clone())
-        .or_else(|| pbx_meta.and_then(|m| m.project_deployment_target))
-        .unwrap_or_else(|| "16.4".to_owned());
-    let app_ios_src = project_ios.join(&app_name);
-    if !app_ios_src.is_dir() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!("bare RN iOS source dir missing: {}", app_ios_src.display()),
-        ));
-    }
-    Ok((app_name, app_ios_src, bundle_id, deployment))
+    let target = discover_ios_app_target(project_ios, requested_scheme, None, "16.4")?;
+    Ok((
+        target.app_name,
+        target.app_ios_src,
+        target.bundle_id,
+        target.deployment_target,
+    ))
 }
 
 fn copy_app_sources_and_objc_helper(
     app_root: &SafeOutputRoot,
+    project_ios: &Path,
     app_ios_src: &Path,
     app_name: &str,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
@@ -801,6 +777,12 @@ fn copy_app_sources_and_objc_helper(
             _ => {}
         }
     }
+    swift_count = swift_count.saturating_add(copy_root_swift_if_needed(
+        app_root,
+        project_ios,
+        app_ios_src,
+        &swift_dir,
+    )?);
     if objc_count > 0 {
         app_root.write_if_changed(
             &objc_inc.join("module.modulemap"),

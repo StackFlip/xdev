@@ -31,7 +31,6 @@ use xdev_core::overlay::{
     SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge, relative_path,
     render_app_package_swift, render_xtool_yml, transform_expo_jsi_java_script_error,
 };
-use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::{build_bundle_info_plist, build_xcframework_info_plist};
 
 use crate::artifacts::{
@@ -40,9 +39,10 @@ use crate::artifacts::{
 };
 use crate::build_common::{
     artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
-    install_and_launch_app, prepend_swift_path, resolve_build_root, resolve_default_packager_host,
-    resolve_excluded_expo_modules, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
-    run_checked_cmd, run_xtool_build, run_xtool_dev_run, xtool_configuration_flag,
+    copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app, prepend_swift_path,
+    resolve_build_root, resolve_default_packager_host, resolve_excluded_expo_modules,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build,
+    run_xtool_dev_run, xtool_configuration_flag,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
@@ -502,7 +502,13 @@ fn stage_all_expo_manifests(
     node_bin: &Path,
     packager_host: Option<&str>,
 ) -> Result<(), XdevError> {
-    copy_app_swift_sources(app_root, app_ios_src, app_name, &js_stage.codegen_dir)?;
+    copy_app_swift_sources(
+        app_root,
+        &options.project_dir.join("ios"),
+        app_ios_src,
+        app_name,
+        &js_stage.codegen_dir,
+    )?;
     let expo_updates_root =
         resolve_node_pkg_from_base(node_bin, expo_root, "expo-updates/package.json").ok();
     let staged = stage_expo_app_resources(
@@ -1715,46 +1721,18 @@ fn discover_app_target(
     project_ios: &Path,
     requested_scheme: Option<&str>,
 ) -> Result<(String, PathBuf, String, String), XdevError> {
-    let mut pbx_meta = None;
-    if let Ok(entries) = fs::read_dir(project_ios) {
-        for entry in entries.flatten() {
-            let pbx = entry.path().join("project.pbxproj");
-            if pbx.is_file() {
-                pbx_meta = Some(read_pbxproj(&pbx)?);
-                break;
-            }
-        }
-    }
-    let chosen_target = pbx_meta.as_ref().and_then(|meta| {
-        requested_scheme
-            .and_then(|req| meta.app_targets.iter().find(|t| t.name == req))
-            .or_else(|| meta.app_targets.first())
-    });
-
-    let app_name = chosen_target.map_or_else(
-        || find_app_delegate_folder(project_ios).unwrap_or_else(|| "App".to_owned()),
-        |t| t.name.clone(),
-    );
-    let debug_cfg = chosen_target.and_then(|t| t.configurations.get("Debug"));
-    let bundle_id = debug_cfg
-        .and_then(|c| c.bundle_identifier.clone())
-        .unwrap_or_else(|| format!("dev.stackflip.{}", app_name.to_ascii_lowercase()));
-    let deployment = debug_cfg
-        .and_then(|c| c.deployment_target.clone())
-        .or_else(|| pbx_meta.and_then(|m| m.project_deployment_target))
-        .unwrap_or_else(|| "16.4".to_owned());
-
-    let app_ios_src = project_ios.join(&app_name);
-    if !app_ios_src.is_dir() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!(
-                "iOS app target directory missing: {}",
-                app_ios_src.display()
-            ),
-        ));
-    }
-    Ok((app_name, app_ios_src, bundle_id, deployment))
+    let target = discover_ios_app_target(
+        project_ios,
+        requested_scheme,
+        find_app_delegate_folder(project_ios),
+        "16.4",
+    )?;
+    Ok((
+        target.app_name,
+        target.app_ios_src,
+        target.bundle_id,
+        target.deployment_target,
+    ))
 }
 
 fn find_app_delegate_folder(project_ios: &Path) -> Option<String> {
@@ -1769,6 +1747,7 @@ fn find_app_delegate_folder(project_ios: &Path) -> Option<String> {
 
 fn copy_app_swift_sources(
     app_root: &SafeOutputRoot,
+    project_ios: &Path,
     app_ios_src: &Path,
     app_name: &str,
     codegen_dir: &Path,
@@ -1787,6 +1766,7 @@ fn copy_app_swift_sources(
             app_root.write_if_changed(&target_dir.join(entry.file_name()), &bytes)?;
         }
     }
+    copy_root_swift_if_needed(app_root, project_ios, app_ios_src, &target_dir)?;
     let provider = codegen_dir.join("ExpoModulesProvider.swift");
     if provider.is_file() {
         let bytes = fs::read(&provider).map_err(|err| XdevError::io(&provider, &err))?;

@@ -53,7 +53,7 @@ pub struct EcosystemTools {
     pub has_cocoapods: bool,
     /// Whether `Cartfile` or `Cartfile.resolved` is present.
     pub has_carthage: bool,
-    /// Whether `fastlane/Fastfile` or `Fastfile` is present.
+    /// Whether `fastlane/Fastfile`, `Fastfile`, or `ios/fastlane/Fastfile` is present.
     pub has_fastlane: bool,
     /// Relative `.xcodeproj` directories discovered in root, `ios/`, or `iosApp/`.
     pub xcodeproj_paths: Vec<PathBuf>,
@@ -138,7 +138,8 @@ pub fn inspect_ecosystem_tools(project_dir: &Path) -> Result<EcosystemTools, Xde
         has_carthage: project_dir.join("Cartfile").is_file()
             || project_dir.join("Cartfile.resolved").is_file(),
         has_fastlane: project_dir.join("fastlane/Fastfile").is_file()
-            || project_dir.join("Fastfile").is_file(),
+            || project_dir.join("Fastfile").is_file()
+            || project_dir.join("ios/fastlane/Fastfile").is_file(),
         ..EcosystemTools::default()
     };
 
@@ -160,41 +161,126 @@ fn collect_xcode_containers(
         PathBuf::from("iosApp"),
     ];
     for rel_dir in subdirs {
-        let abs_dir = if rel_dir == Path::new(".") {
-            project_dir.to_path_buf()
-        } else {
-            project_dir.join(&rel_dir)
-        };
-        if !abs_dir.is_dir() {
+        collect_containers_in_dir(project_dir, &rel_dir, tools)?;
+        if rel_dir != Path::new(".") {
+            collect_nested_xcodeproj_dirs(project_dir, &rel_dir, tools)?;
+        }
+    }
+    collect_workspace_member_projects(project_dir, tools);
+    tools.xcodeproj_paths.sort();
+    tools.xcodeproj_paths.dedup();
+    tools.xcworkspace_paths.sort();
+    tools.xcworkspace_paths.dedup();
+    Ok(())
+}
+
+fn collect_containers_in_dir(
+    project_dir: &Path,
+    rel_dir: &Path,
+    tools: &mut EcosystemTools,
+) -> Result<(), XdevError> {
+    let abs_dir = if rel_dir == Path::new(".") {
+        project_dir.to_path_buf()
+    } else {
+        project_dir.join(rel_dir)
+    };
+    if !abs_dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&abs_dir).map_err(|err| XdevError::io(&abs_dir, &err))?;
+    let mut count = 0usize;
+    for entry_res in entries {
+        count = count.saturating_add(1);
+        if count > PROJECT_SCAN_ENTRIES_MAX {
+            break;
+        }
+        let entry = entry_res.map_err(|err| XdevError::io(&abs_dir, &err))?;
+        let path = entry.path();
+        if !path.is_dir() {
             continue;
         }
-        let entries = fs::read_dir(&abs_dir).map_err(|err| XdevError::io(&abs_dir, &err))?;
-        let mut count = 0usize;
-        for entry_res in entries {
-            count = count.saturating_add(1);
-            if count > PROJECT_SCAN_ENTRIES_MAX {
-                break;
+        let rel_path = if rel_dir == Path::new(".") {
+            PathBuf::from(entry.file_name())
+        } else {
+            rel_dir.join(entry.file_name())
+        };
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("xcodeproj") if !is_ignored_pods_xcodeproj(&rel_path) => {
+                tools.xcodeproj_paths.push(rel_path);
             }
-            let entry = entry_res.map_err(|err| XdevError::io(&abs_dir, &err))?;
-            let path = entry.path();
-            if !path.is_dir() {
+            Some("xcworkspace") => tools.xcworkspace_paths.push(rel_path),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_nested_xcodeproj_dirs(
+    project_dir: &Path,
+    rel_dir: &Path,
+    tools: &mut EcosystemTools,
+) -> Result<(), XdevError> {
+    let abs_dir = project_dir.join(rel_dir);
+    if !abs_dir.is_dir() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&abs_dir).map_err(|err| XdevError::io(&abs_dir, &err))?;
+    let mut count = 0usize;
+    for entry_res in entries {
+        count = count.saturating_add(1);
+        if count > PROJECT_SCAN_ENTRIES_MAX {
+            break;
+        }
+        let entry = entry_res.map_err(|err| XdevError::io(&abs_dir, &err))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || matches!(
+                name_str.as_ref(),
+                "Pods" | "Carthage" | "build" | "DerivedData"
+            )
+            || matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("xcodeproj" | "xcworkspace")
+            )
+        {
+            continue;
+        }
+        let child_rel = rel_dir.join(name);
+        collect_containers_in_dir(project_dir, &child_rel, tools)?;
+    }
+    Ok(())
+}
+
+fn collect_workspace_member_projects(project_dir: &Path, tools: &mut EcosystemTools) {
+    for ws_rel in &tools.xcworkspace_paths {
+        let abs_ws = project_dir.join(ws_rel);
+        let Ok(manifest) = read_xcworkspace(&abs_ws) else {
+            continue;
+        };
+        for member_abs in manifest.project_paths {
+            if is_ignored_pods_xcodeproj(&member_abs)
+                || !member_abs.join("project.pbxproj").is_file()
+            {
                 continue;
             }
-            let rel_path = if rel_dir == Path::new(".") {
-                PathBuf::from(entry.file_name())
-            } else {
-                rel_dir.join(entry.file_name())
-            };
-            match path.extension().and_then(|ext| ext.to_str()) {
-                Some("xcodeproj") => tools.xcodeproj_paths.push(rel_path),
-                Some("xcworkspace") => tools.xcworkspace_paths.push(rel_path),
-                _ => {}
+            if let Ok(rel) = member_abs.strip_prefix(project_dir) {
+                tools.xcodeproj_paths.push(rel.to_path_buf());
             }
         }
     }
-    tools.xcodeproj_paths.sort();
-    tools.xcworkspace_paths.sort();
-    Ok(())
+}
+
+fn is_ignored_pods_xcodeproj(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str() == "Pods")
+        || path
+            .file_name()
+            .is_some_and(|name| name == "Pods.xcodeproj")
 }
 
 fn detect_flutter_pubspec(project_dir: &Path) -> Result<Option<PathBuf>, XdevError> {
@@ -2626,7 +2712,10 @@ pub fn parse_podfile(
         if line.starts_with("use_frameworks!") {
             uses_frameworks = true;
         } else if line.starts_with("platform") && line.contains(":ios") {
-            if let Some(ver) = extract_quoted_tokens(line).into_iter().next() {
+            if let Some(ver) = extract_quoted_tokens(line)
+                .into_iter()
+                .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))
+            {
                 platform_version = Some(ver);
             }
         } else if line.starts_with("target") {
@@ -2983,21 +3072,29 @@ pub fn plan_fastlane(
     lane: &str,
     shim_dir: &Path,
 ) -> Result<FastlanePlan, XdevError> {
-    let fastfile = [
-        project_dir.join("fastlane/Fastfile"),
-        project_dir.join("Fastfile"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!(
-                "no fastlane/Fastfile or Fastfile found in {}",
-                project_dir.display()
-            ),
-        )
-    })?;
+    let candidates = [
+        (
+            project_dir.join("fastlane/Fastfile"),
+            project_dir.to_path_buf(),
+        ),
+        (project_dir.join("Fastfile"), project_dir.to_path_buf()),
+        (
+            project_dir.join("ios/fastlane/Fastfile"),
+            project_dir.join("ios"),
+        ),
+    ];
+    let (fastfile, working_dir) = candidates
+        .into_iter()
+        .find(|(path, _)| path.is_file())
+        .ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::ProjectNotFound,
+                format!(
+                    "no fastlane/Fastfile, Fastfile, or ios/fastlane/Fastfile found in {}",
+                    project_dir.display()
+                ),
+            )
+        })?;
     let text = read_bounded_utf8(&fastfile, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
     let available_lanes = parse_fastfile(&text)?;
     let matched = available_lanes.iter().find(|item| item.name == lane);
@@ -3018,7 +3115,7 @@ pub fn plan_fastlane(
 
     Ok(FastlanePlan {
         fastfile_path: fastfile,
-        working_dir: project_dir.to_path_buf(),
+        working_dir,
         requested_lane: lane.to_owned(),
         available_lanes,
         shim_dir: shim_dir.to_path_buf(),
@@ -3389,5 +3486,55 @@ mod tests {
         let bazel_err = check_bazel_rules_apple_unsupported(dir.path()).unwrap_err();
         assert_eq!(bazel_err.code(), ErrorCode::StageUnimplemented);
         assert!(bazel_err.message().contains("/usr/bin/xcrun"));
+
+        let rn_dir = TempDir::new().unwrap();
+        fs::create_dir_all(rn_dir.path().join("ios/fastlane")).unwrap();
+        fs::write(
+            rn_dir.path().join("ios/Podfile"),
+            "platform :ios, podfile_properties['ios.deploymentTarget'] || '16.4'\ntarget 'App' do\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            rn_dir.path().join("ios/fastlane/Fastfile"),
+            "platform :ios do\n  lane :release do\n    gym\n  end\nend\n",
+        )
+        .unwrap();
+        let rn_pods = plan_cocoapods(rn_dir.path(), &shim_dir).unwrap();
+        assert_eq!(rn_pods.platform_version.as_deref(), Some("16.4"));
+        let rn_tools = inspect_ecosystem_tools(rn_dir.path()).unwrap();
+        assert!(rn_tools.has_fastlane);
+        let rn_fl = plan_fastlane(rn_dir.path(), "release", &shim_dir).unwrap();
+        assert_eq!(rn_fl.working_dir, rn_dir.path().join("ios"));
+    }
+
+    #[test]
+    fn discovers_nested_workspace_xcodeproj_and_skips_pods_xcodeproj() {
+        let dir = TempDir::new().unwrap();
+        let ios = dir.path().join("ios");
+        fs::create_dir_all(ios.join("app/app.xcodeproj")).unwrap();
+        fs::create_dir_all(ios.join("sdk/sdk.xcodeproj")).unwrap();
+        fs::create_dir_all(ios.join("Pods/Pods.xcodeproj")).unwrap();
+        fs::create_dir_all(ios.join("Demo.xcworkspace")).unwrap();
+        fs::write(ios.join("app/app.xcodeproj/project.pbxproj"), "// app\n").unwrap();
+        fs::write(ios.join("sdk/sdk.xcodeproj/project.pbxproj"), "// sdk\n").unwrap();
+        fs::write(ios.join("Pods/Pods.xcodeproj/project.pbxproj"), "// pods\n").unwrap();
+        fs::write(
+            ios.join("Demo.xcworkspace/contents.xcworkspacedata"),
+            "<Workspace version=\"1.0\"><FileRef location=\"group:app/app.xcodeproj\"/><FileRef location=\"group:sdk/sdk.xcodeproj\"/><FileRef location=\"group:Pods/Pods.xcodeproj\"/></Workspace>",
+        )
+        .unwrap();
+
+        let tools = inspect_ecosystem_tools(dir.path()).unwrap();
+        assert_eq!(
+            tools.xcodeproj_paths,
+            vec![
+                PathBuf::from("ios/app/app.xcodeproj"),
+                PathBuf::from("ios/sdk/sdk.xcodeproj"),
+            ]
+        );
+        assert_eq!(
+            tools.xcworkspace_paths,
+            vec![PathBuf::from("ios/Demo.xcworkspace")]
+        );
     }
 }

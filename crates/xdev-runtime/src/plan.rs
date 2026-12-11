@@ -5,7 +5,6 @@
 //! SwiftPM dependencies, and Native Fingerprint cache status.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -196,30 +195,26 @@ fn populate_kind_specific_plan(
 }
 
 fn populate_pbx_metadata(search_dir: &Path, report: &mut BuildPlanReport) {
-    let Ok(entries) = fs::read_dir(search_dir) else {
+    let Ok(Some((_, meta))) = crate::build_common::find_ios_pbxproj(search_dir, None) else {
         return;
     };
-    for entry in entries.flatten() {
-        let pbx = entry.path().join("project.pbxproj");
-        if pbx.is_file()
-            && let Ok(meta) = read_pbxproj(&pbx)
+    if let Some(target) = meta.primary_ios_app_target(None) {
+        report.app_name = Some(target.name.clone());
+        if let Some(debug) = target
+            .configurations
+            .get("Debug")
+            .or_else(|| target.configurations.values().next())
         {
-            if let Some(target) = meta.app_targets.first() {
-                report.app_name = Some(target.name.clone());
-                if let Some(debug) = target.configurations.get("Debug") {
-                    report
-                        .bundle_identifier
-                        .clone_from(&debug.bundle_identifier);
-                    report
-                        .deployment_target
-                        .clone_from(&debug.deployment_target);
-                }
-            }
-            if report.deployment_target.is_none() {
-                report.deployment_target = meta.project_deployment_target;
-            }
-            return;
+            report
+                .bundle_identifier
+                .clone_from(&debug.bundle_identifier);
+            report
+                .deployment_target
+                .clone_from(&debug.deployment_target);
         }
+    }
+    if report.deployment_target.is_none() {
+        report.deployment_target = meta.project_deployment_target;
     }
 }
 
@@ -233,13 +228,15 @@ fn populate_nitro_ui_plan(
         && let Ok(meta) = read_pbxproj(&pbx_path)
     {
         let chosen = meta
-            .app_targets
-            .iter()
-            .find(|t| t.name == cfg.ios.scheme)
-            .or_else(|| meta.app_targets.first());
+            .primary_ios_app_target(Some(&cfg.ios.scheme))
+            .or_else(|| meta.primary_ios_app_target(None));
         if let Some(t) = chosen {
             report.app_name = Some(t.name.clone());
-            if let Some(d) = t.configurations.get("Debug") {
+            if let Some(d) = t
+                .configurations
+                .get("Debug")
+                .or_else(|| t.configurations.values().next())
+            {
                 report.bundle_identifier.clone_from(&d.bundle_identifier);
                 report.deployment_target.clone_from(&d.deployment_target);
             }
@@ -436,6 +433,8 @@ fn capture_node(program: &Path, args: &[&str], cwd: &Path) -> Result<Vec<u8>, Xd
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
 
     use super::*;

@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use plist::Value;
+use xdev_core::ecosystem::read_xcworkspace;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
     MetroHostMode, ProjectKind, RebundlePolicy, RunIosOptions,
 };
+use xdev_core::overlay::SafeOutputRoot;
+use xdev_core::pbxproj::{PbxProjectMetadata, read_pbxproj};
 
 use crate::artifacts::ArtifactFetchPolicy;
 use crate::dev_client::inspect_dev_client_ipa;
@@ -587,6 +590,251 @@ pub const fn supports_linux_device_install(host: HostPlatform, device: &DeviceSe
     matches!(host, HostPlatform::Linux) && !matches!(device, DeviceSelector::GenericBuildOnly)
 }
 
+/// Discovered primary `iOS` app target name, source dir, bundle identifier, and deployment target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredIosTarget {
+    /// Target display/module name.
+    pub app_name: String,
+    /// Directory containing `Info.plist` (and usually app Swift/ObjC sources).
+    pub app_ios_src: PathBuf,
+    /// Resolved `PRODUCT_BUNDLE_IDENTIFIER`.
+    pub bundle_id: String,
+    /// Resolved `IPHONEOS_DEPLOYMENT_TARGET`.
+    pub deployment_target: String,
+}
+
+/// Collects deterministic `project.pbxproj` candidates under `search_dir` and returns the
+/// primary iOS `.xcodeproj/project.pbxproj` and parsed metadata.
+///
+/// Prefers top-level `*.xcodeproj`, then `.xcworkspace` member projects, then one-level nested
+/// `<subdir>/*.xcodeproj` (ignoring `Pods`/`Carthage`/`build`/`DerivedData`), choosing the first
+/// project that declares a primary iOS app target.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when reading or parsing a candidate `project.pbxproj` fails.
+pub(crate) fn find_ios_pbxproj(
+    search_dir: &Path,
+    requested_scheme: Option<&str>,
+) -> Result<Option<(PathBuf, PbxProjectMetadata)>, XdevError> {
+    let mut first: Option<(PathBuf, PbxProjectMetadata)> = None;
+    for pbx in collect_pbxproj_candidates(search_dir) {
+        let meta = read_pbxproj(&pbx)?;
+        if meta.primary_ios_app_target(requested_scheme).is_some() {
+            return Ok(Some((pbx, meta)));
+        }
+        if first.is_none() {
+            first = Some((pbx, meta));
+        }
+    }
+    Ok(first)
+}
+
+fn collect_pbxproj_candidates(search_dir: &Path) -> Vec<PathBuf> {
+    let mut top_pbx = Vec::new();
+    let mut workspaces = Vec::new();
+    let mut nested_dirs = Vec::new();
+    if let Ok(entries) = fs::read_dir(search_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("xcodeproj") if name_str != "Pods.xcodeproj" => {
+                    let pbx = path.join("project.pbxproj");
+                    if pbx.is_file() {
+                        top_pbx.push(pbx);
+                    }
+                }
+                Some("xcworkspace") => workspaces.push(path),
+                _ if !name_str.starts_with('.')
+                    && !matches!(
+                        name_str.as_ref(),
+                        "Pods" | "Carthage" | "build" | "DerivedData"
+                    ) =>
+                {
+                    nested_dirs.push(path);
+                }
+                _ => {}
+            }
+        }
+    }
+    top_pbx.sort();
+    workspaces.sort();
+    nested_dirs.sort();
+
+    let mut out = top_pbx;
+    append_workspace_pbxproj_candidates(&workspaces, &mut out);
+    append_nested_pbxproj_candidates(&nested_dirs, &mut out);
+    out
+}
+
+fn append_workspace_pbxproj_candidates(workspaces: &[PathBuf], out: &mut Vec<PathBuf>) {
+    for ws in workspaces {
+        let Ok(manifest) = read_xcworkspace(ws) else {
+            continue;
+        };
+        for member in manifest.project_paths {
+            let is_pods = member.components().any(|c| c.as_os_str() == "Pods")
+                || member.file_name().is_some_and(|n| n == "Pods.xcodeproj");
+            if is_pods {
+                continue;
+            }
+            let pbx = member.join("project.pbxproj");
+            if pbx.is_file() && !out.contains(&pbx) {
+                out.push(pbx);
+            }
+        }
+    }
+}
+
+fn append_nested_pbxproj_candidates(nested_dirs: &[PathBuf], out: &mut Vec<PathBuf>) {
+    let mut nested_pbx = Vec::new();
+    for dir in nested_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.extension().and_then(|ext| ext.to_str()) == Some("xcodeproj") {
+                let pbx = path.join("project.pbxproj");
+                if pbx.is_file() {
+                    nested_pbx.push(pbx);
+                }
+            }
+        }
+    }
+    nested_pbx.sort();
+    for pbx in nested_pbx {
+        if !out.contains(&pbx) {
+            out.push(pbx);
+        }
+    }
+}
+
+/// Resolves the primary `iOS` app target and `ios/<App>` source folder from `project_ios`.
+///
+/// Falls back cleanly when the `.xcodeproj` sits under a workspace subdir (for example
+/// `ios/app/app.xcodeproj` with `INFOPLIST_FILE = src/Info.plist`), when `Info.plist` lives
+/// under a differently named folder (for example `RocketChatRN/Info.plist`), or when
+/// `AppDelegate.swift` sits at `project_ios` root.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `.pbxproj` parsing fails or no valid source directory exists.
+pub fn discover_ios_app_target(
+    project_ios: &Path,
+    requested_scheme: Option<&str>,
+    fallback_name: Option<String>,
+    default_deployment: &str,
+) -> Result<DiscoveredIosTarget, XdevError> {
+    let pbx_found = find_ios_pbxproj(project_ios, requested_scheme)?;
+    let pbx_dir = pbx_found
+        .as_ref()
+        .and_then(|(pbx, _)| pbx.parent().and_then(Path::parent));
+    let pbx_meta = pbx_found.as_ref().map(|(_, meta)| meta);
+    let chosen = pbx_meta.and_then(|meta| meta.primary_ios_app_target(requested_scheme));
+    let app_name = chosen.map_or_else(
+        || fallback_name.unwrap_or_else(|| "App".to_owned()),
+        |t| t.name.clone(),
+    );
+    let debug = chosen.and_then(|t| {
+        t.configurations
+            .get("Debug")
+            .or_else(|| t.configurations.values().next())
+    });
+    let bundle_id = debug
+        .and_then(|c| c.bundle_identifier.clone())
+        .unwrap_or_else(|| format!("dev.stackflip.{}", app_name.to_ascii_lowercase()));
+    let deployment_target = debug
+        .and_then(|c| c.deployment_target.clone())
+        .or_else(|| pbx_meta.and_then(|m| m.project_deployment_target.clone()))
+        .unwrap_or_else(|| default_deployment.to_owned());
+    let info_plist_rel = debug.and_then(|c| c.info_plist_file.as_deref());
+    let app_ios_src = resolve_ios_app_src_dir(project_ios, pbx_dir, &app_name, info_plist_rel)?;
+    Ok(DiscoveredIosTarget {
+        app_name,
+        app_ios_src,
+        bundle_id,
+        deployment_target,
+    })
+}
+
+fn resolve_ios_app_src_dir(
+    project_ios: &Path,
+    pbx_dir: Option<&Path>,
+    app_name: &str,
+    info_plist_rel: Option<&str>,
+) -> Result<PathBuf, XdevError> {
+    let named_dir = project_ios.join(app_name);
+    if named_dir.is_dir() {
+        return Ok(named_dir);
+    }
+    if let Some(dir) = pbx_dir.filter(|d| *d != project_ios) {
+        let pbx_named = dir.join(app_name);
+        if pbx_named.is_dir() {
+            return Ok(pbx_named);
+        }
+    }
+    if let Some(rel) = info_plist_rel
+        && let Some(parent) = Path::new(rel).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        for base in pbx_dir.into_iter().chain(std::iter::once(project_ios)) {
+            let candidate = base.join(parent);
+            if candidate.is_dir() {
+                return Ok(candidate);
+            }
+        }
+    }
+    for base in pbx_dir.into_iter().chain(std::iter::once(project_ios)) {
+        if base.join("AppDelegate.swift").is_file() || base.join("Info.plist").is_file() {
+            return Ok(base.to_path_buf());
+        }
+    }
+    Err(XdevError::new(
+        ErrorCode::ProjectNotFound,
+        format!("iOS app target directory missing: {}", named_dir.display()),
+    ))
+}
+
+/// Copies top-level `.swift` files from `project_ios` into `dest_swift_dir` when
+/// `app_ios_src` differs from `project_ios` and lacks `AppDelegate.swift`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when reading `project_ios` or writing into `app_root` fails.
+pub fn copy_root_swift_if_needed(
+    app_root: &SafeOutputRoot,
+    project_ios: &Path,
+    app_ios_src: &Path,
+    dest_swift_dir: &Path,
+) -> Result<usize, XdevError> {
+    if app_ios_src == project_ios || app_ios_src.join("AppDelegate.swift").is_file() {
+        return Ok(0);
+    }
+    let mut copied = 0usize;
+    let entries = fs::read_dir(project_ios).map_err(|err| XdevError::io(project_ios, &err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| XdevError::io(project_ios, &err))?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
+        {
+            let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
+            app_root.write_if_changed(&dest_swift_dir.join(entry.file_name()), &bytes)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -703,5 +951,94 @@ mod tests {
         let joined =
             resolve_install_artifact_path(Path::new("dist/Missing.app"), Some(Path::new("/work")));
         assert_eq!(joined, PathBuf::from("/work/dist/Missing.app"));
+    }
+
+    #[test]
+    fn discovers_ios_target_with_root_app_delegate_and_info_plist_subdir() {
+        let dir = TempDir::new().unwrap();
+        let ios = dir.path().join("ios");
+        let pbx = ios.join("Rocket.xcodeproj");
+        fs::create_dir_all(&pbx).unwrap();
+        fs::create_dir_all(ios.join("RocketRN")).unwrap();
+        fs::write(ios.join("AppDelegate.swift"), "// root delegate\n").unwrap();
+        fs::write(ios.join("RocketRN/Info.plist"), "<plist/>").unwrap();
+        fs::write(
+            pbx.join("project.pbxproj"),
+            r#"// !$*UTF8*$!
+{
+  objects = {
+    W = { isa = PBXNativeTarget; name = "Rocket.Watch"; productType = "com.apple.product-type.application"; buildConfigurationList = WL; };
+    A = { isa = PBXNativeTarget; name = "Rocket.App"; productType = "com.apple.product-type.application"; buildConfigurationList = AL; };
+    WL = { isa = XCConfigurationList; buildConfigurations = (WD); };
+    AL = { isa = XCConfigurationList; buildConfigurations = (AD); };
+    WD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = watchos; PRODUCT_BUNDLE_IDENTIFIER = "chat.watch"; }; };
+    AD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { INFOPLIST_FILE = "RocketRN/Info.plist"; IPHONEOS_DEPLOYMENT_TARGET = 16.4; PRODUCT_BUNDLE_IDENTIFIER = "chat.ios"; }; };
+  };
+}"#,
+        )
+        .unwrap();
+
+        let target = discover_ios_app_target(&ios, None, None, "16.4").unwrap();
+        assert_eq!(target.app_name, "Rocket.App");
+        assert_eq!(target.bundle_id, "chat.ios");
+        assert_eq!(target.app_ios_src, ios.join("RocketRN"));
+
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let dest = out_root.path().join("Sources/Rocket.App");
+        let copied =
+            copy_root_swift_if_needed(&out_root, &ios, &target.app_ios_src, &dest).unwrap();
+        assert_eq!(copied, 1);
+        assert!(dest.join("AppDelegate.swift").is_file());
+    }
+
+    #[test]
+    fn discovers_nested_workspace_xcodeproj_preferring_app_target_over_sdk() {
+        let dir = TempDir::new().unwrap();
+        let ios = dir.path().join("ios");
+        fs::create_dir_all(ios.join("app/app.xcodeproj")).unwrap();
+        fs::create_dir_all(ios.join("sdk/sdk.xcodeproj")).unwrap();
+        fs::create_dir_all(ios.join("Pods/Pods.xcodeproj")).unwrap();
+        fs::create_dir_all(ios.join("app/src")).unwrap();
+        fs::create_dir_all(ios.join("Demo.xcworkspace")).unwrap();
+        fs::write(ios.join("app/src/Info.plist"), "<plist/>").unwrap();
+        fs::write(
+            ios.join("app/src/AppDelegate.swift"),
+            "// nested delegate\n",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("Demo.xcworkspace/contents.xcworkspacedata"),
+            "<Workspace version=\"1.0\"><FileRef location=\"group:sdk/sdk.xcodeproj\"/><FileRef location=\"group:app/app.xcodeproj\"/></Workspace>",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("sdk/sdk.xcodeproj/project.pbxproj"),
+            r#"// !$*UTF8*$!
+{
+  objects = {
+    S = { isa = PBXNativeTarget; name = "DemoSDK"; productType = "com.apple.product-type.framework"; buildConfigurationList = SL; };
+    SL = { isa = XCConfigurationList; buildConfigurations = (SD); };
+    SD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = "org.demo.sdk"; }; };
+  };
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            ios.join("app/app.xcodeproj/project.pbxproj"),
+            r#"// !$*UTF8*$!
+{
+  objects = {
+    A = { isa = PBXNativeTarget; name = "demo-app"; productType = "com.apple.product-type.application"; buildConfigurationList = AL; };
+    AL = { isa = XCConfigurationList; buildConfigurations = (AD); };
+    AD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { INFOPLIST_FILE = "src/Info.plist"; IPHONEOS_DEPLOYMENT_TARGET = 15.1; PRODUCT_BUNDLE_IDENTIFIER = "org.demo.app"; }; };
+  };
+}"#,
+        )
+        .unwrap();
+
+        let target = discover_ios_app_target(&ios, None, None, "15.1").unwrap();
+        assert_eq!(target.app_name, "demo-app");
+        assert_eq!(target.bundle_id, "org.demo.app");
+        assert_eq!(target.app_ios_src, ios.join("app/src"));
     }
 }

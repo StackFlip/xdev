@@ -534,16 +534,20 @@ fn resolve_nitro_xcode_metadata(
         .ios
         .target
         .as_deref()
-        .and_then(|req| meta.app_targets.iter().find(|t| t.name == req))
-        .or_else(|| meta.app_targets.first());
+        .and_then(|req| meta.primary_ios_app_target(Some(req)))
+        .or_else(|| meta.primary_ios_app_target(None));
     let app_name = chosen.map_or_else(|| cfg.name.clone(), |t| t.name.clone());
-    let debug = chosen.and_then(|t| t.configurations.get("Debug"));
+    let debug = chosen.and_then(|t| {
+        t.configurations
+            .get("Debug")
+            .or_else(|| t.configurations.values().next())
+    });
     let bundle_id = debug
         .and_then(|c| c.bundle_identifier.clone())
         .unwrap_or_else(|| format!("dev.stackflip.{}", cfg.name.to_ascii_lowercase()));
     let deployment = debug
         .and_then(|c| c.deployment_target.clone())
-        .or(meta.project_deployment_target)
+        .or_else(|| meta.project_deployment_target.clone())
         .unwrap_or_else(|| "16.0".to_owned());
     let info_plist = debug.and_then(|c| c.info_plist_file.clone());
     Ok((app_name, bundle_id, deployment, info_plist))

@@ -110,7 +110,7 @@ repository = "https://github.com/Uniswap/interface"
 subdir = "apps/mobile"
 license = "GPL-3.0-or-later"
 project_kind = "expo"
-aux_tools = []
+aux_tools = ["cocoapods"]
 tier = 3
 os_targets = ["ios"]
 expected_gate = "gate_2"
@@ -136,7 +136,7 @@ repository = "https://github.com/ghenry22/substreamer"
 subdir = ""
 license = "GPL-3.0"
 project_kind = "expo"
-aux_tools = []
+aux_tools = ["fastlane"]
 tier = 2
 os_targets = ["ios"]
 expected_gate = "gate_2"
@@ -157,14 +157,14 @@ expected_gate0 = "pass"
 
 [[app]]
 id = "C12"
-name = "React Native Skia Example"
-repository = "https://github.com/Shopify/react-native-skia"
-subdir = "apps/example"
-license = "MIT"
+name = "Joplin Mobile"
+repository = "https://github.com/laurent22/joplin"
+subdir = "packages/app-mobile"
+license = "AGPL-3.0"
 project_kind = "expo"
 aux_tools = ["cocoapods"]
 tier = 2
-os_targets = ["ios"]
+os_targets = ["ios", "ipados"]
 expected_gate = "gate_2"
 expected_gate0 = "pass"
 
@@ -200,23 +200,10 @@ expected_gate0 = "pass"
 
 [[app]]
 id = "C15"
-name = "New Expensify"
-repository = "https://github.com/Expensify/App"
+name = "BlueWallet"
+repository = "https://github.com/BlueWallet/BlueWallet"
 subdir = ""
 license = "MIT"
-project_kind = "bare_react_native"
-aux_tools = ["cocoapods"]
-tier = 3
-os_targets = ["ios", "ipados"]
-expected_gate = "gate_2"
-expected_gate0 = "pass"
-
-[[app]]
-id = "C16"
-name = "Mattermost Mobile"
-repository = "https://github.com/mattermost/mattermost-mobile"
-subdir = ""
-license = "Apache-2.0"
 project_kind = "bare_react_native"
 aux_tools = ["cocoapods", "fastlane"]
 tier = 3
@@ -225,11 +212,11 @@ expected_gate = "gate_2"
 expected_gate0 = "pass"
 
 [[app]]
-id = "C17"
-name = "Rocket.Chat React Native"
-repository = "https://github.com/RocketChat/Rocket.Chat.ReactNative"
-subdir = ""
-license = "MIT"
+id = "C16"
+name = "Notesnook Mobile"
+repository = "https://github.com/streetwriters/notesnook"
+subdir = "apps/mobile"
+license = "GPL-3.0-or-later"
 project_kind = "bare_react_native"
 aux_tools = ["cocoapods"]
 tier = 3
@@ -238,15 +225,28 @@ expected_gate = "gate_2"
 expected_gate0 = "pass"
 
 [[app]]
+id = "C17"
+name = "Reanimated Fabric Example"
+repository = "https://github.com/software-mansion/react-native-reanimated"
+subdir = "apps/fabric-example"
+license = "MIT"
+project_kind = "bare_react_native"
+aux_tools = ["cocoapods"]
+tier = 3
+os_targets = ["ios"]
+expected_gate = "gate_2"
+expected_gate0 = "pass"
+
+[[app]]
 id = "C18"
-name = "Joplin Mobile"
-repository = "https://github.com/laurent22/joplin"
-subdir = "packages/app-mobile"
-license = "AGPL-3.0"
+name = "React Native Skia Example"
+repository = "https://github.com/Shopify/react-native-skia"
+subdir = "apps/example"
+license = "MIT"
 project_kind = "bare_react_native"
 aux_tools = ["cocoapods"]
 tier = 2
-os_targets = ["ios", "ipados"]
+os_targets = ["ios"]
 expected_gate = "gate_2"
 expected_gate0 = "pass"
 
@@ -257,7 +257,7 @@ repository = "https://github.com/jitsi/jitsi-meet"
 subdir = ""
 license = "Apache-2.0"
 project_kind = "bare_react_native"
-aux_tools = ["cocoapods"]
+aux_tools = ["cocoapods", "fastlane"]
 tier = 3
 os_targets = ["ios", "ipados"]
 expected_gate = "gate_2"
@@ -278,10 +278,10 @@ expected_gate0 = "pass"
 
 [[app]]
 id = "C21"
-name = "Rainbow Wallet"
-repository = "https://github.com/rainbow-me/rainbow"
+name = "Podverse"
+repository = "https://github.com/podverse/podverse-rn"
 subdir = ""
-license = "GPL-3.0"
+license = "AGPL-3.0"
 project_kind = "bare_react_native"
 aux_tools = ["cocoapods"]
 tier = 3
@@ -293,7 +293,7 @@ expected_gate0 = "pass"
 id = "C22"
 name = "Nitro Modules Example"
 repository = "https://github.com/margelo/nitro"
-subdir = "example"
+subdir = "tests/react-native/apps/example"
 license = "MIT"
 project_kind = "bare_react_native"
 aux_tools = ["cocoapods"]
