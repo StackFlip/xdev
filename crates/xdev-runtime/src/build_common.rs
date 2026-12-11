@@ -639,6 +639,9 @@ mod tests {
             install: InstallPolicy::SkipInstall,
             bundler: BundlerPolicy::Start,
             rebundle: RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
             output_format: OutputFormat::Human,
         };
         assert_eq!(
@@ -677,6 +680,9 @@ mod tests {
             install: InstallPolicy::Install,
             bundler: BundlerPolicy::Start,
             rebundle: RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
             output_format: OutputFormat::Human,
         };
         assert!(can_reuse_native_build_cache(&opts));

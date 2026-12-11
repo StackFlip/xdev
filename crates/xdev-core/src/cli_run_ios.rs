@@ -7,6 +7,7 @@ use crate::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DEFAULT_METRO_PORT, DeviceSelector,
     InstallPolicy, OutputFormat, RebundlePolicy, RunIosOptions,
 };
+use crate::simctl::{SimArch, SimOsPlatform};
 
 /// Parses a validated TCP port in `1..=65535`.
 pub(crate) fn parse_port(flag: &str, raw: &str) -> Result<u16, XdevError> {
@@ -43,6 +44,9 @@ pub(crate) fn parse_run_ios_args(
         install: InstallPolicy::Install,
         bundler: BundlerPolicy::Start,
         rebundle: RebundlePolicy::Default,
+        simulator: false,
+        sim_os: None,
+        sim_arch: None,
         output_format: OutputFormat::Human,
     };
 
@@ -91,6 +95,10 @@ fn apply_run_ios_flag(
         }
         "--unstable-rebundle" => {
             options.rebundle = RebundlePolicy::UnstableRebundle;
+            Ok(1)
+        }
+        "--simulator" => {
+            options.simulator = true;
             Ok(1)
         }
         "--json" => {
@@ -152,6 +160,16 @@ fn apply_run_ios_value_flag(
         "--dev-client" => {
             let value = require_value(flag, next)?;
             options.dev_client_ipa = Some(PathBuf::from(value));
+            Ok(2)
+        }
+        "--os" => {
+            let value = require_value(flag, next)?;
+            options.sim_os = Some(SimOsPlatform::parse(value)?);
+            Ok(2)
+        }
+        "--arch" => {
+            let value = require_value(flag, next)?;
+            options.sim_arch = Some(SimArch::parse(value)?);
             Ok(2)
         }
         _ => Err(XdevError::new(

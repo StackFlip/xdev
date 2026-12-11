@@ -15,5 +15,6 @@ pub mod nitro_ui;
 pub mod passthrough;
 pub mod plan;
 pub mod pod_quirks;
+pub mod simctl;
 pub mod toolchain;
 pub mod usbmux;

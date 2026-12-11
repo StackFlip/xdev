@@ -5,6 +5,7 @@
 pub mod autolinking;
 pub mod cli;
 mod cli_run_ios;
+mod cli_sim;
 mod cli_start;
 pub mod detect;
 pub mod error;
@@ -16,4 +17,5 @@ pub mod overlay;
 pub mod pbxproj;
 pub mod plist_util;
 pub mod podspec;
+pub mod simctl;
 pub mod spm_config;

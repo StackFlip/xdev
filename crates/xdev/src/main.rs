@@ -38,6 +38,8 @@ use xdev_runtime::toolchain::{
 };
 use xdev_runtime::usbmux::list_usb_devices;
 
+mod cmd_sim;
+
 #[expect(
     clippy::disallowed_methods,
     reason = "binary entry point boundary captures argv, working directory, and EnvSnapshot once"
@@ -133,6 +135,12 @@ fn main() -> ExitCode {
         }
         Ok(Command::Start(options)) => {
             run_start_command(&options, host, &env, &mut stdout, &mut stderr)
+        }
+        Ok(Command::Sim(sim_cmd)) => {
+            cmd_sim::run_sim_command(&sim_cmd, host, &env, &mut stdout, &mut stderr)
+        }
+        Ok(Command::Test(test_opts)) => {
+            cmd_sim::run_test_command(&test_opts, host, &env, &mut stdout, &mut stderr)
         }
         Ok(other) => execute(&other, host, &mut stdout, &mut stderr),
         Err(err) => emit_error(&err, output_format, &mut stdout, &mut stderr),
@@ -441,6 +449,23 @@ fn run_ios_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if host != HostPlatform::MacOs
+        && let Some(binary_path) = &options.binary
+    {
+        let probe = probe_toolchain(host, env);
+        return cmd_sim::try_install_prebuilt_to_simulator(
+            binary_path,
+            options,
+            host,
+            env,
+            stdout,
+            stderr,
+        )
+        .unwrap_or_else(|| {
+            run_binary_install_cli(binary_path, options, &probe, env, stdout, stderr)
+        });
+    }
+
     let summary = match detect_project(&options.project_dir, host) {
         Ok(summary) => summary,
         Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
@@ -456,35 +481,20 @@ fn run_ios_command(
     }
 
     let probe = probe_toolchain(host, env);
-    if let Some(binary_path) = &options.binary {
-        return run_binary_install_cli(binary_path, options, &probe, env, stdout, stderr);
+    if options.simulator {
+        let err = XdevError::new(
+            ErrorCode::InvalidArgument,
+            "`xdev run:ios --simulator` on Linux requires `--binary <app.app>`",
+        )
+        .with_hint("pass `--binary <path-to.app>`, or use `xdev sim` / `xdev test`");
+        return emit_error(&err, options.output_format, stdout, stderr);
     }
 
     if let Some(ipa_path) = &options.dev_client_ipa {
         return run_dev_client_cli(summary.kind, ipa_path, options, host, env, stdout, stderr);
     }
 
-    let build_exit = match summary.kind {
-        ProjectKind::Expo => match run_linux_expo_build(options, &probe, env) {
-            Ok(report) => emit_json_or_human_build(&report, options.output_format, stdout),
-            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-        },
-        ProjectKind::NitroUi => match run_linux_nitro_ui_build(options, &probe, env) {
-            Ok(report) => emit_json_or_human_nitro_build(&report, options.output_format, stdout),
-            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-        },
-        ProjectKind::BareReactNative => match run_linux_bare_rn_build(options, &probe, env) {
-            Ok(report) => emit_json_or_human_bare_rn_build(&report, options.output_format, stdout),
-            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-        },
-        ProjectKind::SwiftPackage => {
-            let err = XdevError::new(
-                ErrorCode::StageUnimplemented,
-                "Linux `run:ios` for standalone SwiftPackage workspaces is handled directly by `xtool dev build`",
-            );
-            emit_error(&err, options.output_format, stdout, stderr)
-        }
-    };
+    let build_exit = run_linux_kind_build(summary.kind, options, &probe, env, stdout, stderr);
     if build_exit != EXIT_OK || !should_auto_start_metro(summary.kind, options) {
         return build_exit;
     }
@@ -495,6 +505,37 @@ fn run_ios_command(
     match run_linux_start(summary.kind, &start_opts, &probe, env, stderr) {
         Ok(code) => code,
         Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+    }
+}
+
+fn run_linux_kind_build(
+    kind: ProjectKind,
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match kind {
+        ProjectKind::Expo => match run_linux_expo_build(options, probe, env) {
+            Ok(report) => emit_json_or_human_build(&report, options.output_format, stdout),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        ProjectKind::NitroUi => match run_linux_nitro_ui_build(options, probe, env) {
+            Ok(report) => emit_json_or_human_nitro_build(&report, options.output_format, stdout),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        ProjectKind::BareReactNative => match run_linux_bare_rn_build(options, probe, env) {
+            Ok(report) => emit_json_or_human_bare_rn_build(&report, options.output_format, stdout),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        ProjectKind::SwiftPackage => {
+            let err = XdevError::new(
+                ErrorCode::StageUnimplemented,
+                "Linux `run:ios` for standalone SwiftPackage workspaces is handled directly by `xtool dev build`",
+            );
+            emit_error(&err, options.output_format, stdout, stderr)
+        }
     }
 }
 

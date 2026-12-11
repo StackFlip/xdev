@@ -253,6 +253,15 @@ pub struct RunIosOptions {
     pub bundler: BundlerPolicy,
     /// Experimental rebundling policy.
     pub rebundle: RebundlePolicy,
+    /// Target an Apple simulator via `simctl` (`--simulator`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub simulator: bool,
+    /// Optional target Apple simulator OS (`--os`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_os: Option<crate::simctl::SimOsPlatform>,
+    /// Optional target simulator CPU architecture (`--arch`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sim_arch: Option<crate::simctl::SimArch>,
     /// Output format (`Human` or `Json`).
     pub output_format: OutputFormat,
 }

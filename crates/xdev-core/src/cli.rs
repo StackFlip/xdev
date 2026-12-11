@@ -4,12 +4,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::cli_run_ios::parse_run_ios_args;
+use crate::cli_sim::{parse_sim_command, parse_test_args};
 use crate::cli_start::parse_start_args;
 use crate::detect::detect_project;
 use crate::error::{ErrorCode, XdevError};
 use crate::model::{
     BuildConfiguration, HostPlatform, OutputFormat, ProjectSummary, RunIosOptions, StartOptions,
 };
+use crate::simctl::{SimCommand, TestOptions};
 
 /// Upper bound on accepted CLI argument tokens to prevent pathological invocations.
 pub const ARGS_COUNT_MAX: usize = 256;
@@ -82,6 +84,10 @@ pub enum Command {
     RunIos(RunIosOptions),
     /// Start the Metro bundler and HMR lifecycle (`expo start` drop-in).
     Start(StartOptions),
+    /// Manage Apple simulators through the `simctl` CLI contract (`xtoolbox simctl` / `xcrun simctl`).
+    Sim(SimCommand),
+    /// Run `XCTest` / `XCUITest` suites on a simulator with optional coverage and `JUnit` reports.
+    Test(TestOptions),
 }
 
 /// Parses CLI arguments (excluding `argv[0]`) without reading ambient process globals.
@@ -125,12 +131,14 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
             }
             Ok(Command::Start(parse_start_args(rest, default_dir)?))
         }
+        "sim" => parse_sim_command(rest),
+        "test" => parse_test_args(rest, default_dir),
         unknown => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, --help, --version",
+            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, --help, --version",
         )),
     }
 }
@@ -413,11 +421,18 @@ pub fn execute(
             project_dir,
             output_format,
         } => run_detect(project_dir, host, *output_format, stdout, stderr),
-        Command::Doctor { output_format, .. } => {
-            emit_runtime_only_error("doctor", *output_format, stdout, stderr)
+        Command::Doctor { output_format, .. }
+        | Command::Devices { output_format }
+        | Command::Test(TestOptions { output_format, .. }) => {
+            let subcmd = match command {
+                Command::Doctor { .. } => "doctor",
+                Command::Devices { .. } => "devices",
+                _ => "test",
+            };
+            emit_runtime_only_error(subcmd, *output_format, stdout, stderr)
         }
-        Command::Devices { output_format } => {
-            emit_runtime_only_error("devices", *output_format, stdout, stderr)
+        Command::Sim(sim_cmd) => {
+            emit_runtime_only_error("sim", sim_cmd.output_format(), stdout, stderr)
         }
         Command::Fingerprint {
             project_dir,
@@ -431,19 +446,9 @@ pub fn execute(
             stdout,
             stderr,
         ),
-        Command::Plan {
-            project_dir,
-            output_format,
-            ..
-        } => run_stage_gated(
-            "plan",
-            project_dir,
-            host,
-            *output_format,
-            "run `xdev plan` through the full `xdev` binary",
-            stdout,
-            stderr,
-        ),
+        Command::Plan { .. } | Command::RunIos(_) | Command::Start(_) => {
+            execute_stage_gated_command(command, host, stdout, stderr)
+        }
         Command::VerifyBundle {
             app_bundle,
             executable_name,
@@ -454,6 +459,29 @@ pub fn execute(
             executable_name,
             provider_mm.as_deref(),
             *output_format,
+            stdout,
+            stderr,
+        ),
+    }
+}
+
+fn execute_stage_gated_command(
+    command: &Command,
+    host: HostPlatform,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match command {
+        Command::Plan {
+            project_dir,
+            output_format,
+            ..
+        } => run_stage_gated(
+            "plan",
+            project_dir,
+            host,
+            *output_format,
+            "run `xdev plan` through the full `xdev` binary",
             stdout,
             stderr,
         ),
@@ -475,6 +503,7 @@ pub fn execute(
             stdout,
             stderr,
         ),
+        _ => EXIT_ERROR,
     }
 }
 
@@ -785,10 +814,15 @@ USAGE:\n\
   xdev verify-bundle <app.app> [executable] [--provider <mm>] [--json]\n\
   xdev run:ios [dir] [options]\n\
   xdev start [dir] [options]\n\
+  xdev sim <list|boot|shutdown|clone|pair|unpair|install|launch|logs> ... [--json]\n\
+  xdev test [dir] [--device <sim>] [--os <os>] [--arch x86_64|arm64] [--xctest-bundle <path>] [--coverage] [--profdata-out <path>] [--lcov-out <path>] [--junit-out <path>] [--json]\n\
   xdev --help | --version\n\
 \n\
 RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path):\n\
   -d, --device [name|generic]   Target device/simulator or generic build\n\
+      --simulator               Target Apple simulator via `simctl`\n\
+      --os <os>                 Simulator OS (ios|ipados|tvos|watchos|visionos)\n\
+      --arch <arch>             Simulator CPU slice (x86_64|arm64|universal)\n\
       --configuration <cfg>     Debug (default) or Release\n\
   -p, --port <port>             Metro bundler port (default: 8081)\n\
       --scheme [scheme]         Xcode scheme name\n\

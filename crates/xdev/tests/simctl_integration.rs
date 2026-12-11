@@ -1,0 +1,858 @@
+//! Hermetic Stage 4.2 `simctl` integration tests using mock CLI scripts in `TempDir`.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use tempfile::TempDir;
+use xdev_core::simctl::{
+    SimArch, SimOsPlatform, args_boot, args_bootstatus, args_clone, args_get_app_container,
+    args_getenv, args_install, args_io_screenshot, args_launch, args_list, args_listapps,
+    args_openurl, args_pair, args_shutdown, args_spawn, args_terminate, args_uninstall,
+    args_unpair, resolve_simulator_target_triple,
+};
+use xdev_runtime::simctl::SimctlBackend;
+
+const IPHONE_26_UDID: &str = "11111111-1111-4111-8111-111111111111";
+const IPAD_26_UDID: &str = "22222222-2222-4222-8222-222222222222";
+const IPHONE_27_UDID: &str = "33333333-3333-4333-8333-333333333333";
+const TV_UDID: &str = "44444444-4444-4444-8444-444444444444";
+const WATCH_UDID: &str = "55555555-5555-4555-8555-555555555555";
+const VISION_UDID: &str = "66666666-6666-4666-8666-666666666666";
+const PAIR_UDID: &str = "77777777-7777-4777-8777-777777777777";
+
+fn xdev_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_xdev")
+}
+
+fn multi_os_inventory_json() -> &'static str {
+    r#"{
+  "devicetypes": [
+    {"bundlePath": "/cs", "identifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e", "name": "iPhone 17e", "productFamily": "iPhone"},
+    {"bundlePath": "/cs", "identifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Air-M3", "name": "iPad Air", "productFamily": "iPad"},
+    {"bundlePath": "/cs", "identifier": "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K", "name": "Apple TV 4K", "productFamily": "Apple TV"},
+    {"bundlePath": "/cs", "identifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10", "name": "Apple Watch Series 10", "productFamily": "Apple Watch"},
+    {"bundlePath": "/cs", "identifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Vision-Pro", "name": "Apple Vision Pro", "productFamily": "Apple Vision"}
+  ],
+  "runtimes": [
+    {"bundlePath": "/rt/26.5", "buildversion": "23F77", "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5", "isAvailable": true, "name": "iOS 26.5", "platform": "iOS", "supportedArchitectures": ["arm64", "x86_64"], "supportedDeviceTypes": [], "version": "26.5"},
+    {"bundlePath": "/rt/27.0", "buildversion": "24A1", "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-0", "isAvailable": true, "name": "iOS 27.0", "platform": "iOS", "supportedArchitectures": ["arm64"], "supportedDeviceTypes": [], "version": "27.0"},
+    {"bundlePath": "/rt/tv", "buildversion": "22J1", "identifier": "com.apple.CoreSimulator.SimRuntime.tvOS-18-2", "isAvailable": true, "name": "tvOS 18.2", "platform": "tvOS", "supportedArchitectures": ["arm64", "x86_64"], "supportedDeviceTypes": [], "version": "18.2"},
+    {"bundlePath": "/rt/watch", "buildversion": "22S1", "identifier": "com.apple.CoreSimulator.SimRuntime.watchOS-11-2", "isAvailable": true, "name": "watchOS 11.2", "platform": "watchOS", "supportedArchitectures": ["arm64", "x86_64"], "supportedDeviceTypes": [], "version": "11.2"},
+    {"bundlePath": "/rt/vision", "buildversion": "22N1", "identifier": "com.apple.CoreSimulator.SimRuntime.xrOS-2-2", "isAvailable": true, "name": "visionOS 2.2", "platform": "xrOS", "supportedArchitectures": ["arm64"], "supportedDeviceTypes": [], "version": "2.2"}
+  ],
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+      {"udid": "11111111-1111-4111-8111-111111111111", "name": "iPhone 17e", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e"},
+      {"udid": "22222222-2222-4222-8222-222222222222", "name": "iPad Air", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPad-Air-M3"}
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+      {"udid": "33333333-3333-4333-8333-333333333333", "name": "iPhone 18", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.iPhone-17e"}
+    ],
+    "com.apple.CoreSimulator.SimRuntime.tvOS-18-2": [
+      {"udid": "44444444-4444-4444-8444-444444444444", "name": "Apple TV 4K", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.Apple-TV-4K"}
+    ],
+    "com.apple.CoreSimulator.SimRuntime.watchOS-11-2": [
+      {"udid": "55555555-5555-4555-8555-555555555555", "name": "Apple Watch Series 10", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10"}
+    ],
+    "com.apple.CoreSimulator.SimRuntime.xrOS-2-2": [
+      {"udid": "66666666-6666-4666-8666-666666666666", "name": "Apple Vision Pro", "state": "Shutdown", "isAvailable": true, "deviceTypeIdentifier": "com.apple.CoreSimulator.SimDeviceType.Apple-Vision-Pro"}
+    ]
+  },
+  "pairs": {
+    "77777777-7777-4777-8777-777777777777": {
+      "watch": {"name": "Apple Watch Series 10", "udid": "55555555-5555-4555-8555-555555555555", "state": "Shutdown"},
+      "phone": {"name": "iPhone 17e", "udid": "11111111-1111-4111-8111-111111111111", "state": "Shutdown"},
+      "state": "(active, disconnected)"
+    }
+  }
+}"#
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::write(path, script)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+fn run_xdev_isolated(
+    args: &[&str],
+    simctl_path: Option<&Path>,
+    bin_path: &Path,
+    home_dir: &Path,
+) -> io::Result<Output> {
+    let mut cmd = Command::new(xdev_bin());
+    cmd.args(args)
+        .env("PATH", bin_path)
+        .env("HOME", home_dir)
+        .env_remove("XTOOLBOX_HOME")
+        .env_remove("XTOOLBOX_DATA_DIR")
+        .env_remove("XTOOLBOX_CACHE_DIR")
+        .env_remove("XTOOLBOX_XTOOL")
+        .env_remove("XTOOLBOX_SWIFT")
+        .env_remove("XTOOLBOX_DARWIN_SDK");
+    if let Some(simctl) = simctl_path {
+        cmd.env("XTOOLBOX_SIMCTL", simctl);
+    } else {
+        cmd.env_remove("XTOOLBOX_SIMCTL");
+    }
+    cmd.output()
+}
+
+fn create_dummy_app(dir: &Path, name: &str, bundle_id: &str) -> io::Result<PathBuf> {
+    let app = dir.join(format!("{name}.app"));
+    fs::create_dir_all(&app)?;
+    fs::write(
+        app.join("Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<plist version=\"1.0\"><dict>\n\
+<key>CFBundleIdentifier</key><string>{bundle_id}</string>\n\
+<key>CFBundleExecutable</key><string>{name}</string>\n\
+</dict></plist>\n"
+        ),
+    )?;
+    fs::write(app.join(name), b"macho-stub")?;
+    Ok(app)
+}
+
+fn mock_simctl_script_body(state_dir: &Path, log_file: &Path) -> String {
+    let header = format!(
+        "#!/bin/sh\nset -eu\nPATH=\"$PATH:/usr/bin:/bin\"\nSTATE=\"{state}\"\nprintf '%s\\n' \"$*\" >> \"{log}\"\nsub=\"${{1:-}}\"\nshift || true\ncase \"$sub\" in\n",
+        state = state_dir.display(),
+        log = log_file.display()
+    );
+    format!(
+        "{header}{}{}\n  *)\n    echo \"unknown simctl subcommand: $sub\" >&2\n    exit 64\n    ;;\nesac\n",
+        mock_simctl_lifecycle_cases(),
+        mock_simctl_app_and_test_cases()
+    )
+}
+
+fn mock_simctl_lifecycle_cases() -> &'static str {
+    r#"  list)
+    cat "$STATE/inventory.json"
+    ;;
+  boot)
+    dev="$1"
+    if [ -f "$STATE/booted-$dev" ]; then
+      echo "Unable to boot device in current state: Booted ($dev)" >&2
+      exit 149
+    fi
+    : > "$STATE/booted-$dev"
+    ;;
+  bootstatus)
+    echo "Monitoring Device: $1"
+    ;;
+  shutdown)
+    dev="$1"
+    rm -f "$STATE/booted-$dev"
+    ;;
+  clone)
+    echo "88888888-8888-4888-8888-888888888888"
+    ;;
+  pair)
+    echo "99999999-9999-4999-8999-999999999999"
+    ;;
+  unpair)
+    if [ "$1" = "missing-pair" ]; then
+      echo "Invalid device pair: $1" >&2
+      exit 164
+    fi
+    if [ "$1" = "bad-usage" ]; then
+      echo "Usage: simctl unpair <pair uuid>" >&2
+      exit 64
+    fi
+    ;;
+"#
+}
+
+fn mock_simctl_app_and_test_cases() -> &'static str {
+    r#"  install)
+    [ -d "$2" ] || exit 64
+    ;;
+  launch)
+    dev="$1"
+    bid="$2"
+    cnt_file="$STATE/launch-attempts"
+    n=0
+    if [ -f "$cnt_file" ]; then n=$(cat "$cnt_file"); fi
+    n=$((n + 1))
+    echo "$n" > "$cnt_file"
+    if [ "$bid" = "dev.stackflip.Transient" ] && [ "$n" -le 2 ]; then
+      if [ "$n" -eq 1 ]; then
+        echo "FBSOpenApplicationServiceErrorDomain code=4" >&2
+      else
+        echo "FBSSystemService failed to open $bid" >&2
+      fi
+      exit 1
+    fi
+    echo "$bid: 9012"
+    ;;
+  log)
+    echo "2026-12-11 SpringBoard[100]: ready"
+    echo "2026-12-11 DemoApp[9012]: booted"
+    ;;
+  spawn)
+    if [ -n "${SIMCTL_CHILD_LLVM_PROFILE_FILE:-}" ]; then
+      printf 'profraw-data' > "$SIMCTL_CHILD_LLVM_PROFILE_FILE"
+    fi
+    if [ -f "$STATE/fail-tests" ]; then
+      echo "Test Suite 'All tests' started."
+      echo "Test Case '-[DemoTests testPass]' passed (0.010 seconds)."
+      echo "Test Case '-[DemoTests testFail]' failed (0.025 seconds)."
+      echo "Executed 2 tests, with 1 failure (0 unexpected) in 0.035 (0.040) seconds"
+      echo "Test Suite 'All tests' failed."
+      exit 1
+    fi
+    echo "Test Suite 'All tests' started."
+    echo "Test Case '-[DemoTests testLaunch]' passed (0.012 seconds)."
+    echo "Test Case '-[DemoTests testRender]' passed (0.018 seconds)."
+    echo "Executed 2 tests, with 0 failures (0 unexpected) in 0.030 (0.035) seconds"
+    echo "Test Suite 'All tests' passed."
+    ;;
+"#
+}
+
+#[cfg(unix)]
+fn install_mock_simctl_fixture(root: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let bin_dir = root.join("bin");
+    let home_dir = root.join("home");
+    let state_dir = root.join("state");
+    fs::create_dir_all(&bin_dir)?;
+    fs::create_dir_all(&home_dir)?;
+    fs::create_dir_all(&state_dir)?;
+    fs::write(state_dir.join("inventory.json"), multi_os_inventory_json())?;
+
+    let simctl = bin_dir.join("simctl");
+    let log_file = state_dir.join("calls.log");
+    let script = mock_simctl_script_body(&state_dir, &log_file);
+    write_executable(&simctl, &script)?;
+    Ok((simctl, bin_dir, home_dir, state_dir))
+}
+
+#[cfg(unix)]
+#[test]
+fn sim_list_filters_across_all_apple_oses_and_pairs() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();
+
+    for (os_flag, expected_udid) in [
+        ("ios", IPHONE_26_UDID),
+        ("ipados", IPAD_26_UDID),
+        ("tvos", TV_UDID),
+        ("watchos", WATCH_UDID),
+        ("visionos", VISION_UDID),
+    ] {
+        let out = run_xdev_isolated(
+            &["sim", "list", "--os", os_flag, "--json"],
+            Some(&simctl),
+            &bin_dir,
+            &home_dir,
+        )
+        .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stderr, [] as [u8; 0]);
+        let txt = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            txt.contains(expected_udid),
+            "os={os_flag} missing {expected_udid}: {txt}"
+        );
+    }
+
+    let x86_out = run_xdev_isolated(
+        &["sim", "list", "--arch", "x86_64", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(x86_out.status.success());
+    assert_eq!(x86_out.stderr, [] as [u8; 0]);
+    let x86_txt = String::from_utf8(x86_out.stdout).unwrap();
+    assert!(x86_txt.contains(IPHONE_26_UDID));
+    assert!(!x86_txt.contains(IPHONE_27_UDID));
+
+    let pairs_out = run_xdev_isolated(
+        &["sim", "list", "pairs", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(pairs_out.status.success());
+    let pairs_json: serde_json::Value = serde_json::from_slice(&pairs_out.stdout).unwrap();
+    assert_eq!(pairs_json["pairs"][PAIR_UDID]["watch"]["udid"], WATCH_UDID);
+    assert_eq!(
+        pairs_json["pairs"][PAIR_UDID]["phone"]["udid"],
+        IPHONE_26_UDID
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sim_boot_idempotency_149_and_shutdown() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+
+    let boot1 = run_xdev_isolated(
+        &["sim", "boot", "iPhone 17e", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(boot1.status.success());
+    assert_eq!(boot1.stderr, [] as [u8; 0]);
+    let j1: serde_json::Value = serde_json::from_slice(&boot1.stdout).unwrap();
+    assert_eq!(j1["already_booted"], false);
+    assert_eq!(j1["udid"], IPHONE_26_UDID);
+
+    let boot2 = run_xdev_isolated(
+        &["sim", "boot", IPHONE_26_UDID, "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(boot2.status.success());
+    assert_eq!(boot2.stderr, [] as [u8; 0]);
+    let j2: serde_json::Value = serde_json::from_slice(&boot2.stdout).unwrap();
+    assert_eq!(j2["already_booted"], true);
+
+    let shut = run_xdev_isolated(
+        &["sim", "shutdown", IPHONE_26_UDID, "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(shut.status.success());
+    let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
+    assert!(calls.contains(&format!("bootstatus {IPHONE_26_UDID} -b")));
+}
+
+#[cfg(unix)]
+#[test]
+fn sim_clone_pair_and_unpair_lifecycle() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();
+
+    let cloned = run_xdev_isolated(
+        &["sim", "clone", IPHONE_26_UDID, "iPhone 17e Clone", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(cloned.status.success());
+    let cloned_json: serde_json::Value = serde_json::from_slice(&cloned.stdout).unwrap();
+    assert_eq!(
+        cloned_json["cloned_udid"],
+        "88888888-8888-4888-8888-888888888888"
+    );
+
+    let paired = run_xdev_isolated(
+        &[
+            "sim",
+            "pair",
+            "Apple Watch Series 10",
+            "iPhone 17e",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(paired.status.success());
+    let pair_json: serde_json::Value = serde_json::from_slice(&paired.stdout).unwrap();
+    assert_eq!(
+        pair_json["pair_udid"],
+        "99999999-9999-4999-8999-999999999999"
+    );
+
+    let unpaired = run_xdev_isolated(
+        &["sim", "unpair", PAIR_UDID, "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(unpaired.status.success());
+    let unpair_json: serde_json::Value = serde_json::from_slice(&unpaired.stdout).unwrap();
+    assert_eq!(unpair_json["unpaired"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn sim_install_launch_transient_retry_and_logs() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let app = create_dummy_app(dir.path(), "DemoApp", "dev.stackflip.Transient").unwrap();
+
+    let inst = run_xdev_isolated(
+        &[
+            "sim",
+            "install",
+            IPHONE_26_UDID,
+            app.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(inst.status.success());
+    assert_eq!(inst.stderr, [] as [u8; 0]);
+
+    let launched = run_xdev_isolated(
+        &[
+            "sim",
+            "launch",
+            IPHONE_26_UDID,
+            "dev.stackflip.Transient",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(launched.status.success());
+    assert_eq!(launched.stderr, [] as [u8; 0]);
+    let launch_json: serde_json::Value = serde_json::from_slice(&launched.stdout).unwrap();
+    assert_eq!(launch_json["attempts"], 3);
+    assert_eq!(launch_json["pid"], 9012);
+
+    let logs = run_xdev_isolated(
+        &[
+            "sim",
+            "logs",
+            IPHONE_26_UDID,
+            "--predicate",
+            "SpringBoard",
+            "--timeout",
+            "1",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(logs.status.success());
+    let logs_json: serde_json::Value = serde_json::from_slice(&logs.stdout).unwrap();
+    assert_eq!(logs_json["lines"].as_array().unwrap().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_ios_binary_routes_to_simulator_flags_and_named_device() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let app = create_dummy_app(dir.path(), "DemoApp", "dev.stackflip.Demo").unwrap();
+    let app_str = app.to_str().unwrap();
+
+    let run_sim = run_xdev_isolated(
+        &[
+            "run:ios",
+            "--binary",
+            app_str,
+            "--simulator",
+            "--os",
+            "ios",
+            "--arch",
+            "x86_64",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(run_sim.status.success());
+    assert_eq!(run_sim.stderr, [] as [u8; 0]);
+    let run_sim_json: serde_json::Value = serde_json::from_slice(&run_sim.stdout).unwrap();
+    assert_eq!(run_sim_json["simulator"], true);
+    assert_eq!(run_sim_json["target_triple"], "x86_64-apple-ios-simulator");
+
+    let run_named = run_xdev_isolated(
+        &[
+            "run:ios",
+            "--binary",
+            app_str,
+            "-d",
+            "Apple TV 4K",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(run_named.status.success());
+    let run_named_json: serde_json::Value = serde_json::from_slice(&run_named.stdout).unwrap();
+    assert_eq!(run_named_json["os"], "tvos");
+    assert_eq!(
+        run_named_json["target_triple"],
+        "arm64-apple-tvos-simulator"
+    );
+
+    let run_skip = run_xdev_isolated(
+        &[
+            "run:ios",
+            "--binary",
+            app_str,
+            "--simulator",
+            "--no-install",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(run_skip.status.success());
+    let run_skip_json: serde_json::Value = serde_json::from_slice(&run_skip.stdout).unwrap();
+    assert_eq!(run_skip_json["installed"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn xtest_coverage_profdata_lcov_and_junit_reports() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();
+    write_executable(
+        &bin_dir.join("llvm-profdata"),
+        "#!/bin/sh\nset -eu\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then shift; printf 'profdata' > \"$1\"; exit 0; fi\n  shift\ndone\nexit 1\n",
+    )
+    .unwrap();
+    write_executable(
+        &bin_dir.join("llvm-cov"),
+        "#!/bin/sh\nset -eu\nprintf 'TN:\\nSF:Sources/App.swift\\nDA:1,1\\nend_of_record\\n'\n",
+    )
+    .unwrap();
+
+    let proj = dir.path().join("proj");
+    let xctest_bundle = proj.join("DemoTests.xctest");
+    fs::create_dir_all(&xctest_bundle).unwrap();
+    fs::write(xctest_bundle.join("DemoTests"), b"bin").unwrap();
+
+    let profdata_out = dir.path().join("out/coverage.profdata");
+    let lcov_out = dir.path().join("out/coverage.lcov");
+    let junit_out = dir.path().join("out/junit.xml");
+    let out = run_xdev_isolated(
+        &[
+            "test",
+            proj.to_str().unwrap(),
+            "--device",
+            "iPhone 17e",
+            "--os",
+            "ios",
+            "--arch",
+            "arm64",
+            "--xctest-bundle",
+            xctest_bundle.to_str().unwrap(),
+            "--coverage",
+            "--profdata-out",
+            profdata_out.to_str().unwrap(),
+            "--lcov-out",
+            lcov_out.to_str().unwrap(),
+            "--junit-out",
+            junit_out.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stderr, [] as [u8; 0]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["passed"], true);
+    assert_eq!(report["summary"]["passed"], 2);
+    assert_eq!(report["profraw_files"].as_array().unwrap().len(), 1);
+    assert!(profdata_out.is_file());
+    assert!(
+        fs::read_to_string(&lcov_out)
+            .unwrap()
+            .contains("SF:Sources/App.swift")
+    );
+    assert!(
+        fs::read_to_string(&junit_out)
+            .unwrap()
+            .contains("<testsuites tests=\"2\" failures=\"0\"")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn xcuitest_runner_failure_propagates_junit_and_nonzero_exit() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let proj = dir.path().join("proj");
+    fs::create_dir_all(&proj).unwrap();
+
+    let runner_app =
+        create_dummy_app(dir.path(), "DemoUITests-Runner", "dev.stackflip.UITests").unwrap();
+    let plugin = runner_app.join("PlugIns/DemoUITests.xctest");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::write(state_dir.join("fail-tests"), "1").unwrap();
+    let ui_junit = dir.path().join("out/ui-junit.xml");
+    let ui_out = run_xdev_isolated(
+        &[
+            "test",
+            proj.to_str().unwrap(),
+            "--device",
+            "iPhone 18",
+            "--os",
+            "ios",
+            "--arch",
+            "arm64",
+            "--xctest-bundle",
+            runner_app.to_str().unwrap(),
+            "--junit-out",
+            ui_junit.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(!ui_out.status.success());
+    assert_eq!(ui_out.stderr, [] as [u8; 0]);
+    let ui_json: serde_json::Value = serde_json::from_slice(&ui_out.stdout).unwrap();
+    assert_eq!(ui_json["passed"], false);
+    assert_eq!(ui_json["summary"]["failed"], 1);
+    assert!(fs::read_to_string(&ui_junit).unwrap().contains("<failure "));
+    let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
+    assert!(calls.contains(&format!("install {IPHONE_27_UDID}")));
+}
+
+#[test]
+fn macos_xcrun_simctl_lifecycle_argument_planning() {
+    let xcrun = SimctlBackend::for_macos_xcrun(PathBuf::from("/usr/bin/xcrun"));
+    assert_eq!(
+        xcrun.plan_args(&args_list(None, false, true)),
+        ["simctl", "list", "--json"]
+    );
+    assert_eq!(xcrun.plan_args(&args_boot("U1")), ["simctl", "boot", "U1"]);
+    assert_eq!(
+        xcrun.plan_args(&args_bootstatus("U1", true)),
+        ["simctl", "bootstatus", "U1", "-b"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_shutdown("U1")),
+        ["simctl", "shutdown", "U1"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_clone("U1", "C")),
+        ["simctl", "clone", "U1", "C"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_pair("W", "P")),
+        ["simctl", "pair", "W", "P"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_unpair("PAIR")),
+        ["simctl", "unpair", "PAIR"]
+    );
+    assert_eq!(
+        resolve_simulator_target_triple(SimOsPlatform::VisionOs, SimArch::Arm64).unwrap(),
+        "arm64-apple-xros-simulator"
+    );
+}
+
+#[test]
+fn macos_xcrun_simctl_app_and_log_argument_planning() {
+    let xcrun = SimctlBackend::for_macos_xcrun(PathBuf::from("/usr/bin/xcrun"));
+    let app = Path::new("/tmp/A.app");
+    assert_eq!(
+        xcrun.plan_args(&args_install("U1", app)),
+        ["simctl", "install", "U1", "/tmp/A.app"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_uninstall("U1", "dev.a")),
+        ["simctl", "uninstall", "U1", "dev.a"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_launch("U1", "dev.a", &["--x".to_owned()])),
+        ["simctl", "launch", "U1", "dev.a", "--x"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_terminate("U1", "dev.a")),
+        ["simctl", "terminate", "U1", "dev.a"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_spawn("U1", "xctest", &["T.xctest".to_owned()])),
+        ["simctl", "spawn", "U1", "xctest", "T.xctest"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_listapps("U1")),
+        ["simctl", "listapps", "U1"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_getenv("U1", "HOME")),
+        ["simctl", "getenv", "U1", "HOME"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_get_app_container("U1", "dev.a", None)),
+        ["simctl", "get_app_container", "U1", "dev.a"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_io_screenshot("U1", Path::new("/tmp/s.png"))),
+        ["simctl", "io", "U1", "screenshot", "/tmp/s.png"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_openurl("U1", "https://stackflip.dev")),
+        ["simctl", "openurl", "U1", "https://stackflip.dev"]
+    );
+    assert_eq!(
+        xcrun.plan_log_stream_args("U1", Some("SpringBoard"), None, Some(5)),
+        [
+            "simctl",
+            "spawn",
+            "U1",
+            "log",
+            "stream",
+            "--predicate",
+            "SpringBoard"
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn negative_space_rejects_bad_arch_and_missing_binary() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();
+
+    let bad_arch = run_xdev_isolated(
+        &["sim", "boot", "iPhone 18", "--arch", "x86_64", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(!bad_arch.status.success());
+    assert_eq!(bad_arch.stderr, [] as [u8; 0]);
+    let arch_json: serde_json::Value = serde_json::from_slice(&bad_arch.stdout).unwrap();
+    assert_eq!(arch_json["code"], "invalid_argument");
+    assert!(arch_json["hint"].as_str().unwrap().contains("--arch arm64"));
+
+    let bad_test = run_xdev_isolated(
+        &[
+            "test",
+            "--device",
+            "iPhone 18",
+            "--arch",
+            "x86_64",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(!bad_test.status.success());
+    assert_eq!(bad_test.stderr, [] as [u8; 0]);
+    let test_json: serde_json::Value = serde_json::from_slice(&bad_test.stdout).unwrap();
+    assert_eq!(test_json["code"], "invalid_argument");
+
+    let missing_bin = run_xdev_isolated(
+        &[
+            "run:ios",
+            "--binary",
+            dir.path().join("Missing.app").to_str().unwrap(),
+            "--simulator",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(!missing_bin.status.success());
+    assert_eq!(missing_bin.stderr, [] as [u8; 0]);
+    let missing_json: serde_json::Value = serde_json::from_slice(&missing_bin.stdout).unwrap();
+    assert_eq!(missing_json["code"], "project_not_found");
+}
+
+#[cfg(unix)]
+#[test]
+fn negative_space_maps_simctl_exit_164_and_64() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();
+
+    let invalid_dev = run_xdev_isolated(
+        &["sim", "unpair", "missing-pair", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(!invalid_dev.status.success());
+    assert_eq!(invalid_dev.stderr, [] as [u8; 0]);
+    let dev_json: serde_json::Value = serde_json::from_slice(&invalid_dev.stdout).unwrap();
+    assert_eq!(dev_json["code"], "project_not_found");
+    assert!(dev_json["message"].as_str().unwrap().contains("exit 164"));
+
+    let usage_err = run_xdev_isolated(
+        &["sim", "unpair", "bad-usage", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(!usage_err.status.success());
+    assert_eq!(usage_err.stderr, [] as [u8; 0]);
+    let usage_json: serde_json::Value = serde_json::from_slice(&usage_err.stdout).unwrap();
+    assert_eq!(usage_json["code"], "invalid_argument");
+    assert!(usage_json["message"].as_str().unwrap().contains("exit 64"));
+}
+
+#[cfg(unix)]
+#[test]
+fn negative_space_rejects_malformed_json_and_missing_driver() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+
+    fs::write(state_dir.join("inventory.json"), "{not-valid-json").unwrap();
+    let bad_json = run_xdev_isolated(
+        &["sim", "list", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(!bad_json.status.success());
+    assert_eq!(bad_json.stderr, [] as [u8; 0]);
+    let bad_payload: serde_json::Value = serde_json::from_slice(&bad_json.stdout).unwrap();
+    assert_eq!(bad_payload["code"], "invalid_manifest");
+
+    let empty_bin = dir.path().join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let no_simctl =
+        run_xdev_isolated(&["sim", "list", "--json"], None, &empty_bin, &home_dir).unwrap();
+    assert!(!no_simctl.status.success());
+    assert_eq!(no_simctl.stderr, [] as [u8; 0]);
+    let none_payload: serde_json::Value = serde_json::from_slice(&no_simctl.stdout).unwrap();
+    assert_eq!(none_payload["code"], "project_not_found");
+}
