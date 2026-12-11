@@ -944,9 +944,9 @@ DEBUG SUBCOMMANDS (Stage 5.2):\n\
   xdev debug network      Zero-proxy loopback network capture & fault/mock rule validation\n\
   xdev debug no-xcode     Experimental sdk-free TBD v4 link-stub workspace inside .xdev/build\n\
 \n\
-RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path):\n\
-  -d, --device [name|generic]   Target device/simulator or generic build\n\
-      --simulator               Target Apple simulator via `simctl`\n\
+RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path; defaults to booted/available simulator, or USB device with `-d <udid>`):\n\
+  -d, --device [name|generic]   Target simulator name/UDID, USB device UDID, or generic build\n\
+      --simulator               Force Apple simulator mode via `simctl` (default when a simulator is available)\n\
       --os <os>                 Simulator OS (ios|ipados|tvos|watchos|visionos)\n\
       --arch <arch>             Simulator CPU slice (x86_64|arm64|universal)\n\
       --configuration <cfg>     Debug (default) or Release\n\

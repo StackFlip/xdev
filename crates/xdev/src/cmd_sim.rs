@@ -8,8 +8,11 @@ use xdev_core::cli::{EXIT_ERROR, EXIT_OK, emit_error};
 use xdev_core::error::XdevError;
 use xdev_core::model::{DeviceSelector, HostPlatform, InstallPolicy, OutputFormat, RunIosOptions};
 use xdev_core::simctl::{
-    SimArch, SimCommand, SimFullInventory, SimListFilter, SimOsPlatform, TestOptions,
-    resolve_sim_device,
+    ResolvedSimDevice, SimArch, SimCommand, SimFullInventory, SimListFilter, SimOsPlatform,
+    TestOptions, resolve_sim_device,
+};
+use xdev_runtime::build_common::{
+    is_simulator_run_ios, probe_usb_devices_best_effort, usb_device_udid_attached,
 };
 use xdev_runtime::simctl::{
     SIMCTL_LOG_LINES_MAX, SimctlBackend, XctestReport, read_sim_app_bundle_metadata,
@@ -183,8 +186,9 @@ pub(crate) fn run_test_command(
     if report.passed { EXIT_OK } else { EXIT_ERROR }
 }
 
-/// Routes `xdev run:ios --binary <app>` to the simulator backend when `--simulator`, `--os`,
-/// `--arch`, `-d booted`, or a known simulator name/`UDID` is targeted.
+/// Routes `xdev run:ios --binary <app>` to the simulator backend when explicit simulator flags are
+/// set, `-d <name|UDID>` matches an available simulator (and not an attached USB UDID), or
+/// `--device` is omitted (`Auto`) with no attached USB device and an available simulator.
 ///
 /// Returns `None` when the invocation targets a physical USB device (`xtool` path).
 pub(crate) fn try_install_prebuilt_to_simulator(
@@ -195,42 +199,55 @@ pub(crate) fn try_install_prebuilt_to_simulator(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Option<u8> {
-    let explicit_sim = options.simulator
-        || options.sim_os.is_some()
-        || options.sim_arch.is_some()
-        || matches!(&options.device, DeviceSelector::Named(name) if name.eq_ignore_ascii_case("booted"));
-
-    if explicit_sim {
+    if is_simulator_run_ios(options) {
         return Some(run_prebuilt_sim_install(
             binary_path,
             options,
             host,
             env,
+            None,
             stdout,
             stderr,
         ));
     }
 
-    if let DeviceSelector::Named(_) = &options.device {
-        let Ok(backend) = SimctlBackend::discover(host, env) else {
-            return None;
-        };
-        let Ok(inv) = backend.list_inventory() else {
-            return None;
-        };
-        if resolve_sim_device(&inv, &options.device, options.sim_os, options.sim_arch).is_ok() {
-            return Some(run_prebuilt_sim_install(
-                binary_path,
-                options,
-                host,
-                env,
-                stdout,
-                stderr,
-            ));
+    let pre_resolved = match &options.device {
+        DeviceSelector::GenericBuildOnly => return None,
+        DeviceSelector::Named(name) => {
+            if usb_device_udid_attached(env, name) {
+                return None;
+            }
+            try_discover_prebuilt_sim(options, host, env)?
         }
-    }
+        DeviceSelector::Auto => {
+            if binary_path.is_file() || !probe_usb_devices_best_effort(env).is_empty() {
+                return None;
+            }
+            try_discover_prebuilt_sim(options, host, env)?
+        }
+    };
 
-    None
+    Some(run_prebuilt_sim_install(
+        binary_path,
+        options,
+        host,
+        env,
+        Some(pre_resolved),
+        stdout,
+        stderr,
+    ))
+}
+
+fn try_discover_prebuilt_sim(
+    options: &RunIosOptions,
+    host: HostPlatform,
+    env: &EnvSnapshot,
+) -> Option<(SimctlBackend, ResolvedSimDevice)> {
+    let backend = SimctlBackend::discover(host, env).ok()?;
+    let inv = backend.list_inventory().ok()?;
+    let resolved =
+        resolve_sim_device(&inv, &options.device, options.sim_os, options.sim_arch).ok()?;
+    Some((backend, resolved))
 }
 
 fn run_prebuilt_sim_install(
@@ -238,6 +255,7 @@ fn run_prebuilt_sim_install(
     options: &RunIosOptions,
     host: HostPlatform,
     env: &EnvSnapshot,
+    pre_resolved: Option<(SimctlBackend, ResolvedSimDevice)>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
@@ -264,7 +282,15 @@ fn run_prebuilt_sim_install(
         );
     }
 
-    match perform_prebuilt_sim_install(binary_path, &app_name, &bundle_id, options, host, env) {
+    match perform_prebuilt_sim_install(
+        binary_path,
+        &app_name,
+        &bundle_id,
+        options,
+        host,
+        env,
+        pre_resolved,
+    ) {
         Ok((payload, line)) => emit_json_str(
             serde_json::to_string_pretty(&payload),
             &line,
@@ -282,15 +308,21 @@ fn perform_prebuilt_sim_install(
     options: &RunIosOptions,
     host: HostPlatform,
     env: &EnvSnapshot,
+    pre_resolved: Option<(SimctlBackend, ResolvedSimDevice)>,
 ) -> Result<(serde_json::Value, String), XdevError> {
-    let backend = SimctlBackend::discover(host, env)?;
-    let inventory = backend.list_inventory()?;
-    let resolved = resolve_sim_device(
-        &inventory,
-        &options.device,
-        options.sim_os,
-        options.arch_or_none(),
-    )?;
+    let (backend, resolved) = if let Some(pair) = pre_resolved {
+        pair
+    } else {
+        let backend = SimctlBackend::discover(host, env)?;
+        let inventory = backend.list_inventory()?;
+        let resolved = resolve_sim_device(
+            &inventory,
+            &options.device,
+            options.sim_os,
+            options.arch_or_none(),
+        )?;
+        (backend, resolved)
+    };
     let boot = backend.boot_if_needed(&resolved.device.udid)?;
     backend.install_app(&resolved.device.udid, binary_path)?;
     let launch = backend.launch_app(&resolved.device.udid, bundle_id, &[], &BTreeMap::new())?;

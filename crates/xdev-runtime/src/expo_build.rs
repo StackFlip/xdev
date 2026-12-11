@@ -46,9 +46,10 @@ use crate::artifacts::{
 use crate::build_common::{
     LinuxBuildTarget, artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd,
     copy_app_bundle_to, copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app,
-    is_simulator_run_ios, prepend_swift_path, resolve_build_root, resolve_default_packager_host,
-    resolve_excluded_expo_modules, resolve_node_package_root, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run,
+    is_simulator_run_ios, prepend_swift_path, probe_usb_devices_best_effort, resolve_build_root,
+    resolve_default_packager_host, resolve_excluded_expo_modules, resolve_node_package_root,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
+    run_xtool_build_for_triple, run_xtool_dev_run, usb_device_udid_attached,
     xtool_configuration_flag,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
@@ -264,9 +265,43 @@ fn resolve_expo_build_target(
     should_install: bool,
     env: &EnvSnapshot,
 ) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
-    if !is_simulator_run_ios(options) {
-        return Ok((LinuxBuildTarget::DeviceArm64, None));
+    if is_simulator_run_ios(options) {
+        return resolve_explicit_simulator_target(options, should_install, env);
     }
+    match &options.device {
+        DeviceSelector::GenericBuildOnly => Ok((LinuxBuildTarget::DeviceArm64, None)),
+        DeviceSelector::Named(name) => {
+            if usb_device_udid_attached(env, name) {
+                return Ok((LinuxBuildTarget::DeviceArm64, None));
+            }
+            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
+                return Ok(sim_resolved);
+            }
+            Ok((LinuxBuildTarget::DeviceArm64, None))
+        }
+        DeviceSelector::Auto => {
+            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
+                return Ok(sim_resolved);
+            }
+            if !should_install || !probe_usb_devices_best_effort(env).is_empty() {
+                return Ok((LinuxBuildTarget::DeviceArm64, None));
+            }
+            Err(XdevError::new(
+                ErrorCode::ProjectNotFound,
+                "no available iOS simulator or connected USB iOS device found",
+            )
+            .with_hint(
+                "boot or create a simulator (`xdev sim list`), connect a USB iOS device (`xdev devices`), or pass `--device generic` / `--no-install`",
+            ))
+        }
+    }
+}
+
+fn resolve_explicit_simulator_target(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
     if options.sim_arch == Some(SimArch::Universal) {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
@@ -288,11 +323,28 @@ fn resolve_expo_build_target(
     let backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
     let inventory = backend.list_inventory()?;
     let device = resolve_sim_device_for_host(&inventory, options)?;
-    let target = match device.effective_arch {
+    let target = sim_target_for_device(&device);
+    Ok((target, Some(SimInstallTarget { backend, device })))
+}
+
+fn try_resolve_sim_target(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+) -> Option<(LinuxBuildTarget, Option<SimInstallTarget>)> {
+    let backend = SimctlBackend::discover(HostPlatform::Linux, env).ok()?;
+    let inventory = backend.list_inventory().ok()?;
+    let device = resolve_sim_device_for_host(&inventory, options).ok()?;
+    let target = sim_target_for_device(&device);
+    let sim_install = should_install.then_some(SimInstallTarget { backend, device });
+    Some((target, sim_install))
+}
+
+const fn sim_target_for_device(device: &ResolvedSimDevice) -> LinuxBuildTarget {
+    match device.effective_arch {
         SimArch::X86_64 => LinuxBuildTarget::SimulatorX86_64,
         SimArch::Arm64 | SimArch::Universal => LinuxBuildTarget::SimulatorArm64,
-    };
-    Ok((target, Some(SimInstallTarget { backend, device })))
+    }
 }
 
 const fn default_host_sim_target() -> LinuxBuildTarget {
@@ -2161,4 +2213,265 @@ fn merge_targets(dest: &mut GeneratedTargetSet, part: GeneratedTargetSet) {
 fn insert_rel_binary(map: &mut BTreeMap<String, String>, base: &Path, name: &str, path: &Path) {
     let rel = relative_path(base, path);
     map.insert(name.to_owned(), rel.to_string_lossy().into_owned());
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
+    use std::thread;
+
+    #[cfg(unix)]
+    use plist::{Dictionary, Value};
+    #[cfg(unix)]
+    use tempfile::TempDir;
+    #[cfg(unix)]
+    use xdev_core::model::{BuildCachePolicy, DEFAULT_METRO_PORT, OutputFormat, RebundlePolicy};
+
+    use super::*;
+    #[cfg(unix)]
+    use crate::usbmux::encode_usbmux_plist_packet;
+
+    #[cfg(unix)]
+    const SAMPLE_SIM_INVENTORY: &str = r#"{
+  "runtimes": [
+    {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5", "isAvailable": true, "name": "iOS 26.5", "platform": "iOS", "supportedArchitectures": ["arm64", "x86_64"], "version": "26.5"},
+    {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-0", "isAvailable": true, "name": "iOS 27.0", "platform": "iOS", "supportedArchitectures": ["arm64"], "version": "27.0"}
+  ],
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+      {"udid": "11111111-1111-4111-8111-111111111111", "name": "iPhone 17e", "state": "Shutdown", "isAvailable": true}
+    ],
+    "com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+      {"udid": "33333333-3333-4333-8333-333333333333", "name": "iPhone 18", "state": "Shutdown", "isAvailable": true}
+    ]
+  }
+}"#;
+
+    #[cfg(unix)]
+    const EMPTY_SIM_INVENTORY: &str = r#"{"runtimes": [], "devices": {}}"#;
+
+    #[cfg(unix)]
+    fn base_options(project_dir: &Path) -> RunIosOptions {
+        RunIosOptions {
+            project_dir: project_dir.to_path_buf(),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: DEFAULT_METRO_PORT,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Start,
+            rebundle: RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: OutputFormat::Human,
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_mock_simctl(dir: &Path, inventory_json: &str) -> PathBuf {
+        let inv_path = dir.join("inventory.json");
+        fs::write(&inv_path, inventory_json).unwrap();
+        let simctl = dir.join("simctl");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nPATH=\"$PATH:/usr/bin:/bin\"\nif [ \"${{1:-}}\" = \"list\" ]; then exec cat \"{}\"; fi\nexit 64\n",
+            inv_path.display()
+        );
+        fs::write(&simctl, script).unwrap();
+        fs::set_permissions(&simctl, fs::Permissions::from_mode(0o755)).unwrap();
+        simctl
+    }
+
+    #[cfg(unix)]
+    fn spawn_mock_usbmuxd(sock_path: &Path, udids: &[&str]) -> thread::JoinHandle<()> {
+        let listener = UnixListener::bind(sock_path).unwrap();
+        let owned: Vec<String> = udids.iter().map(|s| (*s).to_owned()).collect();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let total_len = usize::try_from(u32::from_le_bytes(len_buf)).unwrap();
+            let mut req_body = vec![0u8; total_len - 4];
+            stream.read_exact(&mut req_body).unwrap();
+
+            let mut entries = Vec::with_capacity(owned.len());
+            for (idx, udid) in owned.into_iter().enumerate() {
+                let mut props = Dictionary::new();
+                props.insert("SerialNumber".to_owned(), Value::String(udid));
+                props.insert("ConnectionType".to_owned(), Value::String("USB".to_owned()));
+                props.insert("ProductID".to_owned(), Value::Integer(4776u64.into()));
+                let mut entry = Dictionary::new();
+                entry.insert(
+                    "DeviceID".to_owned(),
+                    Value::Integer(u64::try_from(idx + 1).unwrap().into()),
+                );
+                entry.insert("Properties".to_owned(), Value::Dictionary(props));
+                entries.push(Value::Dictionary(entry));
+            }
+            let mut response = Dictionary::new();
+            response.insert("DeviceList".to_owned(), Value::Array(entries));
+            let frame = encode_usbmux_plist_packet(1, &response).unwrap();
+            stream.write_all(&frame).unwrap();
+        })
+    }
+
+    #[cfg(unix)]
+    fn env_with(simctl: Option<PathBuf>, usbmux_sock: &Path) -> EnvSnapshot {
+        EnvSnapshot {
+            xtoolbox_simctl: simctl,
+            usbmuxd_socket_address: Some(usbmux_sock.to_string_lossy().into_owned()),
+            ..EnvSnapshot::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn expected_auto_sim_target() -> LinuxBuildTarget {
+        if cfg!(target_arch = "x86_64") {
+            LinuxBuildTarget::SimulatorX86_64
+        } else {
+            LinuxBuildTarget::SimulatorArm64
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_device_defaults_to_available_simulator_without_simulator_flag() {
+        let dir = TempDir::new().unwrap();
+        let simctl = write_mock_simctl(dir.path(), SAMPLE_SIM_INVENTORY);
+        let env = env_with(Some(simctl), &dir.path().join("missing-usbmuxd.sock"));
+        let opts = base_options(dir.path());
+
+        let (target, sim_install) = resolve_expo_build_target(&opts, true, &env).unwrap();
+        assert_eq!(target, expected_auto_sim_target());
+        let sim = sim_install.unwrap();
+        assert_eq!(sim.device.device.name, "iPhone 17e");
+
+        let (no_inst_target, no_inst_sim) = resolve_expo_build_target(&opts, false, &env).unwrap();
+        assert_eq!(no_inst_target, expected_auto_sim_target());
+        assert!(no_inst_sim.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_device_prefers_booted_simulator_over_shutdown() {
+        let dir = TempDir::new().unwrap();
+        let booted_inv = r#"{
+  "runtimes": [
+    {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5", "isAvailable": true, "name": "iOS 26.5", "platform": "iOS", "supportedArchitectures": ["arm64", "x86_64"], "version": "26.5"}
+  ],
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+      {"udid": "11111111-1111-4111-8111-111111111111", "name": "iPhone 17e", "state": "Shutdown", "isAvailable": true},
+      {"udid": "22222222-2222-4222-8222-222222222222", "name": "iPad Air", "state": "Booted", "isAvailable": true}
+    ]
+  }
+}"#;
+        let simctl = write_mock_simctl(dir.path(), booted_inv);
+        let env = env_with(Some(simctl), &dir.path().join("missing-usbmuxd.sock"));
+        let opts = base_options(dir.path());
+
+        let (target, sim_install) = resolve_expo_build_target(&opts, true, &env).unwrap();
+        assert_eq!(target, expected_auto_sim_target());
+        assert_eq!(
+            sim_install.unwrap().device.device.udid,
+            "22222222-2222-4222-8222-222222222222"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_simulator_resolves_without_simulator_flag() {
+        let dir = TempDir::new().unwrap();
+        let simctl = write_mock_simctl(dir.path(), SAMPLE_SIM_INVENTORY);
+        let env = env_with(Some(simctl), &dir.path().join("missing-usbmuxd.sock"));
+
+        let mut opts_17e = base_options(dir.path());
+        opts_17e.device = DeviceSelector::Named("iPhone 17e".to_owned());
+        let (target_17e, sim_17e) = resolve_expo_build_target(&opts_17e, true, &env).unwrap();
+        assert_eq!(target_17e, expected_auto_sim_target());
+        assert_eq!(sim_17e.unwrap().device.device.name, "iPhone 17e");
+
+        let mut opts_18 = base_options(dir.path());
+        opts_18.device = DeviceSelector::Named("iPhone 18".to_owned());
+        let (target_18, sim_18) = resolve_expo_build_target(&opts_18, true, &env).unwrap();
+        assert_eq!(target_18, LinuxBuildTarget::SimulatorArm64);
+        assert_eq!(sim_18.unwrap().device.device.name, "iPhone 18");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_usb_udid_targets_device_arm64_even_when_simulator_exists() {
+        let dir = TempDir::new().unwrap();
+        let simctl = write_mock_simctl(dir.path(), SAMPLE_SIM_INVENTORY);
+        let sock_path = dir.path().join("usbmuxd.sock");
+        let server = spawn_mock_usbmuxd(&sock_path, &["00008120-USB-TEST"]);
+        let env = env_with(Some(simctl), &sock_path);
+
+        let mut opts = base_options(dir.path());
+        opts.device = DeviceSelector::Named("00008120-usb-test".to_owned());
+        let (target, sim_install) = resolve_expo_build_target(&opts, true, &env).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(target, LinuxBuildTarget::DeviceArm64);
+        assert!(sim_install.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generic_device_respects_explicit_simulator_flag_override() {
+        let dir = TempDir::new().unwrap();
+        let simctl = write_mock_simctl(dir.path(), SAMPLE_SIM_INVENTORY);
+        let env = env_with(Some(simctl), &dir.path().join("missing-usbmuxd.sock"));
+
+        let mut generic_opts = base_options(dir.path());
+        generic_opts.device = DeviceSelector::GenericBuildOnly;
+        generic_opts.install = InstallPolicy::SkipInstall;
+        let (target_dev, sim_dev) = resolve_expo_build_target(&generic_opts, false, &env).unwrap();
+        assert_eq!(target_dev, LinuxBuildTarget::DeviceArm64);
+        assert!(sim_dev.is_none());
+
+        generic_opts.simulator = true;
+        let (target_sim, sim_sim) = resolve_expo_build_target(&generic_opts, false, &env).unwrap();
+        assert_eq!(target_sim, expected_auto_sim_target());
+        assert!(sim_sim.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_install_without_simulator_or_usb_errors_and_falls_back_when_usb_or_no_install() {
+        let dir = TempDir::new().unwrap();
+        let simctl = write_mock_simctl(dir.path(), EMPTY_SIM_INVENTORY);
+        let missing_sock = dir.path().join("missing-usbmuxd.sock");
+        let env_none = env_with(Some(simctl.clone()), &missing_sock);
+        let opts = base_options(dir.path());
+
+        let Err(err) = resolve_expo_build_target(&opts, true, &env_none) else {
+            panic!("expected ProjectNotFound when no simulator or USB device exists");
+        };
+        assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+        assert!(err.message().contains("no available iOS simulator"));
+
+        let (no_inst_target, no_inst_sim) =
+            resolve_expo_build_target(&opts, false, &env_none).unwrap();
+        assert_eq!(no_inst_target, LinuxBuildTarget::DeviceArm64);
+        assert!(no_inst_sim.is_none());
+
+        let sock_path = dir.path().join("usbmuxd.sock");
+        let server = spawn_mock_usbmuxd(&sock_path, &["00008120-USB-ONLY"]);
+        let env_usb = env_with(Some(simctl), &sock_path);
+        let (usb_target, usb_sim) = resolve_expo_build_target(&opts, true, &env_usb).unwrap();
+        server.join().unwrap();
+        assert_eq!(usb_target, LinuxBuildTarget::DeviceArm64);
+        assert!(usb_sim.is_none());
+    }
 }

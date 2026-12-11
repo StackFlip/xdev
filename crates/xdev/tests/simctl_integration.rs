@@ -86,10 +86,22 @@ fn run_xdev_isolated(
     bin_path: &Path,
     home_dir: &Path,
 ) -> io::Result<Output> {
+    let missing_sock = home_dir.join("missing-usbmuxd.sock");
+    run_xdev_isolated_with_usbmuxd(args, simctl_path, bin_path, home_dir, &missing_sock)
+}
+
+fn run_xdev_isolated_with_usbmuxd(
+    args: &[&str],
+    simctl_path: Option<&Path>,
+    bin_path: &Path,
+    home_dir: &Path,
+    usbmuxd_sock: &Path,
+) -> io::Result<Output> {
     let mut cmd = Command::new(xdev_bin());
     cmd.args(args)
         .env("PATH", bin_path)
         .env("HOME", home_dir)
+        .env("USBMUXD_SOCKET_ADDRESS", usbmuxd_sock)
         .env_remove("XTOOLBOX_HOME")
         .env_remove("XTOOLBOX_DATA_DIR")
         .env_remove("XTOOLBOX_CACHE_DIR")
@@ -855,4 +867,160 @@ fn negative_space_rejects_malformed_json_and_missing_driver() {
     assert_eq!(no_simctl.stderr, [] as [u8; 0]);
     let none_payload: serde_json::Value = serde_json::from_slice(&no_simctl.stdout).unwrap();
     assert_eq!(none_payload["code"], "project_not_found");
+}
+
+#[cfg(unix)]
+fn spawn_mock_usbmuxd_listener(
+    sock_path: &Path,
+    udid: &str,
+) -> io::Result<std::thread::JoinHandle<io::Result<()>>> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixListener;
+
+    let listener = UnixListener::bind(sock_path)?;
+    let udid = udid.to_owned();
+    Ok(std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept()?;
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf)?;
+        let total_len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(io::Error::other)?;
+        let mut req_body = vec![0u8; total_len.saturating_sub(4)];
+        stream.read_exact(&mut req_body)?;
+
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\"><dict><key>DeviceList</key><array><dict>\
+<key>DeviceID</key><integer>1</integer>\
+<key>Properties</key><dict>\
+<key>ConnectionType</key><string>USB</string>\
+<key>ProductID</key><integer>4776</integer>\
+<key>SerialNumber</key><string>{udid}</string>\
+</dict></dict></array></dict></plist>\n"
+        );
+        let frame_len = u32::try_from(16 + xml.len()).map_err(io::Error::other)?;
+        let mut frame = Vec::with_capacity(16 + xml.len());
+        frame.extend_from_slice(&frame_len.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(&8u32.to_le_bytes());
+        frame.extend_from_slice(&1u32.to_le_bytes());
+        frame.extend_from_slice(xml.as_bytes());
+        stream.write_all(&frame)
+    }))
+}
+
+#[cfg(unix)]
+#[test]
+fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let booted_inv = multi_os_inventory_json().replace(
+        r#"{"udid": "22222222-2222-4222-8222-222222222222", "name": "iPad Air", "state": "Shutdown""#,
+        r#"{"udid": "22222222-2222-4222-8222-222222222222", "name": "iPad Air", "state": "Booted""#,
+    );
+    fs::write(state_dir.join("inventory.json"), booted_inv).unwrap();
+
+    let app = create_dummy_app(dir.path(), "DemoApp", "dev.stackflip.Demo").unwrap();
+    let app_str = app.to_str().unwrap();
+
+    let auto_out = run_xdev_isolated(
+        &["run:ios", "--binary", app_str, "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(auto_out.status.success());
+    assert_eq!(auto_out.stderr, [] as [u8; 0]);
+    let auto_json: serde_json::Value = serde_json::from_slice(&auto_out.stdout).unwrap();
+    assert_eq!(auto_json["simulator"], true);
+    assert_eq!(auto_json["installed"], true);
+    assert_eq!(auto_json["simulator_udid"], IPAD_26_UDID);
+    assert_eq!(auto_json["simulator_name"], "iPad Air");
+    assert_eq!(auto_json["pid"], 9012);
+
+    let no_inst_out = run_xdev_isolated(
+        &["run:ios", "--binary", app_str, "--no-install", "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+    )
+    .unwrap();
+    assert!(no_inst_out.status.success());
+    let no_inst_json: serde_json::Value = serde_json::from_slice(&no_inst_out.stdout).unwrap();
+    assert_eq!(no_inst_json["simulator"], true);
+    assert_eq!(no_inst_json["installed"], false);
+
+    let xtool_log = state_dir.join("xtool.log");
+    write_executable(
+        &bin_dir.join("xtool"),
+        &format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then echo 'xtool 1.24.0'; exit 0; fi\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            xtool_log.display()
+        ),
+    )
+    .unwrap();
+    let sock_path = dir.path().join("usbmuxd.sock");
+    let server = spawn_mock_usbmuxd_listener(&sock_path, "00008120-USB-DEMO").unwrap();
+    let usb_out = run_xdev_isolated_with_usbmuxd(
+        &[
+            "run:ios",
+            "--binary",
+            app_str,
+            "-d",
+            "00008120-USB-DEMO",
+            "--json",
+        ],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+        &sock_path,
+    )
+    .unwrap();
+    server.join().unwrap().unwrap();
+    assert!(usb_out.status.success());
+    assert_eq!(usb_out.stderr, [] as [u8; 0]);
+    let usb_json: serde_json::Value = serde_json::from_slice(&usb_out.stdout).unwrap();
+    assert!(usb_json.get("simulator").is_none());
+    assert_eq!(usb_json["installed"], true);
+    let logged = fs::read_to_string(&xtool_log).unwrap();
+    assert!(logged.contains("install --udid 00008120-USB-DEMO"));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_ios_binary_auto_prefers_usb_device_when_attached() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let app = create_dummy_app(dir.path(), "DemoApp", "dev.stackflip.Demo").unwrap();
+    let xtool_log = state_dir.join("xtool-auto.log");
+    write_executable(
+        &bin_dir.join("xtool"),
+        &format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = \"--version\" ]; then echo 'xtool 1.24.0'; exit 0; fi\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
+            xtool_log.display()
+        ),
+    )
+    .unwrap();
+
+    let sock_path = dir.path().join("usbmuxd-auto.sock");
+    let server = spawn_mock_usbmuxd_listener(&sock_path, "00008120-USB-AUTO").unwrap();
+    let out = run_xdev_isolated_with_usbmuxd(
+        &["run:ios", "--binary", app.to_str().unwrap(), "--json"],
+        Some(&simctl),
+        &bin_dir,
+        &home_dir,
+        &sock_path,
+    )
+    .unwrap();
+    server.join().unwrap().unwrap();
+
+    assert!(out.status.success());
+    assert_eq!(out.stderr, [] as [u8; 0]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.get("simulator").is_none());
+    assert_eq!(json["installed"], true);
+    let logged = fs::read_to_string(&xtool_log).unwrap();
+    assert!(logged.contains("install "));
+    assert!(logged.contains("launch dev.stackflip.Demo"));
 }

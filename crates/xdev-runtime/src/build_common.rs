@@ -24,7 +24,8 @@ use crate::artifacts::ArtifactFetchPolicy;
 use crate::dev_client::inspect_dev_client_ipa;
 use crate::metro::resolve_advertise_host;
 use crate::nitro_ui::read_nitro_ui_app_config;
-use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_usbmuxd_socket};
+use crate::usbmux::{UsbDevice, list_usb_devices};
 
 /// Target Apple architecture and SDK slice for Linux cross-compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -148,6 +149,21 @@ pub fn is_simulator_run_ios(options: &RunIosOptions) -> bool {
         || options.sim_os.is_some()
         || options.sim_arch.is_some()
         || matches!(&options.device, DeviceSelector::Named(name) if name.eq_ignore_ascii_case("booted"))
+}
+
+/// Returns attached `usbmuxd` devices, treating a missing or unreachable socket as empty.
+#[must_use]
+pub fn probe_usb_devices_best_effort(env: &EnvSnapshot) -> Vec<UsbDevice> {
+    let sock = resolve_usbmuxd_socket(env);
+    list_usb_devices(&sock).unwrap_or_default()
+}
+
+/// Returns `true` when `usbmuxd` reports an attached USB device matching `udid` (case-insensitive).
+#[must_use]
+pub fn usb_device_udid_attached(env: &EnvSnapshot, udid: &str) -> bool {
+    probe_usb_devices_best_effort(env)
+        .iter()
+        .any(|dev| dev.udid.eq_ignore_ascii_case(udid))
 }
 
 /// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.

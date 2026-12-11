@@ -593,7 +593,6 @@ fn run_ios_command(
     if host != HostPlatform::MacOs
         && let Some(binary_path) = &options.binary
     {
-        let probe = probe_toolchain(host, env);
         return cmd_sim::try_install_prebuilt_to_simulator(
             binary_path,
             options,
@@ -603,6 +602,7 @@ fn run_ios_command(
             stderr,
         )
         .unwrap_or_else(|| {
+            let probe = probe_toolchain(host, env);
             run_binary_install_cli(binary_path, options, &probe, env, stdout, stderr)
         });
     }
