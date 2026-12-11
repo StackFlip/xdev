@@ -204,6 +204,18 @@ impl SimctlBackend {
                     ),
                 ));
             }
+            if explicit
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "xtoolbox")
+            {
+                return Ok(Self {
+                    program: explicit.clone(),
+                    base_args: vec!["simctl".to_owned()],
+                    driver: SimctlDriverFlavor::Xtoolbox,
+                    env_overrides: collect_xtoolbox_env(env),
+                });
+            }
             return Ok(Self {
                 program: explicit.clone(),
                 base_args: Vec::new(),
@@ -1525,5 +1537,15 @@ mod tests {
         assert_eq!(b2.program, path_xtoolbox);
         assert_eq!(b2.driver, SimctlDriverFlavor::Xtoolbox);
         assert_eq!(b2.base_args, vec!["simctl"]);
+
+        // Explicit XTOOLBOX_SIMCTL pointing at `xtoolbox` preserves `simctl` subcommand flavor.
+        let env_explicit_xtb = EnvSnapshot {
+            xtoolbox_simctl: Some(path_xtoolbox.clone()),
+            ..EnvSnapshot::default()
+        };
+        let b3 = SimctlBackend::discover(HostPlatform::Linux, &env_explicit_xtb).unwrap();
+        assert_eq!(b3.program, path_xtoolbox);
+        assert_eq!(b3.driver, SimctlDriverFlavor::Xtoolbox);
+        assert_eq!(b3.base_args, vec!["simctl"]);
     }
 }

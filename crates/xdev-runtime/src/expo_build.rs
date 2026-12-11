@@ -15,6 +15,7 @@ use xdev_core::autolinking::{
     EXPO_LINUX_PROVIDER_SCRIPT, ExpoAutolinkingManifest, RnAutolinkingManifest,
     parse_expo_autolinking, parse_rn_autolinking,
 };
+use xdev_core::codesign::adhoc_sign_app_bundle;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
@@ -25,24 +26,30 @@ use xdev_core::macho::{
     verify_expo_jsi_abi, verify_fabric_components,
 };
 use xdev_core::model::{
-    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform, InstallPolicy, ProjectKind,
+    RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge, relative_path,
-    render_app_package_swift, render_xtool_yml, transform_expo_jsi_java_script_error,
+    render_app_package_swift_with_linker_flags, render_xtool_yml,
+    transform_expo_jsi_java_script_error,
 };
-use xdev_core::plist_util::{build_bundle_info_plist, build_xcframework_info_plist};
+use xdev_core::plist_util::{
+    build_bundle_info_plist, build_xcframework_info_plist_for_slice, patch_simulator_app_info_plist,
+};
+use xdev_core::simctl::{ResolvedSimDevice, SimArch, SimFullInventory, resolve_sim_device};
 
 use crate::artifacts::{
     extract_tar_gz_safely, fetch_maven_artifact_set, maven_artifact_urls_with_base,
     resolve_hermes_version, resolve_maven_base_url,
 };
 use crate::build_common::{
-    artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
-    copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app, prepend_swift_path,
-    resolve_build_root, resolve_default_packager_host, resolve_excluded_expo_modules,
-    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
-    run_checked_cmd, run_xtool_build, run_xtool_dev_run, xtool_configuration_flag,
+    LinuxBuildTarget, artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd,
+    copy_app_bundle_to, copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app,
+    is_simulator_run_ios, prepend_swift_path, resolve_build_root, resolve_default_packager_host,
+    resolve_excluded_expo_modules, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run,
+    xtool_configuration_flag,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
@@ -50,6 +57,7 @@ use crate::expo_targets::{
     prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
     prepare_rn_library_targets,
 };
+use crate::simctl::SimctlBackend;
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
 /// Structured report emitted after a Stage 1 Linux Expo build (and optional USB install).
@@ -71,8 +79,26 @@ pub struct LinuxExpoBuildReport {
     pub fabric_audit: Option<FabricAuditReport>,
     /// Verified `ExpoModulesCore` -> `ExpoModulesJSI` ABI report.
     pub expo_jsi_abi: Option<ExpoJsiAbiReport>,
-    /// Whether the app was signed and installed onto a USB device.
+    /// Target triple built for this app (`arm64-apple-ios` or simulator slice).
+    pub target_triple: String,
+    /// True when compiled and signed for an iOS Simulator target.
+    pub simulator: bool,
+    /// Simulator device UDID when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_udid: Option<String>,
+    /// Simulator device name when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_name: Option<String>,
+    /// Launched simulator process ID when booted/launched via `simctl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_pid: Option<u32>,
+    /// Whether the app was signed and installed onto a USB or simulator device.
     pub installed: bool,
+}
+
+struct SimInstallTarget {
+    backend: SimctlBackend,
+    device: ResolvedSimDevice,
 }
 
 /// Runs the Stage 1 Linux Expo native build pipeline inside `<project_dir>/.xdev/build`.
@@ -93,22 +119,33 @@ pub fn run_linux_expo_build(
         resolve_expo_and_rn_roots(node_bin, &options.project_dir)?;
     ensure_ios_prebuild(node_bin, &options.project_dir, &expo_root)?;
 
+    let should_install = options.install == InstallPolicy::Install
+        && options.device != DeviceSelector::GenericBuildOnly;
+    let (target, sim_install) = resolve_expo_build_target(options, should_install, env)?;
     let excludes = resolve_excluded_expo_modules(options.configuration, options.bundler, env);
     let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
     let fingerprint = compute_expo_fingerprint(
         &options.project_dir,
         options,
         probe,
+        target,
         &excludes,
         packager_host.clone(),
     )?;
-    let should_install = options.install == InstallPolicy::Install
-        && options.device != DeviceSelector::GenericBuildOnly;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
+    let need_signed_cache = should_install && !target.is_simulator();
     if can_reuse_native_build_cache(options)
-        && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, should_install)
+        && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
     {
-        return reuse_cached_expo_build(options, hit, xtool_bin, swift_bin, env);
+        return reuse_cached_expo_build(
+            options,
+            hit,
+            target,
+            sim_install.as_ref(),
+            xtool_bin,
+            swift_bin,
+            env,
+        );
     }
 
     build_and_record_expo_app(
@@ -128,6 +165,8 @@ pub fn run_linux_expo_build(
         xtool_bin,
         node_bin,
         sdk,
+        target,
+        sim_install.as_ref(),
         &fingerprint,
         packager_host.as_deref(),
     )
@@ -154,6 +193,8 @@ fn build_and_record_expo_app(
     xtool_bin: &Path,
     node_bin: &Path,
     sdk: &DarwinSdkInfo,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     packager_host: Option<&str>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
@@ -184,6 +225,7 @@ fn build_and_record_expo_app(
         swift_cpp_inc,
         sdk,
         options.configuration,
+        target,
         env,
     )?;
     let core_frameworks = CoreFrameworkPaths {
@@ -206,13 +248,79 @@ fn build_and_record_expo_app(
         node_bin,
         probe.ruby_bin.as_deref(),
         &rn_minor,
+        target,
+        sim_install,
         fingerprint,
         packager_host,
         expo_core.jsi_abi,
         env,
     )?;
-    record_expo_fingerprint(fp_cache, fp_cache_path, fingerprint, &mut report)?;
+    record_expo_fingerprint(fp_cache, fp_cache_path, fingerprint, target, &mut report)?;
     Ok(report)
+}
+
+fn resolve_expo_build_target(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
+    if !is_simulator_run_ios(options) {
+        return Ok((LinuxBuildTarget::DeviceArm64, None));
+    }
+    if options.sim_arch == Some(SimArch::Universal) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "`xdev run:ios --simulator` builds a single slice (`x86_64` or `arm64`), not `universal`",
+        )
+        .with_hint(
+            "pass `--arch x86_64` or `--arch arm64`, or omit `--arch` for host/runtime auto-selection",
+        ));
+    }
+    if !should_install {
+        let target = match options.sim_arch {
+            Some(SimArch::Arm64) => LinuxBuildTarget::SimulatorArm64,
+            Some(SimArch::X86_64) => LinuxBuildTarget::SimulatorX86_64,
+            Some(SimArch::Universal) | None => default_host_sim_target(),
+        };
+        return Ok((target, None));
+    }
+
+    let backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
+    let inventory = backend.list_inventory()?;
+    let device = resolve_sim_device_for_host(&inventory, options)?;
+    let target = match device.effective_arch {
+        SimArch::X86_64 => LinuxBuildTarget::SimulatorX86_64,
+        SimArch::Arm64 | SimArch::Universal => LinuxBuildTarget::SimulatorArm64,
+    };
+    Ok((target, Some(SimInstallTarget { backend, device })))
+}
+
+const fn default_host_sim_target() -> LinuxBuildTarget {
+    if cfg!(target_arch = "x86_64") {
+        LinuxBuildTarget::SimulatorX86_64
+    } else {
+        LinuxBuildTarget::SimulatorArm64
+    }
+}
+
+fn resolve_sim_device_for_host(
+    inventory: &SimFullInventory,
+    options: &RunIosOptions,
+) -> Result<ResolvedSimDevice, XdevError> {
+    if let Some(arch) = options.sim_arch {
+        return resolve_sim_device(inventory, &options.device, options.sim_os, Some(arch));
+    }
+    if cfg!(target_arch = "x86_64")
+        && let Ok(x64) = resolve_sim_device(
+            inventory,
+            &options.device,
+            options.sim_os,
+            Some(SimArch::X86_64),
+        )
+    {
+        return Ok(x64);
+    }
+    resolve_sim_device(inventory, &options.device, options.sim_os, None)
 }
 
 fn open_expo_build_dirs(
@@ -231,6 +339,7 @@ fn record_expo_fingerprint(
     fp_cache: &mut NativeBuildCache,
     fp_cache_path: &Path,
     fingerprint: &str,
+    target: LinuxBuildTarget,
     report: &mut LinuxExpoBuildReport,
 ) -> Result<(), XdevError> {
     fingerprint.clone_into(&mut report.fingerprint);
@@ -241,7 +350,7 @@ fn record_expo_fingerprint(
             app_name: report.app_name.clone(),
             bundle_identifier: report.bundle_identifier.clone(),
             app_bundle_path: report.app_bundle_path.clone(),
-            signed: report.installed,
+            signed: report.installed || target.is_simulator(),
         },
     );
     fp_cache.save_atomic(fp_cache_path)
@@ -251,12 +360,14 @@ fn compute_expo_fingerprint(
     project_dir: &Path,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
+    target: LinuxBuildTarget,
     excludes: &[String],
     packager_host: Option<String>,
 ) -> Result<String, XdevError> {
     let ctx = FingerprintContext {
         kind: ProjectKind::Expo,
         configuration: options.configuration,
+        target_triple: target.is_simulator().then(|| target.triple().to_owned()),
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
         packager_host,
@@ -274,36 +385,32 @@ fn compute_expo_fingerprint(
 fn reuse_cached_expo_build(
     options: &RunIosOptions,
     hit: &CachedBuildEntry,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     xtool_bin: &Path,
     swift_bin: &Path,
     env: &EnvSnapshot,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
-    let rpath_audit = verify_app_rpath_dependencies(&hit.app_bundle_path, &hit.app_name)?;
-    if !rpath_audit.missing_libraries.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "Expo Link Verification Gate failed: missing @rpath libraries: {}",
-                rpath_audit.missing_libraries.join(", ")
-            ),
-        ));
+    if target.is_simulator() {
+        prepare_simulator_app_bundle(&hit.app_bundle_path, &hit.app_name, target)?;
     }
+    let rpath_audit = verify_rpath_for_target(&hit.app_bundle_path, &hit.app_name, target)?;
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
     }
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
-    if should_install {
-        let swift_path = prepend_swift_path(swift_bin, &env.path);
-        install_and_launch_app(
-            xtool_bin,
-            &hit.app_bundle_path,
-            &hit.bundle_identifier,
-            &options.device,
-            &swift_path,
-            &[],
-        )?;
-    }
+    let sim_out = install_cached_expo_target(
+        target,
+        sim_install,
+        should_install,
+        xtool_bin,
+        &hit.app_bundle_path,
+        &hit.bundle_identifier,
+        options,
+        swift_bin,
+        env,
+    )?;
     Ok(LinuxExpoBuildReport {
         app_name: hit.app_name.clone(),
         bundle_identifier: hit.bundle_identifier.clone(),
@@ -313,6 +420,11 @@ fn reuse_cached_expo_build(
         rpath_audit,
         fabric_audit: None,
         expo_jsi_abi: None,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed: should_install,
     })
 }
@@ -417,12 +529,14 @@ fn assemble_and_compile_app(
     node_bin: &Path,
     ruby_bin: Option<&Path>,
     rn_minor: &str,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     packager_host: Option<&str>,
     jsi_abi: Option<ExpoJsiAbiReport>,
     env: &EnvSnapshot,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
-    let app_root = build_root.open_subdir(Path::new("app"))?;
+    let app_root = build_root.open_subdir(Path::new(target.app_subdir()))?;
     let project_ios = options.project_dir.join("ios");
     let (app_name, app_ios_src, pbx_bundle_id, deployment_target) =
         discover_app_target(&project_ios, options.scheme.as_deref())?;
@@ -444,6 +558,7 @@ fn assemble_and_compile_app(
         ruby_bin,
         rn_minor,
         options.configuration,
+        target,
     )?;
     stage_all_expo_manifests(
         options,
@@ -459,15 +574,17 @@ fn assemble_and_compile_app(
         header_bridge,
         merged,
         node_bin,
+        target,
         packager_host,
     )?;
 
     let swift_path_env = prepend_swift_path(swift_bin, &env.path);
-    run_xtool_build(
+    run_xtool_build_for_triple(
         xtool_bin,
         app_root.path(),
         &swift_path_env,
         options.configuration,
+        target.is_simulator().then_some(target.triple()),
     )?;
     verify_and_install_built_app(
         options,
@@ -475,6 +592,8 @@ fn assemble_and_compile_app(
         &app_root,
         &app_name,
         &bundle_id,
+        target,
+        sim_install,
         fingerprint,
         xtool_bin,
         &swift_path_env,
@@ -500,6 +619,7 @@ fn stage_all_expo_manifests(
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
     merged: GeneratedTargetSet,
     node_bin: &Path,
+    target: LinuxBuildTarget,
     packager_host: Option<&str>,
 ) -> Result<(), XdevError> {
     copy_app_swift_sources(
@@ -527,6 +647,7 @@ fn stage_all_expo_manifests(
             node_bin,
             metro_port: options.port,
             packager_host,
+            is_simulator: target.is_simulator(),
         },
     )?;
     write_app_manifests(
@@ -539,6 +660,7 @@ fn stage_all_expo_manifests(
         merged,
         &staged.entries,
         staged.icon_path.as_deref(),
+        target,
     )
 }
 
@@ -572,6 +694,7 @@ fn build_merged_expo_targets(
     ruby_bin: Option<&Path>,
     rn_minor: &str,
     configuration: BuildConfiguration,
+    target: LinuxBuildTarget,
 ) -> Result<GeneratedTargetSet, XdevError> {
     let macro_flags = resolve_expo_macro_plugin_flags(node_bin, expo_root);
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
@@ -591,6 +714,7 @@ fn build_merged_expo_targets(
         configuration,
         project_ios_dir: Some(project_ios),
         ruby_bin,
+        platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
     };
 
@@ -634,6 +758,7 @@ fn write_app_manifests(
     merged: GeneratedTargetSet,
     resources: &[String],
     icon_path: Option<&str>,
+    target: LinuxBuildTarget,
 ) -> Result<(), XdevError> {
     let mut binary_map = BTreeMap::new();
     insert_rel_binary(
@@ -687,8 +812,13 @@ fn write_app_manifests(
     ];
     app_swift_flags.extend(merged.app_swift_flags);
 
+    let linker_flags: Vec<String> = if target.is_simulator() {
+        vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
+    } else {
+        Vec::new()
+    };
     let remote_pkgs: Vec<String> = merged.remote_packages.into_iter().collect();
-    let pkg_swift = render_app_package_swift(
+    let pkg_swift = render_app_package_swift_with_linker_flags(
         app_name,
         deployment_target,
         &remote_pkgs,
@@ -696,6 +826,7 @@ fn write_app_manifests(
         &merged.targets,
         &app_deps,
         &app_swift_flags,
+        &linker_flags,
     );
     app_root.write_if_changed(&app_root.path().join("Package.swift"), pkg_swift.as_bytes())?;
     let xtool_yml = render_xtool_yml(bundle_id, Some("Info.plist"), icon_path, resources);
@@ -705,7 +836,7 @@ fn write_app_manifests(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "verifies Mach-O gates, stages fingerprint/.app output, and runs USB install"
+    reason = "verifies Mach-O gates, signs simulator apps, stages output, and installs"
 )]
 fn verify_and_install_built_app(
     options: &RunIosOptions,
@@ -713,6 +844,8 @@ fn verify_and_install_built_app(
     app_root: &SafeOutputRoot,
     app_name: &str,
     bundle_id: &str,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     xtool_bin: &Path,
     swift_path_env: &str,
@@ -722,23 +855,35 @@ fn verify_and_install_built_app(
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
-    let (rpath_audit, fabric_audit) = verify_expo_gates(app_root, &built_app_path, app_name)?;
+    if target.is_simulator() {
+        prepare_simulator_app_bundle(&built_app_path, app_name, target)?;
+    }
+    let (rpath_audit, fabric_audit) =
+        verify_expo_gates(app_root, &built_app_path, app_name, target)?;
 
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
-    if should_install {
-        run_xtool_dev_run(
-            xtool_bin,
-            app_root.path(),
-            options.configuration,
-            &options.device,
-            swift_path_env,
-        )?;
-    }
-
     let app_bundle_path =
         fingerprint_app_dir(build_root.path(), fingerprint).join(format!("{app_name}.app"));
-    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    if target.is_simulator() {
+        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    }
+
+    let sim_out = install_expo_target_artifact(
+        target,
+        sim_install,
+        should_install,
+        xtool_bin,
+        app_root.path(),
+        &app_bundle_path,
+        bundle_id,
+        options,
+        swift_path_env,
+    )?;
+
+    if !target.is_simulator() {
+        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    }
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
@@ -752,25 +897,162 @@ fn verify_and_install_built_app(
         rpath_audit,
         fabric_audit,
         expo_jsi_abi: jsi_abi,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed: should_install,
     })
+}
+
+#[derive(Default)]
+struct SimLaunchOutcome {
+    udid: Option<String>,
+    name: Option<String>,
+    pid: Option<u32>,
+}
+
+fn prepare_simulator_app_bundle(
+    app_bundle_path: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+) -> Result<(), XdevError> {
+    let plist_path = app_bundle_path.join("Info.plist");
+    let raw_plist = fs::read(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?;
+    let patched =
+        patch_simulator_app_info_plist(&raw_plist, target == LinuxBuildTarget::SimulatorX86_64)?;
+    if patched != raw_plist {
+        fs::write(&plist_path, patched).map_err(|err| XdevError::io(&plist_path, &err))?;
+    }
+    let _sign_report = adhoc_sign_app_bundle(app_bundle_path, app_name, target.cputype())?;
+    Ok(())
+}
+
+fn install_and_launch_on_simulator(
+    sim_install: Option<&SimInstallTarget>,
+    app_bundle_path: &Path,
+    bundle_id: &str,
+) -> Result<SimLaunchOutcome, XdevError> {
+    let Some(sim) = sim_install else {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            "simulator installation requested but no simulator device was resolved",
+        ));
+    };
+    let _boot = sim.backend.boot_if_needed(&sim.device.device.udid)?;
+    sim.backend
+        .install_app(&sim.device.device.udid, app_bundle_path)?;
+    let launch =
+        sim.backend
+            .launch_app(&sim.device.device.udid, bundle_id, &[], &BTreeMap::new())?;
+    Ok(SimLaunchOutcome {
+        udid: Some(sim.device.device.udid.clone()),
+        name: Some(sim.device.device.name.clone()),
+        pid: launch.pid,
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches between simctl simulator install and USB xtool dev run"
+)]
+fn install_expo_target_artifact(
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    should_install: bool,
+    xtool_bin: &Path,
+    app_pkg_dir: &Path,
+    app_bundle_path: &Path,
+    bundle_id: &str,
+    options: &RunIosOptions,
+    swift_path_env: &str,
+) -> Result<SimLaunchOutcome, XdevError> {
+    if !should_install {
+        return Ok(SimLaunchOutcome::default());
+    }
+    if target.is_simulator() {
+        return install_and_launch_on_simulator(sim_install, app_bundle_path, bundle_id);
+    }
+    run_xtool_dev_run(
+        xtool_bin,
+        app_pkg_dir,
+        options.configuration,
+        &options.device,
+        swift_path_env,
+    )?;
+    Ok(SimLaunchOutcome::default())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatches cached bundle install across simctl and USB xtool"
+)]
+fn install_cached_expo_target(
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    should_install: bool,
+    xtool_bin: &Path,
+    app_bundle_path: &Path,
+    bundle_id: &str,
+    options: &RunIosOptions,
+    swift_bin: &Path,
+    env: &EnvSnapshot,
+) -> Result<SimLaunchOutcome, XdevError> {
+    if !should_install {
+        return Ok(SimLaunchOutcome::default());
+    }
+    if target.is_simulator() {
+        return install_and_launch_on_simulator(sim_install, app_bundle_path, bundle_id);
+    }
+    let swift_path = prepend_swift_path(swift_bin, &env.path);
+    install_and_launch_app(
+        xtool_bin,
+        app_bundle_path,
+        bundle_id,
+        &options.device,
+        &swift_path,
+        &[],
+    )?;
+    Ok(SimLaunchOutcome::default())
+}
+
+fn verify_rpath_for_target(
+    app_bundle_path: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+) -> Result<RpathAuditReport, XdevError> {
+    let rpath_audit = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
+    if !rpath_audit.missing_libraries.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "Link Verification Gate failed: missing or mismatched @rpath libraries: {}",
+                rpath_audit.missing_libraries.join(", ")
+            ),
+        ));
+    }
+    let expected = target.expected_macho_platform();
+    if rpath_audit.platform.as_deref() != Some(expected) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "Link Verification Gate failed: expected Mach-O platform `{expected}` for {}, got `{}`",
+                target.triple(),
+                rpath_audit.platform.as_deref().unwrap_or("unknown"),
+            ),
+        ));
+    }
+    Ok(rpath_audit)
 }
 
 fn verify_expo_gates(
     app_root: &SafeOutputRoot,
     app_bundle_path: &Path,
     app_name: &str,
+    target: LinuxBuildTarget,
 ) -> Result<(RpathAuditReport, Option<FabricAuditReport>), XdevError> {
-    let rpath_audit = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
-    if !rpath_audit.missing_libraries.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "Link Verification Gate failed: missing embedded @rpath frameworks: {}",
-                rpath_audit.missing_libraries.join(", ")
-            ),
-        ));
-    }
+    let rpath_audit = verify_rpath_for_target(app_bundle_path, app_name, target)?;
 
     let provider_mm_path = app_root
         .path()
@@ -819,6 +1101,7 @@ fn build_and_verify_expo_core(
     swift_cpp_inc: &Path,
     sdk: &DarwinSdkInfo,
     config: BuildConfiguration,
+    target: LinuxBuildTarget,
     env: &EnvSnapshot,
 ) -> Result<ExpoCoreArtifacts, XdevError> {
     let flavor = match config {
@@ -860,8 +1143,16 @@ fn build_and_verify_expo_core(
         swift_cpp_inc,
         &sdk.sdk_version,
         flavor,
+        target,
     );
-    let jsi_xcfw = frameworks_dir.join(format!("ExpoModulesJSI-{flavor}-{key}.xcframework"));
+    let jsi_xcfw = if target.is_simulator() {
+        frameworks_dir.join(format!(
+            "ExpoModulesJSI-{flavor}-{}-{key}.xcframework",
+            target.triple()
+        ))
+    } else {
+        frameworks_dir.join(format!("ExpoModulesJSI-{flavor}-{key}.xcframework"))
+    };
     if !jsi_xcfw.join("Info.plist").is_file() {
         compile_expo_jsi_xcframework(
             build_root,
@@ -875,11 +1166,12 @@ fn build_and_verify_expo_core(
             swift_cpp_inc,
             sdk,
             config,
+            target,
             env,
         )?;
     }
 
-    let jsi_abi = verify_optional_expo_jsi_abi(core_xcfw.as_deref(), &jsi_xcfw)?;
+    let jsi_abi = verify_optional_expo_jsi_abi(core_xcfw.as_deref(), &jsi_xcfw, target)?;
     Ok(ExpoCoreArtifacts {
         jsi_xcfw: Some(jsi_xcfw),
         core_xcfw,
@@ -893,6 +1185,7 @@ fn expo_jsi_cache_key(
     swift_cpp_inc: &Path,
     sdk_version: &str,
     flavor: &str,
+    target: LinuxBuildTarget,
 ) -> String {
     let mut hasher = Sha256::new();
     for part in [
@@ -903,6 +1196,10 @@ fn expo_jsi_cache_key(
         flavor,
     ] {
         hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    if target.is_simulator() {
+        hasher.update(target.triple().as_bytes());
         hasher.update([0]);
     }
     let hex_nibble = |n: u8| match n & 0x0f {
@@ -918,23 +1215,34 @@ fn expo_jsi_cache_key(
     out
 }
 
-fn swiftbuild_platform_dir(config: BuildConfiguration) -> &'static str {
-    match config {
-        BuildConfiguration::Debug => "Debug-iphoneos",
-        BuildConfiguration::Release => "Release-iphoneos",
+const fn swiftbuild_platform_dir(
+    config: BuildConfiguration,
+    target: LinuxBuildTarget,
+) -> &'static str {
+    match (config, target.is_simulator()) {
+        (BuildConfiguration::Debug, false) => "Debug-iphoneos",
+        (BuildConfiguration::Release, false) => "Release-iphoneos",
+        (BuildConfiguration::Debug, true) => "Debug-iphonesimulator",
+        (BuildConfiguration::Release, true) => "Release-iphonesimulator",
     }
 }
 
 fn verify_optional_expo_jsi_abi(
     core_xcfw: Option<&Path>,
     jsi_xcfw: &Path,
+    target: LinuxBuildTarget,
 ) -> Result<Option<ExpoJsiAbiReport>, XdevError> {
     let Some(core_dir) = core_xcfw else {
         return Ok(None);
     };
-    let core_bin = core_dir.join("ios-arm64/ExpoModulesCore.framework/ExpoModulesCore");
-    let jsi_bin = jsi_xcfw.join("ios-arm64/ExpoModulesJSI.framework/ExpoModulesJSI");
-    if !core_bin.is_file() || !jsi_bin.is_file() {
+    let core_bin = locate_expo_core_slice_binary(core_dir, target);
+    let jsi_bin = jsi_xcfw
+        .join(target.xcfw_slice())
+        .join("ExpoModulesJSI.framework/ExpoModulesJSI");
+    let Some(core_bin) = core_bin else {
+        return Ok(None);
+    };
+    if !jsi_bin.is_file() {
         return Ok(None);
     }
     let report = verify_expo_jsi_abi(&core_bin, &jsi_bin)?;
@@ -948,6 +1256,27 @@ fn verify_optional_expo_jsi_abi(
         ));
     }
     Ok(Some(report))
+}
+
+fn locate_expo_core_slice_binary(core_dir: &Path, target: LinuxBuildTarget) -> Option<PathBuf> {
+    let candidates: &[&str] = if target.is_simulator() {
+        &[
+            target.xcfw_slice(),
+            "ios-arm64_x86_64-simulator",
+            "ios-x86_64-simulator",
+            "ios-arm64-simulator",
+        ]
+    } else {
+        &["ios-arm64"]
+    };
+    candidates
+        .iter()
+        .map(|slice| {
+            core_dir
+                .join(slice)
+                .join("ExpoModulesCore.framework/ExpoModulesCore")
+        })
+        .find(|p| p.is_file())
 }
 
 #[expect(
@@ -966,9 +1295,10 @@ fn compile_expo_jsi_xcframework(
     swift_cpp_inc: &Path,
     sdk: &DarwinSdkInfo,
     config: BuildConfiguration,
+    target: LinuxBuildTarget,
     env: &EnvSnapshot,
 ) -> Result<(), XdevError> {
-    let pkg_dir = build_root.open_subdir(Path::new("packages/ExpoModulesJSI"))?;
+    let pkg_dir = build_root.open_subdir(Path::new(target.expo_jsi_pkg_subdir()))?;
     copy_expo_jsi_sources(
         &pkg_dir,
         &jsi_pkg.join("apple/Sources"),
@@ -981,7 +1311,7 @@ fn compile_expo_jsi_xcframework(
     )?;
 
     let modulemap_path = write_expo_jsi_modulemap(&pkg_dir, bridge)?;
-    let platform_dir = swiftbuild_platform_dir(config);
+    let platform_dir = swiftbuild_platform_dir(config, target);
     let products_dir = pkg_dir
         .path()
         .join(".build/out/Products")
@@ -995,6 +1325,7 @@ fn compile_expo_jsi_xcframework(
         swift_cpp_inc,
         &modulemap_path,
         &products_dir,
+        target,
     )?;
 
     let toolset_bin = sdk.bundle_root.join("toolset/bin");
@@ -1014,7 +1345,7 @@ fn compile_expo_jsi_xcframework(
             "--build-system",
             "swiftbuild",
             "--triple",
-            "arm64-apple-ios",
+            target.triple(),
             "--toolset",
             &sdk.toolset_swb_json.to_string_lossy(),
         ],
@@ -1028,8 +1359,8 @@ fn compile_expo_jsi_xcframework(
         ],
     )?;
 
-    relink_expo_jsi_dylib(&pkg_dir, &products_dir, sdk)?;
-    package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw)
+    relink_expo_jsi_dylib(&pkg_dir, &products_dir, sdk, target)?;
+    package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw, target)
 }
 
 fn write_expo_jsi_modulemap(
@@ -1068,6 +1399,7 @@ fn write_expo_jsi_package_swift(
     swift_cpp_inc: &Path,
     modulemap_path: &Path,
     products_dir: &Path,
+    target: LinuxBuildTarget,
 ) -> Result<(), XdevError> {
     let (cxx_flags, swift_flags) = build_expo_jsi_compile_flags(
         pkg_dir.path(),
@@ -1078,7 +1410,7 @@ fn write_expo_jsi_package_swift(
         swift_cpp_inc,
         modulemap_path,
     );
-    let link_flags = vec![
+    let mut link_flags = vec![
         "-Xlinker".to_owned(),
         "-force_load".to_owned(),
         "-Xlinker".to_owned(),
@@ -1098,6 +1430,10 @@ fn write_expo_jsi_package_swift(
         "-Xlinker".to_owned(),
         "@rpath/ExpoModulesJSI.framework/ExpoModulesJSI".to_owned(),
     ];
+    if target.is_simulator() {
+        link_flags.push("-Xlinker".to_owned());
+        link_flags.push("-adhoc_codesign".to_owned());
+    }
     let rel_react = relative_path(pkg_dir.path(), &base_fw.react);
     let rel_deps = relative_path(pkg_dir.path(), &base_fw.react_dependencies);
     let rel_hermes = relative_path(pkg_dir.path(), &base_fw.hermes);
@@ -1187,36 +1523,63 @@ fn build_expo_jsi_compile_flags(
     (cxx_flags, swift_flags)
 }
 
+fn sdk_paths_for_target(
+    sdk: &DarwinSdkInfo,
+    target: LinuxBuildTarget,
+) -> Result<(&Path, &Path, &[PathBuf]), XdevError> {
+    if !target.is_simulator() {
+        return Ok((&sdk.sdk_root, &sdk.clang_rt_ios, &sdk.library_search_paths));
+    }
+    let sim_root = sdk.sim_sdk_root.as_deref().ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            "Darwin SDK bundle is missing iPhoneSimulator.sdk paths in swift-sdk.json",
+        )
+    })?;
+    let sim_rt = sdk.sim_clang_rt.as_deref().ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            "Darwin SDK bundle is missing libclang_rt.iossim.a",
+        )
+    })?;
+    Ok((sim_root, sim_rt, &sdk.sim_library_search_paths))
+}
+
 fn relink_expo_jsi_dylib(
     pkg_dir: &SafeOutputRoot,
     products_dir: &Path,
     sdk: &DarwinSdkInfo,
+    target: LinuxBuildTarget,
 ) -> Result<(), XdevError> {
+    let (syslibroot, clang_rt, extra_lib_paths) = sdk_paths_for_target(sdk, target)?;
     let dylib_out = products_dir.join("libExpoModulesJSI.dylib");
     let mut ld_args = vec![
         "-dylib".to_owned(),
         "-arch".to_owned(),
-        "arm64".to_owned(),
+        target.arch().to_owned(),
         "-platform_version".to_owned(),
-        "ios".to_owned(),
+        target.ld_platform().to_owned(),
         "16.4".to_owned(),
         sdk.sdk_version.clone(),
         "-syslibroot".to_owned(),
-        sdk.sdk_root.to_string_lossy().into_owned(),
+        syslibroot.to_string_lossy().into_owned(),
         "-L".to_owned(),
         sdk.swift_resources
-            .join("iphoneos")
+            .join(target.platform_dir_suffix())
             .to_string_lossy()
             .into_owned(),
         "-L".to_owned(),
-        sdk.sdk_root
+        syslibroot
             .join("usr/lib/swift")
             .to_string_lossy()
             .into_owned(),
     ];
-    for lib_dir in &sdk.library_search_paths {
+    for lib_dir in extra_lib_paths {
         ld_args.push("-L".to_owned());
         ld_args.push(lib_dir.to_string_lossy().into_owned());
+    }
+    if target.is_simulator() {
+        ld_args.push("-adhoc_codesign".to_owned());
     }
     ld_args.extend([
         "-F".to_owned(),
@@ -1243,7 +1606,7 @@ fn relink_expo_jsi_dylib(
             .join("ExpoModulesJSI-Cxx.o")
             .to_string_lossy()
             .into_owned(),
-        sdk.clang_rt_ios.to_string_lossy().into_owned(),
+        clang_rt.to_string_lossy().into_owned(),
         "-install_name".to_owned(),
         "@rpath/ExpoModulesJSI.framework/ExpoModulesJSI".to_owned(),
         "-o".to_owned(),
@@ -1258,16 +1621,25 @@ fn package_expo_jsi_xcframework(
     products_dir: &Path,
     platform_dir: &str,
     out_xcfw: &Path,
+    target: LinuxBuildTarget,
 ) -> Result<(), XdevError> {
     let dylib_out = products_dir.join("libExpoModulesJSI.dylib");
     let xcfw_root = SafeOutputRoot::open_or_create(out_xcfw)?;
-    let slice = xcfw_root.path().join("ios-arm64/ExpoModulesJSI.framework");
+    let slice = xcfw_root
+        .path()
+        .join(target.xcfw_slice())
+        .join("ExpoModulesJSI.framework");
     let dylib_bytes = fs::read(&dylib_out).map_err(|err| XdevError::io(&dylib_out, &err))?;
     xcfw_root.write_if_changed(&slice.join("ExpoModulesJSI"), &dylib_bytes)?;
 
-    let swift_h = pkg_dir.path().join(
-        ".build/out/Intermediates.noindex/GeneratedModuleMaps-iphoneos/ExpoModulesJSI-Swift.h",
-    );
+    let swift_h = pkg_dir
+        .path()
+        .join(".build/out/Intermediates.noindex")
+        .join(format!(
+            "GeneratedModuleMaps-{}",
+            target.platform_dir_suffix()
+        ))
+        .join("ExpoModulesJSI-Swift.h");
     if swift_h.is_file() {
         let bytes = fs::read(&swift_h).map_err(|err| XdevError::io(&swift_h, &err))?;
         xcfw_root.write_if_changed(&slice.join("Headers/ExpoModulesJSI-Swift.h"), &bytes)?;
@@ -1280,13 +1652,15 @@ fn package_expo_jsi_xcframework(
         &slice.join("Headers"),
     )?;
     let iface_rel = format!(
-        ".build/out/Intermediates.noindex/ExpoModulesJSI.build/{platform_dir}/ExpoModulesJSI-t.build/Objects-normal/arm64/ExpoModulesJSI.swiftinterface"
+        ".build/out/Intermediates.noindex/ExpoModulesJSI.build/{platform_dir}/ExpoModulesJSI-t.build/Objects-normal/{}/ExpoModulesJSI.swiftinterface",
+        target.arch()
     );
     copy_and_clean_swiftmodule(
         &xcfw_root,
         &products_dir.join("ExpoModulesJSI.swiftmodule"),
         &pkg_dir.path().join(iface_rel),
         &slice.join("Modules/ExpoModulesJSI.swiftmodule"),
+        target.swiftinterface_name(),
     )?;
     let modulemap = "framework module ExpoModulesJSI {\n  header \"ExpoModulesJSI-Swift.h\"\n  export *\n  explicit module Cxx {\n    requires cplusplus\n    header \"NativeState.h\"\n    export *\n  }\n}\n";
     xcfw_root.write_if_changed(
@@ -1301,7 +1675,12 @@ fn package_expo_jsi_xcframework(
         Some("16.4"),
     )?;
     xcfw_root.write_if_changed(&slice.join("Info.plist"), &fmwk_plist)?;
-    let xfwk_plist = build_xcframework_info_plist("ExpoModulesJSI")?;
+    let xfwk_plist = build_xcframework_info_plist_for_slice(
+        "ExpoModulesJSI",
+        target.xcfw_slice(),
+        target.arch(),
+        target.is_simulator(),
+    )?;
     xcfw_root.write_if_changed(&xcfw_root.path().join("Info.plist"), &xfwk_plist)?;
     Ok(())
 }
@@ -1311,6 +1690,7 @@ fn copy_and_clean_swiftmodule(
     swiftmodule_src: &Path,
     raw_iface_path: &Path,
     dest_dir: &Path,
+    target_iface_name: &str,
 ) -> Result<(), XdevError> {
     if swiftmodule_src.is_dir() {
         let entries =
@@ -1345,10 +1725,7 @@ fn copy_and_clean_swiftmodule(
         let text = fs::read_to_string(raw_iface_path)
             .map_err(|err| XdevError::io(raw_iface_path, &err))?;
         let cleaned = clean_swiftinterface(&text);
-        xcfw_root.write_if_changed(
-            &dest_dir.join("arm64-apple-ios.swiftinterface"),
-            cleaned.as_bytes(),
-        )?;
+        xcfw_root.write_if_changed(&dest_dir.join(target_iface_name), cleaned.as_bytes())?;
     }
     Ok(())
 }

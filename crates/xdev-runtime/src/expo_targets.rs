@@ -141,6 +141,8 @@ pub struct BuildContext<'a> {
     pub project_ios_dir: Option<&'a Path>,
     /// Optional explicit system `ruby` binary for Tier-4 dynamic podspec evaluation.
     pub ruby_bin: Option<&'a Path>,
+    /// `SwiftBuild` platform directory suffix (`iphoneos` or `iphonesimulator`).
+    pub platform_dir_suffix: &'a str,
     /// Set of installed RN package names (for optional cross-pod deps like `react-native-worklets`).
     pub installed_rn_packages: &'a BTreeSet<String>,
 }
@@ -572,7 +574,7 @@ fn render_expo_bootstrap_snippets(
     ctx: &BuildContext<'_>,
     headers_dir: &Path,
 ) -> GeneratedTargetSet {
-    let derived = derived_modulemaps_dir(ctx.app_root.path());
+    let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
     let hermes_inc = hermes_headers_dir(&ctx.core_frameworks.hermes);
     let prefix = ctx.app_root.path().join("ExpoPrefix.h");
 
@@ -1310,7 +1312,7 @@ fn emit_c_family_spm_target(
     fs::create_dir_all(&include_dir).map_err(|err| XdevError::io(&include_dir, &err))?;
 
     if let Some(sh) = &target.swift_header {
-        let derived = derived_modulemaps_dir(ctx.app_root.path());
+        let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
         write_swift_interop_headers(
             ctx.app_root,
             &headers_dir.join("SwiftInterop"),
@@ -1667,12 +1669,7 @@ fn emit_standard_podspec_targets(
                 out,
             )?,
             DerivedTargetKind::ObjcCxx => {
-                write_objc_swift_interop_if_mixed(
-                    ctx.app_root,
-                    headers_dir,
-                    &spec.name,
-                    derived_target,
-                )?;
+                write_objc_swift_interop_if_mixed(ctx, headers_dir, &spec.name, derived_target)?;
                 let cfg = PodCxxTarget {
                     spec_base,
                     spec,
@@ -1885,7 +1882,7 @@ fn emit_nitro_cxx_and_swift_stages(
         out,
     )?;
 
-    let derived = derived_modulemaps_dir(ctx.app_root.path());
+    let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
     let alias = format!("{}-Swift.h", stage.swift_name);
     write_swift_interop_headers(
         ctx.app_root,
@@ -2044,7 +2041,7 @@ fn append_cxx_swift_cc_flags(
 }
 
 fn write_objc_swift_interop_if_mixed(
-    app_root: &SafeOutputRoot,
+    ctx: &BuildContext<'_>,
     headers_dir: &Path,
     pod_name: &str,
     target: &DerivedPodTarget,
@@ -2055,14 +2052,14 @@ fn write_objc_swift_interop_if_mixed(
         .find(|d| d.ends_with("Swift"))
     {
         let swift_interop = headers_dir.join("SwiftInterop");
-        let derived = derived_modulemaps_dir(app_root.path());
+        let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
         let pod_mod = pod_name.replace('-', "_");
         let aliases = vec![
             format!("{pod_mod}-Swift.h"),
             format!("{pod_mod}/{pod_mod}-Swift.h"),
         ];
         write_swift_interop_headers(
-            app_root,
+            ctx.app_root,
             &swift_interop,
             &derived.join(format!("{swift_dep}-Swift.h")),
             &aliases,
@@ -2350,7 +2347,7 @@ fn base_native_c_flags(
     codegen_dir: &Path,
 ) -> Vec<String> {
     let hermes_inc = hermes_headers_dir(&ctx.core_frameworks.hermes);
-    let derived = derived_modulemaps_dir(ctx.app_root.path());
+    let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
     let mut flags = vec![
         "-ivfsoverlay".to_owned(),
         ctx.header_bridge
@@ -2431,8 +2428,10 @@ fn render_linker_settings(frameworks: &[String], libraries: &[String], with_objc
     format!("[{}]", parts.join(", "))
 }
 
-fn derived_modulemaps_dir(app_dir: &Path) -> PathBuf {
-    app_dir.join(".build/out/Intermediates.noindex/GeneratedModuleMaps-iphoneos")
+fn derived_modulemaps_dir(app_dir: &Path, platform_dir_suffix: &str) -> PathBuf {
+    app_dir
+        .join(".build/out/Intermediates.noindex")
+        .join(format!("GeneratedModuleMaps-{platform_dir_suffix}"))
 }
 
 fn hermes_headers_dir(hermes_xcfw: &Path) -> PathBuf {
@@ -2717,6 +2716,7 @@ mod tests {
             configuration: BuildConfiguration::Debug,
             project_ios_dir: Some(&fix.ios_dir),
             ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
         };
 
@@ -2806,6 +2806,7 @@ mod tests {
             configuration: BuildConfiguration::Debug,
             project_ios_dir: Some(&fix.ios_dir),
             ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
         };
         let mut out = GeneratedTargetSet::default();
@@ -2926,6 +2927,7 @@ mod tests {
             configuration: BuildConfiguration::Debug,
             project_ios_dir: Some(&fix.ios_dir),
             ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
         };
         let generated = prepare_rn_library_targets(&ctx, &fix.manifest, None).unwrap();
@@ -3033,6 +3035,7 @@ mod tests {
             configuration: BuildConfiguration::Debug,
             project_ios_dir: None,
             ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
         };
         let mut out = GeneratedTargetSet::default();

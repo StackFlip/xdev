@@ -670,6 +670,7 @@ fn run_fingerprint_core(
     let ctx = crate::fingerprint::FingerprintContext {
         kind: summary.kind,
         configuration,
+        target_triple: None,
         scheme: None,
         metro_port: None,
         packager_host: None,

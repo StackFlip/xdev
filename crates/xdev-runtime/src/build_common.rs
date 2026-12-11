@@ -12,6 +12,7 @@ use plist::Value;
 use xdev_core::ecosystem::read_xcworkspace;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
+use xdev_core::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64};
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
     MetroHostMode, ProjectKind, RebundlePolicy, RunIosOptions,
@@ -24,6 +25,130 @@ use crate::dev_client::inspect_dev_client_ipa;
 use crate::metro::resolve_advertise_host;
 use crate::nitro_ui::read_nitro_ui_app_config;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
+
+/// Target Apple architecture and SDK slice for Linux cross-compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LinuxBuildTarget {
+    /// Physical iOS device (`arm64-apple-ios`).
+    DeviceArm64,
+    /// `x86_64` iOS Simulator (`x86_64-apple-ios-simulator`).
+    SimulatorX86_64,
+    /// `arm64` iOS Simulator (`arm64-apple-ios-simulator`).
+    SimulatorArm64,
+}
+
+impl LinuxBuildTarget {
+    /// Returns the LLVM/SwiftPM target triple.
+    #[must_use]
+    pub const fn triple(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "arm64-apple-ios",
+            Self::SimulatorX86_64 => "x86_64-apple-ios-simulator",
+            Self::SimulatorArm64 => "arm64-apple-ios-simulator",
+        }
+    }
+
+    /// Returns the Mach-O architecture flag passed to `ld64.lld` and plists.
+    #[must_use]
+    pub const fn arch(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 | Self::SimulatorArm64 => "arm64",
+            Self::SimulatorX86_64 => "x86_64",
+        }
+    }
+
+    /// Returns the Mach-O `cputype` constant for this target.
+    #[must_use]
+    pub const fn cputype(self) -> u32 {
+        match self {
+            Self::DeviceArm64 | Self::SimulatorArm64 => CPU_TYPE_ARM64,
+            Self::SimulatorX86_64 => CPU_TYPE_X86_64,
+        }
+    }
+
+    /// Returns the `SwiftBuild`/`Xcode` platform directory suffix (`iphoneos` vs `iphonesimulator`).
+    #[must_use]
+    pub const fn platform_dir_suffix(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "iphoneos",
+            Self::SimulatorX86_64 | Self::SimulatorArm64 => "iphonesimulator",
+        }
+    }
+
+    /// Returns the `ld64.lld -platform_version` platform identifier.
+    #[must_use]
+    pub const fn ld_platform(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "ios",
+            Self::SimulatorX86_64 | Self::SimulatorArm64 => "ios-simulator",
+        }
+    }
+
+    /// Returns the `XCFramework` slice identifier generated for single-slice targets.
+    #[must_use]
+    pub const fn xcfw_slice(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "ios-arm64",
+            Self::SimulatorX86_64 => "ios-x86_64-simulator",
+            Self::SimulatorArm64 => "ios-arm64-simulator",
+        }
+    }
+
+    /// Returns the `.swiftinterface` filename inside `<Module>.swiftmodule/`.
+    #[must_use]
+    pub const fn swiftinterface_name(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "arm64-apple-ios.swiftinterface",
+            Self::SimulatorX86_64 => "x86_64-apple-ios-simulator.swiftinterface",
+            Self::SimulatorArm64 => "arm64-apple-ios-simulator.swiftinterface",
+        }
+    }
+
+    /// Returns the isolated `.xdev/build/` app package subdirectory for this target.
+    #[must_use]
+    pub const fn app_subdir(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "app",
+            Self::SimulatorX86_64 => "app-sim-x86_64",
+            Self::SimulatorArm64 => "app-sim-arm64",
+        }
+    }
+
+    /// Returns the isolated `.xdev/build/` `ExpoModulesJSI` package subdirectory for this target.
+    #[must_use]
+    pub const fn expo_jsi_pkg_subdir(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "packages/ExpoModulesJSI",
+            Self::SimulatorX86_64 => "packages/ExpoModulesJSI-sim-x86_64",
+            Self::SimulatorArm64 => "packages/ExpoModulesJSI-sim-arm64",
+        }
+    }
+
+    /// Returns the expected `MachOInspection::platform` string.
+    #[must_use]
+    pub const fn expected_macho_platform(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "ios_device",
+            Self::SimulatorX86_64 | Self::SimulatorArm64 => "ios_simulator",
+        }
+    }
+
+    /// Returns `true` when targeting any iOS Simulator slice.
+    #[must_use]
+    pub const fn is_simulator(self) -> bool {
+        !matches!(self, Self::DeviceArm64)
+    }
+}
+
+/// Returns `true` when `options` targets a simulator device via flags or selector.
+#[must_use]
+pub fn is_simulator_run_ios(options: &RunIosOptions) -> bool {
+    options.simulator
+        || options.sim_os.is_some()
+        || options.sim_arch.is_some()
+        || matches!(&options.device, DeviceSelector::Named(name) if name.eq_ignore_ascii_case("booted"))
+}
 
 /// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.
 pub const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
@@ -95,6 +220,7 @@ pub fn default_fingerprint_context(
     FingerprintContext {
         kind,
         configuration,
+        target_triple: None,
         scheme: None,
         metro_port: Some(8081),
         packager_host,
@@ -384,13 +510,28 @@ pub fn run_xtool_build(
     swift_path: &str,
     config: BuildConfiguration,
 ) -> Result<(), XdevError> {
+    run_xtool_build_for_triple(xtool_bin, pkg_dir, swift_path, config, None)
+}
+
+/// Runs `xtool dev build --configuration <debug|release> [--triple <triple>]` inside `pkg_dir`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if compilation or linking fails.
+pub fn run_xtool_build_for_triple(
+    xtool_bin: &Path,
+    pkg_dir: &Path,
+    swift_path: &str,
+    config: BuildConfiguration,
+    triple: Option<&str>,
+) -> Result<(), XdevError> {
     let cfg = xtool_configuration_flag(config);
-    run_checked_cmd(
-        xtool_bin,
-        &["dev", "build", "--configuration", cfg],
-        pkg_dir,
-        &[("PATH", swift_path)],
-    )
+    let mut args = vec!["dev", "build", "--configuration", cfg];
+    if let Some(triple_str) = triple {
+        args.push("--triple");
+        args.push(triple_str);
+    }
+    run_checked_cmd(xtool_bin, &args, pkg_dir, &[("PATH", swift_path)])
 }
 
 /// Installs an `.app` bundle or `.ipa` archive onto the selected device via `xtool install`.

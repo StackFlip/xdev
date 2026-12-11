@@ -14,11 +14,13 @@ use crate::error::{ErrorCode, XdevError};
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC_BE: u32 = 0xcafe_babe;
 const FAT_CIGAM_LE: u32 = 0xbeba_feca;
-const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 
 const LC_SYMTAB: u32 = 0x0000_0002;
 const LC_LOAD_DYLIB: u32 = 0x0000_000c;
 const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
+const LC_CODE_SIGNATURE: u32 = 0x0000_001d;
 const LC_RPATH: u32 = 0x8000_001c;
 const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
 const LC_BUILD_VERSION: u32 = 0x0000_0032;
@@ -43,8 +45,12 @@ const STR_TABLE_BYTES_MAX: usize = 128 * 1024 * 1024;
 /// Parsed Mach-O load-command dependencies and symbol summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct MachOInspection {
+    /// CPU architecture encoded in `mach_header_64.cputype`.
+    pub cputype: u32,
     /// Target platform encoded by `LC_BUILD_VERSION` (`ios_device`, `ios_simulator`, `macos`).
     pub platform: Option<String>,
+    /// True when `LC_CODE_SIGNATURE` is present with non-zero signature payload size.
+    pub has_code_signature: bool,
     /// Dynamic libraries required by `LC_LOAD_DYLIB` and `LC_REEXPORT_DYLIB`.
     pub required_dylibs: Vec<String>,
     /// Weakly linked dynamic libraries (`LC_LOAD_WEAK_DYLIB`).
@@ -98,12 +104,27 @@ pub fn inspect_macho_file(
     path: &Path,
     include_symbols: bool,
 ) -> Result<MachOInspection, XdevError> {
+    inspect_macho_file_for_cputype(path, None, include_symbols)
+}
+
+/// Inspects a specific CPU architecture slice (when `preferred_cputype` is `Some`) inside a
+/// thin 64-bit Mach-O or Universal/Fat binary file on disk.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the file cannot be read, lacks the requested `preferred_cputype`
+/// slice in a Universal/Fat archive, or violates header bounds.
+pub fn inspect_macho_file_for_cputype(
+    path: &Path,
+    preferred_cputype: Option<u32>,
+    include_symbols: bool,
+) -> Result<MachOInspection, XdevError> {
     let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
     let file_len = file
         .metadata()
         .map_err(|err| XdevError::io(path, &err))?
         .len();
-    let slice_offset = locate_arm64_slice_offset(&mut file, file_len, path)?;
+    let slice_offset = locate_slice_offset(&mut file, file_len, preferred_cputype, path)?;
     parse_macho_slice(&mut file, slice_offset, file_len, include_symbols, path)
 }
 
@@ -136,21 +157,34 @@ pub fn verify_app_rpath_dependencies(
     };
 
     let mut platform = None;
+    let mut main_cputype: Option<u32> = None;
     let mut main_has_frameworks_rpath = false;
     let mut missing = Vec::new();
     for (idx, (label, bin_path)) in binaries.iter().enumerate() {
-        let info = inspect_macho_file(bin_path, false)?;
         let is_main = idx == 0;
+        let info = inspect_macho_file_for_cputype(bin_path, main_cputype, false)?;
         let own_usable_rpath = has_frameworks_rpath(&info.rpaths, is_main);
         if is_main {
             platform.clone_from(&info.platform);
+            main_cputype = Some(info.cputype);
             main_has_frameworks_rpath = own_usable_rpath;
-        } else if let (Some(expected), Some(actual)) = (&platform, &info.platform)
-            && actual != expected
-        {
-            missing.push(format!(
-                "platform mismatch in {label}: expected {expected}, got {actual}"
-            ));
+        } else {
+            if let Some(expected_cpu) = main_cputype
+                && info.cputype != expected_cpu
+            {
+                missing.push(format!(
+                    "architecture mismatch in {label}: expected {}, got {}",
+                    cputype_label(expected_cpu),
+                    cputype_label(info.cputype),
+                ));
+            }
+            if let (Some(expected), Some(actual)) = (&platform, &info.platform)
+                && actual != expected
+            {
+                missing.push(format!(
+                    "platform mismatch in {label}: expected {expected}, got {actual}"
+                ));
+            }
         }
         // In dyld, embedded frameworks inherit the main executable's `@executable_path/Frameworks`
         // (or `@loader_path/Frameworks`) LC_RPATH at process load time. Prebuilt React Native
@@ -258,8 +292,8 @@ pub fn verify_expo_jsi_abi(
     expo_core_binary: &Path,
     expo_jsi_binary: &Path,
 ) -> Result<ExpoJsiAbiReport, XdevError> {
-    let core_info = inspect_macho_file(expo_core_binary, true)?;
     let jsi_info = inspect_macho_file(expo_jsi_binary, true)?;
+    let core_info = inspect_macho_file_for_cputype(expo_core_binary, Some(jsi_info.cputype), true)?;
 
     let imports: Vec<&String> = core_info
         .undefined_symbols
@@ -305,9 +339,10 @@ pub fn extract_registered_fabric_classes(source: &str) -> Vec<String> {
     classes
 }
 
-fn locate_arm64_slice_offset(
+fn locate_slice_offset(
     file: &mut File,
     file_len: u64,
+    preferred_cputype: Option<u32>,
     path: &Path,
 ) -> Result<u64, XdevError> {
     let mut magic_buf = [0u8; 4];
@@ -343,6 +378,7 @@ fn locate_arm64_slice_offset(
         ));
     }
 
+    let target_cpu = preferred_cputype.unwrap_or(CPU_TYPE_ARM64);
     let mut fallback: Option<u64> = None;
     for _ in 0..arch_count {
         let mut entry = [0u8; 20];
@@ -353,12 +389,23 @@ fn locate_arm64_slice_offset(
         if offset >= file_len {
             continue;
         }
-        if cpu == CPU_TYPE_ARM64 {
+        if cpu == target_cpu {
             return Ok(offset);
         }
         if fallback.is_none() {
             fallback = Some(offset);
         }
+    }
+
+    if let Some(req_cpu) = preferred_cputype {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "universal Mach-O {} lacks required {} slice",
+                path.display(),
+                cputype_label(req_cpu),
+            ),
+        ));
     }
 
     fallback.ok_or_else(|| {
@@ -370,6 +417,14 @@ fn locate_arm64_slice_offset(
             ),
         )
     })
+}
+
+fn cputype_label(cputype: u32) -> &'static str {
+    match cputype {
+        CPU_TYPE_ARM64 => "arm64",
+        CPU_TYPE_X86_64 => "x86_64",
+        _ => "unknown",
+    }
 }
 
 fn parse_macho_slice(
@@ -407,7 +462,10 @@ fn parse_macho_slice(
     file.read_exact(&mut cmds_buf)
         .map_err(|err| XdevError::io(path, &err))?;
 
-    let mut inspection = MachOInspection::default();
+    let mut inspection = MachOInspection {
+        cputype: read_le_u32(&header, 4)?,
+        ..MachOInspection::default()
+    };
     let mut symtab_cmd: Option<(u32, u32, u32, u32)> = None;
     parse_load_commands(&cmds_buf, ncmds, &mut inspection, &mut symtab_cmd)?;
 
@@ -459,6 +517,11 @@ fn parse_load_commands(
             LC_RPATH => {
                 if let Some(rpath) = read_lc_string(cmd_slice, 8) {
                     inspection.rpaths.push(rpath);
+                }
+            }
+            LC_CODE_SIGNATURE if cmd_slice.len() >= 16 => {
+                if read_le_u32(cmd_slice, 12)? > 0 {
+                    inspection.has_code_signature = true;
                 }
             }
             LC_BUILD_VERSION if cmd_slice.len() >= 12 => {
@@ -982,6 +1045,64 @@ mod tests {
         let abi = verify_expo_jsi_abi(&core_bin, &jsi_bin).unwrap();
         assert_eq!(abi.imports_checked, 1);
         assert_eq!(abi.missing_symbols, Vec::<String>::new());
+    }
+
+    #[test]
+    fn verifies_x86_64_universal_slice_matching_and_rejects_arch_mismatch() {
+        let dir = TempDir::new().unwrap();
+        let sim_app = dir.path().join("SimX64.app");
+        let fws = sim_app.join("Frameworks");
+        fs::create_dir_all(fws.join("Univ.framework")).unwrap();
+
+        let mut main_x64 = build_synthetic_macho_with_opts(
+            &["@rpath/Univ.framework/Univ"],
+            &[],
+            &[],
+            Some(7),
+            Some("@executable_path/Frameworks"),
+        );
+        main_x64[4..8].copy_from_slice(&CPU_TYPE_X86_64.to_le_bytes());
+        fs::write(sim_app.join("SimX64"), &main_x64).unwrap();
+
+        let arm64_slice = build_synthetic_macho_with_opts(&[], &[], &[], Some(7), None);
+        let mut x64_slice = build_synthetic_macho_with_opts(&[], &[], &[], Some(7), None);
+        x64_slice[4..8].copy_from_slice(&CPU_TYPE_X86_64.to_le_bytes());
+
+        // Assemble universal fat header with [arm64, x86_64] slices.
+        let slice1_off = 4096u32;
+        let slice2_off = slice1_off + u32::try_from(arm64_slice.len()).unwrap() + 16;
+        let mut fat = Vec::new();
+        fat.extend_from_slice(&FAT_MAGIC_BE.to_be_bytes());
+        fat.extend_from_slice(&2u32.to_be_bytes());
+        fat.extend_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        fat.extend_from_slice(&0u32.to_be_bytes());
+        fat.extend_from_slice(&slice1_off.to_be_bytes());
+        fat.extend_from_slice(&u32::try_from(arm64_slice.len()).unwrap().to_be_bytes());
+        fat.extend_from_slice(&12u32.to_be_bytes());
+        fat.extend_from_slice(&CPU_TYPE_X86_64.to_be_bytes());
+        fat.extend_from_slice(&3u32.to_be_bytes());
+        fat.extend_from_slice(&slice2_off.to_be_bytes());
+        fat.extend_from_slice(&u32::try_from(x64_slice.len()).unwrap().to_be_bytes());
+        fat.extend_from_slice(&12u32.to_be_bytes());
+        fat.resize(slice1_off as usize, 0);
+        fat.extend_from_slice(&arm64_slice);
+        fat.resize(slice2_off as usize, 0);
+        fat.extend_from_slice(&x64_slice);
+        fs::write(fws.join("Univ.framework/Univ"), &fat).unwrap();
+
+        let report = verify_app_rpath_dependencies(&sim_app, "SimX64").unwrap();
+        assert_eq!(report.platform.as_deref(), Some("ios_simulator"));
+        assert_eq!(report.missing_libraries, Vec::<String>::new());
+
+        // Replacing universal framework with thin arm64-only fails architecture check.
+        fs::write(fws.join("Univ.framework/Univ"), &arm64_slice).unwrap();
+        let mismatch = verify_app_rpath_dependencies(&sim_app, "SimX64").unwrap();
+        assert!(
+            mismatch
+                .missing_libraries
+                .iter()
+                .any(|m| m.contains("architecture mismatch"))
+        );
     }
 
     #[test]

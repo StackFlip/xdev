@@ -312,6 +312,7 @@ fn assemble_and_build_bare_rn(
         configuration: options.configuration,
         project_ios_dir: Some(&project_ios),
         ruby_bin,
+        platform_dir_suffix: "iphoneos",
         installed_rn_packages: &installed_rn_packages,
     };
 
@@ -485,6 +486,7 @@ fn compute_bare_rn_fingerprint(
     let ctx = FingerprintContext {
         kind: ProjectKind::BareReactNative,
         configuration: options.configuration,
+        target_triple: None,
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
         packager_host,

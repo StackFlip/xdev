@@ -301,59 +301,27 @@ pub fn prepare_react_header_bridge(
     let modulemap_dest = output_root.path().join("ReactAppDelegate.modulemap");
 
     let (layout, react_headers_dir) = if vfs_template.is_file() {
-        let raw =
-            fs::read_to_string(&vfs_template).map_err(|err| XdevError::io(&vfs_template, &err))?;
-        let expanded = raw.replace("${ROOT_PATH}", &react_xcframework.to_string_lossy());
-        output_root.write_if_changed(&vfs_dest, expanded.as_bytes())?;
-
-        let umbrella = react_xcframework
-            .join("Headers")
-            .join("React_RCTAppDelegate")
-            .join("React_RCTAppDelegate-umbrella.h");
-        let quoted_umbrella = serde_json::to_string(&umbrella.to_string_lossy())
-            .unwrap_or_else(|_| format!("\"{}\"", umbrella.display()));
-        let map_text = format!(
-            "module React_RCTAppDelegate {{\n  umbrella header {quoted_umbrella}\n  export *\n}}\n"
-        );
-        output_root.write_if_changed(&modulemap_dest, map_text.as_bytes())?;
-        (
-            ReactHeaderLayout::LegacyVfsTemplate,
-            react_xcframework.join("Headers"),
-        )
+        prepare_legacy_vfs_bridge(
+            output_root,
+            react_xcframework,
+            &vfs_template,
+            &vfs_dest,
+            &modulemap_dest,
+        )?
     } else {
-        let Some(parent) = react_xcframework.parent() else {
-            return Err(XdevError::new(
-                ErrorCode::ProjectNotFound,
-                "React.xcframework has no parent directory",
-            ));
-        };
-        let rn_headers = parent
-            .join("ReactNativeHeaders.xcframework")
-            .join("ios-arm64")
-            .join("Headers");
-        let rn_map = rn_headers.join("module.modulemap");
-        if !rn_map.is_file() {
-            return Err(XdevError::new(
-                ErrorCode::ProjectNotFound,
-                format!(
-                    "neither React-VFS-template.yaml nor ReactNativeHeaders.xcframework found near {}",
-                    react_xcframework.display()
-                ),
-            ));
-        }
-        output_root.write_if_changed(&vfs_dest, b"{ 'version': 0, 'roots': [] }\n")?;
-        let quoted_map = serde_json::to_string(&rn_map.to_string_lossy())
-            .unwrap_or_else(|_| format!("\"{}\"", rn_map.display()));
-        let bridge_map = format!("extern module React_RCTAppDelegate {quoted_map}\n");
-        output_root.write_if_changed(&modulemap_dest, bridge_map.as_bytes())?;
-        (ReactHeaderLayout::ReactNativeHeadersXcframework, rn_headers)
+        prepare_rn_headers_bridge(output_root, react_xcframework, &vfs_dest, &modulemap_dest)?
     };
 
     let react_forwarding_dir = output_root.path().join("Headers").join("ReactForwarding");
-    let framework_headers = react_xcframework
-        .join("ios-arm64")
-        .join("React.framework")
-        .join("Headers");
+    let framework_headers =
+        locate_xcframework_subpath(react_xcframework, "React.framework/Headers").unwrap_or_else(
+            || {
+                react_xcframework
+                    .join("ios-arm64")
+                    .join("React.framework")
+                    .join("Headers")
+            },
+        );
     if framework_headers.is_dir() {
         write_react_forwarding_headers(output_root, &framework_headers, &react_forwarding_dir)?;
     }
@@ -365,6 +333,86 @@ pub fn prepare_react_header_bridge(
         react_headers_dir,
         react_forwarding_dir,
     })
+}
+
+fn prepare_legacy_vfs_bridge(
+    output_root: &SafeOutputRoot,
+    react_xcframework: &Path,
+    vfs_template: &Path,
+    vfs_dest: &Path,
+    modulemap_dest: &Path,
+) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
+    let raw = fs::read_to_string(vfs_template).map_err(|err| XdevError::io(vfs_template, &err))?;
+    let expanded = raw.replace("${ROOT_PATH}", &react_xcframework.to_string_lossy());
+    output_root.write_if_changed(vfs_dest, expanded.as_bytes())?;
+
+    let umbrella = react_xcframework
+        .join("Headers")
+        .join("React_RCTAppDelegate")
+        .join("React_RCTAppDelegate-umbrella.h");
+    let quoted_umbrella = serde_json::to_string(&umbrella.to_string_lossy())
+        .unwrap_or_else(|_| format!("\"{}\"", umbrella.display()));
+    let map_text = format!(
+        "module React_RCTAppDelegate {{\n  umbrella header {quoted_umbrella}\n  export *\n}}\n"
+    );
+    output_root.write_if_changed(modulemap_dest, map_text.as_bytes())?;
+    Ok((
+        ReactHeaderLayout::LegacyVfsTemplate,
+        react_xcframework.join("Headers"),
+    ))
+}
+
+fn prepare_rn_headers_bridge(
+    output_root: &SafeOutputRoot,
+    react_xcframework: &Path,
+    vfs_dest: &Path,
+    modulemap_dest: &Path,
+) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
+    let Some(parent) = react_xcframework.parent() else {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            "React.xcframework has no parent directory",
+        ));
+    };
+    let rn_headers = locate_xcframework_subpath(
+        &parent.join("ReactNativeHeaders.xcframework"),
+        "Headers/module.modulemap",
+    )
+    .and_then(|map_path| map_path.parent().map(Path::to_path_buf))
+    .unwrap_or_else(|| {
+        parent
+            .join("ReactNativeHeaders.xcframework")
+            .join("ios-arm64")
+            .join("Headers")
+    });
+    let rn_map = rn_headers.join("module.modulemap");
+    if !rn_map.is_file() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "neither React-VFS-template.yaml nor ReactNativeHeaders.xcframework found near {}",
+                react_xcframework.display()
+            ),
+        ));
+    }
+    output_root.write_if_changed(vfs_dest, b"{ 'version': 0, 'roots': [] }\n")?;
+    let quoted_map = serde_json::to_string(&rn_map.to_string_lossy())
+        .unwrap_or_else(|_| format!("\"{}\"", rn_map.display()));
+    let bridge_map = format!("extern module React_RCTAppDelegate {quoted_map}\n");
+    output_root.write_if_changed(modulemap_dest, bridge_map.as_bytes())?;
+    Ok((ReactHeaderLayout::ReactNativeHeadersXcframework, rn_headers))
+}
+
+fn locate_xcframework_subpath(xcframework: &Path, suffix: &str) -> Option<PathBuf> {
+    [
+        "ios-arm64",
+        "ios-arm64_x86_64-simulator",
+        "ios-x86_64-simulator",
+        "ios-arm64-simulator",
+    ]
+    .into_iter()
+    .map(|slice| xcframework.join(slice).join(suffix))
+    .find(|candidate| candidate.exists())
 }
 
 fn write_react_forwarding_headers(
@@ -502,6 +550,34 @@ pub fn render_app_package_swift(
     app_dependencies: &[String],
     app_swift_flags: &[String],
 ) -> String {
+    render_app_package_swift_with_linker_flags(
+        app_name,
+        deployment_target,
+        remote_packages,
+        binary_targets,
+        extra_targets,
+        app_dependencies,
+        app_swift_flags,
+        &[],
+    )
+}
+
+/// Renders a deterministic SwiftPM `Package.swift` manifest with optional app-target linker flags.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct template rendering across SwiftPM manifest fields"
+)]
+#[must_use]
+pub fn render_app_package_swift_with_linker_flags(
+    app_name: &str,
+    deployment_target: &str,
+    remote_packages: &[String],
+    binary_targets: &BTreeMap<String, String>,
+    extra_targets: &[String],
+    app_dependencies: &[String],
+    app_swift_flags: &[String],
+    app_linker_flags: &[String],
+) -> String {
     let mut lines = vec![
         "// swift-tools-version: 6.0".to_owned(),
         "import PackageDescription".to_owned(),
@@ -528,9 +604,19 @@ pub fn render_app_package_swift(
     lines.push("        .target(".to_owned());
     lines.push(format!("            name: {app_name:?},"));
     lines.push(format!("            dependencies: {deps_json},"));
-    lines.push(format!(
-        "            swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({flags_json})]"
-    ));
+    if app_linker_flags.is_empty() {
+        lines.push(format!(
+            "            swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({flags_json})]"
+        ));
+    } else {
+        let link_json = serde_json::to_string(app_linker_flags).unwrap_or_else(|_| "[]".to_owned());
+        lines.push(format!(
+            "            swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({flags_json})],"
+        ));
+        lines.push(format!(
+            "            linkerSettings: [.unsafeFlags({link_json})]"
+        ));
+    }
     lines.push("        ),".to_owned());
     lines.push("    ]".to_owned());
     lines.push(")".to_owned());

@@ -160,10 +160,24 @@ pub fn build_bundle_info_plist(
 ///
 /// Returns [`XdevError`] if XML serialization fails.
 pub fn build_xcframework_info_plist(framework_name: &str) -> Result<Vec<u8>, XdevError> {
+    build_xcframework_info_plist_for_slice(framework_name, "ios-arm64", "arm64", false)
+}
+
+/// Builds a single-slice `XCFramework` `Info.plist` for device or simulator slices.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if XML serialization fails.
+pub fn build_xcframework_info_plist_for_slice(
+    framework_name: &str,
+    library_id: &str,
+    arch: &str,
+    is_simulator: bool,
+) -> Result<Vec<u8>, XdevError> {
     let mut library = Dictionary::new();
     library.insert(
         "LibraryIdentifier".to_owned(),
-        Value::String("ios-arm64".to_owned()),
+        Value::String(library_id.to_owned()),
     );
     library.insert(
         "LibraryPath".to_owned(),
@@ -171,12 +185,18 @@ pub fn build_xcframework_info_plist(framework_name: &str) -> Result<Vec<u8>, Xde
     );
     library.insert(
         "SupportedArchitectures".to_owned(),
-        Value::Array(vec![Value::String("arm64".to_owned())]),
+        Value::Array(vec![Value::String(arch.to_owned())]),
     );
     library.insert(
         "SupportedPlatform".to_owned(),
         Value::String("ios".to_owned()),
     );
+    if is_simulator {
+        library.insert(
+            "SupportedPlatformVariant".to_owned(),
+            Value::String("simulator".to_owned()),
+        );
+    }
 
     let mut root = Dictionary::new();
     root.insert(
@@ -192,6 +212,78 @@ pub fn build_xcframework_info_plist(framework_name: &str) -> Result<Vec<u8>, Xde
         Value::Array(vec![Value::Dictionary(library)]),
     );
     encode_xml_plist(&Value::Dictionary(root))
+}
+
+/// Patches a compiled `.app/Info.plist` for iOS Simulator compatibility (`iphonesimulator`
+/// platform keys, plus stripping hardcoded `arm64` from `UIRequiredDeviceCapabilities` on
+/// `x86_64`).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if parsing or serializing `raw_plist` fails.
+pub fn patch_simulator_app_info_plist(
+    raw_plist: &[u8],
+    is_x86_64: bool,
+) -> Result<Vec<u8>, XdevError> {
+    if raw_plist.len() > INFO_PLIST_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("Info.plist exceeds {INFO_PLIST_BYTES_MAX} bytes"),
+        ));
+    }
+    let mut value = Value::from_reader(Cursor::new(raw_plist)).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("failed parsing Info.plist: {err}"),
+        )
+    })?;
+    let Some(dict) = value.as_dictionary_mut() else {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "Info.plist root must be a dictionary",
+        ));
+    };
+
+    dict.insert(
+        "DTPlatformName".to_owned(),
+        Value::String("iphonesimulator".to_owned()),
+    );
+    dict.insert(
+        "CFBundleSupportedPlatforms".to_owned(),
+        Value::Array(vec![Value::String("iPhoneSimulator".to_owned())]),
+    );
+    if !dict.contains_key("CFBundlePackageType") {
+        dict.insert(
+            "CFBundlePackageType".to_owned(),
+            Value::String("APPL".to_owned()),
+        );
+    }
+    if !dict.contains_key("LSRequiresIPhoneOS") {
+        dict.insert("LSRequiresIPhoneOS".to_owned(), Value::Boolean(true));
+    }
+
+    if is_x86_64 {
+        strip_arm64_device_capability(dict);
+    }
+    encode_xml_plist(&value)
+}
+
+fn strip_arm64_device_capability(dict: &mut Dictionary) {
+    let remove_key = match dict.get_mut("UIRequiredDeviceCapabilities") {
+        Some(Value::Array(items)) => {
+            items.retain(|v| !matches!(v.as_string(), Some("arm64" | "arm64e")));
+            items.is_empty()
+        }
+        Some(Value::Dictionary(caps)) => {
+            caps.remove("arm64");
+            caps.remove("arm64e");
+            caps.is_empty()
+        }
+        _ => false,
+    };
+    if remove_key {
+        dict.remove("UIRequiredDeviceCapabilities");
+    }
 }
 
 /// Serializes a `plist::Value` as formatted XML plist bytes ending with a newline.
@@ -340,5 +432,67 @@ mod tests {
                 .and_then(Value::as_string),
             Some("XFWK")
         );
+
+        let sim_xfwk = build_xcframework_info_plist_for_slice(
+            "ExpoModulesJSI",
+            "ios-x86_64-simulator",
+            "x86_64",
+            true,
+        )
+        .unwrap();
+        let parsed_sim_x = Value::from_reader(Cursor::new(&sim_xfwk)).unwrap();
+        let lib = parsed_sim_x.as_dictionary().unwrap()["AvailableLibraries"]
+            .as_array()
+            .unwrap()[0]
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            lib.get("SupportedPlatformVariant")
+                .and_then(Value::as_string),
+            Some("simulator")
+        );
+        assert_eq!(
+            lib.get("SupportedArchitectures")
+                .unwrap()
+                .as_array()
+                .unwrap()[0]
+                .as_string(),
+            Some("x86_64")
+        );
+    }
+
+    #[test]
+    fn patches_simulator_info_plist_and_strips_arm64_for_x86_64() {
+        let input = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>MusicApp</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+  <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>armv7</string></array>
+</dict></plist>"#;
+        let patched = patch_simulator_app_info_plist(input, true).unwrap();
+        let parsed = Value::from_reader(Cursor::new(&patched)).unwrap();
+        let dict = parsed.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("DTPlatformName").and_then(Value::as_string),
+            Some("iphonesimulator")
+        );
+        assert_eq!(
+            dict.get("CFBundleSupportedPlatforms")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_string),
+            Some("iPhoneSimulator")
+        );
+        let caps = dict["UIRequiredDeviceCapabilities"].as_array().unwrap();
+        assert_eq!(caps.len(), 1);
+        assert_eq!(caps[0].as_string(), Some("armv7"));
+
+        // On arm64 simulator, keep UIRequiredDeviceCapabilities intact.
+        let patched_arm = patch_simulator_app_info_plist(input, false).unwrap();
+        let parsed_arm = Value::from_reader(Cursor::new(&patched_arm)).unwrap();
+        let caps_arm = parsed_arm.as_dictionary().unwrap()["UIRequiredDeviceCapabilities"]
+            .as_array()
+            .unwrap();
+        assert_eq!(caps_arm.len(), 2);
     }
 }

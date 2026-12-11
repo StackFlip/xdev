@@ -11,6 +11,7 @@ mod cli_release;
 mod cli_run_ios;
 mod cli_sim;
 mod cli_start;
+pub mod codesign;
 pub mod debug;
 pub mod detect;
 pub mod ecosystem;

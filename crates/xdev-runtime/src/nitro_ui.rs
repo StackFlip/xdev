@@ -430,6 +430,7 @@ fn compute_nitro_fingerprint(
     let fp_ctx = FingerprintContext {
         kind: ProjectKind::NitroUi,
         configuration: options.configuration,
+        target_triple: None,
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
         packager_host,

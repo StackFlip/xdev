@@ -120,6 +120,8 @@ pub struct FingerprintContext {
     pub kind: ProjectKind,
     /// Active build configuration (`Debug` or `Release`).
     pub configuration: BuildConfiguration,
+    /// Optional target triple override for simulator vs device builds (for example `x86_64-apple-ios-simulator`).
+    pub target_triple: Option<String>,
     /// Optional Xcode scheme override.
     pub scheme: Option<String>,
     /// Optional Metro dev server port baked into dev builds.
@@ -320,6 +322,9 @@ fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
     hash_tagged_str(hasher, "schema", "xdev-native-fingerprint-v2");
     hash_tagged_str(hasher, "kind", &format!("{:?}", ctx.kind));
     hash_tagged_str(hasher, "config", &format!("{:?}", ctx.configuration));
+    if let Some(triple) = &ctx.target_triple {
+        hash_tagged_str(hasher, "target_triple", triple);
+    }
     hash_tagged_str(hasher, "scheme", ctx.scheme.as_deref().unwrap_or("none"));
     let port_str = ctx
         .metro_port
@@ -837,9 +842,10 @@ mod tests {
         fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v1\n").unwrap();
         fs::write(dir.path().join("src/App.tsx"), "export default () => 1;\n").unwrap();
 
-        let ctx = FingerprintContext {
+        let mut ctx = FingerprintContext {
             kind: ProjectKind::Expo,
             configuration: BuildConfiguration::Debug,
+            target_triple: None,
             scheme: None,
             metro_port: Some(8081),
             packager_host: None,
@@ -869,6 +875,12 @@ mod tests {
         fs::write(dir.path().join("patches/fix.patch"), "diff --git a b\n").unwrap();
         let fp_patch = compute_native_fingerprint(dir.path(), &ctx).unwrap();
         assert_ne!(fp1.sha256, fp_patch.sha256);
+
+        // Changing target_triple separates device and simulator cache keys.
+        ctx.target_triple = Some("x86_64-apple-ios-simulator".to_owned());
+        let fp_sim = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_ne!(fp_patch.sha256, fp_sim.sha256);
+        ctx.target_triple = None;
 
         // Native Swift edit: fingerprint MUST change.
         fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v2\n").unwrap();
@@ -913,6 +925,7 @@ mod tests {
         let nitro_ctx = FingerprintContext {
             kind: ProjectKind::NitroUi,
             configuration: BuildConfiguration::Debug,
+            target_triple: None,
             scheme: None,
             metro_port: Some(8081),
             packager_host: None,
@@ -939,6 +952,7 @@ mod tests {
         FingerprintContext {
             kind,
             configuration: BuildConfiguration::Debug,
+            target_triple: None,
             scheme: None,
             metro_port: None,
             packager_host: None,

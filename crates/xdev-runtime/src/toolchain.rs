@@ -123,6 +123,12 @@ pub struct DarwinSdkInfo {
     pub clang_rt_ios: PathBuf,
     /// Additional library search paths from `swift-sdk.json`.
     pub library_search_paths: Vec<PathBuf>,
+    /// Optional iOS Simulator SDK sysroot (`iPhoneSimulator.sdk`).
+    pub sim_sdk_root: Option<PathBuf>,
+    /// Optional path to `libclang_rt.iossim.a`.
+    pub sim_clang_rt: Option<PathBuf>,
+    /// Additional simulator library search paths from `swift-sdk.json`.
+    pub sim_library_search_paths: Vec<PathBuf>,
 }
 
 /// Discovered host toolchain state reported by `xdev doctor` and consumed by Stage 1 builds.
@@ -474,12 +480,14 @@ pub fn inspect_darwin_sdk_bundle(bundle_root: &Path) -> Result<DarwinSdkInfo, Xd
         )
     })?;
 
-    let clang_rt_ios = find_clang_rt_ios(&swift_resources)?;
+    let clang_rt_ios = find_clang_rt_file(&swift_resources, "libclang_rt.ios.a")?;
     let library_search_paths = triple
         .library_search_paths
         .iter()
         .map(|rel| bundle_root.join(rel))
         .collect();
+    let (sim_sdk_root, sim_clang_rt, sim_library_search_paths) =
+        inspect_simulator_sdk_fields(bundle_root, &sdk_doc, &swift_resources);
 
     Ok(DarwinSdkInfo {
         bundle_root: bundle_root.to_path_buf(),
@@ -490,10 +498,35 @@ pub fn inspect_darwin_sdk_bundle(bundle_root: &Path) -> Result<DarwinSdkInfo, Xd
         sdk_version: settings.version,
         clang_rt_ios,
         library_search_paths,
+        sim_sdk_root,
+        sim_clang_rt,
+        sim_library_search_paths,
     })
 }
 
-fn find_clang_rt_ios(swift_resources: &Path) -> Result<PathBuf, XdevError> {
+fn inspect_simulator_sdk_fields(
+    bundle_root: &Path,
+    sdk_doc: &SwiftSdkDoc,
+    swift_resources: &Path,
+) -> (Option<PathBuf>, Option<PathBuf>, Vec<PathBuf>) {
+    let Some(sim_triple) = sdk_doc
+        .target_triples
+        .get("x86_64-apple-ios-simulator")
+        .or_else(|| sdk_doc.target_triples.get("arm64-apple-ios-simulator"))
+    else {
+        return (None, None, Vec::new());
+    };
+    let sim_sdk_root = bundle_root.join(&sim_triple.sdk_root_path);
+    let sim_clang_rt = find_clang_rt_file(swift_resources, "libclang_rt.iossim.a").ok();
+    let sim_libs = sim_triple
+        .library_search_paths
+        .iter()
+        .map(|rel| bundle_root.join(rel))
+        .collect();
+    (Some(sim_sdk_root), sim_clang_rt, sim_libs)
+}
+
+fn find_clang_rt_file(swift_resources: &Path, file_name: &str) -> Result<PathBuf, XdevError> {
     let clang_dir = swift_resources
         .parent()
         .unwrap_or(swift_resources)
@@ -502,11 +535,7 @@ fn find_clang_rt_ios(swift_resources: &Path) -> Result<PathBuf, XdevError> {
         && let Ok(entries) = fs::read_dir(&clang_dir)
     {
         for entry in entries.flatten() {
-            let candidate = entry
-                .path()
-                .join("lib")
-                .join("darwin")
-                .join("libclang_rt.ios.a");
+            let candidate = entry.path().join("lib").join("darwin").join(file_name);
             if candidate.is_file() {
                 return Ok(candidate);
             }
@@ -515,7 +544,7 @@ fn find_clang_rt_ios(swift_resources: &Path) -> Result<PathBuf, XdevError> {
     Err(XdevError::new(
         ErrorCode::ProjectNotFound,
         format!(
-            "Darwin SDK missing libclang_rt.ios.a under {}",
+            "Darwin SDK missing {file_name} under {}",
             clang_dir.display()
         ),
     ))
@@ -787,6 +816,9 @@ mod tests {
             sdk_version: "18.2".to_owned(),
             clang_rt_ios: dir.path().join("rt.a"),
             library_search_paths: Vec::new(),
+            sim_sdk_root: None,
+            sim_clang_rt: None,
+            sim_library_search_paths: Vec::new(),
         });
         assert!(probe.ready_for_linux_build());
         assert!(probe.ready_for_project_linux_build(ProjectKind::NitroUi, false));

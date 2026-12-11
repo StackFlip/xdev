@@ -120,7 +120,10 @@ pub fn run_linux_start(
 
 /// Converts `RunIosOptions` into corresponding [`StartOptions`] for Dev Client or post-build Metro.
 #[must_use]
-pub fn start_options_from_run_ios(options: &RunIosOptions) -> StartOptions {
+pub fn start_options_from_run_ios(
+    options: &RunIosOptions,
+    has_expo_dev_client: bool,
+) -> StartOptions {
     StartOptions {
         project_dir: options.project_dir.clone(),
         platforms: StartPlatforms {
@@ -128,7 +131,11 @@ pub fn start_options_from_run_ios(options: &RunIosOptions) -> StartOptions {
             android: false,
             web: false,
         },
-        runtime_target: StartRuntimeTarget::DevClient,
+        runtime_target: if has_expo_dev_client {
+            StartRuntimeTarget::DevClient
+        } else {
+            StartRuntimeTarget::Default
+        },
         cache_reset: CacheResetPolicy::Keep,
         max_workers: None,
         bundle_mode: BundleMode::Development,
@@ -169,7 +176,7 @@ pub fn run_dev_client_fast_path(
     if options.bundler != BundlerPolicy::Start {
         return Ok((info, 0));
     }
-    let start_options = start_options_from_run_ios(options);
+    let start_options = start_options_from_run_ios(options, true);
     let code = run_linux_start(kind, &start_options, probe, env, stderr)?;
     Ok((info, code))
 }
@@ -406,5 +413,43 @@ mod tests {
             resolve_advertise_host(MetroHostMode::Localhost, &env),
             "192.168.1.42"
         );
+    }
+
+    #[test]
+    fn gates_expo_dev_client_flag_by_manifest_capability() {
+        let Command::RunIos(run_opts) =
+            parse_command(&args(&["run:ios", "--simulator"]), Path::new("/app")).unwrap()
+        else {
+            panic!("expected RunIos");
+        };
+        let without_dev_client = start_options_from_run_ios(&run_opts, false);
+        assert_eq!(
+            without_dev_client.runtime_target,
+            StartRuntimeTarget::Default
+        );
+        let plan_default = plan_linux_dev_server(
+            ProjectKind::Expo,
+            &without_dev_client,
+            Some(Path::new("/usr/bin/node")),
+            None,
+            "192.168.1.42",
+        )
+        .unwrap();
+        assert!(!plan_default.args.contains(&"--dev-client".to_owned()));
+
+        let with_dev_client = start_options_from_run_ios(&run_opts, true);
+        assert_eq!(
+            with_dev_client.runtime_target,
+            StartRuntimeTarget::DevClient
+        );
+        let plan_dc = plan_linux_dev_server(
+            ProjectKind::Expo,
+            &with_dev_client,
+            Some(Path::new("/usr/bin/node")),
+            None,
+            "192.168.1.42",
+        )
+        .unwrap();
+        assert!(plan_dc.args.contains(&"--dev-client".to_owned()));
     }
 }

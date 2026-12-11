@@ -29,7 +29,7 @@ use xdev_core::podspec::podspec_needs_ruby;
 use xdev_core::release::RedactedCacheToken;
 use xdev_runtime::bare_rn::run_linux_bare_rn_build;
 use xdev_runtime::build_common::{
-    default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
+    default_fingerprint_context, install_prebuilt_binary, is_simulator_run_ios, resolve_build_root,
 };
 use xdev_runtime::debug::DebugEnvConfig;
 use xdev_runtime::expo_build::run_linux_expo_build;
@@ -622,10 +622,13 @@ fn run_ios_command(
     }
 
     let probe = probe_toolchain(host, env);
-    if options.simulator {
+    if is_simulator_run_ios(options) && summary.kind != ProjectKind::Expo {
         let err = XdevError::new(
             ErrorCode::InvalidArgument,
-            "`xdev run:ios --simulator` on Linux requires `--binary <app.app>`",
+            format!(
+                "`xdev run:ios --simulator` without `--binary` currently supports Expo projects on Linux (detected {:?})",
+                summary.kind
+            ),
         )
         .with_hint("pass `--binary <path-to.app>`, or use `xdev sim` / `xdev test`");
         return emit_error(&err, options.output_format, stdout, stderr);
@@ -647,7 +650,7 @@ fn run_ios_command(
     if metro_port_is_listening(options.port) {
         return EXIT_OK;
     }
-    let start_opts = start_options_from_run_ios(options);
+    let start_opts = start_options_from_run_ios(options, summary.capabilities.has_expo_dev_client);
     match run_linux_start(summary.kind, &start_opts, &probe, env, stderr) {
         Ok(code) => code,
         Err(err) => emit_error(&err, options.output_format, stdout, stderr),
@@ -893,15 +896,32 @@ fn emit_json_or_human_build(
             |_| Err(io::Error::other("json error")),
             |json| writeln!(stdout, "{json}"),
         ),
-        OutputFormat::Human => writeln!(
-            stdout,
-            "built {} ({}) at {} [rpath binaries: {}, installed: {}]",
-            report.app_name,
-            report.bundle_identifier,
-            report.app_bundle_path.display(),
-            report.rpath_audit.binaries_checked,
-            report.installed
-        ),
+        OutputFormat::Human => {
+            if let Some(udid) = &report.simulator_udid {
+                writeln!(
+                    stdout,
+                    "built {} ({}) [{}] at {} and launched on simulator {} ({udid}, pid: {:?}) [rpath binaries: {}]",
+                    report.app_name,
+                    report.bundle_identifier,
+                    report.target_triple,
+                    report.app_bundle_path.display(),
+                    report.simulator_name.as_deref().unwrap_or("simulator"),
+                    report.simulator_pid,
+                    report.rpath_audit.binaries_checked,
+                )
+            } else {
+                writeln!(
+                    stdout,
+                    "built {} ({}) [{}] at {} [rpath binaries: {}, installed: {}]",
+                    report.app_name,
+                    report.bundle_identifier,
+                    report.target_triple,
+                    report.app_bundle_path.display(),
+                    report.rpath_audit.binaries_checked,
+                    report.installed
+                )
+            }
+        }
     };
     if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }

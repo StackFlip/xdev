@@ -54,6 +54,8 @@ pub struct ResourceStageRequest<'a> {
     pub metro_port: u16,
     /// Optional `REACT_NATIVE_PACKAGER_HOSTNAME` written into `Resources/ip.txt`.
     pub packager_host: Option<&'a str>,
+    /// True when staging resources for an iOS Simulator bundle.
+    pub is_simulator: bool,
 }
 
 /// Stages `Info.plist` and all runtime bundles/assets inside `app_root/Resources/`.
@@ -92,7 +94,7 @@ pub fn stage_expo_app_resources(
     stage_ui_app_fonts(app_root, &res_dir, req.project_dir, &prepared_plist)?;
     stage_ex_constants_bundle(app_root, &res_dir, req.expo_public_config)?;
     stage_ex_updates_bundle(app_root, &res_dir, req)?;
-    stage_rnsvg_filters_bundle(app_root, &res_dir, req.rn_manifest)?;
+    stage_rnsvg_filters_bundle(app_root, &res_dir, req.rn_manifest, req.is_simulator)?;
 
     let entries = list_staged_resource_entries(&res_dir)?;
     let icon_path = resolve_icon_path(req.project_dir, req.expo_public_config);
@@ -233,6 +235,7 @@ fn stage_rnsvg_filters_bundle(
     app_root: &SafeOutputRoot,
     res_dir: &Path,
     rn_manifest: &RnAutolinkingManifest,
+    is_simulator: bool,
 ) -> Result<(), XdevError> {
     let Some(svg_dep) = rn_manifest.dependencies.get("react-native-svg") else {
         return Ok(());
@@ -241,18 +244,40 @@ fn stage_rnsvg_filters_bundle(
     if !metal_dir.is_dir() {
         return Ok(());
     }
+    let files = walk_files_under(&metal_dir)?;
+    let sim_files: Vec<&PathBuf> = if is_simulator {
+        files
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".iphonesimulator.metallib"))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let selected: Vec<&PathBuf> = if sim_files.is_empty() {
+        files
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".iphoneos.metallib"))
+            })
+            .collect()
+    } else {
+        sim_files
+    };
+
     let bundle_dir = res_dir.join("RNSVGFilters.bundle");
-    let mut found_any = false;
-    for path in walk_files_under(&metal_dir)? {
-        if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.ends_with(".iphoneos.metallib")
-        {
-            let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
+    for path in &selected {
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let bytes = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
             app_root.write_if_changed(&bundle_dir.join(name), &bytes)?;
-            found_any = true;
         }
     }
-    if found_any {
+    if !selected.is_empty() {
         let info = build_bundle_info_plist(
             "org.reactnative.RNSVGFilters",
             "RNSVGFilters",
@@ -419,6 +444,7 @@ mod tests {
             node_bin: Path::new("node"),
             metro_port: 8081,
             packager_host: Some("192.168.1.5"),
+            is_simulator: false,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(
