@@ -104,3 +104,21 @@ and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
 
 **Exit gate (4.2):** `xdev run:ios` targets a local simulator via `simctl` identically on
 macOS and Linux.
+
+## Post-v1 Roadmap (Deferred Until After Stage 4.2)
+
+- **P.1 — Release IPA Pipeline, Remote Build Cache & GUI Integration:** Add `xdev build --release`
+  producing signed App Store distribution `.ipa` bundles handed directly into `xtoolbox upload`
+  (TestFlight), an optional shared remote SwiftPM/XCFramework binary cache for teams, and live
+  Metro/device controls inside the post-v1 `xtoolbox` GUI.
+- **P.2 — Multi-Framework Linux iOS Builders Beyond Expo (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+  Expand `xdev`'s Linux iOS build engine beyond Expo, bare React Native, and NitroUI to support
+  Apple `SwiftBuild` (`.xcodeproj` / `.xcworkspace` and `xcodebuild` stand-in), Flutter,
+  Kotlin Multiplatform (KMP), Rust (`Tauri` / `Dioxus` / `Bevy`), .NET for iOS, CocoaPods,
+  Carthage, and Fastlane — keeping transparent macOS passthrough and MIT-clean provenance.
+- **P.3 — Linux Device Debugging, Crash Symbolication & Experimental `no-xcode` Stub Mode (`MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+  Managed Linux Swift/LLDB debugging setup (isolated private `libpython`), USB and iOS 27
+  Tailnet wireless device deployment/debugging, crash symbolication, and an optional experimental
+  `no-xcode` (`sdk-free`) link-stub mode cutting minimal stubs from Apple's public iOS update
+  or a connected device without a full `Xcode.xip` (never hosting, redistributing, or modifying
+  Apple files).
