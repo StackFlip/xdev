@@ -255,19 +255,21 @@ const NODE_MODULES_ANCESTOR_DEPTH_MAX: usize = 16;
 /// Returns whether any ancestor directory within depth 16 contains a `node_modules/` directory.
 #[must_use]
 pub fn has_ancestor_node_modules(base_dir: &Path) -> bool {
-    base_dir
+    let start = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    start
         .ancestors()
         .take(NODE_MODULES_ANCESTOR_DEPTH_MAX)
         .any(|ancestor| ancestor.join("node_modules").is_dir())
 }
 
 fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
-    for ancestor in base_dir.ancestors().take(NODE_MODULES_ANCESTOR_DEPTH_MAX) {
+    let start = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    for ancestor in start.ancestors().take(NODE_MODULES_ANCESTOR_DEPTH_MAX) {
         let candidate = ancestor.join("node_modules").join(spec);
         if candidate.is_file()
             && let Some(parent) = candidate.parent()
         {
-            return Some(parent.to_path_buf());
+            return Some(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
         }
     }
     None
@@ -295,12 +297,13 @@ pub fn resolve_node_package_root(
         )
         .with_hint("install JS dependencies (npm/yarn/pnpm/bun install) before building"));
     }
-    let base_pkg = base_dir.join("package.json");
+    let canonical_base = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
+    let base_pkg = canonical_base.join("package.json");
     let script = format!(
         "const p=require('node:path'); const r=require('node:module').createRequire({:?}); console.log(p.dirname(r.resolve({spec:?})));",
         base_pkg.to_string_lossy()
     );
-    let out = capture_checked_cmd(node_bin, &["-e", &script], base_dir).map_err(|err| {
+    let out = capture_checked_cmd(node_bin, &["-e", &script], &canonical_base).map_err(|err| {
         if err.message().contains("Cannot find module") {
             err.with_hint(
                 "install JS dependencies (npm/yarn/pnpm/bun install) so node_modules resolves",
@@ -1145,5 +1148,51 @@ mod tests {
         let err2 = resolve_node_package_root(&fake_node, &proj, "expo/package.json").unwrap_err();
         assert!(marker.exists());
         assert!(err2.hint().is_some_and(|h| h.contains("node_modules")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_node_package_root_follows_pnpm_symlinks_for_transitive_deps() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("app");
+        let pnpm_mods = proj.join("node_modules/.pnpm/expo@57/node_modules");
+        let real_expo = pnpm_mods.join("expo");
+        let real_al = pnpm_mods.join("expo-modules-autolinking");
+        fs::create_dir_all(&real_expo).unwrap();
+        fs::create_dir_all(&real_al).unwrap();
+        fs::write(proj.join("package.json"), r#"{"name":"app"}"#).unwrap();
+        fs::write(real_expo.join("package.json"), r#"{"name":"expo"}"#).unwrap();
+        fs::write(
+            real_al.join("package.json"),
+            r#"{"name":"expo-modules-autolinking"}"#,
+        )
+        .unwrap();
+        symlink(&real_expo, proj.join("node_modules/expo")).unwrap();
+
+        let marker = dir.path().join("spawned");
+        let poison_node = dir.path().join("poison-node");
+        fs::write(
+            &poison_node,
+            format!("#!/bin/sh\ntouch '{}'\nexit 99\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&poison_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let expo_root =
+            resolve_node_package_root(&poison_node, &proj, "expo/package.json").unwrap();
+        assert_eq!(expo_root, fs::canonicalize(&real_expo).unwrap());
+        let al_root = resolve_node_package_root(
+            &poison_node,
+            &expo_root,
+            "expo-modules-autolinking/package.json",
+        )
+        .unwrap();
+        assert_eq!(al_root, fs::canonicalize(&real_al).unwrap());
+        assert!(
+            !marker.exists(),
+            "pnpm canonical resolution must resolve transitive siblings without spawning node"
+        );
     }
 }

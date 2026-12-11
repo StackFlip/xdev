@@ -532,7 +532,7 @@ mod tests {
 
         let resolved =
             resolve_node_package_root(&poison_node, &mobile_dir, "expo/package.json").unwrap();
-        assert_eq!(resolved, expo_pkg_dir);
+        assert_eq!(resolved, fs::canonicalize(&expo_pkg_dir).unwrap());
         assert!(
             !marker.exists(),
             "hoisted ancestor node_modules must resolve without spawning node"
