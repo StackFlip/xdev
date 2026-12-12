@@ -2407,7 +2407,12 @@ mod tests {
         let (target, sim_install) = resolve_expo_build_target(&opts, true, &env).unwrap();
         assert_eq!(target, expected_auto_sim_target());
         let sim = sim_install.unwrap();
-        assert_eq!(sim.device.device.name, "iPhone 17e");
+        let expected_name = if cfg!(target_arch = "x86_64") {
+            "iPhone 17e"
+        } else {
+            "iPhone 18"
+        };
+        assert_eq!(sim.device.device.name, expected_name);
 
         let (no_inst_target, no_inst_sim) = resolve_expo_build_target(&opts, false, &env).unwrap();
         assert_eq!(no_inst_target, expected_auto_sim_target());

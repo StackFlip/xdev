@@ -5,7 +5,7 @@
 //! Note: `usbmuxd` forwards host-initiated TCP connections to a port listening on the iOS device;
 //! device-to-host Metro live reload uses LAN/Wi-Fi (`--lan`).
 
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -181,13 +181,28 @@ pub fn connect_device_port(
             ),
         ));
     }
-    stream
-        .set_read_timeout(None)
-        .map_err(|err| XdevError::io(socket_path, &err))?;
-    stream
-        .set_write_timeout(None)
-        .map_err(|err| XdevError::io(socket_path, &err))?;
+    clear_stream_timeouts(&stream, socket_path)?;
     Ok(stream)
+}
+
+fn clear_stream_timeouts(stream: &UnixStream, socket_path: &Path) -> Result<(), XdevError> {
+    let ignore_peer_closed = |err: &std::io::Error| {
+        matches!(
+            err.kind(),
+            ErrorKind::InvalidInput | ErrorKind::NotConnected | ErrorKind::BrokenPipe
+        )
+    };
+    if let Err(err) = stream.set_read_timeout(None)
+        && !ignore_peer_closed(&err)
+    {
+        return Err(XdevError::io(socket_path, &err));
+    }
+    if let Err(err) = stream.set_write_timeout(None)
+        && !ignore_peer_closed(&err)
+    {
+        return Err(XdevError::io(socket_path, &err));
+    }
+    Ok(())
 }
 
 /// Starts a background loopback TCP forwarder bridging host `127.0.0.1:<local_port>` to
@@ -423,7 +438,7 @@ fn run_forward_accept_loop(
                     }
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(TUNNEL_POLL_MS));
             }
             Err(_) => break,
@@ -476,11 +491,7 @@ fn relay_stream<R: Read, W: Write>(reader: &mut R, writer: &mut W, stop: &Atomic
                     break;
                 }
             }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(_) => break,
         }
     }
