@@ -615,3 +615,59 @@ mod first_run {
         .unwrap();
     }
 }
+
+#[test]
+fn debug_rejects_invalid_inspector_inputs_and_simulator_selectors() {
+    let dir = TempDir::new().unwrap();
+    let inspector = &["debug", "inspector", "-d", "SIM"][..];
+    let lldb = &["debug", "lldb", "--target", "simulator", "-d", "SIM"][..];
+    for (command, flags) in [
+        (inspector, &["--addr", "192.0.2.1:9200"][..]),
+        (inspector, &["--addr", "localhost.invalid:9200"]),
+        (inspector, &["--addr", "::1:9200"]),
+        (inspector, &["--addr", "[::]:9200"]),
+        (inspector, &["--addr", "127.0.0.1:65536"]),
+        (inspector, &["--addr", "localhost:0"]),
+        (inspector, &["--addr", "localhost:1234", "-p", "4321"]),
+        (inspector, &["--action", "unknown"]),
+        (inspector, &["dom", "--depth", "0"]),
+        (inspector, &["eval"]),
+        (inspector, &["navigate"]),
+        (inspector, &["targets", "--target-id", "t"]),
+        (inspector, &["console", "--expr", "1"]),
+        (inspector, &["dom", "--action", "console"]),
+        (lldb, &["--bundle-id", "com.example", "--pid", "7"]),
+        (
+            lldb,
+            &[
+                "--action",
+                "probe",
+                "--pid",
+                "7",
+                "--bundle-id",
+                "com.example",
+            ],
+        ),
+        (lldb, &["--action", "serve", "--gdb-host", "0.0.0.0"]),
+        (lldb, &["--arch", "universal"]),
+        (lldb, &["--action", "attach", "--max-packets", "10"]),
+        (lldb, &["--action", "other"]),
+        (lldb, &["--action", "lldb-config", "--out", "../escape"]),
+        (
+            lldb,
+            &["--action", "lldb-config", "--out", "node_modules/demo"],
+        ),
+    ] {
+        let out = isolated(dir.path())
+            .args(command)
+            .args(flags)
+            .args(["--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{flags:?}");
+        assert_eq!(out.stderr, [] as [u8; 0], "{flags:?}");
+        let error: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["code"], "invalid_argument", "{flags:?}");
+    }
+    assert!(!dir.path().join(".xdev").exists());
+}

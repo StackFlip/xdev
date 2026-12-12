@@ -12,8 +12,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::error::{ErrorCode, XdevError};
-use crate::model::OutputFormat;
+use crate::model::{HostPlatform, OutputFormat};
 use crate::overlay::SafeOutputRoot;
+use crate::simctl::SimArch;
 
 /// Maximum accepted crash report payload size (16 MiB).
 pub const IPS_BYTES_MAX: usize = 16 * 1024 * 1024;
@@ -372,9 +373,118 @@ impl Default for LldbScriptOptions {
     }
 }
 
+/// Operation requested by `debug lldb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LldbAction {
+    /// Connect local LLDB to an existing stub.
+    Attach,
+    /// Inspect simulator debugging capabilities.
+    Probe,
+    /// Generate simulator LLDB commands.
+    LldbConfig,
+    /// Serve one loopback debugging session.
+    Serve,
+}
+
+/// Simulator commands corresponding to a local LLDB session. Arguments exclude the
+/// executable and its optional `simctl` prefix.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SimctlDebugserverPlan {
+    /// Only an explicit server operation invokes the Simulator Interface.
+    pub action: LldbAction,
+    /// Concrete instruction set used by the stub.
+    pub arch: SimArch,
+    /// Capability and attachment query.
+    pub probe_argv: Vec<String>,
+    /// Script generation command.
+    pub lldb_config_argv: Vec<String>,
+    /// Loopback listener command.
+    pub serve_argv: Vec<String>,
+}
+
+impl SimctlDebugserverPlan {
+    /// Returns the explicitly requested command, if any.
+    #[must_use]
+    pub fn selected_argv(&self) -> Option<&[String]> {
+        match self.action {
+            LldbAction::Attach => None,
+            LldbAction::Probe => Some(&self.probe_argv),
+            LldbAction::LldbConfig => Some(&self.lldb_config_argv),
+            LldbAction::Serve => Some(&self.serve_argv),
+        }
+    }
+}
+
+/// Plans the Linux simulator commands using a previously contained script destination.
+///
+/// # Errors
+///
+/// Rejects invalid simulator selectors, architectures, or listener settings.
+pub fn build_debugserver_plan(
+    opts: &DebugLldbOptions,
+    script_out: Option<&Path>,
+) -> Result<SimctlDebugserverPlan, XdevError> {
+    opts.validate_debugserver_options()?;
+    let device = opts.device.as_deref().unwrap_or_default();
+    validate_non_empty_no_ctrl("device", device)?;
+    validate_loopback_host(&opts.gdb_host)?;
+    if opts.port == 0 {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "invalid debugserver port",
+        ));
+    }
+    let arch = opts.arch.unwrap_or(SimArch::X86_64);
+    let command = |action: &str| {
+        vec![
+            "debugserver".to_owned(),
+            action.to_owned(),
+            device.to_owned(),
+        ]
+    };
+    let mut probe_argv = command("probe");
+    let mut serve_argv = command("serve");
+    for argv in [&mut probe_argv, &mut serve_argv] {
+        if let Some(bid) = &opts.bundle_id {
+            validate_non_empty_no_ctrl("bundle_id", bid)?;
+            argv.extend(["--bundle-id".to_owned(), bid.clone()]);
+        } else if let Some(pid) = opts.pid {
+            argv.extend(["--pid".to_owned(), pid.to_string()]);
+        }
+    }
+    serve_argv.extend(["--listen".to_owned(), format!("127.0.0.1:{}", opts.port)]);
+    let mut lldb_config_argv = command("lldb-config");
+    lldb_config_argv.extend(["--port".to_owned(), opts.port.to_string()]);
+    if let Some(binary) = &opts.local_executable {
+        lldb_config_argv.extend(["--binary".to_owned(), binary.display().to_string()]);
+    }
+    for argv in [&mut probe_argv, &mut serve_argv, &mut lldb_config_argv] {
+        argv.extend(["--arch".to_owned(), arch.to_string()]);
+    }
+    if let Some(limit) = opts.max_packets {
+        serve_argv.extend(["--max-packets".to_owned(), limit.to_string()]);
+    }
+    if let Some(path) = script_out {
+        lldb_config_argv.extend(["--out".to_owned(), path.display().to_string()]);
+    }
+    for argv in [&mut probe_argv, &mut serve_argv, &mut lldb_config_argv] {
+        argv.push("--json".to_owned());
+    }
+    Ok(SimctlDebugserverPlan {
+        action: opts.action,
+        arch,
+        probe_argv,
+        lldb_config_argv,
+        serve_argv,
+    })
+}
+
 /// Planned `LLDB` debugging session including isolated Python env and generated script path.
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LldbSessionPlan {
+    /// Companion stub commands for Linux simulators only.
+    pub simctl_debugserver: Option<SimctlDebugserverPlan>,
     /// Resolved `lldb` executable path.
     pub lldb_bin: PathBuf,
     /// Validated attach target.
@@ -702,6 +812,7 @@ pub fn build_lldb_session_plan(
     lldb_args.push(init_script_path.to_string_lossy().into_owned());
 
     Ok(LldbSessionPlan {
+        simctl_debugserver: None,
         lldb_bin,
         target,
         sysroot: opts.sysroot.clone(),
@@ -2023,16 +2134,48 @@ pub enum WebInspectorTargetKind {
     ReactNativeHermes,
 }
 
-/// Planned `WebKit` Remote Web Inspector relay over loopback `127.0.0.1:<port>`.
+/// Action-specific Web Inspector arguments.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebInspectorAction {
+    /// List available pages.
+    Targets,
+    /// Evaluate JavaScript in a page.
+    Eval(String),
+    /// Read the document tree to the supplied depth.
+    Dom(u32),
+    /// Navigate to the supplied URL.
+    Navigate(String),
+    /// Read console messages.
+    Console,
+}
+
+impl WebInspectorAction {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Targets => "targets",
+            Self::Eval(_) => "eval",
+            Self::Dom(_) => "dom",
+            Self::Navigate(_) => "navigate",
+            Self::Console => "console",
+        }
+    }
+}
+
+/// Planned `WebKit` Remote Web Inspector request.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WebInspectorPlan {
+    /// Requested simulator operation.
+    pub action: String,
+    /// Manual inspection instructions on macOS.
+    pub guidance: Option<String>,
     /// Selected target runtime.
     pub target_kind: WebInspectorTargetKind,
     /// Target simulator UDID.
     pub device_udid: String,
     /// Optional app bundle identifier.
     pub bundle_id: Option<String>,
-    /// Strictly loopback bind address (`127.0.0.1`).
+    /// Loopback endpoint for legacy discovery URLs.
     pub listen_host: String,
     /// Loopback TCP port.
     pub listen_port: u16,
@@ -2040,62 +2183,130 @@ pub struct WebInspectorPlan {
     pub devtools_ws_url: String,
     /// Loopback `DevTools` discovery HTTP endpoint (`http://127.0.0.1:<port>/json`).
     pub inspector_http_url: String,
-    /// CLI-contract `simctl` argv used to launch the Stage I inspector relay.
+    /// Arguments after `simctl`. Empty when inspection is manual.
+    #[serde(serialize_with = "serialize_commands")]
     pub simctl_argv: Vec<String>,
 }
 
-/// Builds a loopback [`WebInspectorPlan`] and `simctl` relay argument list.
+/// Parses an explicit inspector endpoint without DNS or wildcard bindings.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if `device_udid` is empty, `bundle_id` contains control characters, or
-/// `port == 0`.
+/// Requires a literal loopback host with a nonzero TCP port.
+pub(crate) fn inspector_endpoint(addr: &str) -> Result<(&str, u16), XdevError> {
+    let invalid = || {
+        XdevError::new(
+            ErrorCode::InvalidArgument,
+            "--addr requires a loopback address (127.0.0.1, localhost, or [::1]) and port 1..=65535",
+        )
+    };
+    let (host, raw) = addr.rsplit_once(':').ok_or_else(invalid)?;
+    if !matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(invalid());
+    }
+    let port = raw
+        .parse::<u16>()
+        .ok()
+        .filter(|&n| n != 0)
+        .ok_or_else(invalid)?;
+    Ok((host, port))
+}
+
+fn web_inspector_argv(opts: &DebugInspectorOptions) -> Result<Vec<String>, XdevError> {
+    let mut argv = vec![
+        "web_inspector".to_owned(),
+        opts.device_udid.clone(),
+        opts.action.name().to_owned(),
+    ];
+    if let Some(id) = &opts.target_id {
+        validate_non_empty_no_ctrl("target_id", id)?;
+        if opts.action == WebInspectorAction::Targets {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "targets does not take --target-id",
+            ));
+        }
+        argv.push(id.clone());
+    }
+    match &opts.action {
+        WebInspectorAction::Eval(value) | WebInspectorAction::Navigate(value) => {
+            validate_non_empty_no_ctrl(opts.action.name(), value)?;
+            argv.push(value.clone());
+        }
+        WebInspectorAction::Dom(0) => {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "--depth must be >= 1",
+            ));
+        }
+        WebInspectorAction::Dom(depth) => argv.extend(["--depth".to_owned(), depth.to_string()]),
+        WebInspectorAction::Targets | WebInspectorAction::Console => {}
+    }
+    if let Some(socket) = &opts.socket {
+        validate_non_empty_no_ctrl("--socket", socket)?;
+        argv.extend(["--socket".to_owned(), socket.clone()]);
+    }
+    if let Some(addr) = &opts.addr {
+        argv.extend(["--addr".to_owned(), addr.clone()]);
+    }
+    argv.push("--json".to_owned());
+    Ok(argv)
+}
+
+/// Builds a Web Inspector request or manual macOS inspection plan.
+///
+/// # Errors
+///
+/// Rejects invalid identifiers, arguments, and non-loopback addresses.
 pub fn build_web_inspector_plan(
-    target_kind: WebInspectorTargetKind,
-    device_udid: &str,
-    bundle_id: Option<&str>,
-    port: u16,
+    opts: &DebugInspectorOptions,
+    host: HostPlatform,
 ) -> Result<WebInspectorPlan, XdevError> {
-    validate_non_empty_no_ctrl("device_udid", device_udid)?;
-    if let Some(bid) = bundle_id {
+    validate_non_empty_no_ctrl("device_udid", &opts.device_udid)?;
+    if let Some(bid) = &opts.bundle_id {
         validate_non_empty_no_ctrl("bundle_id", bid)?;
     }
+    let (listen_host, port) = match &opts.addr {
+        Some(addr) => inspector_endpoint(addr)?,
+        None => ("127.0.0.1", opts.port),
+    };
     if port == 0 {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
             "Web Inspector port must be in 1..=65535",
         ));
     }
-    let kind_slug = match target_kind {
+    let kind_slug = match opts.target_kind {
         WebInspectorTargetKind::Safari => "safari",
         WebInspectorTargetKind::WkWebView => "wkwebview",
         WebInspectorTargetKind::ReactNativeHermes => "react-native",
     };
-    let listen_host = "127.0.0.1".to_owned();
-    let devtools_ws_url = format!("ws://{listen_host}:{port}/devtools/page/{kind_slug}");
-    let inspector_http_url = format!("http://{listen_host}:{port}/json");
-    let mut simctl_argv = vec![
-        "spawn".to_owned(),
-        device_udid.to_owned(),
-        "webkit-inspector-relay".to_owned(),
-        "--listen".to_owned(),
-        format!("{listen_host}:{port}"),
-        "--target".to_owned(),
-        kind_slug.to_owned(),
-    ];
-    if let Some(bid) = bundle_id {
-        simctl_argv.push("--bundle-id".to_owned());
-        simctl_argv.push(bid.to_owned());
-    }
-
+    let mut simctl_argv = web_inspector_argv(opts)?;
+    let guidance = match host {
+        HostPlatform::Linux => None,
+        HostPlatform::MacOs => {
+            simctl_argv.clear();
+            Some("On macOS, use the Safari Develop menu for WebKit or the Metro inspector for --target react-native.".to_owned())
+        }
+        HostPlatform::Unsupported => {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "unsupported Web Inspector host",
+            ));
+        }
+    };
     Ok(WebInspectorPlan {
-        target_kind,
-        device_udid: device_udid.to_owned(),
-        bundle_id: bundle_id.map(str::to_owned),
-        listen_host,
+        action: opts.action.name().to_owned(),
+        guidance,
+        target_kind: opts.target_kind,
+        device_udid: opts.device_udid.clone(),
+        bundle_id: opts.bundle_id.clone(),
+        listen_host: listen_host.to_owned(),
         listen_port: port,
-        devtools_ws_url,
-        inspector_http_url,
+        devtools_ws_url: format!("ws://{listen_host}:{port}/devtools/page/{kind_slug}"),
+        inspector_http_url: format!("http://{listen_host}:{port}/json"),
         simctl_argv,
     })
 }
@@ -3434,6 +3645,16 @@ pub enum NoXcodeSourceKind {
 /// Parsed CLI options for `xdev debug lldb`.
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DebugLldbOptions {
+    /// Local attach or simulator server command.
+    pub action: LldbAction,
+    /// Simulator instruction set, defaulting to `x86_64`.
+    pub arch: Option<SimArch>,
+    /// Optional packet cap for the simulator listener.
+    pub max_packets: Option<u64>,
+    /// Optional script destination relative to the build root.
+    pub script_out: Option<PathBuf>,
+    /// Explicit local debugger executable.
+    pub lldb: Option<PathBuf>,
     /// Project root directory used to resolve default `.xdev/build/`.
     pub project_dir: PathBuf,
     /// Optional explicit build root override.
@@ -3475,6 +3696,48 @@ pub struct DebugLldbOptions {
     pub dry_run: bool,
     /// Human or JSON output mode.
     pub output_format: OutputFormat,
+}
+
+impl DebugLldbOptions {
+    /// Checks simulator-only arguments before planning or invoking tools.
+    ///
+    /// # Errors
+    ///
+    /// Reports incompatible actions, selectors, or target kinds.
+    pub fn validate_debugserver_options(&self) -> Result<(), XdevError> {
+        let invalid = |msg| XdevError::new(ErrorCode::InvalidArgument, msg);
+        if self.target_kind != DebugTargetKind::Simulator {
+            if self.action != LldbAction::Attach
+                || self.arch.is_some()
+                || self.max_packets.is_some()
+                || self.script_out.is_some()
+            {
+                return Err(invalid("debugserver options require --target simulator"));
+            }
+            return Ok(());
+        }
+        if self.pid.is_some() && self.bundle_id.is_some() {
+            return Err(invalid(
+                "--bundle-id and --pid are mutually exclusive on a simulator",
+            ));
+        }
+        if self.arch == Some(SimArch::Universal) || self.pid == Some(0) {
+            return Err(invalid(
+                "expected --arch x86_64 or arm64 and a positive --pid",
+            ));
+        }
+        if self.action == LldbAction::LldbConfig && (self.pid.is_some() || self.bundle_id.is_some())
+        {
+            return Err(invalid("lldb-config does not accept --pid or --bundle-id"));
+        }
+        if self.script_out.is_some() && self.action != LldbAction::LldbConfig {
+            return Err(invalid("--out requires --action lldb-config"));
+        }
+        if self.max_packets.is_some() && self.action != LldbAction::Serve {
+            return Err(invalid("--max-packets requires --action serve"));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for DebugLldbOptions {
@@ -3526,6 +3789,14 @@ pub struct DebugSymbolicateOptions {
 /// Parsed CLI options for `xdev debug inspector`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DebugInspectorOptions {
+    /// Operation and its required input.
+    pub action: WebInspectorAction,
+    /// Optional page identifier.
+    pub target_id: Option<String>,
+    /// Explicit Unix socket path.
+    pub socket: Option<String>,
+    /// Explicit loopback address, including any legacy port override.
+    pub addr: Option<String>,
     /// Selected `WebKit` / `WKWebView` / React Native target.
     pub target_kind: WebInspectorTargetKind,
     /// Target simulator UDID.
@@ -3628,12 +3899,12 @@ pub struct DebugNoXcodeOptions {
 #[serde(tag = "subcommand", rename_all = "snake_case")]
 pub enum DebugCommand {
     /// Attach or plan managed `LLDB` with isolated private `libpython`.
-    Lldb(DebugLldbOptions),
+    Lldb(Box<DebugLldbOptions>),
     /// Deploy/verify over iOS `>= 27` `Tailnet` `RemotePairing` with redacted pairing metadata.
     Tailnet(DebugTailnetOptions),
     /// Symbolicate `.ips` or legacy `.crash` reports locally.
     Symbolicate(DebugSymbolicateOptions),
-    /// Launch or plan `WebKit` Remote Web Inspector loopback relay.
+    /// Run or plan a Web Inspector request.
     Inspector(DebugInspectorOptions),
     /// Run guest `perf_event_open` profiler hook or convert folded stacks to SVG `FlameGraph`.
     Profile(DebugProfileOptions),

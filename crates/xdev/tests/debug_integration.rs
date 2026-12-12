@@ -19,6 +19,18 @@ fn write_exec(path: &Path, body: &str) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
 }
 
+fn isolated_debug(root: &Path) -> Command {
+    let mut cmd = Command::new(xdev_bin());
+    cmd.env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("PATH", root.join("bin"))
+        .env("USBMUXD_SOCKET_ADDRESS", root.join("absent.sock"))
+        .env("XDEV_REMOTE_CACHE_TOKEN", "must-stay-local")
+        .env("XDEV_OFFLINE", "1");
+    cmd
+}
+
 fn build_text_segment_cmd(text_vm_addr: u64) -> Vec<u8> {
     const LC_SEGMENT_64: u32 = 0x0000_0019;
     const EXE_FLAGS: u32 = 0x8000_0000 | 0x0000_0400;
@@ -199,7 +211,7 @@ fn lldb_simulator_gdb_stub_accepts_loopback_and_rejects_remote_host() {
     let proj = dir.path().join("proj");
     fs::create_dir_all(&proj).unwrap();
 
-    let ok_sim = Command::new(xdev_bin())
+    let ok_sim = isolated_debug(dir.path())
         .args([
             "debug",
             "lldb",
@@ -222,8 +234,17 @@ fn lldb_simulator_gdb_stub_accepts_loopback_and_rejects_remote_host() {
     let ok_json: serde_json::Value = serde_json::from_slice(&ok_sim.stdout).unwrap();
     assert_eq!(ok_json["executed"], false);
     assert_eq!(ok_json["plan"]["target"]["gdb_port"], 2345);
+    #[cfg(target_os = "linux")]
+    {
+        let server = &ok_json["plan"]["simctl_debugserver"];
+        assert_eq!(server["probe_argv"][1], "probe");
+        assert_eq!(server["lldb_config_argv"][4], "2345");
+        assert_eq!(server["serve_argv"][3], "--listen");
+        assert_eq!(server["serve_argv"][4], "127.0.0.1:2345");
+    }
+    assert!(!proj.join(".xdev").exists());
 
-    let bad_sim = Command::new(xdev_bin())
+    let bad_sim = isolated_debug(dir.path())
         .args([
             "debug",
             "lldb",
@@ -521,7 +542,7 @@ fn symbolicate_falls_back_when_symbolizer_returns_unknown_and_rejects_malformed_
 }
 
 #[test]
-fn xsim_inspector_and_cpu_flamegraph_hooks_emit_loopback_and_escaped_svg() {
+fn xsim_cpu_flamegraph_hook_emits_escaped_svg() {
     let dir = TempDir::new().unwrap();
     let proj = dir.path().join("app");
     fs::create_dir_all(proj.join("node_modules")).unwrap();
@@ -540,30 +561,7 @@ fi\n",
     )
     .unwrap();
 
-    let insp = Command::new(xdev_bin())
-        .args([
-            "debug",
-            "inspector",
-            "--target",
-            "wkwebview",
-            "-d",
-            "SIM-UDID-7",
-            "-p",
-            "9333",
-            "--json",
-        ])
-        .env("XTOOLBOX_SIMCTL", &mock_simctl)
-        .output()
-        .unwrap();
-    assert!(insp.status.success());
-    assert_eq!(insp.stderr, [] as [u8; 0]);
-    let insp_json: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
-    assert_eq!(
-        insp_json["plan"]["devtools_ws_url"],
-        "ws://127.0.0.1:9333/devtools/page/wkwebview"
-    );
-
-    let prof_out = Command::new(xdev_bin())
+    let prof_out = isolated_debug(dir.path())
         .args([
             "debug",
             "profile",
@@ -888,4 +886,453 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
     assert_eq!(net_dry.stderr, [] as [u8; 0]);
     let net_json: serde_json::Value = serde_json::from_slice(&net_dry.stdout).unwrap();
     assert_eq!(net_json["config"]["mock_rules"][0]["id"], "r1");
+}
+
+#[cfg(target_os = "linux")]
+mod simulator_debug {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn invoke(
+        binary: &str,
+        args: &[&str],
+        expected: &[&str],
+        reply: &Value,
+    ) -> Result<Value, Box<dyn std::error::Error>> {
+        let dir = TempDir::new()?;
+        let tool = dir.path().join(binary);
+        write_exec(
+            &tool,
+            r#"#!/bin/sh
+[ -z "$XDEV_REMOTE_CACHE_TOKEN" ] || exit 1
+printf '%s\n' "$@" > invocation
+printf '%s\n' "$REPLY"
+"#,
+        )?;
+        let output = isolated_debug(dir.path())
+            .env("XTOOLBOX_SIMCTL", &tool)
+            .env("REPLY", reply.to_string())
+            .arg("debug")
+            .args(args)
+            .arg("--json")
+            .output()?;
+        assert_eq!(output.stderr, [] as [u8; 0]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report.get("executed"), Some(&Value::Bool(true)));
+        assert_eq!(report.get("result"), Some(reply));
+        let actual = fs::read_to_string(dir.path().join("invocation"))?;
+        assert_eq!(actual.lines().collect::<Vec<_>>(), expected);
+        assert!(!dir.path().join(".xdev").exists());
+        Ok(report)
+    }
+
+    #[test]
+    fn inspector_defaults_to_targets_and_retains_legacy_loopback_urls() {
+        let report = invoke(
+            "simctl",
+            &[
+                "inspector",
+                "--target",
+                "wkwebview",
+                "-d",
+                "SIM-UDID-7",
+                "-p",
+                "9333",
+            ],
+            &[
+                "web_inspector",
+                "SIM-UDID-7",
+                "targets",
+                "--addr",
+                "127.0.0.1:9333",
+                "--json",
+            ],
+            &json!([{"id":"page-1","title":"Demo"}]),
+        )
+        .unwrap();
+        assert_eq!(
+            report["plan"]["devtools_ws_url"],
+            "ws://127.0.0.1:9333/devtools/page/wkwebview"
+        );
+        assert_eq!(
+            report["plan"]["inspector_http_url"],
+            "http://127.0.0.1:9333/json"
+        );
+        assert_eq!(report["plan"]["action"], "targets");
+        assert_eq!(report["plan"]["simctl_argv"][0], "web_inspector");
+    }
+
+    #[test]
+    fn inspector_preserves_expression_boundaries_with_and_without_target_id() {
+        invoke(
+            "xtoolbox",
+            &[
+                "inspector",
+                "-d",
+                "S",
+                "--action",
+                "eval",
+                "--target-id",
+                "tab",
+                "--expr",
+                "document.title + ' !'",
+                "--socket",
+                "page socket",
+            ],
+            &[
+                "simctl",
+                "web_inspector",
+                "S",
+                "eval",
+                "tab",
+                "document.title + ' !'",
+                "--socket",
+                "page socket",
+                "--json",
+            ],
+            &json!({"result":{"type":"string","value":"Demo !"}}),
+        )
+        .unwrap();
+        invoke(
+            "simctl",
+            &["inspector", "eval", "-d", "S", "--expression", "1 + 2"],
+            &["web_inspector", "S", "eval", "1 + 2", "--json"],
+            &json!(3),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn inspector_dom_uses_positive_depth_and_bracketed_ipv6() {
+        let report = invoke(
+            "simctl",
+            &[
+                "inspector",
+                "dom",
+                "-d",
+                "S",
+                "--target-id",
+                "tab",
+                "--depth",
+                "7",
+                "--addr",
+                "[::1]:9200",
+            ],
+            &[
+                "web_inspector",
+                "S",
+                "dom",
+                "tab",
+                "--depth",
+                "7",
+                "--addr",
+                "[::1]:9200",
+                "--json",
+            ],
+            &json!({"root":{"children":[]}}),
+        )
+        .unwrap();
+        assert_eq!(report["plan"]["listen_port"], 9200);
+        assert_eq!(report["plan"]["listen_host"], "[::1]");
+        invoke(
+            "simctl",
+            &["inspector", "--dom", "-d", "S"],
+            &["web_inspector", "S", "dom", "--depth", "4", "--json"],
+            &json!({}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn inspector_navigate_and_console_use_device_first() {
+        invoke(
+            "simctl",
+            &[
+                "inspector",
+                "-d",
+                "S",
+                "--navigate",
+                "--target",
+                "safari",
+                "--target-id",
+                "t",
+                "--url",
+                "https://example.invalid/",
+                "--addr",
+                "localhost:3000",
+            ],
+            &[
+                "web_inspector",
+                "S",
+                "navigate",
+                "t",
+                "https://example.invalid/",
+                "--addr",
+                "localhost:3000",
+                "--json",
+            ],
+            &json!({"frameId":"t"}),
+        )
+        .unwrap();
+        invoke(
+            "xtoolbox",
+            &[
+                "inspector",
+                "--console",
+                "-d",
+                "S",
+                "--target",
+                "react-native",
+                "--target-id",
+                "t",
+            ],
+            &["simctl", "web_inspector", "S", "console", "t", "--json"],
+            &json!([{"text":"hello"}]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn debugserver_probe_reports_attach_capabilities_via_xtoolbox() {
+        let report = invoke(
+            "xtoolbox",
+            &[
+                "lldb",
+                "--target",
+                "simulator",
+                "-d",
+                "S",
+                "--action",
+                "probe",
+                "--bundle-id",
+                "dev.demo",
+                "--arch",
+                "arm64",
+            ],
+            &[
+                "simctl",
+                "debugserver",
+                "probe",
+                "S",
+                "--bundle-id",
+                "dev.demo",
+                "--arch",
+                "arm64",
+                "--json",
+            ],
+            &json!({"udid":"S", "pid":21, "attached_pid":78, "threads":[78,79],
+                "attach_supported":true, "arch":"arm64", "ostype":"iossimulator",
+                "protocol":"gdb-rsp-v1", "swift_demangle":true}),
+        )
+        .unwrap();
+        let plan = &report["plan"]["simctl_debugserver"];
+        assert_eq!(plan["action"], "probe");
+        assert_eq!(plan["arch"], "arm64");
+        assert_eq!(report["exit_code"], 0);
+    }
+
+    #[test]
+    fn debugserver_config_uses_port_and_serve_uses_loopback_listen() {
+        invoke(
+            "simctl",
+            &["lldb", "--target", "simulator", "-d", "S", "--action", "lldb-config",
+              "--binary", "Demo App/Demo"],
+            &["debugserver", "lldb-config", "S", "--port", "2158", "--binary", "Demo App/Demo",
+              "--arch", "x86_64", "--json"],
+            &json!({"udid":"S", "port":2158, "arch":"x86_64", "commands":["gdb-remote 127.0.0.1:2158"]}),
+        ).unwrap();
+        invoke(
+            "xtoolbox",
+            &[
+                "lldb",
+                "--target",
+                "simulator",
+                "-d",
+                "S",
+                "--action",
+                "serve",
+                "-p",
+                "3131",
+                "--pid",
+                "42",
+                "--arch",
+                "arm64",
+                "--max-packets",
+                "10",
+            ],
+            &[
+                "simctl",
+                "debugserver",
+                "serve",
+                "S",
+                "--pid",
+                "42",
+                "--listen",
+                "127.0.0.1:3131",
+                "--arch",
+                "arm64",
+                "--max-packets",
+                "10",
+                "--json",
+            ],
+            &json!({"listen":"127.0.0.1:3131", "packets_served":10, "killed":false}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn local_simulator_attach_keeps_private_python_and_never_starts_the_stub() {
+        let dir = TempDir::new().unwrap();
+        let py = dir.path().join("python");
+        fs::create_dir_all(py.join("lib")).unwrap();
+        fs::write(py.join("lib/libpython3.12.so"), "").unwrap();
+        let debugger = dir.path().join("lldb");
+        write_exec(
+            &debugger,
+            r#"#!/bin/sh
+[ "$PYTHONHOME" = "$PWD/python" ] || exit 1
+[ "$PYTHONNOUSERSITE" = 1 ] || exit 2
+[ "$1" = "-s" ] && [ -s "$2" ] || exit 3
+echo attached
+"#,
+        )
+        .unwrap();
+        let simctl = dir.path().join("simctl");
+        write_exec(&simctl, "#!/bin/sh\n: > unexpected\nexit 1\n").unwrap();
+        let output = isolated_debug(dir.path())
+            .env("XTOOLBOX_SIMCTL", simctl)
+            .args([
+                "debug",
+                "lldb",
+                "--target",
+                "simulator",
+                "-d",
+                "S",
+                "--arch",
+                "arm64",
+                "-p",
+                "2380",
+                "--json",
+                "--python-home",
+            ])
+            .arg(py)
+            .arg("--lldb")
+            .arg(debugger)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["plan"]["simctl_debugserver"]["action"], "attach");
+        assert_eq!(report["output_lines"], json!(["attached"]));
+        let script =
+            fs::read_to_string(dir.path().join(".xdev/build/debug/lldb-init.lldb")).unwrap();
+        assert!(script.contains("settings set target.default-arch arm64"));
+        assert!(script.contains("gdb-remote 127.0.0.1:2380"));
+        assert!(!dir.path().join("unexpected").exists());
+    }
+
+    #[test]
+    fn config_script_stays_inside_build_root_and_dry_run_is_read_only() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join(".xdev/build");
+        let simctl = dir.path().join("simctl");
+        write_exec(
+            &simctl,
+            r#"#!/bin/sh
+[ "$8" = "--out" ] && [ "${10}" = "--json" ] || exit 1
+printf 'script\n' > "$9" || exit 2
+echo '{"commands":["script"]}'
+"#,
+        )
+        .unwrap();
+        let mut cmd = isolated_debug(dir.path());
+        cmd.env("XTOOLBOX_SIMCTL", simctl).args([
+            "debug",
+            "lldb",
+            "-d",
+            "S",
+            "--target",
+            "simulator",
+            "--action",
+            "lldb-config",
+            "--json",
+            "-o",
+            "debug/launch.lldb",
+        ]);
+        let dry = cmd.arg("--dry-run").output().unwrap();
+        assert!(dry.status.success());
+        assert!(!root.exists());
+        let report: Value = serde_json::from_slice(&dry.stdout).unwrap();
+        assert_eq!(report["executed"], false);
+        assert_eq!(
+            report["plan"]["simctl_debugserver"]["lldb_config_argv"][8],
+            root.join("debug/launch.lldb").to_str().unwrap()
+        );
+        let mut run = isolated_debug(dir.path());
+        run.env("XTOOLBOX_SIMCTL", dir.path().join("simctl")).args([
+            "debug",
+            "lldb",
+            "-d",
+            "S",
+            "--target",
+            "simulator",
+            "--action",
+            "lldb-config",
+            "--json",
+            "--out",
+            "debug/launch.lldb",
+        ]);
+        assert!(run.output().unwrap().status.success());
+        let script = root.join("debug/launch.lldb");
+        assert_eq!(fs::read_to_string(&script).unwrap(), "script\n");
+        fs::remove_file(&script).unwrap();
+        let outside = dir.path().join("outside");
+        std::os::unix::fs::symlink(&outside, &script).unwrap();
+        let denied = run.output().unwrap();
+        assert!(!denied.status.success());
+        let err: Value = serde_json::from_slice(&denied.stdout).unwrap();
+        assert_eq!(err["code"], "invalid_argument");
+        assert!(!outside.exists());
+    }
+
+    #[test]
+    fn inspector_redacts_sensitive_values_and_rejects_invalid_json() {
+        let dir = TempDir::new().unwrap();
+        let simctl = dir.path().join("simctl");
+        write_exec(&simctl, "#!/bin/sh\nprintf '%s' \"$REPLY\"\n").unwrap();
+        let mut cmd = isolated_debug(dir.path());
+        cmd.env("XTOOLBOX_SIMCTL", simctl).args([
+            "debug",
+            "inspector",
+            "-d",
+            "S",
+            "eval",
+            "--expr",
+            "document.cookie",
+            "--json",
+        ]);
+        let output = cmd
+            .env("REPLY", r#"{"pages":[{"token":"do-not-log","id":3}]}"#)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["result"]["pages"][0]["id"], 3);
+        assert!(!report.to_string().contains("do-not-log"));
+        assert!(!report.to_string().contains("document.cookie"));
+        let malformed = cmd.env("REPLY", "{").output().unwrap();
+        assert!(!malformed.status.success());
+        assert_eq!(malformed.stderr, [] as [u8; 0]);
+        let error: Value = serde_json::from_slice(&malformed.stdout).unwrap();
+        assert_eq!(error["code"], "invalid_manifest");
+    }
 }

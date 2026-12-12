@@ -8,15 +8,17 @@ use crate::cli_run_ios::{parse_port, require_value};
 use crate::debug::{
     DebugCommand, DebugInspectorOptions, DebugLldbOptions, DebugNetworkOptions,
     DebugNoXcodeOptions, DebugProfileOptions, DebugSymbolicateOptions, DebugTailnetOptions,
-    DebugTargetKind, FLAMEGRAPH_MAX_DEPTH_CAP, NetworkFaultKind, NetworkMockRule,
-    NoXcodeSourceKind, TAILNET_REMOTE_PAIRING_PORT_START, WebInspectorTargetKind,
-    validate_network_mock_rule,
+    DebugTargetKind, FLAMEGRAPH_MAX_DEPTH_CAP, LldbAction, NetworkFaultKind, NetworkMockRule,
+    NoXcodeSourceKind, TAILNET_REMOTE_PAIRING_PORT_START, WebInspectorAction,
+    WebInspectorTargetKind, inspector_endpoint, validate_network_mock_rule,
 };
 use crate::error::{ErrorCode, XdevError};
 use crate::model::OutputFormat;
+use crate::simctl::SimArch;
 
 const DEFAULT_LLDB_USB_PORT: u16 = 49200;
-const DEFAULT_LLDB_SIM_PORT: u16 = 1234;
+const DEFAULT_LLDB_SIM_PORT: u16 = 2158;
+const DEFAULT_INSPECTOR_DEPTH: u32 = 4;
 const DEFAULT_INSPECTOR_PORT: u16 = 9222;
 const DEFAULT_PROFILE_HZ: u32 = 999;
 const DEFAULT_PROFILE_SECS: u16 = 10;
@@ -40,7 +42,7 @@ pub(crate) fn parse_debug_args(args: &[String], default_dir: &Path) -> Result<Co
     }
 
     let parsed = match subcmd.as_str() {
-        "lldb" => DebugCommand::Lldb(parse_lldb_args(rest, default_dir)?),
+        "lldb" => DebugCommand::Lldb(Box::new(parse_lldb_args(rest, default_dir)?)),
         "tailnet" => DebugCommand::Tailnet(parse_tailnet_args(rest)?),
         "symbolicate" => DebugCommand::Symbolicate(parse_symbolicate_args(rest)?),
         "inspector" => DebugCommand::Inspector(parse_inspector_args(rest)?),
@@ -104,6 +106,11 @@ fn parse_u16_pos(flag: &str, raw: &str) -> Result<u16, XdevError> {
 
 fn parse_lldb_args(args: &[String], default_dir: &Path) -> Result<DebugLldbOptions, XdevError> {
     let mut opts = DebugLldbOptions {
+        action: LldbAction::Attach,
+        arch: None,
+        max_packets: None,
+        script_out: None,
+        lldb: None,
         project_dir: default_dir.to_path_buf(),
         build_dir: None,
         target_kind: DebugTargetKind::Usb,
@@ -220,7 +227,7 @@ fn apply_lldb_extra_flag(
             opts.port = parse_port(flag, require_value(flag, next)?)?;
             Ok(2)
         }
-        "--executable" => {
+        "--executable" | "--binary" => {
             opts.local_executable = Some(PathBuf::from(require_value(flag, next)?));
             Ok(2)
         }
@@ -253,14 +260,58 @@ fn apply_lldb_extra_flag(
                 .push(require_non_empty_arg(flag, next)?.to_owned());
             Ok(2)
         }
-        other => Err(XdevError::new(
-            ErrorCode::InvalidArgument,
-            format!("unknown flag for debug lldb: '{other}'"),
-        )),
+        _ => apply_debugger_flag(flag, next, opts),
     }
 }
 
+fn apply_debugger_flag(
+    flag: &str,
+    next: Option<&String>,
+    opts: &mut DebugLldbOptions,
+) -> Result<usize, XdevError> {
+    let invalid = |msg| XdevError::new(ErrorCode::InvalidArgument, msg);
+    match flag {
+        "--action" => {
+            opts.action = match require_value(flag, next)? {
+                "attach" => LldbAction::Attach,
+                "probe" => LldbAction::Probe,
+                "lldb-config" => LldbAction::LldbConfig,
+                "serve" => LldbAction::Serve,
+                _ => {
+                    return Err(invalid(
+                        "expected --action attach, probe, lldb-config, or serve",
+                    ));
+                }
+            };
+        }
+        "--arch" => {
+            opts.arch = Some(match require_value(flag, next)? {
+                "x86_64" => SimArch::X86_64,
+                "arm64" => SimArch::Arm64,
+                _ => return Err(invalid("expected --arch x86_64 or arm64")),
+            });
+        }
+        "--max-packets" => {
+            opts.max_packets = Some(
+                require_value(flag, next)?
+                    .parse()
+                    .map_err(|_| invalid("--max-packets requires a nonnegative integer"))?,
+            );
+        }
+        "-o" | "--out" => opts.script_out = Some(PathBuf::from(require_value(flag, next)?)),
+        "--lldb" => opts.lldb = Some(PathBuf::from(require_value(flag, next)?)),
+        other => {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                format!("unknown flag for debug lldb: '{other}'"),
+            ));
+        }
+    }
+    Ok(2)
+}
+
 fn finalize_lldb_options(opts: &mut DebugLldbOptions) -> Result<(), XdevError> {
+    opts.validate_debugserver_options()?;
     if opts.port == 0 {
         opts.port = match opts.target_kind {
             DebugTargetKind::Usb | DebugTargetKind::Tailnet => DEFAULT_LLDB_USB_PORT,
@@ -480,44 +531,98 @@ fn parse_symbolicate_args(args: &[String]) -> Result<DebugSymbolicateOptions, Xd
     })
 }
 
+#[derive(Default)]
+struct InspectorActionArgs<'a> {
+    action: Option<&'a str>,
+    expr: Option<&'a str>,
+    url: Option<&'a str>,
+    depth: Option<u32>,
+}
+
+impl<'a> InspectorActionArgs<'a> {
+    fn select(&mut self, name: &'a str) -> Result<(), XdevError> {
+        if self.action.replace(name).is_some() {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "specify one inspector action",
+            ));
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<WebInspectorAction, XdevError> {
+        let invalid = |msg| XdevError::new(ErrorCode::InvalidArgument, msg);
+        let action = self.action.unwrap_or("targets");
+        if self.expr.is_some() && action != "eval" {
+            return Err(invalid("--expr requires eval"));
+        }
+        if self.url.is_some() && action != "navigate" {
+            return Err(invalid("--url requires navigate"));
+        }
+        if self.depth.is_some() && action != "dom" {
+            return Err(invalid("--depth requires dom"));
+        }
+        match action {
+            "targets" => Ok(WebInspectorAction::Targets),
+            "eval" => self
+                .expr
+                .map(|s| WebInspectorAction::Eval(s.to_owned()))
+                .ok_or_else(|| invalid("eval requires --expr <js>")),
+            "navigate" => self
+                .url
+                .map(|s| WebInspectorAction::Navigate(s.to_owned()))
+                .ok_or_else(|| invalid("navigate requires --url <url>")),
+            "dom" => Ok(WebInspectorAction::Dom(
+                self.depth.unwrap_or(DEFAULT_INSPECTOR_DEPTH),
+            )),
+            "console" => Ok(WebInspectorAction::Console),
+            _ => Err(invalid(
+                "expected inspector action targets, eval, dom, navigate, or console",
+            )),
+        }
+    }
+}
+
 fn parse_inspector_args(args: &[String]) -> Result<DebugInspectorOptions, XdevError> {
-    let mut target_kind = WebInspectorTargetKind::WkWebView;
-    let mut device_udid: Option<String> = None;
-    let mut bundle_id: Option<String> = None;
-    let mut port = DEFAULT_INSPECTOR_PORT;
-    let mut dry_run = false;
-    let mut output_format = OutputFormat::Human;
-    let mut idx = 0usize;
-    while idx < args.len() {
-        let Some(token) = args.get(idx) else {
-            break;
-        };
-        let next = args.get(idx + 1);
+    let mut action = InspectorActionArgs::default();
+    let mut opts = DebugInspectorOptions {
+        action: WebInspectorAction::Targets,
+        target_id: None,
+        socket: None,
+        addr: None,
+        target_kind: WebInspectorTargetKind::WkWebView,
+        device_udid: String::new(),
+        bundle_id: None,
+        port: DEFAULT_INSPECTOR_PORT,
+        dry_run: false,
+        output_format: OutputFormat::Human,
+    };
+    let mut port = None;
+    let mut tokens = args.iter();
+    while let Some(token) = tokens.next() {
+        let mut value = || require_value(token, tokens.next());
         match token.as_str() {
-            "--dry-run" => {
-                dry_run = true;
-                idx += 1;
+            "--dry-run" => opts.dry_run = true,
+            "--json" => opts.output_format = OutputFormat::Json,
+            "--target" => opts.target_kind = parse_inspector_target_kind(value()?)?,
+            "-d" | "--device" | "--udid" => value()?.clone_into(&mut opts.device_udid),
+            "--bundle-id" => opts.bundle_id = Some(value()?.to_owned()),
+            "-p" | "--port" => port = Some(parse_port(token, value()?)?),
+            "--action" => action.select(value()?)?,
+            "--targets" | "--eval" | "--dom" | "--navigate" | "--console" => {
+                action.select(token.trim_start_matches('-'))?;
             }
-            "--json" => {
-                output_format = OutputFormat::Json;
-                idx += 1;
+            "--target-id" => opts.target_id = Some(value()?.to_owned()),
+            "--expr" | "--expression" => action.expr = Some(value()?),
+            "--url" => action.url = Some(value()?),
+            "--depth" => action.depth = Some(parse_u32_pos(token, value()?)?),
+            "--socket" => opts.socket = Some(value()?.to_owned()),
+            "--addr" => {
+                let addr = value()?;
+                opts.port = inspector_endpoint(addr)?.1;
+                opts.addr = Some(addr.to_owned());
             }
-            "--target" => {
-                target_kind = parse_inspector_target_kind(require_value(token, next)?)?;
-                idx += 2;
-            }
-            "-d" | "--device" | "--udid" => {
-                device_udid = Some(require_value(token, next)?.to_owned());
-                idx += 2;
-            }
-            "--bundle-id" => {
-                bundle_id = Some(require_value(token, next)?.to_owned());
-                idx += 2;
-            }
-            "-p" | "--port" => {
-                port = parse_port(token, require_value(token, next)?)?;
-                idx += 2;
-            }
+            other if !other.starts_with('-') => action.select(other)?,
             other => {
                 return Err(XdevError::new(
                     ErrorCode::InvalidArgument,
@@ -526,20 +631,26 @@ fn parse_inspector_args(args: &[String]) -> Result<DebugInspectorOptions, XdevEr
             }
         }
     }
-    let Some(udid) = device_udid else {
+    if opts.device_udid.is_empty() {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
             "debug inspector requires -d/--device <udid>",
         ));
-    };
-    Ok(DebugInspectorOptions {
-        target_kind,
-        device_udid: udid,
-        bundle_id,
-        port,
-        dry_run,
-        output_format,
-    })
+    }
+    if let Some(port) = port {
+        if opts.addr.is_some() && port != opts.port {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "conflicting --addr and --port",
+            ));
+        }
+        opts.port = port;
+        if opts.addr.is_none() && opts.socket.is_none() {
+            opts.addr = Some(format!("127.0.0.1:{port}"));
+        }
+    }
+    opts.action = action.finish()?;
+    Ok(opts)
 }
 
 fn parse_inspector_target_kind(raw: &str) -> Result<WebInspectorTargetKind, XdevError> {

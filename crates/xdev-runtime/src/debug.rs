@@ -12,26 +12,31 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::simctl::{SimctlBackend, redact_output};
+use serde_json::Value;
 use xdev_core::debug::{
     CpuProfilePlan, CpuProfileSource, DebugInspectorOptions, DebugLldbOptions, DebugNetworkOptions,
     DebugNoXcodeOptions, DebugProfileOptions, DebugSymbolicateOptions, DebugTailnetOptions,
     DebugTargetKind, DeviceTransport, FLAMEGRAPH_MAX_DEPTH_CAP, FOLDED_INPUT_BYTES_MAX,
-    FlamegraphConfig, IPS_BYTES_MAX, IpsCrashReport, LldbAttachTarget, LldbScriptOptions,
-    LldbSessionPlan, MachoSymbolBinaryInfo, NO_XCODE_CORE_FRAMEWORKS, NO_XCODE_STUBS_MAX,
-    NetworkCaptureConfig, NetworkMockRule, NoXcodeManifest, NoXcodeSourceKind, NoXcodeStubEntry,
-    NoXcodeStubSource, PAIRING_RECORD_BYTES_MAX, PrivatePythonRuntime, RedactedSecret,
-    SYMBOLIZER_BATCH_MAX, SdkMode, SymbolResolutionSource, SymbolicatedFrame, SymbolicationReport,
-    TBD_BYTES_MAX, TailnetDeviceRecord, WebInspectorPlan, aggregate_folded_stacks,
-    build_cpu_profile_plan, build_lldb_session_plan, build_network_hook_argv,
-    build_web_inspector_plan, compute_image_offset, compute_unslid_address,
-    map_tbd_install_name_to_sdk_rel_path, parse_crash_report, parse_folded_stacks, parse_tbd_v4,
-    read_macho_symbol_slices, redact_sensitive_text, render_flamegraph_svg,
-    render_lldb_init_script, resolve_frame_from_symtab, serialize_network_capture_config_json,
+    FlamegraphConfig, IPS_BYTES_MAX, IpsCrashReport, LldbAction, LldbAttachTarget,
+    LldbScriptOptions, LldbSessionPlan, MachoSymbolBinaryInfo, NO_XCODE_CORE_FRAMEWORKS,
+    NO_XCODE_STUBS_MAX, NetworkCaptureConfig, NetworkMockRule, NoXcodeManifest, NoXcodeSourceKind,
+    NoXcodeStubEntry, NoXcodeStubSource, PAIRING_RECORD_BYTES_MAX, PrivatePythonRuntime,
+    REDACTED_PLACEHOLDER, RedactedSecret, SYMBOLIZER_BATCH_MAX, SdkMode, SymbolResolutionSource,
+    SymbolicatedFrame, SymbolicationReport, TBD_BYTES_MAX, TailnetDeviceRecord, WebInspectorPlan,
+    aggregate_folded_stacks, build_cpu_profile_plan, build_debugserver_plan,
+    build_lldb_session_plan, build_network_hook_argv, build_web_inspector_plan,
+    compute_image_offset, compute_unslid_address, map_tbd_install_name_to_sdk_rel_path,
+    parse_crash_report, parse_folded_stacks, parse_tbd_v4, read_macho_symbol_slices,
+    redact_sensitive_text, render_flamegraph_svg, render_lldb_init_script,
+    resolve_frame_from_symtab, serialize_network_capture_config_json,
     validate_no_xcode_feature_boundary, validate_remote_pairing_port, validate_tailnet_host,
     validate_tailnet_ios_version, write_lldb_init_script,
 };
 use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::model::HostPlatform;
 use xdev_core::overlay::SafeOutputRoot;
+use xdev_core::simctl::SimctlDriverFlavor;
 
 use crate::build_common::resolve_build_root;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe};
@@ -74,13 +79,15 @@ pub struct DebugToolchainProbe {
 /// Execution or dry-run report for `xdev debug lldb`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LldbAttachReport {
-    /// `true` when `lldb` was actually spawned; `false` on `--dry-run`.
+    /// Structured response for explicit simulator debugserver actions.
+    pub result: Option<Value>,
+    /// Whether LLDB or the selected simulator command ran.
     pub executed: bool,
     /// Full session plan including isolated Python env and init script path.
     pub plan: LldbSessionPlan,
-    /// Exit code returned by `lldb` when executed.
+    /// Exit code returned by the selected tool.
     pub exit_code: Option<i32>,
-    /// Redacted bounded lines captured from `lldb`.
+    /// Redacted bounded lines captured from the selected tool.
     pub output_lines: Vec<String>,
 }
 
@@ -102,6 +109,8 @@ pub struct TailnetDeployReport {
 /// Execution or dry-run report for `xdev debug inspector`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WebInspectorReport {
+    /// JSON-RPC result returned by the Simulator Interface.
+    pub result: Option<Value>,
     /// `true` when `simctl` was invoked; `false` on `--dry-run`.
     pub executed: bool,
     /// Planned loopback `WebKit` `DevTools` endpoint and `simctl` argv.
@@ -382,11 +391,72 @@ pub fn run_lldb_attach(
         .build_dir
         .clone()
         .unwrap_or_else(|| resolve_build_root(&opts.project_dir, env));
+    let plan = plan_lldb(opts, &debug_probe, probe.host, &build_dir)?;
+    if opts.dry_run {
+        return Ok(LldbAttachReport {
+            result: None,
+            executed: false,
+            plan,
+            exit_code: None,
+            output_lines: Vec::new(),
+        });
+    }
+
+    if let Some(command) = plan
+        .simctl_debugserver
+        .as_ref()
+        .and_then(|p| p.selected_argv())
+    {
+        let backend = debug_backend(debug_probe.simctl_bin, env)?;
+        if let Some(out) = &opts.script_out {
+            let root = SafeOutputRoot::open_or_create(&build_dir)?;
+            let path = root.assert_contained(out)?;
+            if let Some(parent) = path.parent().filter(|p| *p != root.path()) {
+                root.open_subdir(parent)?;
+            }
+        }
+        let (result, output_lines) = run_debug_json(&backend, command)?;
+        return Ok(LldbAttachReport {
+            result: Some(result),
+            executed: true,
+            plan,
+            exit_code: Some(0),
+            output_lines,
+        });
+    }
+    let real_lldb = opts.lldb.clone().or(debug_probe.lldb_bin).ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            "lldb executable not found via XDEV_LLDB, Swift toolchain, or PATH",
+        )
+        .with_hint("install Swift/LLDB or set XDEV_LLDB=/path/to/lldb")
+    })?;
+    let root = SafeOutputRoot::open_or_create(&build_dir)?;
+    let script_body = render_lldb_init_script(&plan.init_commands);
+    let written_script = write_lldb_init_script(&root, Path::new(LLDB_INIT_PATH), &script_body)?;
+    execute_lldb_process(&real_lldb, plan, written_script)
+}
+
+const LLDB_INIT_PATH: &str = "debug/lldb-init.lldb";
+
+fn plan_lldb(
+    opts: &DebugLldbOptions,
+    debug_probe: &DebugToolchainProbe,
+    host: HostPlatform,
+    build_dir: &Path,
+) -> Result<LldbSessionPlan, XdevError> {
+    opts.validate_debugserver_options()?;
+    if host != HostPlatform::Linux && opts.action != LldbAction::Attach {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "simctl debugserver actions require Linux; use --action attach with a local LLDB stub",
+        ));
+    }
     let private_python = match &opts.python_home {
         Some(explicit) => Some(inspect_private_python_dir(explicit)?),
         None => debug_probe.private_python.clone(),
     };
-    let target = build_lldb_target(opts, &build_dir, &debug_probe)?;
+    let target = build_lldb_target(opts, build_dir, debug_probe)?;
     let script_opts = LldbScriptOptions {
         sysroot: opts.sysroot.clone(),
         sdk_path: opts.sdk_path.clone(),
@@ -396,13 +466,13 @@ pub fn run_lldb_attach(
         batch_mode: opts.batch_mode,
     };
 
-    let rel_script = Path::new("debug/lldb-init.lldb");
-    let script_path = validate_path_in_build_root(&build_dir, rel_script, opts.dry_run)?;
-    let lldb_bin = debug_probe
-        .lldb_bin
+    let script_path = validate_path_in_build_root(build_dir, Path::new(LLDB_INIT_PATH), true)?;
+    let lldb_bin = opts
+        .lldb
         .clone()
+        .or_else(|| debug_probe.lldb_bin.clone())
         .unwrap_or_else(|| PathBuf::from("lldb"));
-    let plan = build_lldb_session_plan(
+    let mut plan = build_lldb_session_plan(
         lldb_bin,
         target,
         &script_opts,
@@ -411,26 +481,38 @@ pub fn run_lldb_attach(
         script_path,
     )?;
 
-    if opts.dry_run {
-        return Ok(LldbAttachReport {
-            executed: false,
-            plan,
-            exit_code: None,
-            output_lines: Vec::new(),
-        });
+    if let Some(arch) = opts.arch {
+        plan.init_commands
+            .insert(0, format!("settings set target.default-arch {arch}"));
     }
+    if host == HostPlatform::Linux && opts.target_kind == DebugTargetKind::Simulator {
+        let output = opts
+            .script_out
+            .as_deref()
+            .map(|path| debugserver_output_path(build_dir, path))
+            .transpose()?;
+        plan.simctl_debugserver = Some(build_debugserver_plan(opts, output.as_deref())?);
+    }
+    Ok(plan)
+}
 
-    let real_lldb = debug_probe.lldb_bin.ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "lldb executable not found via XDEV_LLDB, Swift toolchain, or PATH",
-        )
-        .with_hint("install Swift/LLDB or set XDEV_LLDB=/path/to/lldb")
-    })?;
-    let root = SafeOutputRoot::open_or_create(&build_dir)?;
-    let script_body = render_lldb_init_script(&plan.init_commands);
-    let written_script = write_lldb_init_script(&root, rel_script, &script_body)?;
-    execute_lldb_process(&real_lldb, plan, written_script)
+fn debugserver_output_path(build_dir: &Path, path: &Path) -> Result<PathBuf, XdevError> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dest = validate_path_in_build_root(build_dir, path, true)?;
+    // The simulator writes directly to --out. Do not let it truncate an input
+    // through a hard link, or create a script inside a dependency directory.
+    if dest
+        .components()
+        .any(|part| part.as_os_str() == "node_modules")
+        || fs::symlink_metadata(&dest).is_ok_and(|m| !m.is_file() || m.nlink() != 1)
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "unsafe debugserver script destination",
+        ));
+    }
+    Ok(dest)
 }
 
 fn build_lldb_target(
@@ -522,6 +604,7 @@ fn execute_lldb_process(
     }
 
     Ok(LldbAttachReport {
+        result: None,
         executed: true,
         plan,
         exit_code: output.status.code(),
@@ -1185,35 +1268,90 @@ pub fn run_web_inspector_hook(
     env: &EnvSnapshot,
     debug_env: &DebugEnvConfig,
 ) -> Result<WebInspectorReport, XdevError> {
-    let plan = build_web_inspector_plan(
-        opts.target_kind,
-        &opts.device_udid,
-        opts.bundle_id.as_deref(),
-        opts.port,
-    )?;
-    let debug_probe = probe_debug_tools(probe, env, debug_env);
+    let plan = build_web_inspector_plan(opts, probe.host)?;
+    let simctl_bin = probe_debug_tools(probe, env, debug_env).simctl_bin;
     if opts.dry_run {
         return Ok(WebInspectorReport {
+            result: None,
             executed: false,
             plan,
-            simctl_bin: debug_probe.simctl_bin,
+            simctl_bin: simctl_bin.filter(|_| probe.host == HostPlatform::Linux),
             hook_output: Vec::new(),
         });
     }
-
-    let simctl = debug_probe.simctl_bin.ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "simctl executable not found (set XTOOLBOX_SIMCTL or install xtoolbox simctl)",
-        )
-    })?;
-    let hook_output = run_simctl_hook_captured(&simctl, &plan.simctl_argv)?;
+    if let Some(guidance) = plan.guidance {
+        return Err(XdevError::new(ErrorCode::InvalidArgument, guidance));
+    }
+    let backend = debug_backend(simctl_bin, env)?;
+    let (result, hook_output) = run_debug_json(&backend, &plan.simctl_argv)?;
     Ok(WebInspectorReport {
+        result: Some(result),
         executed: true,
         plan,
-        simctl_bin: Some(simctl),
+        simctl_bin: Some(backend.program),
         hook_output,
     })
+}
+
+fn debug_backend(bin: Option<PathBuf>, env: &EnvSnapshot) -> Result<SimctlBackend, XdevError> {
+    let mut config = env.clone();
+    if config.xtoolbox_simctl.is_none() {
+        config.xtoolbox_simctl = bin;
+    }
+    let mut backend = SimctlBackend::discover(HostPlatform::Linux, &config)?;
+    if backend.driver == SimctlDriverFlavor::Xcrun {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "xcrun simctl does not support Linux simulator debugging commands",
+        ));
+    }
+    backend
+        .env_overrides
+        .insert("XDEV_REMOTE_CACHE_TOKEN".to_owned(), String::new());
+    Ok(backend)
+}
+
+fn run_debug_json(
+    backend: &SimctlBackend,
+    argv: &[String],
+) -> Result<(Value, Vec<String>), XdevError> {
+    let arguments: Vec<_> = argv.iter().map(String::as_str).collect();
+    let stdout = backend.rpc_command(&arguments)?;
+    let mut result: Value = serde_json::from_str(&stdout).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid simctl debug JSON: {err}"),
+        )
+    })?;
+    // simctl returns the JSON-RPC result itself, including arrays and scalar values.
+    redact_debug_result(&mut result);
+    let lines = collect_redacted_lines(result.to_string().as_bytes());
+    Ok((result, lines))
+}
+
+fn redact_debug_result(result: &mut Value) {
+    let mut pending = vec![result];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(fields) => {
+                for (key, item) in fields {
+                    if redact_output(key).contains(REDACTED_PLACEHOLDER) {
+                        *item = Value::from(REDACTED_PLACEHOLDER);
+                    } else {
+                        pending.push(item);
+                    }
+                }
+            }
+            Value::Array(items) => pending.extend(items),
+            Value::String(text) => {
+                let clean = redact_output(text);
+                if clean.contains(REDACTED_PLACEHOLDER) {
+                    *text = clean;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn run_simctl_hook_captured(simctl: &Path, argv: &[String]) -> Result<Vec<String>, XdevError> {
@@ -1739,7 +1877,9 @@ fn parse_all_tbd_stubs(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use xdev_core::model::{HostPlatform, OutputFormat};
+    use xdev_core::cli::{Command as CliCommand, parse_command};
+    use xdev_core::debug::DebugCommand;
+    use xdev_core::model::OutputFormat;
 
     use super::*;
 
@@ -1761,6 +1901,60 @@ mod tests {
             usbmuxd_available: false,
             issues: Vec::new(),
         }
+    }
+
+    #[test]
+    fn macos_inspector_and_debugserver_never_call_xcrun() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let xcrun = dir.path().join("xcrun");
+        fs::write(&xcrun, "#!/bin/sh\n: > \"$0.called\"\nexit 1\n").unwrap();
+        fs::set_permissions(&xcrun, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut probe = empty_probe(Some(xcrun));
+        probe.host = HostPlatform::MacOs;
+        let env = EnvSnapshot::default();
+        let config = DebugEnvConfig::default();
+        let args = ["debug", "inspector", "-d", "SIM", "--dry-run"].map(str::to_owned);
+        let CliCommand::Debug(DebugCommand::Inspector(mut opts)) =
+            parse_command(&args, dir.path()).unwrap()
+        else {
+            panic!("expected inspector")
+        };
+        let report = run_web_inspector_hook(&opts, &probe, &env, &config).unwrap();
+        assert!(!report.executed);
+        assert!(report.simctl_bin.is_none());
+        assert_eq!(report.plan.simctl_argv, [] as [String; 0]);
+        assert!(report.plan.guidance.unwrap().contains("Safari Develop"));
+        opts.dry_run = false;
+        let err = run_web_inspector_hook(&opts, &probe, &env, &config).unwrap_err();
+        assert!(err.message().contains("Safari Develop"));
+        assert!(err.message().contains("--target react-native"));
+        assert!(err.message().contains("Metro inspector"));
+
+        let args = [
+            "debug",
+            "lldb",
+            "--target",
+            "simulator",
+            "-d",
+            "SIM",
+            "--dry-run",
+        ]
+        .map(str::to_owned);
+        let CliCommand::Debug(DebugCommand::Lldb(mut opts)) =
+            parse_command(&args, dir.path()).unwrap()
+        else {
+            panic!("expected lldb")
+        };
+        let report = run_lldb_attach(&opts, &probe, &env, &config).unwrap();
+        assert!(report.plan.simctl_debugserver.is_none());
+        opts.dry_run = false;
+        opts.action = LldbAction::Probe;
+        let err = run_lldb_attach(&opts, &probe, &env, &config).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+        assert!(!dir.path().join("xcrun.called").exists());
+        assert!(!dir.path().join(".xdev").exists());
     }
 
     #[test]

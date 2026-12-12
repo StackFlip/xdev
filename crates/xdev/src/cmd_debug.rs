@@ -123,6 +123,17 @@ fn emit_lldb(rep: &LldbAttachReport, fmt: OutputFormat, stdout: &mut dyn Write) 
     match fmt {
         OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
         OutputFormat::Human => {
+            if let Some(result) = &rep.result {
+                return write_json_str(serde_json::to_string_pretty(result), stdout);
+            }
+            if let Some(argv) = rep
+                .plan
+                .simctl_debugserver
+                .as_ref()
+                .and_then(|p| p.selected_argv())
+            {
+                return emit_simctl_plan(argv, stdout);
+            }
             let py_note = rep.plan.private_python.as_ref().map_or_else(
                 || "none".to_owned(),
                 |p| p.python_home.display().to_string(),
@@ -180,16 +191,30 @@ fn emit_symbolicate(
     }
 }
 
+fn emit_simctl_plan(argv: &[String], stdout: &mut dyn Write) -> u8 {
+    let command = xdev_core::debug::redact_sensitive_text(&argv.join(" "));
+    if writeln!(stdout, "simctl {command}").is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    }
+}
+
 fn emit_inspector(rep: &WebInspectorReport, fmt: OutputFormat, stdout: &mut dyn Write) -> u8 {
     match fmt {
         OutputFormat::Json => write_json_str(serde_json::to_string_pretty(rep), stdout),
         OutputFormat::Human => {
-            let res = writeln!(
-                stdout,
-                "inspector {:?} {} -> {} [executed: {}]",
-                rep.plan.target_kind, rep.plan.device_udid, rep.plan.devtools_ws_url, rep.executed
-            );
-            if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+            if let Some(result) = &rep.result {
+                return write_json_str(serde_json::to_string_pretty(result), stdout);
+            }
+            if let Some(guidance) = &rep.plan.guidance {
+                return if writeln!(stdout, "{guidance}").is_ok() {
+                    EXIT_OK
+                } else {
+                    EXIT_ERROR
+                };
+            }
+            emit_simctl_plan(&rep.plan.simctl_argv, stdout)
         }
     }
 }
