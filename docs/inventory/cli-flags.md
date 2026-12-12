@@ -1,7 +1,7 @@
 # Upstream Expo CLI Flag Contract
 
-Verified against upstream `@expo/cli` in the local Expo repository snapshot
-(`/home/sal/repo/expo/expo`, audited **2026-12-08**):
+Verified against upstream `@expo/cli` in `expo/expo`
+(https://github.com/expo/expo, audited **2026-12-08**):
 
 - `packages/@expo/cli/src/run/ios/index.ts`
 - `packages/@expo/cli/src/start/index.ts`
@@ -68,7 +68,7 @@ Also accepts the two-word alias `xdev run ios [dir] [options]`.
 
 ## NitroUI CLI mapping (`nitro-ui-cli`, Stage 3)
 
-Verified against `/home/sal/repo/margelo/nitro-ui/packages/nitro-ui-cli/src/cli.ts`
+Verified against `margelo/nitro-ui` (`packages/nitro-ui-cli/src/cli.ts`)
 (see [nitro-ui.md](nitro-ui.md) for full layout details):
 
 | `xdev` command | Upstream `nitro-ui` equivalent | Linux backend behavior (Stage 3) |

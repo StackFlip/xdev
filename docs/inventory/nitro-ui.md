@@ -1,6 +1,6 @@
 # NitroUI Empirical Inventory (Stage 3 Target)
 
-Verified against the local clone of `margelo/nitro-ui` (`/home/sal/repo/margelo/nitro-ui`,
+Verified against upstream `margelo/nitro-ui` (https://github.com/margelo/nitro-ui,
 audited **2026-12-08**). **Expo remains Priority #1 for Stages 1 and 2**; this inventory
 captures NitroUI's exact iOS layout and CLI contract so Stage 3 integrates cleanly
 without revisiting architectural decisions.
@@ -60,6 +60,6 @@ All ship `Package.swift` (packages marked with `nitro.json` also participate in
 
 ## Live `xdev detect` smoke check
 
-Tested read-only against `/home/sal/repo/margelo/nitro-ui/apps/example`:
+Tested read-only against `margelo/nitro-ui` (`apps/example`):
 `xdev detect` classifies it cleanly as `"kind": "nitro_ui"` (`"recommended_backend": "linux_native"`,
 `"has_app_config": true`, `"has_podfile": false`).
