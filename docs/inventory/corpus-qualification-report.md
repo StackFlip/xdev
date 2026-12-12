@@ -130,7 +130,7 @@ Host capability probe reported by `scripts/corpus-gate1.sh`:
 
 | ID | Name | Kind | Tier | Status | Checks | Reason | Elapsed (ms) |
 | :--- | :--- | :--- | :---: | :---: | :--- | :--- | ---: |
-| `C01` | Bluesky | `expo` | 1 | **QUARANTINE** | `detect:expo` | `project_not_found: no node_modules found for expo/package.json in /home/sal/dev/react-native/bluesky-app` | 337 |
+| `C01` | Bluesky | `expo` | 1 | **QUARANTINE** | `detect:expo` | `project_not_found: no node_modules found for expo/package.json in <bluesky-app>` | 337 |
 | `C02` | T3 Code Mobile | `expo` | 1 | **QUARANTINE** | `detect:expo` | `io_error: node failed: Cannot find module 'expo/package.json'` (unhydrated workspace dependencies) | 375 |
 | `C24` | T3 Code NitroUI | `nitro_ui` | 1 | **QUARANTINE** | `detect:nitro_ui` | `io_error: bun exited with status exit status: 1` (unhydrated NitroUI workspace dependencies) | 330 |
 | `C25` | NitroUI Example | `nitro_ui` | 1 | **QUARANTINE** | `detect:nitro_ui` | `io_error: bun exited with status exit status: 1` (unhydrated NitroUI workspace dependencies) | 311 |
