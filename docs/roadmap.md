@@ -4,7 +4,7 @@
 
 ## Stage 0: Repository Bootstrap, Architecture & Empirical Inventory (Complete)
 
-- **0.1 Repository bootstrap & TigerStyle parity:** MIT repository at `/home/sal/dev/stackflip/xdev`,
+- **0.1 Repository bootstrap & TigerStyle parity:** StackFlip's MIT-licensed `xdev` repository,
   Rust `1.100.1` workspace matching `xsim` and `xtoolbox` lints/profiles, `GLOSSARY.md`,
   `docs/STYLE.md`, `docs/dependencies.md`, ADRs `0001`–`0003`, Stage 0 CLI (`detect`,
   `run:ios` & `start` flag parity, `--json` contract), and offline `just check`.
@@ -85,7 +85,7 @@ Refresh** over USB on a real device with zero native rebuild.
 `xdev-core`, `39` `xdev-runtime`), repeat `xdev run:ios` after JS edits takes `< 5 s`,
 and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
 
-## Stage 4: `xtoolbox` Integration (4.1 Complete) & Apple `simctl` Backend (`4.2` Complete, Offline-Verified)
+## Stage 4: `xtoolbox` Integration (4.1 Complete) & Apple `simctl` Backend (4.2 Live-Verified on Expo; Offline-Verified Across All Frameworks)
 
 - **4.1 Managed `xtoolbox` component (`Complete`):** Added deterministic Stage 4.1 release
   packaging (`scripts/build-release.sh`, `.github/workflows/release.yml`,
@@ -94,33 +94,40 @@ and both live USB iPad apps build, verify, sign, and install cleanly on Linux.
   `XTOOLBOX_HOME` loopback rehearsal (`xtoolbox-release build-manifest` + `verify-release`,
   `xtoolbox install xdev`, `xtoolbox which xdev --json`, `xtoolbox xdev --version`,
   `xtoolbox xdev doctor`, and `xtoolbox xdev plan`).
-- **4.2 Apple `simctl` target backend (`Complete` · Offline-Verified via Mock CLI Fixtures):**
+- **4.2 Apple `simctl` target backend (`Live-Verified on Expo + xsim; Offline-Verified Across All Frameworks`):**
   Talk strictly through Apple's `simctl` CLI contract (`xtoolbox simctl` on Linux;
   `xcrun simctl` on macOS) across `x86_64` and `arm64` simulator slices and Apple OSes
   (`iOS`, `iPadOS`, `tvOS`, `watchOS` + paired Watch+iPhone, `visionOS`), implementing
   `xdev sim` (`list`, `boot`, `shutdown`, `clone`, `pair`, `unpair`, `install`, `launch`,
   `logs`), `xdev test` (`XCTest`/`XCUITest` + `SIMCTL_CHILD_LLVM_PROFILE_FILE` coverage +
-  `JUnit` reports), and `xdev run:ios --simulator/--os/--arch` routing with zero coupling to
-  `xsim` internals (ADR-001).
+  `JUnit` reports), and `xdev run:ios --simulator/--os/--arch` routing across all `ProjectKind`s
+  with zero coupling to `xsim` internals (ADR-001). Live E2E `xsim` execution is verified on
+  Expo (`music-app` and `MedMate`, including Metro-before-launch sequencing and Debug
+  `main.jsbundle` stripping for live HMR); all other frameworks are offline/hermetic-verified
+  against mock `simctl` CLI fixtures.
 
-**Exit gate (4.2):** `xdev sim`, `xdev test`, and `xdev run:ios --binary <app> --simulator`
-pass offline hermetic mock `simctl` verification across `x86_64` and `arm64` slices (`iOS 26.5`
-and `arm64`-only `iOS 27`), multi-OS targets, exit-code classifications (`0`/`2`/`64`/`149`/`164`),
-and `xcrun simctl` macOS argument planning.
+**Exit gate (4.2):** Expo (`music-app`, `MedMate`) compiles, installs, boots, and connects to
+Metro live in `xsim`; `xdev sim`, `xdev test`, and `xdev run:ios --simulator` across all
+`ProjectKind`s pass offline hermetic mock `simctl` verification across `x86_64` and `arm64`
+slices (`iOS 26.5` and `arm64`-only `iOS 27`), multi-OS targets, exit-code classifications
+(`0`/`2`/`64`/`149`/`164`), and `xcrun simctl` macOS argument planning.
 
-## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (v1.0 Baseline — Complete Offline; Live Hosted CI Parked)
+## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (v1.0 Baseline: Complete Offline; Live Toolchains, In-Guest Debug, ASC & CI Pending)
 
 All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (with unified CLI/RPC/MCP alignment, strict clean-room MIT provenance, and live hosted GitHub Actions CI runner execution parked offline):
 
-- **5.1 — Multi-Framework Linux iOS Builders Beyond Expo (`Complete` · Offline-Verified; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+- **5.1 Multi-Framework Linux iOS Builders Beyond Expo (Offline / Hermetic-Verified; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
   Expanded `xdev` project detection, `Build Graph` planning, `Native Fingerprint` hashing,
-  and Linux iOS builders beyond Expo, bare React Native, and NitroUI to support Apple
-  `SwiftBuild` (`.xcodeproj` / `.xcworkspace` and `xdev xcodebuild` stand-in), Flutter,
-  Kotlin Multiplatform (KMP), Rust (`Tauri` / `Dioxus` / `Bevy`), .NET for iOS (`PublishAot`
-  `NativeAOT` gating), CocoaPods (`xdev pods`), Carthage (`xdev carthage`), and Fastlane
-  (`xdev fastlane`), plus truthful Bazel `rules_apple` refusal diagnostics and transparent
-  macOS passthrough.
-- **5.2 — Linux Swift/LLDB Debugging, Profiling, Web Inspector, Tailnet & Experimental `no-xcode` Stub Mode (`Complete` · Offline-Verified; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
+  and Linux iOS device and simulator builders (`arm64-apple-ios`,
+  `x86_64-apple-ios-simulator`, and `arm64-apple-ios-simulator`) beyond Expo to cover bare
+  React Native, NitroUI, Apple `SwiftBuild` (`.xcodeproj` / `.xcworkspace` and `xdev xcodebuild`
+  stand-in), Flutter, Kotlin Multiplatform (KMP), Rust (`Tauri` / `Dioxus` / `Bevy`), .NET for iOS
+  (`PublishAot` `NativeAOT` gating), CocoaPods (`xdev pods`), Carthage (`xdev carthage`), and
+  Fastlane (`xdev fastlane`), plus truthful Bazel `rules_apple` refusal diagnostics and transparent
+  macOS passthrough. Live canary builds and simulator boots for non-Expo frameworks await Linux
+  host toolchains (`swbuild`, `flutter`, JDK/`gradle`, `rustup` iOS targets, `.NET` NativeAOT)
+  and live corpus testing.
+- **5.2 Linux Swift/LLDB Debugging, Profiling, Web Inspector, Tailnet & Experimental `no-xcode` Stub Mode (Contract / Mock-Tested Offline; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
   Added `xdev debug` subcommands (`lldb`, `tailnet`, `symbolicate`, `inspector`, `profile`,
   `network`, `no-xcode`) for managed Linux Swift/LLDB debugging with isolated private
   `libpython`, USB and `iOS >= 27` Tailnet wireless deployment/debugging with `0600`
@@ -128,31 +135,32 @@ All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (wit
   `xsim` Stage I CLI workflow hooks (loopback WebKit Remote Web Inspector, folded-stack
   XML-escaped SVG flamegraph CPU profiler, zero-proxy network fault/mock rule validation), and
   experimental `SafeOutputRoot`-contained `no-xcode` (`sdk-free`) TBD v4 link-stub staging
-  (never hosting, redistributing, or modifying Apple files).
-- **5.3 — Release IPA Pipeline, Test Sharding, Shared Remote Cache, CI Workflows & GPUI Controls (`Complete` · Offline-Verified; Live Hosted CI Parked):**
+  (never hosting, redistributing, or modifying Apple files). All simulator LLDB, Web Inspector,
+  profiling, and network hooks are contract- and mock-tested offline against `xsim` wire schemas;
+  live in-guest simulator LLDB and Web Inspector debugging remain gated / in progress.
+- **5.3 Release IPA Pipeline, Test Sharding, Shared Remote Cache, CI Workflows & GPUI Controls (Offline / Loopback-Verified; Live ASC & Hosted CI Pending):**
   Added `xdev build --release` pure-Rust `.ipa` packaging + offline App Store manifest/entitlement/`@rpath`
-  validation handing directly into `xtoolbox upload` (`TestFlight`), `LCOV` coverage merging
-  + `--min-coverage` gating + deterministic multi-device shard planning, `xdev cache` optional
-  shared remote SwiftPM/XCFramework binary cache (`ureq` + SHA-256 + `rustix` `flock` +
+  validation delegating upload to `xtoolbox upload` (Stage 2.2 spike-ready; Stage 2.3 live
+  App Store Connect / TestFlight upload pending an Apple Developer Account), `LCOV` coverage
+  merging + `--min-coverage` gating + deterministic multi-device shard planning, `xdev cache`
+  optional shared remote SwiftPM/XCFramework binary cache (`ureq` + SHA-256 + `rustix` `flock` +
   redacted `XDEV_REMOTE_CACHE_TOKEN`), `xdev ci init` + local parked `stackflip/setup-xsim@v1`
   CI workflows (`templates/ci/`), and unified CLI/RPC (`0600` UNIX socket `xdev rpc serve`)/`MCP`
   stdio (`xdev mcp`)/`xtoolbox` GPUI live control schemas (`xdev schema`).
 
-**Exit gate (Stage 5):** `just check` passes 100% offline with zero warnings (`182` tests:
-`8` `cli_integration`, `12` `simctl_integration`, `12` `ecosystem_integration`, `13`
-`debug_integration`, `11` `release_automation_integration`, `78` `xdev-core`, `48`
-`xdev-runtime`); live device/simulator and hosted `setup-xsim` CI runner runs remain parked.
+**Exit gate (Stage 5):** `just check` passes 100% offline with zero warnings (`182` tests at Stage 5
+sign-off: `8` `cli_integration`, `12` `simctl_integration`, `12` `ecosystem_integration`, `13`
+`debug_integration`, `11` `release_automation_integration`, `78` `xdev-core`, `48` `xdev-runtime`);
+live non-Expo host toolchains/canary boots, live in-guest simulator LLDB/Web Inspector debugging,
+Stage 2.3 App Store Connect uploads, and hosted `setup-xsim` CI runner runs remain pending/parked.
 
-## Stage 6: 72-App Real-World Corpus Qualification & Bug-Hunt (Complete Offline · Live Hardware/xsim Parked)
+## Stage 6: 72-App Real-World Corpus Qualification & Bug-Hunt (Offline & Linux-Verified; Non-Expo Canary Boots, Live In-Guest Debug, ASC & CI Pending)
 
 Qualified `xdev` against the curated **72-app** open-source iOS corpus ([docs/inventory/open-source-ios-corpus.md](inventory/open-source-ios-corpus.md), [corpus/corpus.toml](../corpus/corpus.toml)) using repeatable harness scripts under `scripts/`:
 
 - **Gate 0 (`scripts/corpus-gate0.sh`):** **72 / 72 PASS** (`0` failed) across all pinned commits and local anchor checkouts (`C01`–`C72`: `detect`, deterministic `fingerprint`, read-only `plan`, auxiliary tool validation, and refusal/pre-generation boundary contracts).
 - **Gate 1 (`scripts/corpus-gate1.sh`):** **0 FAIL** across the 14-target Linux host build matrix (`2 PASS` on `C44`/`C45`, `4 QUARANTINE` for unhydrated JS `node_modules/` per ADR-002, `8 SKIP_TOOLCHAIN` after `detect` + `xcodebuild -list` verification where host lacks standalone `swbuild`, `flutter`, `gradle`, `dotnet`, or `aarch64-apple-ios` `rustup` target).
 - **Gates 2–3 (`scripts/corpus-gates-2-3.sh`):** **15 / 15 PASS** (`720 ms`) hermetic rehearsal covering `Simulator Interface` parity across all 5 Apple OSes and `x86_64`/`arm64`, `XCTest` + `LCOV`, `MCP`/`RPC`/`GPUI` schemas, `LLDB` private `libpython`, `iOS 27` `Tailnet`, `.ips` symbolication, `.ipa` validation, and `no-xcode` TBD v4 stubs.
-- **Bug-Hunt Ledger:** Fixed real-world discovery, `.pbxproj` watchOS priority, `.podspec` preamble/platform parsing, Tuist/XcodeGen pre-generation, `.xcworkspace` spacing, Swift `6.4` `swift-build -> swift-package` filtering, KMP dotted aliases & convention catalogs, Cargo workspace `cfg(ios)` members, depth-2 `.NET` MSBuild property resolution, Capacitor `ios/App/Podfile` discovery, and unified `build_common` Node package fast-fail/hint handling — locking every fix with minimized `tempfile::TempDir` regression tests ([docs/inventory/corpus-qualification-report.md](inventory/corpus-qualification-report.md)).
+- **Bug-Hunt Ledger:** Fixed real-world discovery, `.pbxproj` watchOS priority, `.podspec` preamble/platform parsing, Tuist/XcodeGen pre-generation, `.xcworkspace` spacing, Swift `6.4` `swift-build -> swift-package` filtering, KMP dotted aliases & convention catalogs, Cargo workspace `cfg(ios)` members, depth-2 `.NET` MSBuild property resolution, Capacitor `ios/App/Podfile` discovery, and unified `build_common` Node package fast-fail/hint handling, locking every fix with minimized `tempfile::TempDir` regression tests ([docs/inventory/corpus-qualification-report.md](inventory/corpus-qualification-report.md)).
 
-**Exit gate (Stage 6):** `just check` passes 100% offline with zero warnings (**`205` tests**:
-`8` `cli_integration`, `12` `simctl_integration`, `13` `ecosystem_integration`, `13`
-`debug_integration`, `11` `release_automation_integration`, `94` `xdev-core`, `54`
-`xdev-runtime`), **72/72** Gate 0 PASS, **15/15** hermetic Gates 2–3 PASS, and **0 FAIL** in Gate 1; live `xsim` container/GPU boots, macOS passthrough execution, and physical USB/`Tailnet` hardware sessions remain parked.
+**Exit gate (Stage 6 & Pre-Release Suites):** Stage 6 closed with `205` offline tests (`8` `cli_integration`, `12` `simctl_integration`, `13` `ecosystem_integration`, `13` `debug_integration`, `11` `release_automation_integration`, `94` `xdev-core`, `54` `xdev-runtime`), **72/72** Gate 0 PASS, **15/15** hermetic Gates 2-3 PASS, and **0 FAIL** in Gate 1; pre-release simulator target parity across all `ProjectKind`s expanded `just check` to **`244` offline tests** (`8` `cli_integration`, `16` `simctl_integration`, `19` `ecosystem_integration`, `13` `debug_integration`, `11` `release_automation_integration`, `105` `xdev-core`, `72` `xdev-runtime`). Live non-Expo canary builds/boots, live in-guest simulator debugging, live ASC uploads, macOS passthrough execution, and hosted CI remain pending/parked.
