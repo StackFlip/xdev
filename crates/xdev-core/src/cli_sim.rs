@@ -482,6 +482,10 @@ pub(crate) fn parse_test_args(args: &[String], default_dir: &Path) -> Result<Com
         os: None,
         arch: None,
         xctest_bundle: None,
+        xctestrun: None,
+        only_testing: Vec::new(),
+        skip_testing: Vec::new(),
+        result_bundle: None,
         coverage: false,
         profdata_out: None,
         lcov_out: None,
@@ -514,6 +518,12 @@ pub(crate) fn parse_test_args(args: &[String], default_dir: &Path) -> Result<Com
         idx += consumed;
     }
 
+    if options.xctestrun.is_some() && options.xctest_bundle.is_some() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "choose either --xctestrun or --xctest-bundle",
+        ));
+    }
     Ok(Command::Test(options))
 }
 
@@ -522,17 +532,19 @@ fn apply_test_flag(
     next: Option<&String>,
     options: &mut TestOptions,
 ) -> Result<usize, XdevError> {
+    let value = || require_value(flag, next);
+    let path = || value().map(PathBuf::from).map(Some);
     match flag {
         "--coverage" => {
             options.coverage = true;
-            Ok(1)
+            return Ok(1);
         }
         "--json" => {
             options.output_format = OutputFormat::Json;
-            Ok(1)
+            return Ok(1);
         }
         "-d" | "--device" => {
-            let val = require_value(flag, next)?;
+            let val = value()?;
             if val.eq_ignore_ascii_case("generic") {
                 return Err(XdevError::new(
                     ErrorCode::InvalidArgument,
@@ -540,16 +552,10 @@ fn apply_test_flag(
                 ));
             }
             options.device = DeviceSelector::Named(val.to_owned());
-            Ok(2)
         }
-        "--os" => {
-            let val = require_value(flag, next)?;
-            options.os = Some(SimOsPlatform::parse(val)?);
-            Ok(2)
-        }
+        "--os" => options.os = Some(SimOsPlatform::parse(value()?)?),
         "--arch" => {
-            let val = require_value(flag, next)?;
-            let parsed = SimArch::parse(val)?;
+            let parsed = SimArch::parse(value()?)?;
             if parsed == SimArch::Universal {
                 return Err(XdevError::new(
                     ErrorCode::InvalidArgument,
@@ -557,33 +563,23 @@ fn apply_test_flag(
                 ));
             }
             options.arch = Some(parsed);
-            Ok(2)
         }
-        "--xctest-bundle" => {
-            let val = require_value(flag, next)?;
-            options.xctest_bundle = Some(PathBuf::from(val));
-            Ok(2)
+        "--only-testing" => options.only_testing.push(value()?.to_owned()),
+        "--skip-testing" => options.skip_testing.push(value()?.to_owned()),
+        "--xctest-bundle" => options.xctest_bundle = path()?,
+        "--xctestrun" => options.xctestrun = path()?,
+        "--result-bundle" => options.result_bundle = path()?,
+        "--profdata-out" => options.profdata_out = path()?,
+        "--lcov-out" => options.lcov_out = path()?,
+        "--junit-out" => options.junit_out = path()?,
+        _ => {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                format!("unknown flag for `xdev test`: `{flag}`"),
+            ));
         }
-        "--profdata-out" => {
-            let val = require_value(flag, next)?;
-            options.profdata_out = Some(PathBuf::from(val));
-            Ok(2)
-        }
-        "--lcov-out" => {
-            let val = require_value(flag, next)?;
-            options.lcov_out = Some(PathBuf::from(val));
-            Ok(2)
-        }
-        "--junit-out" => {
-            let val = require_value(flag, next)?;
-            options.junit_out = Some(PathBuf::from(val));
-            Ok(2)
-        }
-        _ => Err(XdevError::new(
-            ErrorCode::InvalidArgument,
-            format!("unknown flag for `xdev test`: `{flag}`"),
-        )),
     }
+    Ok(2)
 }
 
 #[cfg(test)]
@@ -650,6 +646,20 @@ mod tests {
         assert_eq!(device, "booted");
         assert_eq!(bundle_id, "dev.app.Test");
         assert_eq!(launch_args, vec!["--flag", "val"]);
+    }
+
+    #[test]
+    fn rejects_missing_values_and_conflicting_test_inputs() {
+        for flag in [
+            "--only-testing",
+            "--skip-testing",
+            "--xctestrun",
+            "--result-bundle",
+        ] {
+            assert!(parse_test_args(&vecs(&[flag, "--json"]), Path::new(".")).is_err());
+        }
+        let args = vecs(&["--xctestrun", "a.xctestrun", "--xctest-bundle", "b.xctest"]);
+        assert!(parse_test_args(&args, Path::new(".")).is_err());
     }
 
     #[test]

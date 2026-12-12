@@ -102,6 +102,7 @@ fn run_xdev_isolated_with_usbmuxd(
         .env("PATH", bin_path)
         .env("HOME", home_dir)
         .env("USBMUXD_SOCKET_ADDRESS", usbmuxd_sock)
+        .env_remove("XDEV_BUILD_DIR")
         .env_remove("XTOOLBOX_HOME")
         .env_remove("XTOOLBOX_DATA_DIR")
         .env_remove("XTOOLBOX_CACHE_DIR")
@@ -140,9 +141,10 @@ fn mock_simctl_script_body(state_dir: &Path, log_file: &Path) -> String {
         log = log_file.display()
     );
     format!(
-        "{header}{}{}\n  *)\n    echo \"unknown simctl subcommand: $sub\" >&2\n    exit 64\n    ;;\nesac\n",
+        "{header}{}{}{}\n  *)\n    echo \"unknown simctl subcommand: $sub\" >&2\n    exit 64\n    ;;\nesac\n",
         mock_simctl_lifecycle_cases(),
-        mock_simctl_app_and_test_cases()
+        mock_simctl_app_and_test_cases(),
+        mock_xctest_run()
     )
 }
 
@@ -186,7 +188,7 @@ fn mock_simctl_lifecycle_cases() -> &'static str {
 
 fn mock_simctl_app_and_test_cases() -> &'static str {
     r#"  install)
-    [ -d "$2" ] || exit 64
+    [ -d "$2" ] || [ -f "$2" ] || exit 64
     ;;
   launch)
     dev="$1"
@@ -227,6 +229,47 @@ fn mock_simctl_app_and_test_cases() -> &'static str {
     echo "Test Case '-[DemoTests testRender]' passed (0.018 seconds)."
     echo "Executed 2 tests, with 0 failures (0 unexpected) in 0.030 (0.035) seconds"
     echo "Test Suite 'All tests' passed."
+    ;;
+"#
+}
+
+fn mock_xctest_run() -> &'static str {
+    r#"  xctest)
+    [ "$1" = run ] && [ "$3" = --xctestrun ] || exit 64
+    plan="$4"
+    if [ -f "$plan" ]; then cp "$plan" "$STATE/plan.plist"; fi
+    shift 4
+    if [ -f "$STATE/summary.json" ]; then
+      bundle=""
+      while [ "$#" -gt 0 ]; do
+        case "$1" in
+          --result-bundle) shift; bundle="$1"; mkdir -p "$bundle" ;;
+          --junit) shift; printf '<testsuites name="native"/>' > "$1" ;;
+          --lcov) shift; printf 'SF:native.swift\nDA:7,1\nend_of_record\n' > "$1" ;;
+        esac
+        shift
+      done
+      if [ -n "$bundle" ]; then
+        cp "$STATE/summary.json" "$bundle/summary.json"
+      else
+        cat "$STATE/summary.json"
+      fi
+      echo 'runner diagnostic' >&2
+      exit 0
+    fi
+    if [ -f "$STATE/fail-tests" ]; then
+      cat <<'SUMMARY'
+{"schema":"xsim.xcresult.v1","run_id":"ui","status":"failed","total_count":1,
+ "passed_count":0,"failed_count":1,"skipped_count":0,"duration_ms":25,"cases":[
+ {"identifier":"DemoUITests/testFail","framework":"xcuitest","status":"failed","duration_ms":25}]}
+SUMMARY
+      echo 'DemoUITests/testFail: assertion failed' >&2
+      exit 1
+    fi
+    [ -d "$plan" ] || exit 64
+    printf 'profraw-data' > "$SIMCTL_CHILD_LLVM_PROFILE_FILE"
+    echo "Test Case '-[DemoTests testLaunch]' passed (0.012 seconds)."
+    echo "Test Case '-[DemoTests testRender]' passed (0.018 seconds)."
     ;;
 "#
 }
@@ -748,7 +791,267 @@ fn xcuitest_runner_failure_propagates_junit_and_nonzero_exit() {
     assert_eq!(ui_json["summary"]["failed"], 1);
     assert!(fs::read_to_string(&ui_junit).unwrap().contains("<failure "));
     let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
-    assert!(calls.contains(&format!("install {IPHONE_27_UDID}")));
+    assert!(calls.contains(&format!("xctest run {IPHONE_27_UDID} --xctestrun ")));
+    assert!(!calls.contains("install "));
+    assert_eq!(ui_json["summary"]["cases"][0]["framework"], "xcuitest");
+    let plan = fs::read_to_string(state_dir.join("plan.plist")).unwrap();
+    assert!(plan.contains("IsUITestBundle"));
+    assert!(plan.contains("DemoUITests-Runner.app/PlugIns/DemoUITests.xctest"));
+}
+
+const SWIFT_SUMMARY: &str = r#"{"schema":"xsim.xcresult.v1","run_id":"swift","status":"passed",
+    "total_count":1,"passed_count":1,"failed_count":0,"skipped_count":0,"duration_ms":13,
+    "cases":[{"identifier":"Demo/testSwift","name":"testSwift","framework":"swift-testing",
+              "status":"passed","duration_ms":11}],"coverage":{"lines_hit":1,"line_coverage_pct":50.0}}"#;
+
+#[cfg(unix)]
+#[test]
+fn xtoolbox_plan_forwards_filters_and_preserves_native_reports() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(root).unwrap();
+    let wrapper = bin.join("xtoolbox");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = simctl ] || exit 64\nshift\nexec '{}' \"$@\"\n",
+        simctl.display()
+    );
+    write_executable(&wrapper, &script).unwrap();
+    fs::write(state.join("summary.json"), SWIFT_SUMMARY).unwrap();
+    let plan = root.join("Demo Suite.xctestrun");
+    fs::write(&plan, "fixture plan").unwrap();
+    let result = root.join("out/tests.xcresult");
+    let junit = root.join("out/tests.xml");
+    let lcov = root.join("out/tests.lcov");
+    let out = run_xdev_isolated(
+        &[
+            "test",
+            root.to_str().unwrap(),
+            "-d",
+            IPHONE_26_UDID,
+            "--xctestrun",
+            plan.to_str().unwrap(),
+            "--only-testing",
+            "Demo",
+            "--skip-testing",
+            "Demo/no",
+            "--only-testing",
+            "UI",
+            "--skip-testing",
+            "UI/skip",
+            "--result-bundle",
+            result.to_str().unwrap(),
+            "--junit-out",
+            junit.to_str().unwrap(),
+            "--lcov-out",
+            lcov.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&wrapper),
+        &bin,
+        &home,
+    )
+    .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stderr, [] as [u8; 0]);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["summary"]["coverage"]["lines_hit"], 1);
+    assert_eq!(report["summary"]["cases"][0]["framework"], "swift-testing");
+    assert_eq!(report["warnings"], serde_json::json!([]));
+    assert_eq!(report["result_bundle"], result.to_str().unwrap());
+    assert_eq!(report["junit_path"], junit.to_str().unwrap());
+    assert_eq!(report["lcov_path"], lcov.to_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(junit).unwrap(),
+        r#"<testsuites name="native"/>"#
+    );
+    let native = fs::read_to_string(lcov).unwrap();
+    assert!(native.contains("SF:native.swift"));
+    let log = fs::read_to_string(state.join("calls.log")).unwrap();
+    assert!(log.contains("Demo Suite.xctestrun --only-testing Demo --only-testing UI --skip-testing Demo/no --skip-testing UI/skip --result-bundle"));
+    assert!(log.contains("--coverage --json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn swift_executable_synthesizes_a_contained_plan_and_parses_stdout() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    fs::write(state.join("summary.json"), SWIFT_SUMMARY).unwrap();
+    let swift = dir.path().join("SwiftTests");
+    write_executable(&swift, "#!/bin/sh\nexit 64\n").unwrap();
+    let out = run_xdev_isolated(
+        &[
+            "test",
+            dir.path().to_str().unwrap(),
+            "-d",
+            IPHONE_26_UDID,
+            "--xctest-bundle",
+            swift.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&simctl),
+        &bin,
+        &home,
+    )
+    .unwrap();
+    assert!(out.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["summary"]["cases"][0]["name"], "Demo/testSwift");
+    let plan = fs::read_to_string(state.join("plan.plist")).unwrap();
+    assert!(plan.contains("IsSwiftTesting"));
+    assert!(plan.contains("TestHostPath"));
+    assert!(plan.contains("SwiftTests"));
+    let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+    assert!(calls.contains("/.xdev/build/test-plans/"));
+    assert!(calls.contains(".xctestrun --json"));
+}
+
+#[cfg(unix)]
+#[test]
+fn zero_events_fail_even_if_the_runner_exits_successfully() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    fs::create_dir(dir.path().join("Unit.xctest")).unwrap();
+    for output in [
+        "",
+        "Test Suite 'Empty' passed.",
+        r#"{"schema":"xsim.xcresult.v1","run_id":"empty","status":"passed","total_count":0,
+        "passed_count":0,"failed_count":0,"skipped_count":0,"duration_ms":1,"cases":[]}"#,
+        r#"{"schema":"xsim.xcresult.v1","run_id":"empty","status":"failed","total_count":1,
+        "passed_count":0,"failed_count":1,"skipped_count":0,"duration_ms":1,"cases":[
+        {"identifier":"Unit/__zero_events__","name":"__zero_events__","status":"failed","framework":"xctest"}]}"#,
+    ] {
+        fs::write(state.join("summary.json"), output).unwrap();
+        let out = run_xdev_isolated(
+            &[
+                "test",
+                dir.path().to_str().unwrap(),
+                "-d",
+                IPHONE_26_UDID,
+                "--json",
+            ],
+            Some(&simctl),
+            &bin,
+            &home,
+        )
+        .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["passed"], false);
+        assert_eq!(report["summary"]["suite_passed"], false);
+        assert!(
+            report["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("zero test events")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_runs_plans_through_xcodebuild_and_bundles_through_simctl() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let xcrun = bin.join("xcrun");
+    write_executable(
+        &xcrun,
+        &format!(
+            r#"#!/bin/sh
+case "$1" in
+  simctl) shift; exec '{}' "$@" ;;
+  xcodebuild)
+    echo "$*" > '{}/xcodebuild.log'
+    echo "Test Case '-[Unit testA]' passed (0.01 seconds)." ;;
+  *) exit 64 ;;
+esac
+"#,
+            simctl.display(),
+            state.display()
+        ),
+    )
+    .unwrap();
+    let plan = dir.path().join("Demo.xctestrun");
+    fs::write(&plan, "plan").unwrap();
+    let bundle = dir.path().join("Unit.xctest");
+    fs::create_dir(&bundle).unwrap();
+    for args in [
+        vec![
+            "--xctestrun",
+            plan.to_str().unwrap(),
+            "--only-testing",
+            "Unit",
+        ],
+        vec!["--xctest-bundle", bundle.to_str().unwrap()],
+    ] {
+        let mut command = vec![
+            "test",
+            dir.path().to_str().unwrap(),
+            "-d",
+            IPHONE_26_UDID,
+            "--json",
+        ];
+        command.extend(args);
+        let out = run_xdev_isolated(&command, Some(&xcrun), &bin, &home).unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let log = fs::read_to_string(state.join("xcodebuild.log")).unwrap();
+    assert!(log.starts_with("xcodebuild test-without-building -xctestrun "));
+    assert!(log.contains(&format!(
+        "-destination id={IPHONE_26_UDID} -only-testing:Unit"
+    )));
+    let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+    assert!(calls.contains(&format!("spawn {IPHONE_26_UDID} xctest ")));
+    assert!(!calls.contains("xctest run"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_sim_install_forwards_archives_without_extracting_them() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    for name in ["Demo.ipa", "Demo.zip", "Demo.txt"] {
+        let archive = dir.path().join(name);
+        fs::write(&archive, b"mock archive").unwrap();
+        let out = run_xdev_isolated(
+            &[
+                "sim",
+                "install",
+                IPHONE_26_UDID,
+                archive.to_str().unwrap(),
+                "--json",
+            ],
+            Some(&simctl),
+            &bin,
+            &home,
+        )
+        .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if name == "Demo.txt" {
+            assert!(!out.status.success());
+        } else {
+            assert!(out.status.success());
+            assert_eq!(report["installed"], true);
+        }
+        assert_eq!(fs::read(&archive).unwrap(), b"mock archive");
+    }
+    let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("install "))
+            .count(),
+        2
+    );
+    assert!(!calls.contains("Demo.txt"));
 }
 
 #[test]

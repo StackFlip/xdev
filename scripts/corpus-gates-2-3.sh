@@ -415,6 +415,18 @@ case "$sub" in
     echo "2026-12-11 SpringBoard[100]: ready"
     echo "2026-12-11 DemoApp[9012]: booted"
     ;;
+  xctest)
+    [ "$1" = run ] && [ "$3" = --xctestrun ] && [ -d "$4" ] || exit 64
+    if [ -n "${{SIMCTL_CHILD_LLVM_PROFILE_FILE:-}}" ]; then
+      printf 'profraw-data' > "$SIMCTL_CHILD_LLVM_PROFILE_FILE"
+    fi
+    cat <<'SUMMARY'
+{{"schema":"xsim.xcresult.v1","run_id":"c29","status":"passed","total_count":2,
+ "passed_count":2,"failed_count":0,"skipped_count":0,"duration_ms":35,"cases":[
+ {{"identifier":"CountriesTests/testLaunch","framework":"xctest","status":"passed","duration_ms":12}},
+ {{"identifier":"CountriesTests/testRender","framework":"xctest","status":"passed","duration_ms":18}}]}}
+SUMMARY
+    ;;
   spawn)
     dev="$1"
     tool="$2"

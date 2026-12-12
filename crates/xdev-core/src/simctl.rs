@@ -1346,6 +1346,98 @@ pub fn is_transient_launch_error(exit_code: i32, stderr: &str) -> bool {
     TRANSIENT_LAUNCH_MARKERS.iter().any(|m| lower.contains(m))
 }
 
+impl TestOptions {
+    /// Whether the runner should collect profiles, including implicit export requests.
+    #[must_use]
+    pub const fn wants_coverage(&self) -> bool {
+        self.coverage || self.profdata_out.is_some() || self.lcov_out.is_some()
+    }
+}
+
+/// Builds the Linux `simctl xctest run` arguments for a resolved test product.
+#[must_use]
+pub fn args_xctest_run(
+    device: &str,
+    plan: &Path,
+    options: &TestOptions,
+    sdk_root: Option<&Path>,
+) -> Vec<String> {
+    let mut args = vec![
+        "xctest".to_owned(),
+        "run".to_owned(),
+        device.to_owned(),
+        "--xctestrun".to_owned(),
+        plan.display().to_string(),
+    ];
+    for (flag, ids) in [
+        ("--only-testing", &options.only_testing),
+        ("--skip-testing", &options.skip_testing),
+    ] {
+        for id in ids {
+            args.extend([flag.to_owned(), id.clone()]);
+        }
+    }
+    for (flag, path) in [
+        ("--result-bundle", &options.result_bundle),
+        ("--junit", &options.junit_out),
+        ("--lcov", &options.lcov_out),
+    ] {
+        if let Some(path) = path {
+            args.extend([flag.to_owned(), path.display().to_string()]);
+        }
+    }
+    if options.wants_coverage() {
+        args.push("--coverage".to_owned());
+    }
+    if let Some(root) = sdk_root {
+        args.extend(["--sdk-root".to_owned(), root.display().to_string()]);
+    }
+    args.push("--json".to_owned());
+    args
+}
+
+/// Builds arguments for `xcrun xcodebuild` with a prebuilt Apple test plan.
+#[must_use]
+pub fn args_macos_xcodebuild_test_without_building(
+    device: &str,
+    plan: &Path,
+    options: &TestOptions,
+) -> Vec<String> {
+    let mut args = vec![
+        "xcodebuild".to_owned(),
+        "test-without-building".to_owned(),
+        "-xctestrun".to_owned(),
+        plan.display().to_string(),
+        "-destination".to_owned(),
+        format!("id={device}"),
+    ];
+    for id in &options.only_testing {
+        args.push(format!("-only-testing:{id}"));
+    }
+    for id in &options.skip_testing {
+        args.push(format!("-skip-testing:{id}"));
+    }
+    if let Some(path) = &options.result_bundle {
+        args.extend(["-resultBundlePath".to_owned(), path.display().to_string()]);
+    }
+    if options.wants_coverage() {
+        args.extend(["-enableCodeCoverage".to_owned(), "YES".to_owned()]);
+    }
+    args
+}
+
+/// Test framework reported by the simulator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TestFramework {
+    /// Unit or integration tests.
+    Xctest,
+    /// UI automation.
+    Xcuitest,
+    /// Swift Testing executable or bundle.
+    SwiftTesting,
+}
+
 /// Outcome of an individual `XCTest` / `XCUITest` test case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1363,6 +1455,9 @@ pub enum XctestCaseStatus {
 pub struct XctestCaseResult {
     /// Full test case identifier (for example `"-[AppTests testLogin]"`).
     pub name: String,
+    /// Source framework, when provided by the runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub framework: Option<TestFramework>,
     /// Execution status.
     pub status: XctestCaseStatus,
     /// Execution duration in integer milliseconds, if reported.
@@ -1388,15 +1483,111 @@ pub struct XctestRunSummary {
     pub duration_ms: Option<u64>,
     /// Whether the overall suite reported success.
     pub suite_passed: bool,
+    /// Runner-provided coverage counts and percentages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<BTreeMap<String, serde_json::Number>>,
     /// Parsed individual test cases (bounded by [`XCTEST_CASES_MAX`]).
     pub cases: Vec<XctestCaseResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct TestRunSummary {
+    schema: String,
+    run_id: String,
+    status: XctestCaseStatus,
+    total_count: u32,
+    passed_count: u32,
+    failed_count: u32,
+    skipped_count: u32,
+    duration_ms: u64,
+    cases: Vec<TestCaseOutcome>,
+    coverage: Option<BTreeMap<String, serde_json::Number>>,
+}
+
+#[derive(serde::Deserialize)]
+struct TestCaseOutcome {
+    #[serde(default)]
+    identifier: String,
+    #[serde(default)]
+    name: String,
+    framework: TestFramework,
+    status: XctestCaseStatus,
+    duration_ms: Option<u64>,
+}
+
+/// Parses a bounded `simctl xctest run --json` summary, including unsuccessful runs.
+///
+/// # Errors
+///
+/// Rejects malformed, oversized or unsupported result schemas.
+pub fn parse_xsim_xctest_json(bytes: &[u8]) -> Result<XctestRunSummary, XdevError> {
+    if bytes.len() > SIMCTL_JSON_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "test summary exceeds size limit",
+        ));
+    }
+    let run: TestRunSummary = serde_json::from_slice(bytes).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid test summary: {err}"),
+        )
+    })?;
+    if run.schema != "xsim.xcresult.v1" || run.run_id.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "invalid test result schema or run ID",
+        ));
+    }
+    if run.cases.len() > XCTEST_CASES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "too many test cases",
+        ));
+    }
+    let mut suite_passed = run.status == XctestCaseStatus::Passed
+        && run.total_count > 0
+        && run.failed_count == 0
+        && usize::try_from(run.total_count).ok() == Some(run.cases.len())
+        && run.passed_count.checked_add(run.skipped_count) == Some(run.total_count);
+    let mut cases = Vec::with_capacity(run.cases.len());
+    for case in run.cases {
+        let name = if case.identifier.is_empty() {
+            case.name.clone()
+        } else {
+            case.identifier
+        };
+        if case.status == XctestCaseStatus::Failed
+            || case.name == "__zero_events__"
+            || name.rsplit('/').next() == Some("__zero_events__")
+            || name.is_empty()
+        {
+            suite_passed = false;
+        }
+        cases.push(XctestCaseResult {
+            name,
+            framework: Some(case.framework),
+            status: case.status,
+            duration_ms: case.duration_ms,
+        });
+    }
+    Ok(XctestRunSummary {
+        total: run.total_count,
+        passed: run.passed_count,
+        failed: run.failed_count,
+        skipped: run.skipped_count,
+        unexpected_failures: 0,
+        duration_ms: Some(run.duration_ms),
+        suite_passed,
+        coverage: run.coverage,
+        cases,
+    })
 }
 
 /// Parses `XCTest` / `XCUITest` stdout/stderr text into an [`XctestRunSummary`].
 #[must_use]
 pub fn parse_xctest_output(output: &str) -> XctestRunSummary {
     let mut summary = XctestRunSummary::default();
-    let mut saw_suite_pass = false;
     let mut saw_suite_fail = false;
     let mut exec_totals: Option<(u32, u32, u32, Option<u64>)> = None;
 
@@ -1412,23 +1603,18 @@ pub fn parse_xctest_output(output: &str) -> XctestRunSummary {
             exec_totals = Some(parsed);
             continue;
         }
-        if trimmed.starts_with("Test Suite '") {
-            if trimmed.contains("' passed") {
-                saw_suite_pass = true;
-            } else if trimmed.contains("' failed") {
-                saw_suite_fail = true;
-            }
+        if trimmed.starts_with("Test Suite '") && trimmed.contains("' failed") {
+            saw_suite_fail = true;
         }
     }
 
-    finalize_xctest_summary(&mut summary, exec_totals, saw_suite_pass, saw_suite_fail);
+    finalize_xctest_summary(&mut summary, exec_totals, saw_suite_fail);
     summary
 }
 
 fn finalize_xctest_summary(
     summary: &mut XctestRunSummary,
     exec_totals: Option<(u32, u32, u32, Option<u64>)>,
-    saw_suite_pass: bool,
     saw_suite_fail: bool,
 ) {
     if !summary.cases.is_empty() {
@@ -1455,8 +1641,7 @@ fn finalize_xctest_summary(
         summary.duration_ms = dur_ms;
     }
 
-    summary.suite_passed =
-        !saw_suite_fail && summary.failed == 0 && (saw_suite_pass || summary.total > 0);
+    summary.suite_passed = !saw_suite_fail && summary.failed == 0 && summary.total > 0;
 }
 
 fn parse_xctest_case_line(line: &str) -> Option<XctestCaseResult> {
@@ -1479,6 +1664,7 @@ fn parse_xctest_case_line(line: &str) -> Option<XctestCaseResult> {
 
     Some(XctestCaseResult {
         name: name.to_owned(),
+        framework: None,
         status,
         duration_ms,
     })
@@ -1736,6 +1922,14 @@ pub struct TestOptions {
     pub arch: Option<SimArch>,
     /// Optional explicit `.xctest` or `XCUITest` runner `.app` bundle path (`--xctest-bundle`).
     pub xctest_bundle: Option<PathBuf>,
+    /// Explicit test plan (`--xctestrun`).
+    pub xctestrun: Option<PathBuf>,
+    /// Identifiers selected by repeated `--only-testing` arguments.
+    pub only_testing: Vec<String>,
+    /// Identifiers excluded by repeated `--skip-testing` arguments.
+    pub skip_testing: Vec<String>,
+    /// Requested result directory (`--result-bundle`).
+    pub result_bundle: Option<PathBuf>,
     /// Propagate `SIMCTL_CHILD_LLVM_PROFILE_FILE` and collect `.profraw` coverage (`--coverage`).
     pub coverage: bool,
     /// Optional merged `.profdata` output path (`--profdata-out`).
@@ -1870,6 +2064,63 @@ mod tests {
         assert_eq!(rejected.code(), ErrorCode::InvalidArgument);
         assert!(rejected.message().contains("does not support architecture"));
         assert!(rejected.hint().unwrap().contains("--arch arm64"));
+    }
+
+    #[test]
+    fn test_plan_arguments_are_platform_specific() {
+        let flags = "--xctestrun A.xctestrun --skip-testing C --only-testing A --only-testing B \
+                     --skip-testing D --result-bundle tests.xcresult --junit-out out.xml \
+                     --lcov-out out.lcov --coverage";
+        let args: Vec<_> = flags.split_whitespace().map(str::to_owned).collect();
+        let crate::cli::Command::Test(opts) =
+            crate::cli_sim::parse_test_args(&args, Path::new(".")).unwrap()
+        else {
+            panic!("expected test options");
+        };
+        let plan = opts.xctestrun.as_deref().unwrap();
+        let linux = args_xctest_run("U1", plan, &opts, Some(Path::new("/sdk")));
+        let expected = "xctest run U1 --xctestrun A.xctestrun --only-testing A --only-testing B \
+                        --skip-testing C --skip-testing D --result-bundle tests.xcresult \
+                        --junit out.xml --lcov out.lcov --coverage --sdk-root /sdk --json";
+        assert_eq!(linux, expected.split_whitespace().collect::<Vec<_>>());
+        let apple = args_macos_xcodebuild_test_without_building("U1", plan, &opts);
+        let expected = "xcodebuild test-without-building -xctestrun A.xctestrun -destination id=U1 \
+                        -only-testing:A -only-testing:B -skip-testing:C -skip-testing:D \
+                        -resultBundlePath tests.xcresult -enableCodeCoverage YES";
+        assert_eq!(apple, expected.split_whitespace().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn parses_mixed_frameworks_and_rejects_silent_success() {
+        let raw = r#"{"schema":"xsim.xcresult.v1","run_id":"demo","status":"passed",
+            "total_count":3,"passed_count":2,"failed_count":0,"skipped_count":1,"duration_ms":41,
+            "cases":[{"framework":"xctest","identifier":"A/foo","status":"passed","duration_ms":10},
+                {"framework":"xcuitest","name":"bar","status":"skipped","duration_ms":0},
+                {"framework":"swift-testing","name":"baz","status":"passed","duration_ms":20}],
+            "coverage":{"lines_hit":12,"line_coverage_pct":75.0}}"#;
+        let summary = parse_xsim_xctest_json(raw.as_bytes()).unwrap();
+        assert!(summary.suite_passed);
+        assert_eq!(summary.duration_ms, Some(41));
+        assert_eq!(summary.passed, 2);
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(summary.cases[0].name, "A/foo");
+        assert_eq!(summary.cases[0].framework, Some(TestFramework::Xctest));
+        assert_eq!(summary.cases[1].framework, Some(TestFramework::Xcuitest));
+        assert_eq!(
+            summary.cases[2].framework,
+            Some(TestFramework::SwiftTesting)
+        );
+        assert_eq!(summary.coverage.unwrap()["lines_hit"].as_u64(), Some(12));
+        for bad in [
+            raw.replace("A/foo", "A/__zero_events__"),
+            raw.replace("baz", "__zero_events__"),
+            raw.replace("total_count\":3", "total_count\":0"),
+        ] {
+            assert!(!parse_xsim_xctest_json(bad.as_bytes()).unwrap().suite_passed);
+        }
+        assert!(parse_xsim_xctest_json(b"{}").is_err());
+        assert!(parse_xsim_xctest_json(raw.replace("xctest", "unknown").as_bytes()).is_err());
+        assert!(!parse_xctest_output("Test Suite 'Empty' passed.").suite_passed);
     }
 
     #[test]

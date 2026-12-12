@@ -17,13 +17,14 @@ use std::time::{Duration, Instant};
 use plist::Value;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::HostPlatform;
-use xdev_core::overlay::SafeOutputRoot;
+use xdev_core::overlay::{SafeOutputRoot, StagedFile, artifact_destination};
 use xdev_core::simctl::{
     DEFAULT_LOG_STREAM_TIMEOUT_SECS, LOG_STREAM_TIMEOUT_SECS_MAX, ResolvedSimDevice,
     SIMCTL_JSON_BYTES_MAX, SimFullInventory, SimctlDriverFlavor, SimctlExitClass, TestOptions,
     XctestRunSummary, args_boot, args_bootstatus, args_clone, args_install, args_launch, args_list,
-    args_log_stream, args_macos_log_stream, args_pair, args_shutdown, args_spawn, args_unpair,
-    is_transient_launch_error, parse_launch_pid, parse_simctl_inventory_json, parse_xctest_output,
+    args_log_stream, args_macos_log_stream, args_macos_xcodebuild_test_without_building, args_pair,
+    args_shutdown, args_spawn, args_unpair, args_xctest_run, is_transient_launch_error,
+    parse_launch_pid, parse_simctl_inventory_json, parse_xctest_output, parse_xsim_xctest_json,
     plan_simctl_command_args, render_junit_xml, resolve_sim_device,
 };
 
@@ -55,6 +56,9 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Maximum directory depth scanned when auto-discovering `.xctest` / runner `.app` bundles.
 const BUNDLE_SCAN_DEPTH_MAX: usize = 4;
+
+/// Maximum number of directory entries examined during product discovery.
+const BUNDLE_SCAN_ENTRIES_MAX: usize = 65_536;
 
 /// Maximum `llvm-cov` LCOV output size accepted in memory (`16 MiB`).
 const LCOV_BYTES_MAX: usize = 16 * 1024 * 1024;
@@ -172,7 +176,7 @@ pub struct XctestReport {
     pub passed: bool,
     /// Resolved simulator device used to run the suite.
     pub simulator: ResolvedSimDevice,
-    /// Executed `.xctest` or `XCUITest` runner bundle path.
+    /// Selected test plan, executable or bundle path.
     pub xctest_bundle: PathBuf,
     /// Parsed `XCTest` / `XCUITest` summary and individual test case results.
     pub summary: XctestRunSummary,
@@ -189,6 +193,9 @@ pub struct XctestReport {
     /// Written `JUnit` XML report path when `--junit-out` was supplied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub junit_path: Option<PathBuf>,
+    /// Result directory written by the runner.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_bundle: Option<PathBuf>,
     /// Non-fatal diagnostic warnings (for example optional `llvm-profdata` absent).
     pub warnings: Vec<String>,
 }
@@ -468,11 +475,11 @@ impl SimctlBackend {
         })
     }
 
-    /// Validates and installs an `.app` bundle onto `device` via `simctl install`.
+    /// Installs an `.app` directory or, on Linux, an unencrypted `.ipa` or `.zip` archive.
     ///
     /// # Errors
     ///
-    /// Returns [`XdevError`] if `app_path` is missing/not a directory or `simctl install` fails.
+    /// Returns [`XdevError`] if the input is missing, unsupported or `simctl install` fails.
     pub fn install_app(&self, device: &str, app_path: &Path) -> Result<(), XdevError> {
         if !app_path.exists() {
             return Err(XdevError::new(
@@ -483,11 +490,24 @@ impl SimctlBackend {
                 ),
             ));
         }
-        if !app_path.is_dir() {
+        let extension = app_path
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default();
+        let bundle = app_path.is_dir() && extension.eq_ignore_ascii_case("app");
+        let archive = self.driver != SimctlDriverFlavor::Xcrun
+            && app_path.is_file()
+            && (extension.eq_ignore_ascii_case("ipa") || extension.eq_ignore_ascii_case("zip"));
+        if !bundle && !archive {
+            let expected = if self.driver == SimctlDriverFlavor::Xcrun {
+                "an .app directory"
+            } else {
+                "an .app directory or unencrypted .ipa or .zip file"
+            };
             return Err(XdevError::new(
                 ErrorCode::InvalidArgument,
                 format!(
-                    "`simctl install` requires a `.app` bundle directory, got: {}",
+                    "simctl install requires {expected}, got {}",
                     app_path.display()
                 ),
             ));
@@ -597,58 +617,97 @@ impl SimctlBackend {
     ) -> Result<XctestReport, XdevError> {
         let inventory = self.list_inventory()?;
         let simulator = resolve_sim_device(&inventory, &options.device, options.os, options.arch)?;
-        let _boot = self.boot_if_needed(&simulator.device.udid)?;
-        let bundle_path = resolve_xctest_bundle(options, env)?;
-
-        let spawn_spec = prepare_xctest_spawn(self, &simulator.device.udid, &bundle_path)?;
-        let want_coverage =
-            options.coverage || options.profdata_out.is_some() || options.lcov_out.is_some();
-        let cov_ctx = if want_coverage {
-            Some(prepare_coverage_dir(&options.project_dir, env)?)
+        let product = resolve_xctest_bundle(options, env)?;
+        prepare_test_outputs(&product, options)?;
+        let device = &simulator.device.udid;
+        self.boot_if_needed(device)?;
+        let mut runner = options.clone();
+        let junit = prepare_report(&mut runner.junit_out)?;
+        let lcov = prepare_report(&mut runner.lcov_out)?;
+        let args = self.test_command(device, &product, &runner, env)?;
+        let mut child_env = BTreeMap::new();
+        let coverage = if options.wants_coverage() {
+            let ctx = prepare_coverage_dir(&options.project_dir, env)?;
+            child_env.insert("SIMCTL_CHILD_LLVM_PROFILE_FILE".to_owned(), ctx.2.clone());
+            Some(ctx)
         } else {
             None
         };
-
-        let mut child_env = BTreeMap::new();
-        if let Some((_cov_root, profraw_dir, pattern)) = &cov_ctx {
-            let _ = profraw_dir;
-            child_env.insert("SIMCTL_CHILD_LLVM_PROFILE_FILE".to_owned(), pattern.clone());
-        }
-
-        let spawn_args = args_spawn(
-            &simulator.device.udid,
-            &spawn_spec.program,
-            &spawn_spec.args,
-        );
-        let out = self.run_captured(&spawn_args, &child_env, SIMCTL_STDOUT_BYTES_MAX)?;
+        let out = self.capture_args(&args, &child_env, SIMCTL_STDOUT_BYTES_MAX)?;
         let combined = combine_runner_output(&out.stdout, &out.stderr);
+        let summary = read_test_summary(&out.stdout, &combined, options, self.driver)?;
         if out.exit_code != 0
+            && summary.total == 0
             && matches!(
                 out.exit_class,
                 SimctlExitClass::InvalidDevice
                     | SimctlExitClass::Usage
                     | SimctlExitClass::InvalidState
             )
-            && !combined.contains("Test Case '")
-            && !combined.contains("Test Suite '")
         {
-            return Err(simctl_cmd_error(
-                "spawn xctest",
-                &simulator.device.udid,
-                &out,
+            return Err(simctl_cmd_error("test", device, &out));
+        }
+        let direct_junit = finish_report(junit, options.junit_out.as_deref())?;
+        let direct_lcov = finish_report(lcov, options.lcov_out.as_deref())?;
+        let mut report = XctestReport {
+            passed: out.exit_code == 0
+                && summary.suite_passed
+                && !combined.contains("__zero_events__"),
+            simulator,
+            xctest_bundle: product,
+            summary,
+            raw_output: redact_output(&combined),
+            profraw_files: Vec::new(),
+            profdata_path: None,
+            lcov_path: direct_lcov,
+            junit_path: direct_junit,
+            result_bundle: options.result_bundle.clone().filter(|dir| dir.is_dir()),
+            warnings: Vec::new(),
+        };
+        report.complete(options, env, coverage)?;
+        Ok(report)
+    }
+
+    fn test_command(
+        &self,
+        device: &str,
+        product: &Path,
+        options: &TestOptions,
+        env: &EnvSnapshot,
+    ) -> Result<Vec<String>, XdevError> {
+        if self.driver != SimctlDriverFlavor::Xcrun {
+            let plan = linux_test_plan(product, &resolve_build_root(&options.project_dir, env))?;
+            let args = args_xctest_run(device, &plan, options, env.xtoolbox_darwin_sdk.as_deref());
+            return Ok(self.plan_args(&args));
+        }
+        if is_test_plan(product) {
+            return Ok(args_macos_xcodebuild_test_without_building(
+                device, product, options,
             ));
         }
-
-        build_xctest_report(
-            simulator,
-            bundle_path,
-            out.exit_code,
-            &combined,
-            cov_ctx,
-            spawn_spec.coverage_binary.as_deref(),
-            options,
-            env,
-        )
+        if !options.only_testing.is_empty()
+            || !options.skip_testing.is_empty()
+            || options.result_bundle.is_some()
+        {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "macOS test filters and result bundles require an .xctestrun plan",
+            ));
+        }
+        let bundle = if product.extension().is_some_and(|ext| ext == "app") {
+            self.install_app(device, product)?;
+            test_plugins(product)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| product.to_path_buf())
+        } else {
+            product.to_path_buf()
+        };
+        Ok(self.plan_args(&args_spawn(
+            device,
+            "xctest",
+            &[bundle.display().to_string()],
+        )))
     }
 
     fn spawn_piped(
@@ -709,7 +768,16 @@ impl SimctlBackend {
         child_env: &BTreeMap<String, String>,
         max_stdout_bytes: usize,
     ) -> Result<SimctlCommandOutput, XdevError> {
-        let child = self.spawn_piped(&self.plan_args(simctl_args), child_env)?;
+        self.capture_args(&self.plan_args(simctl_args), child_env, max_stdout_bytes)
+    }
+
+    fn capture_args(
+        &self,
+        args: &[String],
+        child_env: &BTreeMap<String, String>,
+        max_stdout_bytes: usize,
+    ) -> Result<SimctlCommandOutput, XdevError> {
+        let child = self.spawn_piped(args, child_env)?;
         let capture = capture_tool(child, max_stdout_bytes, &self.program)?;
         let exit_code = capture.status.and_then(|status| status.code()).unwrap_or(1);
         Ok(SimctlCommandOutput {
@@ -964,14 +1032,16 @@ fn collect_streamed_logs(
     })
 }
 
-struct XctestSpawnSpec {
-    program: String,
-    args: Vec<String>,
-    coverage_binary: Option<PathBuf>,
+fn is_test_plan(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "xctestrun") && path.is_file()
 }
 
 fn resolve_xctest_bundle(options: &TestOptions, env: &EnvSnapshot) -> Result<PathBuf, XdevError> {
-    if let Some(explicit) = &options.xctest_bundle {
+    if let Some(explicit) = options
+        .xctestrun
+        .as_ref()
+        .or(options.xctest_bundle.as_ref())
+    {
         if !explicit.exists() {
             return Err(XdevError::new(
                 ErrorCode::ProjectNotFound,
@@ -984,7 +1054,7 @@ fn resolve_xctest_bundle(options: &TestOptions, env: &EnvSnapshot) -> Result<Pat
     let build_root = resolve_build_root(&options.project_dir, env);
     let roots = [build_root, options.project_dir.clone()];
     for root in &roots {
-        if let Some(found) = scan_for_xctest_bundle(root, 0) {
+        if let Some(found) = scan_for_xctest_bundle(root) {
             return Ok(found);
         }
     }
@@ -992,90 +1062,133 @@ fn resolve_xctest_bundle(options: &TestOptions, env: &EnvSnapshot) -> Result<Pat
     Err(XdevError::new(
         ErrorCode::ProjectNotFound,
         format!(
-            "no `.xctest` or `-Runner.app` bundle found under {}",
+            "no test plan or compiled test bundle found under {}",
             options.project_dir.display()
         ),
     )
-    .with_hint("pass `--xctest-bundle <path>` pointing to a compiled `.xctest` or `XCUITest` runner `.app`"))
+    .with_hint("pass --xctestrun <plan> or --xctest-bundle <bundle or Swift Testing executable>"))
 }
 
-fn scan_for_xctest_bundle(dir: &Path, depth: usize) -> Option<PathBuf> {
-    if depth > BUNDLE_SCAN_DEPTH_MAX || !dir.is_dir() {
+fn scan_for_xctest_bundle(dir: &Path) -> Option<PathBuf> {
+    let mut remaining = BUNDLE_SCAN_ENTRIES_MAX;
+    scan_test_products(dir, 0, &mut remaining)
+}
+
+fn scan_test_products(dir: &Path, depth: usize, remaining: &mut usize) -> Option<PathBuf> {
+    if depth > BUNDLE_SCAN_DEPTH_MAX || *remaining == 0 || !dir.is_dir() {
         return None;
     }
-    let entries = fs::read_dir(dir).ok()?;
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.ends_with(".xctest") || name_str.ends_with("-Runner.app") {
-                return Some(path);
-            }
-            if name_str != "node_modules" && !name_str.starts_with('.') {
-                subdirs.push(path);
-            }
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .ok()?
+        .take(*remaining)
+        .inspect(|_| *remaining = remaining.saturating_sub(1))
+        .flatten()
+        .filter(|entry| {
+            !entry.file_name().to_string_lossy().starts_with('.')
+                && entry.file_name() != "node_modules"
+                && !entry.path().is_symlink()
+        })
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    if let Some(plan) = paths.iter().find(|path| is_test_plan(path)) {
+        return Some(plan.clone());
+    }
+    paths.retain(|path| path.is_dir());
+    for path in &paths {
+        if path.extension().is_some_and(|ext| ext == "xctest")
+            || (path.extension().is_some_and(|ext| ext == "app") && !test_plugins(path).is_empty())
+        {
+            return Some(path.clone());
         }
     }
-    subdirs.sort();
-    for sub in subdirs {
-        if let Some(found) = scan_for_xctest_bundle(&sub, depth + 1) {
-            return Some(found);
-        }
-    }
-    None
+    paths
+        .iter()
+        .find_map(|sub| scan_test_products(sub, depth + 1, remaining))
 }
 
-fn prepare_xctest_spawn(
-    backend: &SimctlBackend,
-    device_udid: &str,
-    bundle_path: &Path,
-) -> Result<XctestSpawnSpec, XdevError> {
-    let is_app = bundle_path
-        .extension()
+fn linux_test_plan(product: &Path, build_root: &Path) -> Result<PathBuf, XdevError> {
+    if is_test_plan(product) {
+        return Ok(product.to_path_buf());
+    }
+    let product_path = fs::canonicalize(product).map_err(|err| XdevError::io(product, &err))?;
+    let mut plan = plist::Dictionary::new();
+    if product_path.is_file() {
+        add_test_target(&mut plan, &product_path, None)?;
+    } else if product_path.extension().is_some_and(|ext| ext == "xctest") {
+        let nested_host = product_path
+            .parent()
+            .filter(|p| p.ends_with("PlugIns"))
+            .and_then(Path::parent)
+            .filter(|p| p.extension().is_some_and(|ext| ext == "app"));
+        let Some(host) = nested_host else {
+            return Ok(product.to_path_buf());
+        };
+        add_test_target(&mut plan, host, Some(&product_path))?;
+    } else if product_path.extension().is_some_and(|ext| ext == "app") {
+        for plugin in test_plugins(&product_path) {
+            add_test_target(&mut plan, &product_path, Some(&plugin))?;
+        }
+    }
+    if plan.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "expected a test plan, .xctest, Swift Testing executable or .app with PlugIns/*.xctest",
+        ));
+    }
+    let mut xml = Vec::new();
+    Value::Dictionary(plan)
+        .to_writer_xml(&mut xml)
+        .map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("cannot encode test plan: {err}"),
+            )
+        })?;
+    let root = SafeOutputRoot::open_or_create(build_root)?.open_subdir(Path::new("test-plans"))?;
+    let dest = unique_path(root.path(), "plan").with_added_extension("xctestrun");
+    root.write_if_changed(&dest, &xml)
+}
+
+fn add_test_target(
+    plan: &mut plist::Dictionary,
+    host: &Path,
+    bundle: Option<&Path>,
+) -> Result<(), XdevError> {
+    let target = bundle
+        .unwrap_or(host)
+        .file_stem()
         .and_then(OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
-    if !is_app {
-        return Ok(XctestSpawnSpec {
-            program: "xctest".to_owned(),
-            args: vec![bundle_path.to_string_lossy().into_owned()],
-            coverage_binary: find_bundle_executable(bundle_path),
-        });
+        .ok_or_else(|| XdevError::new(ErrorCode::InvalidArgument, "invalid test target name"))?;
+    let mut fields = plist::Dictionary::new();
+    fields.insert("TestHostPath".into(), host.display().to_string().into());
+    if let Some(path) = bundle {
+        fields.insert("TestBundlePath".into(), path.display().to_string().into());
+        let ui = host
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.ends_with("-Runner"))
+            || target.ends_with("UITests");
+        fields.insert("IsUITestBundle".into(), ui.into());
+    } else {
+        fields.insert("IsSwiftTesting".into(), true.into());
     }
-
-    backend.install_app(device_udid, bundle_path)?;
-    if let Some(plugin_xctest) = find_plugins_xctest(bundle_path) {
-        return Ok(XctestSpawnSpec {
-            program: "xctest".to_owned(),
-            args: vec![plugin_xctest.to_string_lossy().into_owned()],
-            coverage_binary: find_bundle_executable(&plugin_xctest)
-                .or_else(|| find_bundle_executable(bundle_path)),
-        });
-    }
-
-    let exec_path = find_bundle_executable(bundle_path);
-    Ok(XctestSpawnSpec {
-        program: "xctest".to_owned(),
-        args: vec![bundle_path.to_string_lossy().into_owned()],
-        coverage_binary: exec_path,
-    })
+    plan.insert(target.to_owned(), fields.into());
+    Ok(())
 }
 
-fn find_plugins_xctest(app_bundle: &Path) -> Option<PathBuf> {
-    let plugins = app_bundle.join("PlugIns");
-    let entries = fs::read_dir(&plugins).ok()?;
-    let mut matches: Vec<PathBuf> = entries
+fn test_plugins(app: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(app.join("PlugIns")) else {
+        return Vec::new();
+    };
+    let mut plugins: Vec<_> = entries
+        .take(BUNDLE_SCAN_ENTRIES_MAX)
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension()
-                .and_then(OsStr::to_str)
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("xctest"))
-        })
+        .filter(|path| path.extension().is_some_and(|ext| ext == "xctest") && path.is_dir())
         .collect();
-    matches.sort();
-    matches.into_iter().next()
+    plugins.sort();
+    plugins
 }
 
 /// Reads `(app_name, bundle_identifier)` from a simulator `.app` bundle's `Info.plist`.
@@ -1199,128 +1312,190 @@ fn unique_path(parent: &Path, name: &str) -> PathBuf {
     parent.join(format!(".{name}.{}.{seq}", std::process::id()))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "assembles XctestReport cleanly after simulator spawn completes"
-)]
-fn build_xctest_report(
-    simulator: ResolvedSimDevice,
-    xctest_bundle: PathBuf,
-    exit_code: i32,
-    raw_output: &str,
-    cov_ctx: Option<(SafeOutputRoot, SafeOutputRoot, String)>,
-    coverage_binary: Option<&Path>,
-    options: &TestOptions,
-    env: &EnvSnapshot,
-) -> Result<XctestReport, XdevError> {
-    let mut summary = parse_xctest_output(raw_output);
-    for case in &mut summary.cases {
-        case.name = redact_output(&case.name);
+fn prepare_test_outputs(product: &Path, options: &TestOptions) -> Result<(), XdevError> {
+    let mut destinations = Vec::new();
+    for path in [
+        &options.junit_out,
+        &options.lcov_out,
+        &options.profdata_out,
+        &options.result_bundle,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let dest = artifact_destination(product, path)?;
+        if destinations
+            .iter()
+            .any(|prior: &PathBuf| dest.starts_with(prior) || prior.starts_with(&dest))
+        {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "overlapping test output paths",
+            ));
+        }
+        destinations.push(dest);
     }
-    let passed = exit_code == 0
-        && summary.failed == 0
-        && (summary.suite_passed
-            || (summary.total == 0 && !raw_output.to_ascii_lowercase().contains("failed")));
-
-    let raw_output = redact_output(raw_output);
-    let mut warnings = Vec::new();
-    let coverage = match cov_ctx {
-        Some((cov_root, profraw_dir, _)) => finalize_coverage_artifacts(
-            &cov_root,
-            &profraw_dir,
-            options,
-            coverage_binary,
-            env,
-            &mut warnings,
-        )?,
-        None => CoverageArtifacts {
-            profraw_files: Vec::new(),
-            profdata_path: None,
-            lcov_path: None,
-        },
-    };
-
-    let junit_path = write_optional_junit(options, &xctest_bundle, &summary)?;
-    Ok(XctestReport {
-        passed,
-        simulator,
-        xctest_bundle,
-        summary,
-        raw_output,
-        profraw_files: coverage.profraw_files,
-        profdata_path: coverage.profdata_path,
-        lcov_path: coverage.lcov_path,
-        junit_path,
-        warnings,
-    })
-}
-
-struct CoverageArtifacts {
-    profraw_files: Vec<PathBuf>,
-    profdata_path: Option<PathBuf>,
-    lcov_path: Option<PathBuf>,
-}
-
-fn finalize_coverage_artifacts(
-    cov_root: &SafeOutputRoot,
-    profraw_root: &SafeOutputRoot,
-    options: &TestOptions,
-    coverage_binary: Option<&Path>,
-    env: &EnvSnapshot,
-    warnings: &mut Vec<String>,
-) -> Result<CoverageArtifacts, XdevError> {
-    let profraw_files = collect_profraw_files(profraw_root.path())?;
-    if profraw_files.is_empty() {
-        warnings
-            .push("coverage requested, but no `.profraw` profile files were emitted".to_owned());
-        return Ok(CoverageArtifacts {
-            profraw_files,
-            profdata_path: None,
-            lcov_path: None,
-        });
+    if let Some(path) = &options.result_bundle {
+        prepare_result_bundle(path)?;
     }
-
-    let search_dirs = search_dirs_with_swift(env);
-    let Some(llvm_profdata) = find_executable_in_dirs(&search_dirs, "llvm-profdata") else {
-        warnings.push(
-            "`llvm-profdata` not found on PATH; collected `.profraw` files without merging `.profdata`"
-                .to_owned(),
-        );
-        return Ok(CoverageArtifacts {
-            profraw_files,
-            profdata_path: None,
-            lcov_path: None,
-        });
-    };
-
-    let profdata_target = options
-        .profdata_out
-        .clone()
-        .unwrap_or_else(|| cov_root.path().join("coverage.profdata"));
-    run_llvm_profdata_merge(&llvm_profdata, &profraw_files, &profdata_target)?;
-
-    let mut lcov_written = None;
-    if let Some(lcov_dest) = &options.lcov_out {
-        if let Some(llvm_cov) = find_executable_in_dirs(&search_dirs, "llvm-cov") {
-            let binary_target = coverage_binary.unwrap_or_else(|| {
-                options
-                    .xctest_bundle
-                    .as_deref()
-                    .unwrap_or_else(|| cov_root.path())
-            });
-            let lcov_bytes = run_llvm_cov_lcov(&llvm_cov, &profdata_target, binary_target)?;
-            write_file_atomic(lcov_dest, &lcov_bytes)?;
-            lcov_written = Some(lcov_dest.clone());
-        } else {
-            warnings.push("`llvm-cov` not found on PATH; skipped `--lcov-out` export".to_owned());
+    for dest in destinations {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
         }
     }
+    Ok(())
+}
 
-    Ok(CoverageArtifacts {
-        profraw_files,
-        profdata_path: Some(profdata_target),
-        lcov_path: lcov_written,
-    })
+fn prepare_result_bundle(path: &Path) -> Result<(), XdevError> {
+    if path.is_symlink()
+        || (path.exists() && !fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none()))
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "use a fresh result bundle directory",
+        ));
+    }
+    Ok(())
+}
+
+// Keep a previous report intact until the runner has produced a replacement.
+fn prepare_report(path: &mut Option<PathBuf>) -> Result<Option<StagedFile>, XdevError> {
+    let Some(dest) = path else { return Ok(None) };
+    if !dest.exists() && !dest.is_symlink() {
+        return Ok(None);
+    }
+    let (stage, _) = StagedFile::create(dest)?;
+    *dest = stage.path().to_path_buf();
+    Ok(Some(stage))
+}
+
+fn finish_report(
+    stage: Option<StagedFile>,
+    dest: Option<&Path>,
+) -> Result<Option<PathBuf>, XdevError> {
+    let Some(dest) = dest else { return Ok(None) };
+    let path = stage.as_ref().map_or(dest, StagedFile::path);
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return Ok(None);
+    }
+    if let Some(stage) = stage {
+        stage.publish(dest)?;
+    }
+    Ok(Some(dest.to_path_buf()))
+}
+
+fn read_test_summary(
+    stdout: &str,
+    combined: &str,
+    options: &TestOptions,
+    driver: SimctlDriverFlavor,
+) -> Result<XctestRunSummary, XdevError> {
+    if driver != SimctlDriverFlavor::Xcrun {
+        if stdout.trim_start().starts_with('{') {
+            return parse_xsim_xctest_json(stdout.as_bytes());
+        }
+        if let Some(dir) = &options.result_bundle {
+            let path = dir.join("summary.json");
+            if path.is_file() && !path.is_symlink() {
+                let mut bytes = Vec::new();
+                File::open(&path)
+                    .and_then(|file| {
+                        file.take(SIMCTL_JSON_BYTES_MAX as u64 + 1)
+                            .read_to_end(&mut bytes)
+                    })
+                    .map_err(|err| XdevError::io(&path, &err))?;
+                return parse_xsim_xctest_json(&bytes);
+            }
+        }
+    }
+    Ok(parse_xctest_output(combined))
+}
+
+impl XctestReport {
+    fn complete(
+        &mut self,
+        options: &TestOptions,
+        env: &EnvSnapshot,
+        coverage: Option<(SafeOutputRoot, SafeOutputRoot, String)>,
+    ) -> Result<(), XdevError> {
+        for case in &mut self.summary.cases {
+            case.name = redact_output(&case.name);
+        }
+        if self.summary.total == 0
+            || self.raw_output.contains("__zero_events__")
+            || self
+                .summary
+                .cases
+                .iter()
+                .any(|case| case.name.ends_with("__zero_events__"))
+        {
+            self.warnings.push("zero test events recorded".to_owned());
+        }
+        if options.result_bundle.is_some() && self.result_bundle.is_none() {
+            self.warnings
+                .push("runner did not write a result bundle".to_owned());
+        }
+        if self.junit_path.is_none() {
+            self.junit_path = write_optional_junit(options, &self.xctest_bundle, &self.summary)?;
+        }
+        if let Some((root, profiles, _)) = coverage {
+            self.profraw_files = collect_profraw_files(profiles.path())?;
+            self.finalize_coverage(&root, options, env)?;
+        }
+        Ok(())
+    }
+
+    fn finalize_coverage(
+        &mut self,
+        root: &SafeOutputRoot,
+        options: &TestOptions,
+        env: &EnvSnapshot,
+    ) -> Result<(), XdevError> {
+        if self.profraw_files.is_empty() {
+            let missing_lcov = self.lcov_path.is_none()
+                && (options.lcov_out.is_some() || self.summary.coverage.is_none());
+            if options.profdata_out.is_some() || missing_lcov {
+                self.warnings.push(
+                    "coverage requested, but no local `.profraw` profile files were emitted"
+                        .to_owned(),
+                );
+            }
+            return Ok(());
+        }
+        let dirs = search_dirs_with_swift(env);
+        let Some(llvm_profdata) = find_executable_in_dirs(&dirs, "llvm-profdata") else {
+            self.warnings
+                .push("`llvm-profdata` missing, collected profiles without merging".to_owned());
+            return Ok(());
+        };
+        let profile = options
+            .profdata_out
+            .clone()
+            .unwrap_or_else(|| root.path().join("coverage.profdata"));
+        run_llvm_profdata_merge(&llvm_profdata, &self.profraw_files, &profile)?;
+        if let Some(dest) = &options.lcov_out
+            && self.lcov_path.is_none()
+        {
+            let binary = test_plugins(&self.xctest_bundle)
+                .iter()
+                .find_map(|bundle| find_bundle_executable(bundle))
+                .or_else(|| find_bundle_executable(&self.xctest_bundle));
+            if let Some(llvm_cov) = find_executable_in_dirs(&dirs, "llvm-cov") {
+                let target = binary.as_deref().unwrap_or(&self.xctest_bundle);
+                let bytes = run_llvm_cov_lcov(&llvm_cov, &profile, target)?;
+                write_file_atomic(dest, &bytes)?;
+                self.lcov_path = Some(dest.clone());
+            } else {
+                self.warnings
+                    .push("`llvm-cov` missing, skipped `--lcov-out` export".to_owned());
+            }
+        }
+        self.profdata_path = Some(profile);
+        Ok(())
+    }
 }
 
 fn collect_profraw_files(dir: &Path) -> Result<Vec<PathBuf>, XdevError> {
@@ -1523,6 +1698,98 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn test_products_preserve_host_paths_and_skip_generated_plans() {
+        let dir = TempDir::new().unwrap();
+        let build = dir.path().join(".xdev/build");
+        let host = dir.path().join("Demo & App.app");
+        let plugin = host.join("PlugIns/AppTests.xctest");
+        fs::create_dir_all(&plugin).unwrap();
+        for input in [&plugin, &host] {
+            let path = linux_test_plan(input, &build).unwrap();
+            assert!(path.starts_with(build.canonicalize().unwrap()));
+            let doc = Value::from_file(path).unwrap();
+            let target = doc.as_dictionary().unwrap()["AppTests"]
+                .as_dictionary()
+                .unwrap();
+            assert_eq!(
+                target["TestHostPath"].as_string(),
+                host.canonicalize().unwrap().to_str()
+            );
+            assert_eq!(
+                target["TestBundlePath"].as_string(),
+                plugin.canonicalize().unwrap().to_str()
+            );
+            assert_eq!(target["IsUITestBundle"].as_boolean(), Some(false));
+        }
+        fs::create_dir(host.join("PlugIns/DemoUITests.xctest")).unwrap();
+        let path = linux_test_plan(&host, &build).unwrap();
+        let doc = Value::from_file(path).unwrap();
+        let targets = doc.as_dictionary().unwrap();
+        assert_eq!(targets.len(), 2);
+        let ui = targets["DemoUITests"].as_dictionary().unwrap();
+        assert_eq!(ui["IsUITestBundle"].as_boolean(), Some(true));
+        assert_eq!(scan_for_xctest_bundle(&build), None);
+        assert_eq!(scan_for_xctest_bundle(dir.path()), Some(host));
+        let bare = build.join("Unit.xctest");
+        fs::create_dir(&bare).unwrap();
+        assert_eq!(linux_test_plan(&bare, &build).unwrap(), bare);
+        let explicit = build.join("Product.xctestrun");
+        fs::write(&explicit, b"fixture").unwrap();
+        assert_eq!(scan_for_xctest_bundle(&build), Some(explicit.clone()));
+        assert_eq!(linux_test_plan(&explicit, &build).unwrap(), explicit);
+    }
+
+    #[test]
+    fn generated_plans_reject_symlink_escapes_and_stale_results() {
+        let dir = TempDir::new().unwrap();
+        let build = dir.path().join(".xdev/build");
+        let outside = dir.path().join("node_modules");
+        fs::create_dir_all(&build).unwrap();
+        fs::create_dir(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, build.join("test-plans")).unwrap();
+        let swift = dir.path().join("SwiftSuite");
+        fs::write(&swift, b"runner").unwrap();
+        assert!(linux_test_plan(&swift, &build).is_err());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        let results = dir.path().join("old.xcresult");
+        fs::create_dir(&results).unwrap();
+        fs::write(results.join("summary.json"), b"old").unwrap();
+        assert!(prepare_result_bundle(&results).is_err());
+        let dest = dir.path().join("old.lcov");
+        fs::write(&dest, b"previous").unwrap();
+        let mut path = Some(dest.clone());
+        let staged = prepare_report(&mut path).unwrap();
+        assert_eq!(finish_report(staged, Some(&dest)).unwrap(), None);
+        assert_eq!(fs::read(dest).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn install_rejects_invalid_products_before_invoking_simctl() {
+        let dir = TempDir::new().unwrap();
+        let mut backend = SimctlBackend::for_macos_xcrun(dir.path().join("unused"));
+        for name in ["Demo.ipa", "Demo.zip", "Demo.app", "Demo.txt"] {
+            let path = dir.path().join(name);
+            fs::write(&path, b"file").unwrap();
+            assert_eq!(
+                backend.install_app("U1", &path).unwrap_err().code(),
+                ErrorCode::InvalidArgument
+            );
+        }
+        backend.driver = SimctlDriverFlavor::Direct;
+        for name in ["Demo.app", "Demo.txt"] {
+            let path = dir.path().join(name);
+            assert_eq!(
+                backend.install_app("U1", &path).unwrap_err().code(),
+                ErrorCode::InvalidArgument
+            );
+        }
+        assert_eq!(
+            backend.install_app("U1", dir.path()).unwrap_err().code(),
+            ErrorCode::InvalidArgument
+        );
+    }
 
     #[test]
     fn tool_spawn_retries_busy_executables_and_interrupts_only() {

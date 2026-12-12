@@ -813,6 +813,9 @@ fn write_human_xctest(report: &XctestReport, stdout: &mut dyn Write) -> io::Resu
     if let Some(lcov) = &report.lcov_path {
         writeln!(stdout, "lcov: {}", lcov.display())?;
     }
+    if let Some(bundle) = &report.result_bundle {
+        writeln!(stdout, "result bundle: {}", bundle.display())?;
+    }
     if let Some(junit) = &report.junit_path {
         writeln!(stdout, "junit: {}", junit.display())?;
     }
