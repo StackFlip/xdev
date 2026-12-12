@@ -921,7 +921,7 @@ USAGE:\n\
   xdev run:ios [dir] [options]\n\
   xdev start [dir] [options]\n\
   xdev sim <list|boot|shutdown|clone|pair|unpair|install|launch|logs> ... [--json]\n\
-  xdev test [dir] [--device <sim>] [--os <os>] [--arch x86_64|arm64] [--xctest-bundle <path>] [--coverage] [--profdata-out <path>] [--lcov-out <path>] [--junit-out <path>] [--json]\n\
+  xdev test [dir] [--device <sim>] [--os <os>] [--arch x86_64|arm64] [--xctestrun <path>] [--xctest-bundle <path>] [--only-testing <id>] [--skip-testing <id>] [--result-bundle <dir>] [--coverage] [--profdata-out <path>] [--lcov-out <path>] [--junit-out <path>] [--json]\n\
   xdev xcodebuild [args...]\n\
   xdev fastlane <lane> [dir] [--json]\n\
   xdev carthage <bootstrap|update|plan> [dir] [--json]\n\
@@ -936,10 +936,10 @@ USAGE:\n\
   xdev --help | --version\n\
 \n\
 DEBUG SUBCOMMANDS (Stage 5.2):\n\
-  xdev debug lldb         Managed LLDB with isolated libpython (usb|tailnet|simulator)\n\
+  xdev debug lldb         Managed LLDB with isolated libpython (usb|tailnet|simulator) + simctl debugserver (probe|lldb-config|serve)\n\
   xdev debug tailnet      iOS >= 27 wireless RemotePairing deploy with 0600 pairing check\n\
   xdev debug symbolicate  Local .ips/.crash symbolication via Mach-O UUID + llvm-symbolizer\n\
-  xdev debug inspector    WebKit/WKWebView/RN loopback Web Inspector hook (127.0.0.1)\n\
+  xdev debug inspector    WebKit Remote Web Inspector via simctl web_inspector (targets|eval|dom|navigate|console)\n\
   xdev debug profile      Guest perf_event_open hook or folded stacks -> SVG flamegraph\n\
   xdev debug network      Zero-proxy loopback network capture & fault/mock rule validation\n\
   xdev debug no-xcode     Experimental sdk-free TBD v4 link-stub workspace inside .xdev/build\n\

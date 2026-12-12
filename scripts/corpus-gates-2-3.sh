@@ -427,6 +427,26 @@ case "$sub" in
  {{"identifier":"CountriesTests/testRender","framework":"xctest","status":"passed","duration_ms":18}}]}}
 SUMMARY
     ;;
+  web_inspector)
+    echo '{{"targets":[]}}'
+    ;;
+  debugserver)
+    case "$1" in
+      probe)
+        echo '{{"udid":"'$2'","pid":4242,"attach_supported":true,"arch":"x86_64","ostype":"iossimulator","protocol":"gdb-rsp-v1","swift_demangle":true}}'
+        ;;
+      lldb-config)
+        echo '{{"udid":"'$2'","port":2158,"arch":"x86_64","commands":["platform select remote-ios","gdb-remote 127.0.0.1:2158"]}}'
+        ;;
+      serve)
+        echo '{{"listen":"127.0.0.1:2158","packets_served":0,"killed":false}}'
+        ;;
+      *)
+        echo "unknown debugserver action: $1" >&2
+        exit 64
+        ;;
+    esac
+    ;;
   spawn)
     dev="$1"
     tool="$2"
