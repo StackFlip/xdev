@@ -113,27 +113,54 @@ impl serde::Serialize for RedactedSecret {
 /// Redacts lines or assignments containing sensitive credential, pairing-key, or token markers.
 #[must_use]
 pub fn redact_sensitive_text(input: &str) -> String {
-    const MARKERS: [&str; 11] = [
+    const MARKERS: &[&str] = &[
         "privatekey",
-        "private_key",
-        "pairing_key",
+        "pairingkey",
         "remotepairing",
+        "pairingrecord",
+        "pairingdata",
+        "escrowbag",
+        "hostcertificate",
+        "rootcertificate",
         "secret",
         "password",
-        "session_token",
-        "auth_token",
-        "xdev_remote_cache_token",
-        "apple_id",
-        "-----begin",
+        "token",
+        "appleid",
+        "authorization",
+        "cookie",
+        "apikey",
+        "authkey",
+        "mobileprovision",
+        "provisioningprofile",
+        "verificationcode",
+        "2facode",
     ];
     let mut lines = Vec::new();
+    let mut block_end = None;
+    let mut continuation = false;
     for line in input.lines() {
         let lower = line.to_ascii_lowercase();
-        if MARKERS.iter().any(|marker| lower.contains(marker)) {
-            lines.push(REDACTED_PLACEHOLDER.to_owned());
-        } else {
-            lines.push(line.to_owned());
+        let key = lower.replace(['_', '-', ' '], "");
+        if lower.contains("-----begin ") {
+            block_end = Some("-----end ");
+        } else if lower.contains("<data>") {
+            block_end = Some("</data>");
         }
+        let sensitive = block_end.is_some()
+            || continuation
+            || MARKERS.iter().any(|marker| key.contains(marker))
+            || lower.contains("bearer ");
+        continuation =
+            sensitive && (line.trim_end().ends_with([':', '=']) || lower.ends_with("</key>"));
+        if block_end.is_some_and(|end| lower.contains(end)) {
+            block_end = None;
+            continuation = false;
+        }
+        lines.push(if sensitive {
+            REDACTED_PLACEHOLDER
+        } else {
+            line
+        });
     }
     lines.join("\n")
 }
@@ -238,6 +265,8 @@ impl PrivatePythonRuntime {
             Some(prev) => format!("{lib_str}:{prev}"),
             None => lib_str.into_owned(),
         };
+        #[cfg(target_os = "macos")]
+        env.insert("DYLD_LIBRARY_PATH".to_owned(), ld_value.clone());
         env.insert("LD_LIBRARY_PATH".to_owned(), ld_value);
         env.insert("PYTHONNOUSERSITE".to_owned(), "1".to_owned());
         env
@@ -297,8 +326,15 @@ pub enum LldbAttachTarget {
     },
 }
 
+fn serialize_commands<S: serde::Serializer>(
+    commands: &[String],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(redact_sensitive_text(&commands.join("\n")).lines())
+}
+
 /// Options controlling generated `LLDB` initialization commands.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LldbScriptOptions {
     /// Optional iOS `SysRoot` directory containing device `Symbols` for fast module loading.
     pub sysroot: Option<PathBuf>,
@@ -309,9 +345,18 @@ pub struct LldbScriptOptions {
     /// `target.memory-module-load-level` value (`"minimal"` by default).
     pub memory_module_load_level: String,
     /// Additional user `LLDB` commands appended after connect/attach.
+    #[serde(serialize_with = "serialize_commands")]
     pub extra_commands: Vec<String>,
     /// Whether to run `LLDB` in batch mode (`--batch`).
     pub batch_mode: bool,
+}
+
+impl fmt::Debug for LldbScriptOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LldbScriptOptions")
+            .field("extra_commands", &RedactedSecret)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LldbScriptOptions {
@@ -328,7 +373,7 @@ impl Default for LldbScriptOptions {
 }
 
 /// Planned `LLDB` debugging session including isolated Python env and generated script path.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LldbSessionPlan {
     /// Resolved `lldb` executable path.
     pub lldb_bin: PathBuf,
@@ -349,9 +394,18 @@ pub struct LldbSessionPlan {
     /// Generated `LLDB` script path inside [`SafeOutputRoot`].
     pub init_script_path: PathBuf,
     /// Ordered `LLDB` script commands written to `init_script_path`.
+    #[serde(serialize_with = "serialize_commands")]
     pub init_commands: Vec<String>,
     /// Final argument vector passed to `lldb`.
     pub lldb_args: Vec<String>,
+}
+
+impl fmt::Debug for LldbSessionPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LldbSessionPlan")
+            .field("init_commands", &RedactedSecret)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Validates an [`LldbAttachTarget`] including `Tailnet` iOS `>= 27` and loopback constraints.
@@ -2584,8 +2638,22 @@ pub enum NetworkFaultKind {
     DelayMs(u32),
 }
 
+fn serialize_headers<S: serde::Serializer>(
+    headers: &BTreeMap<String, String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(headers.iter().map(|(name, value)| {
+        let safe = if redact_sensitive_text(name) == REDACTED_PLACEHOLDER {
+            REDACTED_PLACEHOLDER.to_owned()
+        } else {
+            redact_sensitive_text(value)
+        };
+        (name, safe)
+    }))
+}
+
 /// Declarative zero-proxy network mock / fault rule.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkMockRule {
     /// Stable rule identifier.
     pub id: String,
@@ -2602,10 +2670,19 @@ pub struct NetworkMockRule {
     pub status_code: Option<u16>,
     /// Deterministic response headers (`BTreeMap`).
     #[serde(default)]
+    #[serde(serialize_with = "serialize_headers")]
     pub response_headers: BTreeMap<String, String>,
     /// Optional inline mocked response body.
     #[serde(default)]
     pub response_body: Option<String>,
+}
+
+impl fmt::Debug for NetworkMockRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NetworkMockRule")
+            .field("response_headers", &RedactedSecret)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Zero-proxy network capture and mocking hook configuration.
@@ -2764,7 +2841,20 @@ pub fn serialize_network_capture_config_json(
     cfg: &NetworkCaptureConfig,
 ) -> Result<String, XdevError> {
     validate_network_capture_config(cfg)?;
-    serde_json::to_string_pretty(cfg).map_err(|err| {
+    // Only the private hook input needs the original headers. Reports use redacted serde output.
+    let mut wire = serde_json::to_value(cfg)
+        .map_err(|err| XdevError::new(ErrorCode::IoError, err.to_string()))?;
+    if let Some(rules) = wire
+        .get_mut("mock_rules")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (item, rule) in rules.iter_mut().zip(&cfg.mock_rules) {
+            if let Some(headers) = item.get_mut("response_headers") {
+                *headers = serde_json::json!(rule.response_headers);
+            }
+        }
+    }
+    serde_json::to_string_pretty(&wire).map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
             format!("failed serializing network capture config: {err}"),
@@ -3342,7 +3432,7 @@ pub enum NoXcodeSourceKind {
 }
 
 /// Parsed CLI options for `xdev debug lldb`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DebugLldbOptions {
     /// Project root directory used to resolve default `.xdev/build/`.
     pub project_dir: PathBuf,
@@ -3377,6 +3467,7 @@ pub struct DebugLldbOptions {
     /// Optional explicit private `libpython` `PYTHONHOME`.
     pub python_home: Option<PathBuf>,
     /// Additional `LLDB` commands appended to the init script.
+    #[serde(serialize_with = "serialize_commands")]
     pub extra_commands: Vec<String>,
     /// Whether to pass `--batch` to `LLDB`.
     pub batch_mode: bool,
@@ -3384,6 +3475,14 @@ pub struct DebugLldbOptions {
     pub dry_run: bool,
     /// Human or JSON output mode.
     pub output_format: OutputFormat,
+}
+
+impl fmt::Debug for DebugLldbOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DebugLldbOptions")
+            .field("extra_commands", &RedactedSecret)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parsed CLI options for `xdev debug tailnet`.
@@ -3779,6 +3878,44 @@ exports:
                 .unwrap_err()
                 .code(),
             ErrorCode::StageUnimplemented
+        );
+    }
+
+    #[test]
+    fn redacts_multiline_keys_pairing_data_and_http_credentials() {
+        let raw = "ok\n-----BEGIN PRIVATE KEY-----\nopaque1\n-----END PRIVATE KEY-----\n<key>PairingKey</key>\n<data>\nopaque2\n</data>\nAuthorization: Basic opaque3\nSet-Cookie: opaque4\nXDEV_REMOTE_CACHE_TOKEN=opaque5\nok";
+        let clean = redact_sensitive_text(raw);
+        assert!(!clean.contains("opaque"));
+        assert!(clean.starts_with("ok\n"));
+        assert!(clean.ends_with("\nok"));
+        let opts = LldbScriptOptions {
+            extra_commands: vec![raw.to_owned()],
+            ..LldbScriptOptions::default()
+        };
+        assert!(!serde_json::to_string(&opts).unwrap().contains("opaque"));
+        assert!(!format!("{opts:?}").contains("opaque"));
+    }
+
+    #[test]
+    fn private_network_hook_headers_are_excluded_from_reports() {
+        let rule: NetworkMockRule = serde_json::from_str(r#"{"id":"r1","url_pattern":"*","status_code":200,"response_headers":{"aUthoRization":"opaque","Content-Type":"text/plain"}}"#).unwrap();
+        let cfg = NetworkCaptureConfig {
+            device_udid: "test".into(),
+            bundle_id: None,
+            listen_host: "127.0.0.1".into(),
+            capture_output_path: None,
+            max_capture_bytes: 128,
+            redact_auth_headers: true,
+            mock_rules: vec![rule],
+        };
+        let report = serde_json::to_string(&cfg).unwrap();
+        assert!(report.contains("text/plain"));
+        assert!(!report.contains("opaque"));
+        assert!(!format!("{cfg:?}").contains("opaque"));
+        assert!(
+            serialize_network_capture_config_json(&cfg)
+                .unwrap()
+                .contains("opaque")
         );
     }
 }

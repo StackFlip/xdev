@@ -1125,7 +1125,7 @@ fn emit_asm_spm_target(
 ) -> Result<(), XdevError> {
     let source_target = app_root.path().join("Sources").join(&target.name);
     let inc = source_target.join("include");
-    fs::create_dir_all(&inc).map_err(|err| XdevError::io(&inc, &err))?;
+    app_root.open_subdir(&inc)?;
 
     let mut include_dirs = BTreeSet::new();
     for root in roots {
@@ -1309,7 +1309,7 @@ fn emit_c_family_spm_target(
 ) -> Result<(), XdevError> {
     let source_target = ctx.app_root.path().join("Sources").join(&target.name);
     let include_dir = source_target.join("include");
-    fs::create_dir_all(&include_dir).map_err(|err| XdevError::io(&include_dir, &err))?;
+    ctx.app_root.open_subdir(&include_dir)?;
 
     if let Some(sh) = &target.swift_header {
         let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
@@ -2077,7 +2077,7 @@ fn emit_podspec_asm_target(
 ) -> Result<(), XdevError> {
     let source_target = app_root.path().join("Sources").join(&target.name);
     let inc = source_target.join("include");
-    fs::create_dir_all(&inc).map_err(|err| XdevError::io(&inc, &err))?;
+    app_root.open_subdir(&inc)?;
     for rel in &target.sources {
         let src = spec_base.join(rel);
         let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;

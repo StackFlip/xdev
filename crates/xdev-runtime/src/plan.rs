@@ -91,8 +91,9 @@ pub fn plan_project_build(
         .clone()
         .unwrap_or_else(|| project_dir.join(".xdev/build"));
     let cache_path = build_dir.join("fingerprint-cache.json");
-    let cache_hit = NativeBuildCache::load_or_empty(&cache_path)
-        .is_ok_and(|cache| cache.lookup_valid(&fingerprint.sha256).is_some());
+    let cache_hit = configuration == BuildConfiguration::Debug
+        && NativeBuildCache::load_or_empty(&cache_path)
+            .is_ok_and(|cache| cache.lookup_valid(&fingerprint.sha256).is_some());
 
     let mut report = BuildPlanReport {
         project,
@@ -214,17 +215,13 @@ fn populate_pbx_metadata(search_dir: &Path, report: &mut BuildPlanReport) {
     };
     if let Some(target) = meta.primary_ios_app_target(None) {
         report.app_name = Some(target.name.clone());
-        if let Some(debug) = target
-            .configurations
-            .get("Debug")
-            .or_else(|| target.configurations.values().next())
-        {
+        if let Some(settings) = target.settings(report.fingerprint.configuration) {
             report
                 .bundle_identifier
-                .clone_from(&debug.bundle_identifier);
+                .clone_from(&settings.bundle_identifier);
             report
                 .deployment_target
-                .clone_from(&debug.deployment_target);
+                .clone_from(&settings.deployment_target);
         }
     }
     if report.deployment_target.is_none() {
@@ -242,15 +239,11 @@ fn populate_nitro_ui_plan(
         && let Ok(meta) = read_pbxproj(&pbx_path)
     {
         let chosen = meta
-            .primary_ios_app_target(Some(&cfg.ios.scheme))
+            .primary_ios_app_target(Some(cfg.ios.target.as_deref().unwrap_or(&cfg.ios.scheme)))
             .or_else(|| meta.primary_ios_app_target(None));
         if let Some(t) = chosen {
             report.app_name = Some(t.name.clone());
-            if let Some(d) = t
-                .configurations
-                .get("Debug")
-                .or_else(|| t.configurations.values().next())
-            {
+            if let Some(d) = t.settings(report.fingerprint.configuration) {
                 report.bundle_identifier.clone_from(&d.bundle_identifier);
                 report.deployment_target.clone_from(&d.deployment_target);
             }

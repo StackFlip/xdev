@@ -854,9 +854,7 @@ fn store_podspec_lock(
             format!("failed encoding podspec lockfile: {err}"),
         )
     })?;
-    let tmp_path = parent.join(format!("podspecs.lock.json.tmp.{}", std::process::id()));
-    fs::write(&tmp_path, json).map_err(|err| XdevError::io(&tmp_path, &err))?;
-    fs::rename(&tmp_path, lock_path).map_err(|err| XdevError::io(lock_path, &err))
+    crate::overlay::StagedFile::write(lock_path, &json)
 }
 
 fn read_sibling_package_version(podspec_path: &Path) -> Option<String> {
@@ -1424,7 +1422,8 @@ pub fn evaluate_podspec_with_ruby(
         ));
     }
     let mut cmd = Command::new(ruby_bin);
-    cmd.arg("-e")
+    cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN")
+        .arg("-e")
         .arg(RUBY_PODSPEC_STUB)
         .arg("--")
         .arg(podspec_path)
@@ -1450,7 +1449,7 @@ pub fn evaluate_podspec_with_ruby(
 
     let (status, stdout, stderr) = wait_with_timeout(&mut child, podspec_path, RUBY_EVAL_TIMEOUT)?;
     if !status.success() {
-        let stderr_text = String::from_utf8_lossy(&stderr);
+        let stderr_text = crate::debug::redact_sensitive_text(&String::from_utf8_lossy(&stderr));
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
             format!(

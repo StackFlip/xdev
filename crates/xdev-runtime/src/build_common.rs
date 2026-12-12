@@ -15,13 +15,13 @@ use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
 use xdev_core::macho::{
-    CPU_TYPE_ARM64, CPU_TYPE_X86_64, RpathAuditReport, verify_app_rpath_dependencies,
+    CPU_TYPE_ARM64, CPU_TYPE_X86_64, RpathAuditReport, verify_app_rpath_for_cpu,
 };
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
     MetroHostMode, ProjectKind, RebundlePolicy, RunIosOptions,
 };
-use xdev_core::overlay::SafeOutputRoot;
+use xdev_core::overlay::{SafeOutputRoot, StagingDir, retry_interrupted};
 use xdev_core::pbxproj::{PbxProjectMetadata, read_pbxproj};
 use xdev_core::plist_util::patch_simulator_app_info_plist;
 use xdev_core::simctl::{ResolvedSimDevice, SimArch, SimFullInventory, resolve_sim_device};
@@ -314,6 +314,89 @@ fn resolve_sim_device_for_host(
     resolve_sim_device(inventory, &options.device, options.sim_os, None)
 }
 
+pub(crate) fn validate_app_name(name: &str) -> Result<(), XdevError> {
+    if Path::new(name).file_name() != Some(OsStr::new(name)) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "app name must be a filename",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn configured_subdir(base: &str, configuration: BuildConfiguration) -> PathBuf {
+    match configuration {
+        BuildConfiguration::Debug => PathBuf::from(base),
+        BuildConfiguration::Release => PathBuf::from(format!("{base}-release")),
+    }
+}
+
+// Codegen, overlay and index paths are shared by all targets in one build root.
+pub(crate) fn lock_build(root: &SafeOutputRoot) -> Result<fs::File, XdevError> {
+    let path = root.assert_contained(Path::new("native-build.lock"))?;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|err| XdevError::io(&path, &err))?;
+    retry_interrupted(|| file.lock()).map_err(|err| XdevError::io(&path, &err))?;
+    Ok(file)
+}
+
+pub(crate) fn reset_generated(root: &SafeOutputRoot, relative: &str) -> Result<(), XdevError> {
+    let path = root.assert_contained(Path::new(relative))?;
+    let result = if path.is_dir() {
+        fs::remove_dir_all(&path)
+    } else {
+        fs::remove_file(&path)
+    };
+    match result {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(XdevError::io(&path, &err)),
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn require_bundle(path: &Path) -> Result<(), XdevError> {
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "bundler did not produce a non-empty file at {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn cache_app_path(
+    build_dir: &Path,
+    fingerprint: &str,
+    name: &str,
+) -> Result<PathBuf, XdevError> {
+    validate_app_name(name)?;
+    let root = SafeOutputRoot::open_or_create(build_dir)?;
+    let dir = xdev_core::fingerprint::fingerprint_app_dir(root.path(), fingerprint);
+    root.assert_contained(&dir.join(format!("{name}.app")))
+}
+
+pub(crate) fn cache_matches_target(
+    hit: &xdev_core::fingerprint::CachedBuildEntry,
+    build_dir: &Path,
+    target: LinuxBuildTarget,
+) -> bool {
+    cache_app_path(build_dir, &hit.fingerprint, &hit.app_name).is_ok_and(|expected| {
+        expected == hit.app_bundle_path
+            && !expected.join("Info.plist").is_symlink()
+            && !expected.join(&hit.app_name).is_symlink()
+            && verify_rpath_for_target(&expected, &hit.app_name, target).is_ok()
+    })
+}
+
 /// Prepares a simulator `.app` bundle by optionally stripping stale `main.jsbundle`, patching
 /// `Info.plist` for `iphonesimulator`, and applying ad-hoc Mach-O code signatures.
 ///
@@ -326,18 +409,18 @@ pub fn prepare_simulator_app_bundle(
     target: LinuxBuildTarget,
     strip_dev_jsbundle: bool,
 ) -> Result<(), XdevError> {
+    validate_app_name(app_name)?;
+    let root = SafeOutputRoot::open_or_create(app_bundle_path)?;
+    let plist_path = root.assert_contained(Path::new("Info.plist"))?;
     if strip_dev_jsbundle {
-        let stale_js = app_bundle_path.join("main.jsbundle");
-        if stale_js.is_file() {
-            fs::remove_file(&stale_js).map_err(|err| XdevError::io(&stale_js, &err))?;
-        }
+        reset_generated(&root, "main.jsbundle")?;
+        reset_generated(&root, "main.hbc")?;
     }
-    let plist_path = app_bundle_path.join("Info.plist");
     let raw_plist = fs::read(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?;
     let patched =
         patch_simulator_app_info_plist(&raw_plist, target == LinuxBuildTarget::SimulatorX86_64)?;
     if patched != raw_plist {
-        fs::write(&plist_path, patched).map_err(|err| XdevError::io(&plist_path, &err))?;
+        root.write_if_changed(&plist_path, &patched)?;
     }
     let _sign_report = adhoc_sign_app_bundle(app_bundle_path, app_name, target.cputype())?;
     Ok(())
@@ -393,7 +476,8 @@ pub fn verify_rpath_for_target(
     app_name: &str,
     target: LinuxBuildTarget,
 ) -> Result<RpathAuditReport, XdevError> {
-    let rpath_audit = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
+    validate_app_name(app_name)?;
+    let rpath_audit = verify_app_rpath_for_cpu(app_bundle_path, app_name, Some(target.cputype()))?;
     if !rpath_audit.missing_libraries.is_empty() {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
@@ -616,6 +700,7 @@ pub fn run_checked_cmd(
     extra_env: &[(&str, &str)],
 ) -> Result<(), XdevError> {
     let mut cmd = Command::new(program);
+    cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN");
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -650,6 +735,7 @@ pub fn capture_checked_cmd(
     cwd: &Path,
 ) -> Result<Vec<u8>, XdevError> {
     let output = Command::new(program)
+        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -661,7 +747,8 @@ pub fn capture_checked_cmd(
             )
         })?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr =
+            xdev_core::debug::redact_sensitive_text(&String::from_utf8_lossy(&output.stderr));
         return Err(XdevError::new(
             ErrorCode::IoError,
             format!("{} failed: {}", program.display(), stderr.trim()),
@@ -1078,13 +1165,41 @@ pub fn copy_app_bundle_to(src_app: &Path, dst_app: &Path) -> Result<(), XdevErro
             format!("app bundle missing: {}", src_app.display()),
         ));
     }
-    if fs::canonicalize(src_app).ok() == fs::canonicalize(dst_app).ok() && dst_app.exists() {
+    let src = fs::canonicalize(src_app).map_err(|err| XdevError::io(src_app, &err))?;
+    let invalid = || {
+        XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "unsafe or overlapping app destination: {}",
+                dst_app.display()
+            ),
+        )
+    };
+    if !dst_app.is_symlink() && fs::canonicalize(dst_app).is_ok_and(|path| path == src) {
         return Ok(());
     }
-    if dst_app.exists() {
-        fs::remove_dir_all(dst_app).map_err(|err| XdevError::io(dst_app, &err))?;
+    let dest = xdev_core::overlay::artifact_destination(&src, dst_app)?;
+    let parent = dest.parent().ok_or_else(invalid)?;
+    let existing_app = dest
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        && dest.join("Info.plist").is_file();
+    if dest.exists()
+        && !existing_app
+        && !fs::read_dir(&dest).is_ok_and(|mut entries| entries.next().is_none())
+    {
+        return Err(invalid());
     }
-    copy_dir_recursive(src_app, dst_app)
+    let stage = StagingDir::create(parent)?;
+    let next = stage.path().join("bundle");
+    copy_dir_recursive(&src, &next)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if dest.exists() {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        return renameat_with(CWD, &next, CWD, &dest, RenameFlags::EXCHANGE)
+            .map_err(|err| XdevError::io(&dest, &err.into()));
+    }
+    fs::rename(&next, &dest).map_err(|err| XdevError::io(&dest, &err))
 }
 
 /// Recursively copies `src_dir` to `dst_dir` (preserving symlinks on Unix).
@@ -1093,6 +1208,17 @@ pub fn copy_app_bundle_to(src_app: &Path, dst_app: &Path) -> Result<(), XdevErro
 ///
 /// Returns [`XdevError`] on filesystem copy failure.
 pub fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), XdevError> {
+    copy_app_tree(src_dir, dst_dir, 0)
+}
+
+fn copy_app_tree(src_dir: &Path, dst_dir: &Path, depth: usize) -> Result<(), XdevError> {
+    const DEPTH_MAX: usize = 64;
+    if depth > DEPTH_MAX || dst_dir.is_symlink() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "unsafe app copy destination or nesting depth",
+        ));
+    }
     fs::create_dir_all(dst_dir).map_err(|err| XdevError::io(dst_dir, &err))?;
     let entries = fs::read_dir(src_dir).map_err(|err| XdevError::io(src_dir, &err))?;
     for entry_res in entries {
@@ -1103,9 +1229,15 @@ pub fn copy_dir_recursive(src_dir: &Path, dst_dir: &Path) -> Result<(), XdevErro
         if meta.file_type().is_symlink() {
             copy_symlink_entry(&src_path, &dst_path)?;
         } else if meta.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
+            copy_app_tree(&src_path, &dst_path, depth + 1)?;
+        } else if meta.is_file() && !dst_path.is_symlink() {
+            retry_interrupted(|| fs::copy(&src_path, &dst_path))
+                .map_err(|err| XdevError::io(&dst_path, &err))?;
         } else {
-            fs::copy(&src_path, &dst_path).map_err(|err| XdevError::io(&dst_path, &err))?;
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "unsupported app bundle entry",
+            ));
         }
     }
     Ok(())
@@ -1119,7 +1251,8 @@ fn copy_symlink_entry(src_path: &Path, dst_path: &Path) -> Result<(), XdevError>
     }
     #[cfg(not(unix))]
     {
-        fs::copy(src_path, dst_path).map_err(|err| XdevError::io(dst_path, &err))?;
+        retry_interrupted(|| fs::copy(src_path, dst_path))
+            .map_err(|err| XdevError::io(dst_path, &err))?;
         Ok(())
     }
 }
@@ -1271,6 +1404,22 @@ pub fn discover_ios_app_target(
     fallback_name: Option<String>,
     default_deployment: &str,
 ) -> Result<DiscoveredIosTarget, XdevError> {
+    discover_configured_target(
+        project_ios,
+        requested_scheme,
+        fallback_name,
+        default_deployment,
+        BuildConfiguration::Debug,
+    )
+}
+
+pub(crate) fn discover_configured_target(
+    project_ios: &Path,
+    requested_scheme: Option<&str>,
+    fallback_name: Option<String>,
+    default_deployment: &str,
+    configuration: BuildConfiguration,
+) -> Result<DiscoveredIosTarget, XdevError> {
     let pbx_found = find_ios_pbxproj(project_ios, requested_scheme)?;
     let pbx_dir = pbx_found
         .as_ref()
@@ -1281,19 +1430,16 @@ pub fn discover_ios_app_target(
         || fallback_name.unwrap_or_else(|| "App".to_owned()),
         |t| t.name.clone(),
     );
-    let debug = chosen.and_then(|t| {
-        t.configurations
-            .get("Debug")
-            .or_else(|| t.configurations.values().next())
-    });
-    let bundle_id = debug
+    validate_app_name(&app_name)?;
+    let settings = chosen.and_then(|t| t.settings(configuration));
+    let bundle_id = settings
         .and_then(|c| c.bundle_identifier.clone())
         .unwrap_or_else(|| format!("dev.stackflip.{}", app_name.to_ascii_lowercase()));
-    let deployment_target = debug
+    let deployment_target = settings
         .and_then(|c| c.deployment_target.clone())
         .or_else(|| pbx_meta.and_then(|m| m.project_deployment_target.clone()))
         .unwrap_or_else(|| default_deployment.to_owned());
-    let info_plist_rel = debug.and_then(|c| c.info_plist_file.as_deref());
+    let info_plist_rel = settings.and_then(|c| c.info_plist_file.as_deref());
     let app_ios_src = resolve_ios_app_src_dir(project_ios, pbx_dir, &app_name, info_plist_rel)?;
     Ok(DiscoveredIosTarget {
         app_name,
@@ -1510,7 +1656,8 @@ mod tests {
     W = { isa = PBXNativeTarget; name = "Rocket.Watch"; productType = "com.apple.product-type.application"; buildConfigurationList = WL; };
     A = { isa = PBXNativeTarget; name = "Rocket.App"; productType = "com.apple.product-type.application"; buildConfigurationList = AL; };
     WL = { isa = XCConfigurationList; buildConfigurations = (WD); };
-    AL = { isa = XCConfigurationList; buildConfigurations = (AD); };
+    AL = { isa = XCConfigurationList; buildConfigurations = (AD, AR); };
+    AR = { isa = XCBuildConfiguration; name = Release; buildSettings = { INFOPLIST_FILE = "RocketRN/Info.plist"; PRODUCT_BUNDLE_IDENTIFIER = "chat.release"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; }; };
     WD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = watchos; PRODUCT_BUNDLE_IDENTIFIER = "chat.watch"; }; };
     AD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { INFOPLIST_FILE = "RocketRN/Info.plist"; IPHONEOS_DEPLOYMENT_TARGET = 16.4; PRODUCT_BUNDLE_IDENTIFIER = "chat.ios"; }; };
   };
@@ -1521,6 +1668,11 @@ mod tests {
         let target = discover_ios_app_target(&ios, None, None, "16.4").unwrap();
         assert_eq!(target.app_name, "Rocket.App");
         assert_eq!(target.bundle_id, "chat.ios");
+        let release =
+            discover_configured_target(&ios, None, None, "16.4", BuildConfiguration::Release)
+                .unwrap();
+        assert_eq!(release.bundle_id, "chat.release");
+        assert_eq!(release.deployment_target, "17.0");
         assert_eq!(target.app_ios_src, ios.join("RocketRN"));
 
         let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
@@ -1658,5 +1810,79 @@ mod tests {
             !marker.exists(),
             "pnpm canonical resolution must resolve transitive siblings without spawning node"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_copy_rejects_overlap_and_publishes_only_complete_bundles() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        let dest = dir.path().join("Output.app");
+        fs::create_dir(&app).unwrap();
+        fs::create_dir(&dest).unwrap();
+        fs::write(app.join("Info.plist"), b"new").unwrap();
+        fs::write(dest.join("Info.plist"), b"previous").unwrap();
+        fs::write(dest.join("main.hbc"), b"stale").unwrap();
+        assert!(copy_app_bundle_to(&app, dir.path()).is_err());
+        assert!(copy_app_bundle_to(&app, &app.join("nested.app")).is_err());
+        assert!(copy_app_bundle_to(&app, &app.join("deeper/nested.app")).is_err());
+        assert!(!app.join("deeper").exists());
+        let deps = dir.path().join("node_modules");
+        assert!(copy_app_bundle_to(&app, &deps.join("pkg/output.app")).is_err());
+        assert!(!deps.exists());
+        let socket = app.join("socket");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(copy_app_bundle_to(&app, &dest).is_err());
+        assert_eq!(fs::read(dest.join("Info.plist")).unwrap(), b"previous");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        drop(listener);
+        fs::remove_file(socket).unwrap();
+        copy_app_bundle_to(&app, &dest).unwrap();
+        assert_eq!(fs::read(dest.join("Info.plist")).unwrap(), b"new");
+        assert!(!dest.join("main.hbc").exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cache_rejects_other_simulator_cpu_device_and_redirected_entries() {
+        use LinuxBuildTarget::{DeviceArm64, SimulatorArm64, SimulatorX86_64};
+        let dir = TempDir::new().unwrap();
+        let build = fs::canonicalize(dir.path()).unwrap();
+        let app = cache_app_path(&build, "abc", "Demo").unwrap();
+        fs::create_dir_all(&app).unwrap();
+        let header: Vec<u8> = [
+            0xfeed_facf,
+            CPU_TYPE_ARM64,
+            0,
+            2,
+            1,
+            24,
+            0,
+            0,
+            0x32,
+            24,
+            7,
+            0,
+            0,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        fs::write(app.join("Demo"), header).unwrap();
+        fs::write(app.join("Info.plist"), b"plist").unwrap();
+        let mut hit = xdev_core::fingerprint::CachedBuildEntry {
+            fingerprint: "abc".into(),
+            app_name: "Demo".into(),
+            bundle_identifier: "dev.demo".into(),
+            app_bundle_path: app,
+            signed: true,
+        };
+        assert!(cache_matches_target(&hit, &build, SimulatorArm64));
+        assert!(!cache_matches_target(&hit, &build, SimulatorX86_64));
+        assert!(!cache_matches_target(&hit, &build, DeviceArm64));
+        hit.fingerprint = "other".into();
+        assert!(!cache_matches_target(&hit, &build, SimulatorArm64));
+        assert!(cache_app_path(&build, "abc", "../Demo").is_err());
     }
 }

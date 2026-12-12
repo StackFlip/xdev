@@ -51,6 +51,23 @@ pub struct PbxAppTarget {
     pub configurations: BTreeMap<String, PbxBuildConfig>,
 }
 
+impl PbxAppTarget {
+    /// Selects the requested configuration, retaining support for single custom configurations.
+    #[must_use]
+    pub fn settings(
+        &self,
+        configuration: crate::model::BuildConfiguration,
+    ) -> Option<&PbxBuildConfig> {
+        let name = match configuration {
+            crate::model::BuildConfiguration::Debug => "Debug",
+            crate::model::BuildConfiguration::Release => "Release",
+        };
+        self.configurations
+            .get(name)
+            .or_else(|| self.configurations.values().next())
+    }
+}
+
 /// Parsed summary of an Xcode `.xcodeproj/project.pbxproj`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PbxProjectMetadata {

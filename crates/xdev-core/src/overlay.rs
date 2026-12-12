@@ -4,10 +4,199 @@
 //! symlinks can never follow a symlink into `node_modules/` or user source files.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ErrorCode, XdevError};
+
+/// Retry an interrupted operation without restarting completed I/O.
+///
+/// # Errors
+///
+/// Returns the first non-interruption error or the last interruption after the retry limit.
+pub fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const RETRIES_MAX: usize = 32;
+    for _ in 0..RETRIES_MAX {
+        match operation() {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+    operation()
+}
+
+// Resolve aliases without following the final directory entry.
+fn resolve_slot(candidate: &Path) -> Result<PathBuf, XdevError> {
+    let invalid = || XdevError::new(ErrorCode::InvalidArgument, "invalid output path");
+    let mut ancestor = candidate.parent().ok_or_else(invalid)?;
+    while let Err(err) = fs::symlink_metadata(ancestor) {
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(XdevError::io(ancestor, &err));
+        }
+        ancestor = ancestor.parent().ok_or_else(invalid)?;
+    }
+    let real = fs::canonicalize(ancestor).map_err(|err| XdevError::io(ancestor, &err))?;
+    let suffix = candidate.strip_prefix(ancestor).map_err(|_| invalid())?;
+    if suffix.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid());
+    }
+    Ok(real.join(suffix))
+}
+
+/// Resolves a user-selected output before creating any missing parent directories.
+///
+/// # Errors
+///
+/// Rejects symlinks at the destination and writes into the input app or dependencies.
+pub fn artifact_destination(app: &Path, output: &Path) -> Result<PathBuf, XdevError> {
+    let src = fs::canonicalize(app).map_err(|err| XdevError::io(app, &err))?;
+    let absolute = std::path::absolute(output).map_err(|err| XdevError::io(output, &err))?;
+    let dest = resolve_slot(&absolute)?;
+    if dest.is_symlink()
+        || dest.starts_with(&src)
+        || src.starts_with(&dest)
+        || dest
+            .components()
+            .any(|part| part.as_os_str() == "node_modules")
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "unsafe or overlapping artifact destination: {}",
+                output.display()
+            ),
+        ));
+    }
+    Ok(dest)
+}
+
+fn create_unique<T>(
+    parent: &Path,
+    create: impl Fn(&Path) -> io::Result<T>,
+) -> Result<(PathBuf, T), XdevError> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const ATTEMPTS_MAX: usize = 64;
+    fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
+    for _ in 0..ATTEMPTS_MAX {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".xdev-stage-{}-{id}", std::process::id()));
+        match create(&path) {
+            Ok(value) => return Ok((path, value)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(XdevError::io(&path, &err)),
+        }
+    }
+    Err(XdevError::new(
+        ErrorCode::IoError,
+        "cannot reserve a unique staging path",
+    ))
+}
+
+/// Private scratch directory. Only remove directories this process successfully created.
+#[derive(Debug)]
+pub struct StagingDir(PathBuf);
+
+impl StagingDir {
+    /// Reserves a new directory under the given parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the private directory cannot be created.
+    pub fn create(parent: &Path) -> Result<Self, XdevError> {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        let (path, ()) = create_unique(parent, |path| builder.create(path))?;
+        Ok(Self(path))
+    }
+
+    /// Returns the private staging directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+/// Exclusive sibling file removed on any failure before publication.
+#[derive(Debug)]
+pub struct StagedFile {
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagedFile {
+    /// Reserves a new file in the destination directory without following existing links.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the temporary file cannot be created.
+    pub fn create(dest: &Path) -> Result<(Self, File), XdevError> {
+        let parent = dest.parent().ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::InvalidArgument,
+                "output file has no parent directory",
+            )
+        })?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let (path, file) = create_unique(parent, |path| opts.open(path))?;
+        Ok((
+            Self {
+                path,
+                published: false,
+            },
+            file,
+        ))
+    }
+
+    /// Returns the temporary file path for validation before publication.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Atomically replaces the destination with the completed file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the atomic rename fails.
+    pub fn publish(mut self, dest: &Path) -> Result<(), XdevError> {
+        fs::rename(&self.path, dest).map_err(|err| XdevError::io(dest, &err))?;
+        self.published = true;
+        Ok(())
+    }
+
+    /// Writes and syncs a complete file before replacing its destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating, writing, syncing or publishing the file fails.
+    pub fn write(dest: &Path, bytes: &[u8]) -> Result<(), XdevError> {
+        let (stage, mut file) = Self::create(dest)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| XdevError::io(dest, &err))?;
+        stage.publish(dest)
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if !self.published {
+            drop(fs::remove_file(&self.path));
+        }
+    }
+}
 
 /// Computes a clean relative path from directory `from_dir` to `to_path` without filesystem calls.
 #[must_use]
@@ -51,6 +240,16 @@ impl SafeOutputRoot {
     ///
     /// Returns [`XdevError`] if creating or canonicalizing `root` fails.
     pub fn open_or_create(root: &Path) -> Result<Self, XdevError> {
+        if root.is_symlink()
+            || root
+                .ancestors()
+                .any(|p| p.ends_with(".xdev") && p.is_symlink())
+        {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "refusing symlinked build root",
+            ));
+        }
         fs::create_dir_all(root).map_err(|err| XdevError::io(root, &err))?;
         let canonical_root = fs::canonicalize(root).map_err(|err| XdevError::io(root, &err))?;
         Ok(Self { canonical_root })
@@ -94,64 +293,37 @@ impl SafeOutputRoot {
     ///
     /// Returns [`XdevError`] if `target` escapes the canonical build root.
     pub fn assert_contained(&self, target: &Path) -> Result<PathBuf, XdevError> {
-        let candidate = if target.is_absolute() {
-            target.to_path_buf()
-        } else {
-            self.canonical_root.join(target)
-        };
-
-        for comp in candidate.components() {
-            if matches!(comp, Component::ParentDir) {
-                return Err(XdevError::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "refusing parent-traversal path outside build root: {}",
-                        target.display()
-                    ),
-                ));
-            }
-        }
-
-        // Walk up to the nearest existing ancestor and verify its canonical path stays inside root.
-        let mut ancestor = candidate.parent().unwrap_or(&candidate).to_path_buf();
-        while !ancestor.exists() {
-            let Some(parent) = ancestor.parent() else {
-                break;
-            };
-            ancestor = parent.to_path_buf();
-        }
-        let real_ancestor =
-            fs::canonicalize(&ancestor).map_err(|err| XdevError::io(&ancestor, &err))?;
-        if !real_ancestor.starts_with(&self.canonical_root) {
+        let candidate = self.checked_slot(target)?;
+        if candidate.is_symlink() {
             return Err(XdevError::new(
                 ErrorCode::InvalidArgument,
-                format!(
-                    "refusing to write outside build root ({}): {} resolves via {}",
-                    self.canonical_root.display(),
-                    target.display(),
-                    real_ancestor.display()
-                ),
+                format!("refusing symlink at output path: {}", target.display()),
             ));
         }
-
-        // Reject symlinked directory targets that point outside the build root.
-        if candidate.is_dir() {
-            let real_dir =
-                fs::canonicalize(&candidate).map_err(|err| XdevError::io(&candidate, &err))?;
-            if !real_dir.starts_with(&self.canonical_root) {
-                return Err(XdevError::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "refusing to write into symlinked directory outside build root ({}): {} resolves via {}",
-                        self.canonical_root.display(),
-                        target.display(),
-                        real_dir.display()
-                    ),
-                ));
-            }
-        }
-
         Ok(candidate)
+    }
+
+    // Canonicalize existing parents, including macOS /tmp and /var aliases. Never
+    // resolve the final slot: a header link must be replaceable even if dangling.
+    fn checked_slot(&self, target: &Path) -> Result<PathBuf, XdevError> {
+        let candidate = self.canonical_root.join(target);
+        let invalid = || {
+            XdevError::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "refusing path at or outside build root: {}",
+                    target.display()
+                ),
+            )
+        };
+        if candidate.components().any(|c| c == Component::ParentDir) {
+            return Err(invalid());
+        }
+        let resolved = resolve_slot(&candidate)?;
+        if !resolved.starts_with(self.path()) || resolved == self.path() {
+            return Err(invalid());
+        }
+        Ok(resolved)
     }
 
     /// Writes `bytes` to `target` only if changed, guaranteeing `target` never escapes the root.
@@ -160,22 +332,23 @@ impl SafeOutputRoot {
     ///
     /// Returns [`XdevError`] if containment fails or filesystem I/O fails.
     pub fn write_if_changed(&self, target: &Path, bytes: &[u8]) -> Result<PathBuf, XdevError> {
-        let dest = self.assert_contained(target)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-        }
+        let dest = self.checked_slot(target)?;
         if let Ok(meta) = fs::symlink_metadata(&dest)
-            && meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX)
+            && let Ok(file) = File::open(&dest)
         {
-            fs::remove_file(&dest).map_err(|err| XdevError::io(&dest, &err))?;
+            let mut existing = Vec::new();
+            if file
+                .take(meta.len().saturating_add(1))
+                .read_to_end(&mut existing)
+                .is_ok()
+                && existing == bytes
+            {
+                return Ok(dest);
+            }
         }
-        if dest.is_file()
-            && let Ok(existing) = fs::read(&dest)
-            && existing == bytes
-        {
-            return Ok(dest);
-        }
-        fs::write(&dest, bytes).map_err(|err| XdevError::io(&dest, &err))?;
+        StagedFile::write(&dest, bytes)?;
         Ok(dest)
     }
 
@@ -188,7 +361,7 @@ impl SafeOutputRoot {
     pub fn link_readonly(&self, source: &Path, target: &Path) -> Result<PathBuf, XdevError> {
         use std::os::unix::fs::symlink;
 
-        let dest = self.assert_symlink_slot_contained(target)?;
+        let dest = self.checked_slot(target)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
         }
@@ -207,57 +380,6 @@ impl SafeOutputRoot {
         }
         symlink(source, &dest).map_err(|err| XdevError::io(&dest, &err))?;
         Ok(dest)
-    }
-
-    #[cfg(unix)]
-    fn assert_symlink_slot_contained(&self, target: &Path) -> Result<PathBuf, XdevError> {
-        let raw = if target.is_absolute() {
-            target.to_path_buf()
-        } else {
-            self.canonical_root.join(target)
-        };
-
-        let mut normalized = PathBuf::new();
-        for comp in raw.components() {
-            match comp {
-                Component::ParentDir => {
-                    return Err(XdevError::new(
-                        ErrorCode::InvalidArgument,
-                        format!(
-                            "refusing parent-traversal path outside build root: {}",
-                            target.display()
-                        ),
-                    ));
-                }
-                Component::CurDir => {}
-                other => normalized.push(other.as_os_str()),
-            }
-        }
-
-        if !normalized.starts_with(&self.canonical_root) || normalized == self.canonical_root {
-            return Err(XdevError::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "refusing invalid symlink slot at or outside build root ({}): {}",
-                    self.canonical_root.display(),
-                    target.display()
-                ),
-            ));
-        }
-
-        let Some(parent) = normalized.parent() else {
-            return Err(XdevError::new(
-                ErrorCode::InvalidArgument,
-                format!(
-                    "symlink target has no parent directory: {}",
-                    target.display()
-                ),
-            ));
-        };
-        if parent != self.canonical_root {
-            let _ = self.assert_contained(parent)?;
-        }
-        Ok(normalized)
     }
 }
 
@@ -857,5 +979,81 @@ mod tests {
                 .code(),
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn interruption_retries_are_bounded_and_do_not_mask_other_failures() {
+        let mut calls = 0;
+        let result = retry_interrupted(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls, 2);
+        calls = 0;
+        let failure = retry_interrupted::<()>(|| {
+            calls += 1;
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(failure.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+        calls = 0;
+        let interrupted = retry_interrupted::<()>(|| {
+            calls += 1;
+            Err(io::ErrorKind::Interrupted.into())
+        });
+        assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls, 33);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_aliased_parents_but_never_writes_through_external_links() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let alias = dir.path().join("alias");
+        let private = dir.path().join("private");
+        fs::create_dir(&private).unwrap();
+        symlink(&private, &alias).unwrap();
+        let root = SafeOutputRoot::open_or_create(&alias.join("build")).unwrap();
+        let source = private.join("source");
+        fs::write(&source, b"original").unwrap();
+        let slot = alias.join("build/include/header.h");
+        root.link_readonly(&source, &slot).unwrap();
+        assert_eq!(fs::read_link(&slot).unwrap(), source);
+        assert!(root.assert_contained(&slot).is_err());
+        root.write_if_changed(&slot, b"generated").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        let hard = alias.join("build/hard");
+        fs::hard_link(&source, &hard).unwrap();
+        root.write_if_changed(&hard, b"new").unwrap();
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        symlink(&private, root.path().join("escape")).unwrap();
+        assert!(
+            root.link_readonly(&source, &alias.join("build/escape/a/b"))
+                .is_err()
+        );
+        assert!(!private.join("a").exists());
+    }
+
+    #[test]
+    fn unpublished_stages_are_exclusive_and_removed_on_drop_or_failed_publish() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("existing");
+        fs::create_dir(&dest).unwrap();
+        let (first, _) = StagedFile::create(&dest).unwrap();
+        let (second, _) = StagedFile::create(&dest).unwrap();
+        assert_ne!(first.path(), second.path());
+        let path = first.path().to_path_buf();
+        drop(first);
+        assert!(!path.exists());
+        let path = second.path().to_path_buf();
+        assert!(second.publish(&dest).is_err());
+        assert!(!path.exists());
+        assert!(dest.is_dir());
     }
 }

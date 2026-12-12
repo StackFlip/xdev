@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
-    fingerprint_app_dir,
 };
 use xdev_core::macho::RpathAuditReport;
 use xdev_core::model::{
@@ -22,9 +21,10 @@ use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
 use crate::build_common::{
-    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
-    can_reuse_native_build_cache, copy_app_bundle_to, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, prepare_simulator_app_bundle, prepend_swift_path,
+    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
+    cache_matches_target, can_reuse_native_build_cache, configured_subdir, copy_app_bundle_to,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
+    prepare_simulator_app_bundle, prepend_swift_path, require_bundle, reset_generated,
     resolve_build_root, resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
     run_xtool_build_for_triple, run_xtool_build_signed, run_xtool_dev_run, verify_rpath_for_target,
 };
@@ -313,12 +313,16 @@ fn prepare_nitro_build_session<'a>(
     run_nitro_prepare(&bun_bin, &options.project_dir)?;
     let xcodeproj_path = options.project_dir.join(&app_cfg.ios.project);
     let (app_name, bundle_id, deployment_target, info_plist_rel) =
-        resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg)?;
+        resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg, options.configuration)?;
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
     let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
-    let build_dir = resolve_build_root(&options.project_dir, env);
-    let wrapper_dir = build_dir.join(nitro_wrapper_subdir(target));
+    let root = SafeOutputRoot::open_or_create(&resolve_build_root(&options.project_dir, env))?;
+    let build_dir = root.path().to_path_buf();
+    let wrapper_dir = build_dir.join(configured_subdir(
+        nitro_wrapper_subdir(target),
+        options.configuration,
+    ));
     let cache_path = build_dir.join("fingerprint-cache.json");
     let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
     let fingerprint =
@@ -356,12 +360,18 @@ pub fn run_linux_nitro_ui_build_with_hook(
     env: &EnvSnapshot,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<NitroUiBuildReport, XdevError> {
+    let _lock = lock_build(&SafeOutputRoot::open_or_create(&resolve_build_root(
+        &options.project_dir,
+        env,
+    ))?)?;
     let mut session = prepare_nitro_build_session(options, probe, env)?;
     let need_signed_cache = session.should_install && !session.target.is_simulator();
     if can_reuse_native_build_cache(options)
         && let Some(hit) = session
             .cache
             .lookup_valid_for(&session.fingerprint, need_signed_cache)
+        && cache_matches_target(hit, &session.build_dir, session.target)
+        && (session.target.is_simulator() || !hit.app_bundle_path.join("main.hbc").exists())
     {
         return reuse_cached_nitro_build(
             options,
@@ -467,13 +477,10 @@ fn prepare_nitro_runtime_resources(
     wrapper_root: &SafeOutputRoot,
     bun_bin: &Path,
 ) -> Result<Vec<String>, XdevError> {
+    reset_generated(wrapper_root, "Resources")?;
     if options.configuration != BuildConfiguration::Release
         && options.bundler != BundlerPolicy::Skip
     {
-        let stale_hbc = wrapper_root.path().join("Resources/main.hbc");
-        if stale_hbc.is_file() {
-            fs::remove_file(&stale_hbc).map_err(|err| XdevError::io(&stale_hbc, &err))?;
-        }
         return Ok(Vec::new());
     }
     let res_root = wrapper_root.open_subdir(Path::new("Resources"))?;
@@ -492,6 +499,7 @@ fn prepare_nitro_runtime_resources(
         args.push("--release");
     }
     run_checked_cmd(bun_bin, &args, &options.project_dir, &[])?;
+    require_bundle(&bundle_out)?;
     Ok(vec!["Resources/main.hbc".to_owned()])
 }
 
@@ -522,6 +530,7 @@ fn compile_and_install_nitro_app(
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<(PathBuf, RpathAuditReport, SimLaunchOutcome), XdevError> {
+    reset_generated(wrapper_root, "xtool")?;
     let triple_opt = target.is_simulator().then(|| target.triple());
     run_xtool_build_for_triple(
         xtool_bin,
@@ -534,15 +543,14 @@ fn compile_and_install_nitro_app(
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
+    if dev_server_url.is_some() {
+        strip_stale_nitro_hbc_in_app(&built_app_path)?;
+    }
     if target.is_simulator() {
-        if dev_server_url.is_some() {
-            strip_stale_nitro_hbc_in_app(&built_app_path)?;
-        }
         prepare_simulator_app_bundle(&built_app_path, app_name, target, false)?;
     }
     let rpath_audit = verify_rpath_for_target(&built_app_path, app_name, target)?;
-    let app_bundle_path =
-        fingerprint_app_dir(build_dir, fingerprint).join(format!("{app_name}.app"));
+    let app_bundle_path = cache_app_path(build_dir, fingerprint, app_name)?;
     if target.is_simulator() {
         copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     }
@@ -756,29 +764,24 @@ fn run_nitro_prepare(bun_bin: &Path, project_dir: &Path) -> Result<(), XdevError
 fn resolve_nitro_xcode_metadata(
     xcodeproj_path: &Path,
     cfg: &NitroUiAppConfig,
+    configuration: BuildConfiguration,
 ) -> Result<(String, String, String, Option<String>), XdevError> {
     let pbx_path = xcodeproj_path.join("project.pbxproj");
     let meta = read_pbxproj(&pbx_path)?;
-    let chosen = cfg
-        .ios
-        .target
-        .as_deref()
-        .and_then(|req| meta.primary_ios_app_target(Some(req)))
+    let chosen = meta
+        .primary_ios_app_target(Some(cfg.ios.target.as_deref().unwrap_or(&cfg.ios.scheme)))
         .or_else(|| meta.primary_ios_app_target(None));
     let app_name = chosen.map_or_else(|| cfg.name.clone(), |t| t.name.clone());
-    let debug = chosen.and_then(|t| {
-        t.configurations
-            .get("Debug")
-            .or_else(|| t.configurations.values().next())
-    });
-    let bundle_id = debug
+    crate::build_common::validate_app_name(&app_name)?;
+    let settings = chosen.and_then(|t| t.settings(configuration));
+    let bundle_id = settings
         .and_then(|c| c.bundle_identifier.clone())
         .unwrap_or_else(|| format!("dev.stackflip.{}", cfg.name.to_ascii_lowercase()));
-    let deployment = debug
+    let deployment = settings
         .and_then(|c| c.deployment_target.clone())
         .or_else(|| meta.project_deployment_target.clone())
         .unwrap_or_else(|| "16.0".to_owned());
-    let info_plist = debug.and_then(|c| c.info_plist_file.clone());
+    let info_plist = settings.and_then(|c| c.info_plist_file.clone());
     Ok((app_name, bundle_id, deployment, info_plist))
 }
 

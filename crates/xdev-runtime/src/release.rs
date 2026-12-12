@@ -16,7 +16,7 @@ use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
     InstallPolicy, NetworkMode, OutputFormat, ProjectKind, RebundlePolicy, RunIosOptions,
 };
-use xdev_core::overlay::SafeOutputRoot;
+use xdev_core::overlay::{SafeOutputRoot, StagedFile, StagingDir, retry_interrupted};
 use xdev_core::release::{
     CoverageSummary, ExportMethod, IpaPackageReport, LcovRecord, REMOTE_CACHE_BYTES_MAX,
     RedactedCacheToken, ReleaseBuildOptions, ReleaseValidationReport, RemoteCacheConfig,
@@ -39,7 +39,7 @@ const MANIFEST_JSON_BYTES_MAX: u64 = 1024 * 1024;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// Explicit release, remote cache, and `RPC` environment settings captured once at process entry.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct RemoteCacheEnv {
     /// Optional `XDEV_REMOTE_CACHE_URL` base endpoint (`https://` or loopback `http://127.0.0.1`).
     pub remote_cache_url: Option<String>,
@@ -49,6 +49,15 @@ pub struct RemoteCacheEnv {
     pub xtoolbox_bin: Option<PathBuf>,
     /// Optional `XDEV_RPC_SOCKET` UNIX domain socket path override.
     pub xdev_rpc_socket: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for RemoteCacheEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteCacheEnv")
+            .field("configured", &self.remote_cache_url.is_some())
+            .field("remote_cache_token", &self.remote_cache_token)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Execution mode recorded in [`ReleaseBuildReport`].
@@ -115,23 +124,14 @@ pub fn run_release_build(
         &build_root,
     )?;
 
-    let ipa_path = options
-        .output
-        .clone()
-        .unwrap_or_else(|| build_root.join("release").join(format!("{app_name}.ipa")));
-    let pkg: IpaPackageReport = package_app_to_ipa(&bundle_to_pack, &ipa_path)?;
-
-    let validation = if options.no_verify {
-        None
+    let ipa_path = if let Some(output) = &options.output {
+        output.clone()
     } else {
-        let require_signed = options.export_method == ExportMethod::AppStore
-            && options.configuration == BuildConfiguration::Release;
-        Some(validate_release_ipa(
-            &ipa_path,
-            options.export_method,
-            require_signed,
-        )?)
+        SafeOutputRoot::open_or_create(&build_root)?
+            .assert_contained(&Path::new("release").join(format!("{app_name}.ipa")))?
     };
+    xdev_core::overlay::artifact_destination(&built_app, &ipa_path)?;
+    let (pkg, validation) = package_release(&bundle_to_pack, &ipa_path, options)?;
 
     if options.upload {
         invoke_xtoolbox_upload(&ipa_path, env, remote_env)?;
@@ -155,6 +155,35 @@ pub fn run_release_build(
         uploaded: options.upload,
         validation,
     })
+}
+
+fn package_release(
+    app: &Path,
+    dest: &Path,
+    options: &ReleaseBuildOptions,
+) -> Result<(IpaPackageReport, Option<ReleaseValidationReport>), XdevError> {
+    if dest.is_symlink() || dest.is_dir() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "unsafe output IPA path",
+        ));
+    }
+    if options.no_verify {
+        return Ok((package_app_to_ipa(app, dest)?, None));
+    }
+    let parent = dest
+        .parent()
+        .ok_or_else(|| XdevError::new(ErrorCode::InvalidArgument, "invalid IPA path"))?;
+    let stage = StagingDir::create(parent)?;
+    let archive = stage.path().join("release.ipa");
+    let mut pkg = package_app_to_ipa(app, &archive)?;
+    let require_signed = options.export_method == ExportMethod::AppStore
+        && options.configuration == BuildConfiguration::Release;
+    let mut validation = validate_release_ipa(&archive, options.export_method, require_signed)?;
+    fs::rename(&archive, dest).map_err(|err| XdevError::io(dest, &err))?;
+    dest.clone_into(&mut pkg.ipa_path);
+    dest.clone_into(&mut validation.ipa_path);
+    Ok((pkg, Some(validation)))
 }
 
 fn plan_dry_run_release_build(
@@ -330,27 +359,13 @@ fn run_ecosystem_release_build(
     Ok((rep.app_name, rep.bundle_identifier, rep.artifact_path))
 }
 
-struct StageCleanup {
-    dir: Option<PathBuf>,
-}
-
-impl Drop for StageCleanup {
-    fn drop(&mut self) {
-        if let Some(dir) = &self.dir
-            && dir.exists()
-        {
-            let _ = fs::remove_dir_all(dir).ok();
-        }
-    }
-}
-
 fn prepare_bundle_with_profile(
     src_app: &Path,
     profile_opt: Option<&Path>,
     build_root: &Path,
-) -> Result<(PathBuf, StageCleanup), XdevError> {
+) -> Result<(PathBuf, Option<StagingDir>), XdevError> {
     let Some(profile_path) = profile_opt else {
-        return Ok((src_app.to_path_buf(), StageCleanup { dir: None }));
+        return Ok((src_app.to_path_buf(), None));
     };
     if !profile_path.is_file() {
         return Err(XdevError::new(
@@ -368,22 +383,30 @@ fn prepare_bundle_with_profile(
             ),
         ));
     }
-    let stage_parent = build_root.join(format!("release-stage.{}", std::process::id()));
-    let safe_stage = SafeOutputRoot::open_or_create(&stage_parent)?;
+    let build = SafeOutputRoot::open_or_create(build_root)?;
+    let stage = StagingDir::create(build.path())?;
+    let safe_stage = SafeOutputRoot::open_or_create(stage.path())?;
     let app_name = src_app.file_name().map_or_else(
         || "App.app".to_owned(),
         |s| s.to_string_lossy().into_owned(),
     );
     let staged_app = safe_stage.path().join(&app_name);
     copy_app_bundle_to(src_app, &staged_app)?;
-    let profile_bytes = fs::read(profile_path).map_err(|err| XdevError::io(profile_path, &err))?;
+    let mut profile_bytes = Vec::new();
+    File::open(profile_path)
+        .and_then(|file| {
+            file.take(PROFILE_BYTES_MAX + 1)
+                .read_to_end(&mut profile_bytes)
+        })
+        .map_err(|err| XdevError::io(profile_path, &err))?;
+    if profile_bytes.len() as u64 != meta.len() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "provisioning profile changed during staging",
+        ));
+    }
     safe_stage.write_if_changed(&staged_app.join("embedded.mobileprovision"), &profile_bytes)?;
-    Ok((
-        staged_app,
-        StageCleanup {
-            dir: Some(stage_parent),
-        },
-    ))
+    Ok((staged_app, Some(stage)))
 }
 
 /// Resolves the `xtoolbox` executable from `XTOOLBOX_BIN`, `PATH`, or `HOME` standard locations.
@@ -424,7 +447,12 @@ fn invoke_xtoolbox_upload(
         .with_hint("install xtoolbox or set XTOOLBOX_BIN=/path/to/xtoolbox")
     })?;
     let mut cmd = Command::new(&xtoolbox_bin);
-    cmd.arg("upload").arg(ipa_path).stdin(Stdio::null());
+    cmd.arg("upload")
+        .arg(ipa_path)
+        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(home) = &env.xtoolbox_home {
         cmd.env("XTOOLBOX_HOME", home);
     }
@@ -434,21 +462,16 @@ fn invoke_xtoolbox_upload(
     if let Some(cache_dir) = &env.xtoolbox_cache_dir {
         cmd.env("XTOOLBOX_CACHE_DIR", cache_dir);
     }
-    let output = cmd.output().map_err(|err| {
+    let status = cmd.status().map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
             format!("failed running {} upload: {err}", xtoolbox_bin.display()),
         )
     })?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
         return Err(XdevError::new(
             ErrorCode::IoError,
-            format!(
-                "xtoolbox upload failed (status {}): {}",
-                output.status.code().unwrap_or(1),
-                detail.trim()
-            ),
+            format!("xtoolbox upload failed (status {status})"),
         ));
     }
     Ok(())
@@ -502,6 +525,7 @@ impl ShardCommandRunner for SimctlShardRunner {
             .collect::<Vec<&str>>()
             .join(",");
         let out = Command::new(&self.simctl_bin)
+            .env_remove("XDEV_REMOTE_CACHE_TOKEN")
             .args(["spawn", &shard.device_id, "xctest", &self.bundle_identifier])
             .env("XDEV_SHARD_INDEX", shard.shard_index.to_string())
             .env("XDEV_SHARD_TOTAL", shard.total_shards.to_string())
@@ -528,7 +552,8 @@ impl ShardCommandRunner for SimctlShardRunner {
                 "shard {} failed (exit {}): {}",
                 shard.shard_index,
                 out.status.code().unwrap_or(1),
-                String::from_utf8_lossy(&out.stderr).trim()
+                xdev_core::debug::redact_sensitive_text(&String::from_utf8_lossy(&out.stderr))
+                    .trim()
             )
         };
         Ok(ShardRunOutput {
@@ -683,7 +708,10 @@ impl FlockGuard {
             .write(true)
             .open(lock_path)
             .map_err(|err| XdevError::io(lock_path, &err))?;
-        flock(&file, FlockOperation::LockExclusive).map_err(|err| {
+        retry_interrupted(|| {
+            flock(&file, FlockOperation::LockExclusive).map_err(std::io::Error::from)
+        })
+        .map_err(|err| {
             XdevError::new(
                 ErrorCode::IoError,
                 format!("failed acquiring cache lock {}: {err}", lock_path.display()),
@@ -695,7 +723,9 @@ impl FlockGuard {
 
 impl Drop for FlockGuard {
     fn drop(&mut self) {
-        let _ = flock(&self.file, FlockOperation::Unlock).ok();
+        drop(retry_interrupted(|| {
+            flock(&self.file, FlockOperation::Unlock).map_err(std::io::Error::from)
+        }));
     }
 }
 
@@ -771,6 +801,7 @@ impl RemoteBinaryCacheClient {
         config.validate()?;
         let ureq_cfg = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(15)))
             .timeout_recv_body(Some(Duration::from_mins(10)))
             .build();
@@ -822,7 +853,12 @@ impl RemoteBinaryCacheClient {
     ) -> Result<RemoteCacheStatusReport, XdevError> {
         let local_hit = if let Some(k) = key {
             k.validate()?;
-            self.check_local_hit(k)?.is_some()
+            if self.local_cache_dir.join(k.object_path()).exists() {
+                let _lock = self.lock_entry(k)?;
+                self.check_local_hit(k)?.is_some()
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -840,6 +876,14 @@ impl RemoteBinaryCacheClient {
         })
     }
 
+    fn lock_entry(&self, key: &RemoteCacheKey) -> Result<FlockGuard, XdevError> {
+        let root = SafeOutputRoot::open_or_create(&self.local_cache_dir)?;
+        let obj = root.assert_contained(Path::new(&key.object_path()))?;
+        root.assert_contained(&append_ext(&obj, ".sha256"))?;
+        let lock_path = root.assert_contained(&append_ext(&obj, ".lock"))?;
+        FlockGuard::acquire(&lock_path)
+    }
+
     /// Pulls a verified `.tar.gz` archive for `key` into `dest_archive`, checking local cache
     /// first and failing closed on `SHA-256` mismatch or size limit violation.
     ///
@@ -852,13 +896,10 @@ impl RemoteBinaryCacheClient {
         dest_archive: &Path,
     ) -> Result<RemoteCachePullReport, XdevError> {
         key.validate()?;
-        let lock_path = self
-            .local_cache_dir
-            .join(format!("{}.lock", key.object_path()));
-        let _lock = FlockGuard::acquire(&lock_path)?;
+        let _lock = self.lock_entry(key)?;
 
         if let Some((local_path, sha256, bytes)) = self.check_local_hit(key)? {
-            copy_file_atomic(&local_path, dest_archive)?;
+            copy_file_atomic(&local_path, dest_archive, &sha256, bytes)?;
             return Ok(RemoteCachePullReport {
                 key: key.clone(),
                 hit: true,
@@ -966,9 +1007,21 @@ impl RemoteBinaryCacheClient {
         if !local_obj.is_file() || !sidecar.is_file() {
             return Ok(None);
         }
-        let expected = fs::read_to_string(&sidecar).map_err(|err| XdevError::io(&sidecar, &err))?;
+        let bytes = fs::metadata(&local_obj)
+            .map_err(|err| XdevError::io(&local_obj, &err))?
+            .len();
+        if bytes == 0 || bytes > self.config.max_entry_bytes {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                "invalid local cache archive size",
+            ));
+        }
+        let mut expected = String::new();
+        File::open(&sidecar)
+            .and_then(|file| file.take(67).read_to_string(&mut expected))
+            .map_err(|err| XdevError::io(&sidecar, &err))?;
         let want = expected.trim().to_ascii_lowercase();
-        if want.len() != 64 {
+        if expected.len() > 66 || want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(None);
         }
         let got = sha256_file_streaming(&local_obj)?;
@@ -981,9 +1034,6 @@ impl RemoteBinaryCacheClient {
                 ),
             ));
         }
-        let bytes = fs::metadata(&local_obj)
-            .map_err(|err| XdevError::io(&local_obj, &err))?
-            .len();
         Ok(Some((local_obj, got, bytes)))
     }
 
@@ -1010,21 +1060,20 @@ impl RemoteBinaryCacheClient {
         if let Some(parent) = local_obj.parent() {
             fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
         }
-        let part_path = append_ext(&local_obj, ".part");
         let object_url = format!("{base}/{}", key.object_path());
-        let dl_res = self.download_verified_archive(&object_url, &manifest, &part_path);
-        if let Err(err) = dl_res {
-            let _ = fs::remove_file(&part_path).ok();
-            return Err(err);
-        }
-
+        let stage = self.download_verified_archive(&object_url, &manifest, &local_obj)?;
+        stage.publish(&local_obj)?;
         let sidecar = append_ext(&local_obj, ".sha256");
         write_atomic_bytes(
             &sidecar,
             format!("{}\n", manifest.archive_sha256).as_bytes(),
         )?;
-        fs::rename(&part_path, &local_obj).map_err(|err| XdevError::io(&local_obj, &err))?;
-        copy_file_atomic(&local_obj, dest_archive)?;
+        copy_file_atomic(
+            &local_obj,
+            dest_archive,
+            &manifest.archive_sha256,
+            manifest.archive_bytes,
+        )?;
 
         Ok(RemoteCachePullReport {
             key: key.clone(),
@@ -1093,8 +1142,8 @@ impl RemoteBinaryCacheClient {
         &self,
         object_url: &str,
         manifest: &RemoteCacheManifest,
-        part_path: &Path,
-    ) -> Result<(), XdevError> {
+        local_obj: &Path,
+    ) -> Result<StagedFile, XdevError> {
         let mut req = self.agent.get(object_url);
         if let Some(tok) = &self.config.token {
             req = req.header("Authorization", &format!("Bearer {}", tok.expose_secret()));
@@ -1113,12 +1162,8 @@ impl RemoteBinaryCacheClient {
             ));
         }
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(part_path)
-            .map_err(|err| XdevError::io(part_path, &err))?;
+        let (stage, mut file) = StagedFile::create(local_obj)?;
+        let part_path = stage.path();
         let mut reader = resp
             .into_body()
             .into_reader()
@@ -1126,7 +1171,7 @@ impl RemoteBinaryCacheClient {
         let mut buf = vec![0u8; STREAM_BUF_BYTES].into_boxed_slice();
         let mut total: u64 = 0;
         loop {
-            let read = reader.read(&mut buf).map_err(|err| {
+            let read = retry_interrupted(|| reader.read(&mut buf)).map_err(|err| {
                 XdevError::new(
                     ErrorCode::IoError,
                     format!("cache archive read error: {err}"),
@@ -1164,7 +1209,7 @@ impl RemoteBinaryCacheClient {
                 ),
             ));
         }
-        Ok(())
+        Ok(stage)
     }
 
     fn push_to_remote(
@@ -1176,19 +1221,16 @@ impl RemoteBinaryCacheClient {
         sha256: &str,
         bytes: u64,
     ) -> Result<(), XdevError> {
-        let lock_path = self
-            .local_cache_dir
-            .join(format!("{}.lock", key.object_path()));
-        let _lock = FlockGuard::acquire(&lock_path)?;
+        let _lock = self.lock_entry(key)?;
         let local_obj = self.local_cache_dir.join(key.object_path());
-        copy_file_atomic(archive_path, &local_obj)?;
+        copy_file_atomic(archive_path, &local_obj, sha256, bytes)?;
         write_atomic_bytes(
             &append_ext(&local_obj, ".sha256"),
             format!("{sha256}\n").as_bytes(),
         )?;
 
         let object_url = format!("{base}/{}", key.object_path());
-        let file = File::open(archive_path).map_err(|err| XdevError::io(archive_path, &err))?;
+        let file = File::open(&local_obj).map_err(|err| XdevError::io(&local_obj, &err))?;
         let mut put_obj = self
             .agent
             .put(&object_url)
@@ -1301,80 +1343,41 @@ pub fn write_atomic_bytes(dest: &Path, bytes: &[u8]) -> Result<(), XdevError> {
             format!("refusing symlink at atomic output path: {}", dest.display()),
         ));
     }
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-    }
-    let tmp = append_ext(dest, &format!(".tmp.{}", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)
-        .map_err(|err| XdevError::io(&tmp, &err))?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        let _ = fs::remove_file(&tmp).ok();
-        return Err(XdevError::io(&tmp, &err));
-    }
-    drop(file);
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp).ok();
-        return Err(XdevError::io(dest, &err));
-    }
-    Ok(())
+    StagedFile::write(dest, bytes)
 }
 
-fn copy_file_atomic(src: &Path, dest: &Path) -> Result<(), XdevError> {
-    if fs::canonicalize(src).ok() == fs::canonicalize(dest).ok() && dest.exists() {
-        return Ok(());
-    }
-    if let Ok(meta) = fs::symlink_metadata(dest)
-        && meta.file_type().is_symlink()
-    {
+fn copy_file_atomic(src: &Path, dest: &Path, digest: &str, bytes: u64) -> Result<(), XdevError> {
+    if dest.is_symlink() {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            format!("refusing symlink at destination path: {}", dest.display()),
+            "refusing symlink at cache destination",
         ));
     }
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-    }
-    let tmp = append_ext(dest, &format!(".tmp.{}", std::process::id()));
-    let mut reader = File::open(src).map_err(|err| XdevError::io(src, &err))?;
-    let mut writer = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .open(&tmp)
-        .map_err(|err| XdevError::io(&tmp, &err))?;
+    let (stage, mut writer) = StagedFile::create(dest)?;
+    let mut reader = File::open(src)
+        .map_err(|err| XdevError::io(src, &err))?
+        .take(bytes.saturating_add(1));
     let mut buf = vec![0u8; STREAM_BUF_BYTES].into_boxed_slice();
     loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|err| XdevError::io(src, &err))?;
+        let n =
+            retry_interrupted(|| reader.read(&mut buf)).map_err(|err| XdevError::io(src, &err))?;
         if n == 0 {
             break;
         }
-        if let Some(chunk) = buf.get(..n)
-            && let Err(err) = writer.write_all(chunk)
-        {
-            let _ = fs::remove_file(&tmp).ok();
-            return Err(XdevError::io(&tmp, &err));
+        if let Some(chunk) = buf.get(..n) {
+            writer
+                .write_all(chunk)
+                .map_err(|err| XdevError::io(dest, &err))?;
         }
     }
-    if let Err(err) = writer.sync_all() {
-        let _ = fs::remove_file(&tmp).ok();
-        return Err(XdevError::io(&tmp, &err));
+    writer.sync_all().map_err(|err| XdevError::io(dest, &err))?;
+    if reader.limit() != 1 || sha256_file_streaming(stage.path())? != digest {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "cache archive changed during copy",
+        ));
     }
-    drop(writer);
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp).ok();
-        return Err(XdevError::io(dest, &err));
-    }
-    Ok(())
+    stage.publish(dest)
 }
 
 #[cfg(test)]
@@ -1427,5 +1430,73 @@ mod tests {
         assert_eq!(report.coverage.lines_hit, 2);
         assert_eq!(report.coverage.lines_found, 2);
         assert!(merged_path.is_file());
+    }
+
+    #[test]
+    fn failed_cache_copy_keeps_previous_output_and_removes_temporary_file() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("incoming");
+        let dst = dir.path().join("cached");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        assert!(copy_file_atomic(&src, &dst, "wrong", 3).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn cache_rejects_credential_urls_and_loopback_lookalikes_without_logging_secrets() {
+        let marker = "opaque123";
+        let token = RedactedCacheToken::new(marker).unwrap();
+        for url in [
+            "http://localhost.example.org",
+            "http://127.0.0.12:80",
+            "http://[::1].example",
+            "https://example.org/?key=opaque123",
+            "https://opaque123@example.org",
+            "https://example.org/#opaque123",
+            "https://example.org/opaque123",
+        ] {
+            let env = RemoteCacheEnv {
+                remote_cache_url: Some(url.to_owned()),
+                remote_cache_token: Some(token.clone()),
+                ..RemoteCacheEnv::default()
+            };
+            let config = RemoteCacheConfig {
+                base_url: env.remote_cache_url.clone(),
+                token: env.remote_cache_token.clone(),
+                ..RemoteCacheConfig::default()
+            };
+            let err = config.validate().unwrap_err();
+            assert!(!format!("{config:?} {env:?} {err:?}").contains(marker));
+        }
+        for url in [
+            "http://localhost:8080/path",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                RemoteCacheConfig {
+                    base_url: Some(url.into()),
+                    ..RemoteCacheConfig::default()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_staging_cleans_up_after_copy_failure() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        fs::create_dir(&app).unwrap();
+        let profile = dir.path().join("profile");
+        fs::write(&profile, b"opaque").unwrap();
+        let build = dir.path().join("build");
+        let _socket = std::os::unix::net::UnixListener::bind(app.join("socket")).unwrap();
+        assert!(prepare_bundle_with_profile(&app, Some(&profile), &build).is_err());
+        assert_eq!(fs::read_dir(&build).unwrap().count(), 0);
     }
 }

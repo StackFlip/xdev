@@ -91,8 +91,11 @@ pub fn stage_expo_app_resources(
     let prepared_plist = prepare_ios_info_plist(&raw_plist, &vars, &device_family)?;
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared_plist)?;
 
-    let res_dir = app_root.path().join("Resources");
-    fs::create_dir_all(&res_dir).map_err(|err| XdevError::io(&res_dir, &err))?;
+    crate::build_common::reset_generated(app_root, "Resources")?;
+    let res_dir = app_root
+        .open_subdir(Path::new("Resources"))?
+        .path()
+        .to_path_buf();
 
     stage_core_bundle_files(app_root, &res_dir, req)?;
     stage_ui_app_fonts(app_root, &res_dir, req.project_dir, &prepared_plist)?;
@@ -113,28 +116,18 @@ fn stage_core_bundle_files(
     let bundle_dst = res_dir.join("main.jsbundle");
     let assets_dst = res_dir.join("assets");
     if req.embed_js_bundle {
-        if req.js_bundle_path.is_file() {
-            let js_bytes = fs::read(req.js_bundle_path)
-                .map_err(|err| XdevError::io(req.js_bundle_path, &err))?;
-            app_root.write_if_changed(&bundle_dst, &js_bytes)?;
-        }
+        crate::build_common::require_bundle(req.js_bundle_path)?;
+        let js_bytes =
+            fs::read(req.js_bundle_path).map_err(|err| XdevError::io(req.js_bundle_path, &err))?;
+        app_root.write_if_changed(&bundle_dst, &js_bytes)?;
         let exported_assets = req.bundle_assets_dir.join("assets");
         if exported_assets.is_dir() {
             copy_tree_into_safe_root(app_root, &exported_assets, &assets_dst)?;
-        }
-    } else {
-        if bundle_dst.is_file() {
-            fs::remove_file(&bundle_dst).map_err(|err| XdevError::io(&bundle_dst, &err))?;
-        }
-        if assets_dst.is_dir() {
-            fs::remove_dir_all(&assets_dst).map_err(|err| XdevError::io(&assets_dst, &err))?;
         }
     }
     let ip_txt = res_dir.join("ip.txt");
     if let Some(host) = req.packager_host {
         app_root.write_if_changed(&ip_txt, format!("{host}\n").as_bytes())?;
-    } else if ip_txt.is_file() {
-        fs::remove_file(&ip_txt).map_err(|err| XdevError::io(&ip_txt, &err))?;
     }
     let expo_plist = req.app_ios_src.join("Supporting/Expo.plist");
     if expo_plist.is_file() {
@@ -215,6 +208,7 @@ fn stage_ex_updates_bundle(
     let bundle_dir = res_dir.join("EXUpdates.bundle");
     fs::create_dir_all(&bundle_dir).map_err(|err| XdevError::io(&bundle_dir, &err))?;
     let status = Command::new(req.node_bin)
+        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .args([
             script.to_string_lossy().as_ref(),
             "ios",
@@ -260,30 +254,19 @@ fn stage_rnsvg_filters_bundle(
         return Ok(());
     }
     let files = walk_files_under(&metal_dir)?;
-    let sim_files: Vec<&PathBuf> = if is_simulator {
-        files
-            .iter()
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".iphonesimulator.metallib"))
-            })
-            .collect()
+    let suffix = if is_simulator {
+        ".iphonesimulator.metallib"
     } else {
-        Vec::new()
+        ".iphoneos.metallib"
     };
-    let selected: Vec<&PathBuf> = if sim_files.is_empty() {
-        files
-            .iter()
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".iphoneos.metallib"))
-            })
-            .collect()
-    } else {
-        sim_files
-    };
+    let selected: Vec<_> = files
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(suffix))
+        })
+        .collect();
 
     let bundle_dir = res_dir.join("RNSVGFilters.bundle");
     for path in &selected {
@@ -485,6 +468,8 @@ mod tests {
         // Live-Metro Debug mode strips stale main.jsbundle while preserving ip.txt & Expo.plist.
         let mut live_req = req;
         live_req.embed_js_bundle = false;
+        live_req.is_simulator = true;
+        fs::write(out_root.path().join("Resources/main.hbc"), b"stale").unwrap();
         let live_staged = stage_expo_app_resources(&out_root, &live_req).unwrap();
         assert!(
             !live_staged
@@ -492,6 +477,13 @@ mod tests {
                 .contains(&"Resources/main.jsbundle".to_owned())
         );
         assert!(!out_root.path().join("Resources/main.jsbundle").exists());
+        assert!(!out_root.path().join("Resources/main.hbc").exists());
+        assert!(
+            !out_root
+                .path()
+                .join("Resources/RNSVGFilters.bundle")
+                .exists()
+        );
         assert!(out_root.path().join("Resources/ip.txt").is_file());
         assert!(out_root.path().join("Resources/Expo.plist").is_file());
     }

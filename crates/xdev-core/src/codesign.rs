@@ -389,14 +389,12 @@ fn is_already_signed_thin_macho(
 }
 
 fn write_atomic_executable(path: &Path, bytes: &[u8]) -> Result<(), XdevError> {
-    let tmp_path = path.with_extension("codesign.tmp");
-    {
-        let mut file = File::create(&tmp_path).map_err(|err| XdevError::io(&tmp_path, &err))?;
-        file.write_all(bytes)
-            .map_err(|err| XdevError::io(&tmp_path, &err))?;
-    }
-    ensure_executable_mode(&tmp_path)?;
-    fs::rename(&tmp_path, path).map_err(|err| XdevError::io(path, &err))
+    let (stage, mut file) = crate::overlay::StagedFile::create(path)?;
+    file.write_all(bytes)
+        .map_err(|err| XdevError::io(path, &err))?;
+    ensure_executable_mode(stage.path())?;
+    file.sync_all().map_err(|err| XdevError::io(path, &err))?;
+    stage.publish(path)
 }
 
 fn ensure_executable_mode(path: &Path) -> Result<(), XdevError> {

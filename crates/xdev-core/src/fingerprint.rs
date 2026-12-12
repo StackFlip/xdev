@@ -4,9 +4,10 @@
 //! configuration, and toolchain identity) while ignoring pure JS/TS application screens so
 //! JavaScript-only edits hit cache and skip SwiftPM recompilation automatically.
 
+use crate::overlay::{StagedFile, retry_interrupted};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -237,7 +238,7 @@ impl NativeBuildCache {
         require_signed: bool,
     ) -> Option<&CachedBuildEntry> {
         let entry = self.entries.get(fingerprint_sha256)?;
-        if require_signed && !entry.signed {
+        if entry.fingerprint != fingerprint_sha256 || (require_signed && !entry.signed) {
             return None;
         }
         if entry.app_bundle_path.is_dir() && entry.app_bundle_path.join("Info.plist").is_file() {
@@ -262,15 +263,13 @@ impl NativeBuildCache {
                 format!("failed serializing fingerprint cache: {err}"),
             )
         })?;
-        let tmp_path = path.with_extension("json.tmp");
-        let mut tmp = File::create(&tmp_path).map_err(|err| XdevError::io(&tmp_path, &err))?;
-        tmp.write_all(&json)
-            .map_err(|err| XdevError::io(&tmp_path, &err))?;
-        tmp.sync_all()
-            .map_err(|err| XdevError::io(&tmp_path, &err))?;
-        drop(tmp);
-        fs::rename(&tmp_path, path).map_err(|err| XdevError::io(path, &err))?;
-        Ok(())
+        if json.len() as u64 > CACHE_INDEX_BYTES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                "fingerprint cache too large",
+            ));
+        }
+        StagedFile::write(path, &json)
     }
 }
 
@@ -797,7 +796,7 @@ fn hash_file_contents(hasher: &mut Sha256, path: &Path, buf: &mut [u8]) -> Resul
         .len();
     hasher.update(len.to_le_bytes());
     loop {
-        let read = file.read(buf).map_err(|err| XdevError::io(path, &err))?;
+        let read = retry_interrupted(|| file.read(buf)).map_err(|err| XdevError::io(path, &err))?;
         if read == 0 {
             break;
         }

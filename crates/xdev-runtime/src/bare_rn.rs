@@ -16,7 +16,6 @@ use xdev_core::autolinking::{RnAutolinkingManifest, parse_rn_autolinking};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
-    fingerprint_app_dir,
 };
 use xdev_core::macho::{FabricAuditReport, RpathAuditReport, verify_fabric_components};
 use xdev_core::model::{
@@ -34,9 +33,10 @@ use crate::artifacts::{
 };
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
-    can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
-    copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, prepare_simulator_app_bundle, prepend_swift_path,
+    cache_app_path, cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
+    configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
+    prepare_simulator_app_bundle, prepend_swift_path, require_bundle, reset_generated,
     resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
     resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
     run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run, should_embed_js_bundle,
@@ -210,12 +210,14 @@ pub fn run_linux_bare_rn_build_with_hook(
         target,
         packager_host.clone(),
     )?;
+    let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
     let swift_path = prepend_swift_path(swift_bin, &env.path);
     let need_signed_cache = should_install && !target.is_simulator();
 
     if can_reuse_native_build_cache(options)
         && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
+        && cache_matches_target(hit, build_root.path(), target)
     {
         return reuse_cached_bare_rn_build(
             options,
@@ -282,6 +284,9 @@ fn build_and_record_bare_rn(
     let hermes_version = resolve_hermes_version(&rn_root)?;
 
     let (rn_manifest, rn_raw) = run_rn_cli_config(node_bin, &options.project_dir)?;
+    reset_generated(build_root, "codegen")?;
+    reset_generated(build_root, "main.jsbundle")?;
+    reset_generated(build_root, "bundle-assets")?;
     let codegen_dir = build_root.path().join("codegen");
     run_bare_rn_codegen(
         node_bin,
@@ -369,10 +374,16 @@ fn assemble_and_build_bare_rn(
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
-    let app_root = build_root.open_subdir(Path::new(target.app_subdir()))?;
+    let app_root = build_root.open_subdir(&configured_subdir(
+        target.app_subdir(),
+        options.configuration,
+    ))?;
     let project_ios = options.project_dir.join("ios");
-    let (app_name, app_ios_src, bundle_id, deployment_target) =
-        discover_bare_rn_target(&project_ios, options.scheme.as_deref())?;
+    let (app_name, app_ios_src, bundle_id, deployment_target) = discover_bare_rn_target(
+        &project_ios,
+        options.scheme.as_deref(),
+        options.configuration,
+    )?;
 
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
     let installed_rn_packages: BTreeSet<String> =
@@ -518,6 +529,7 @@ fn compile_verify_and_install_bare_rn(
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     let triple_opt = target.is_simulator().then(|| target.triple());
+    reset_generated(app_root, "xtool")?;
     run_xtool_build_for_triple(
         xtool_bin,
         app_root.path(),
@@ -539,8 +551,7 @@ fn compile_verify_and_install_bare_rn(
     }
     let (rpath_audit, fabric_audit) =
         verify_bare_rn_gates(app_root, &built_app_path, app_name, target)?;
-    let app_bundle_path =
-        fingerprint_app_dir(build_root.path(), fingerprint).join(format!("{app_name}.app"));
+    let app_bundle_path = cache_app_path(build_root.path(), fingerprint, app_name)?;
     if target.is_simulator() {
         copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     }
@@ -936,8 +947,10 @@ fn fetch_bare_rn_frameworks(
 fn discover_bare_rn_target(
     project_ios: &Path,
     requested_scheme: Option<&str>,
+    configuration: BuildConfiguration,
 ) -> Result<(String, PathBuf, String, String), XdevError> {
-    let target = discover_ios_app_target(project_ios, requested_scheme, None, "16.4")?;
+    let target =
+        discover_configured_target(project_ios, requested_scheme, None, "16.4", configuration)?;
     Ok((
         target.app_name,
         target.app_ios_src,
@@ -1057,14 +1070,14 @@ fn stage_bare_rn_resources(
     let prepared = prepare_ios_info_plist(&raw_plist, &vars, &[1])?;
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared)?;
 
+    reset_generated(app_root, "Resources")?;
     let res_dir = app_root.path().join("Resources");
     let mut staged = Vec::new();
     if embed_js {
-        if js_bundle.is_file() {
-            let bytes = fs::read(js_bundle).map_err(|err| XdevError::io(js_bundle, &err))?;
-            app_root.write_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
-            staged.push("Resources/main.jsbundle".to_owned());
-        }
+        require_bundle(js_bundle)?;
+        let bytes = fs::read(js_bundle).map_err(|err| XdevError::io(js_bundle, &err))?;
+        app_root.write_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
+        staged.push("Resources/main.jsbundle".to_owned());
         let nested_assets = assets_dir.join("assets");
         if nested_assets.is_dir() {
             copy_bare_assets_tree(
@@ -1073,15 +1086,6 @@ fn stage_bare_rn_resources(
                 &res_dir.join("assets"),
                 &mut staged,
             )?;
-        }
-    } else {
-        let stale_bundle = res_dir.join("main.jsbundle");
-        if stale_bundle.is_file() {
-            fs::remove_file(&stale_bundle).map_err(|err| XdevError::io(&stale_bundle, &err))?;
-        }
-        let stale_assets = res_dir.join("assets");
-        if stale_assets.is_dir() {
-            fs::remove_dir_all(&stale_assets).map_err(|err| XdevError::io(&stale_assets, &err))?;
         }
     }
     if let Some(host) = packager_host {

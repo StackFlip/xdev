@@ -12,14 +12,44 @@ use xdev_core::model::{
 };
 
 /// Concrete subprocess invocation synthesized for macOS passthrough.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PassthroughInvocation {
     /// Executable program name (for example `npx` or `bunx`).
     pub program: String,
     /// Ordered CLI arguments passed to `program`.
+    #[serde(serialize_with = "serialize_args")]
     pub args: Vec<String>,
     /// Working directory (`project_dir`).
     pub cwd: PathBuf,
+}
+
+fn safe_args(args: &[String]) -> Vec<&str> {
+    let mut private = false;
+    args.iter()
+        .map(|arg| {
+            let value = if private || arg.starts_with("--private-key-path=") {
+                xdev_core::debug::REDACTED_PLACEHOLDER
+            } else {
+                arg.as_str()
+            };
+            private = arg == "--private-key-path";
+            value
+        })
+        .collect()
+}
+
+fn serialize_args<S: serde::Serializer>(args: &[String], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(safe_args(args))
+}
+
+impl std::fmt::Debug for PassthroughInvocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PassthroughInvocation")
+            .field("program", &self.program)
+            .field("args", &safe_args(&self.args))
+            .field("cwd", &self.cwd)
+            .finish()
+    }
 }
 
 /// Builds the upstream macOS command for `xdev run:ios` according to [`ProjectKind`].
@@ -84,6 +114,7 @@ pub fn plan_start_passthrough(
 /// Returns [`XdevError`] if spawning the upstream CLI binary fails.
 pub fn execute_passthrough(invocation: &PassthroughInvocation) -> Result<u8, XdevError> {
     let status = Command::new(&invocation.program)
+        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .args(&invocation.args)
         .current_dir(&invocation.cwd)
         .stdin(Stdio::inherit())
@@ -537,5 +568,20 @@ mod tests {
                 .code(),
             ErrorCode::InvalidArgument
         );
+    }
+
+    #[test]
+    fn private_key_is_forwarded_only_to_upstream_cli() {
+        let Command::Start(opts) = parse_command(
+            &to_vec(&["start", "--private-key-path", "opaque.pem"]),
+            Path::new("/app"),
+        )
+        .unwrap() else {
+            panic!("expected start")
+        };
+        let inv = plan_start_passthrough(ProjectKind::Expo, &opts).unwrap();
+        assert!(inv.args.iter().any(|arg| arg.ends_with("opaque.pem")));
+        assert!(!format!("{inv:?}").contains("opaque.pem"));
+        assert!(!serde_json::to_string(&inv).unwrap().contains("opaque.pem"));
     }
 }

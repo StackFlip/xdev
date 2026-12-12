@@ -89,6 +89,7 @@ impl AutolinkWhen {
 #[serde(rename_all = "camelCase")]
 pub struct SpmPackageDep {
     /// Repository URL.
+    #[serde(deserialize_with = "read_package_url")]
     pub url: String,
     /// Product name exported by the package.
     pub product_name: String,
@@ -101,6 +102,22 @@ pub struct SpmPackageDep {
     /// Optional Podfile property gate.
     #[serde(default)]
     pub autolink_when: Option<AutolinkWhen>,
+}
+
+// These URLs are copied into generated manifests and the JSON build plan.
+fn read_package_url<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let url = <String as serde::Deserialize>::deserialize(deserializer)?;
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if rest.contains(['?', '#'])
+            || (authority.contains('@') && !(scheme == "ssh" && authority.starts_with("git@")))
+        {
+            return Err(serde::de::Error::custom(
+                "SwiftPM package URL must not contain credentials, queries or fragments",
+            ));
+        }
+    }
+    Ok(url)
 }
 
 /// Header or directory mapping rule inside an `spm.config.json` target.
@@ -433,5 +450,14 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), ErrorCode::InvalidManifest);
+    }
+
+    #[test]
+    fn credentials_cannot_enter_generated_swiftpm_clauses() {
+        let result = serde_json::from_str::<SpmPackageDep>(
+            r#"{"url":"https://user:opaque@example.org/package.git","productName":"Demo"}"#,
+        );
+        let err = result.unwrap_err();
+        assert!(!err.to_string().contains("opaque"));
     }
 }

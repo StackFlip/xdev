@@ -300,7 +300,12 @@ fn inspect_private_python_dir(home: &Path) -> Result<PrivatePythonRuntime, XdevE
     {
         for entry in entries.take(256).flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("libpython3.") && name.contains(".so") {
+            if name.starts_with("libpython3.")
+                && (name.contains(".so")
+                    || Path::new(&name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dylib")))
+            {
                 version = extract_python_minor(&name);
                 soname = Some(name);
                 break;
@@ -487,7 +492,9 @@ fn execute_lldb_process(
     plan.lldb_bin = lldb_bin.to_path_buf();
     plan.init_script_path = written_script;
     let mut cmd = Command::new(lldb_bin);
-    cmd.args(&plan.lldb_args).stdin(Stdio::null());
+    cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN")
+        .args(&plan.lldb_args)
+        .stdin(Stdio::null());
     for (key, val) in &plan.isolated_env {
         cmd.env(key, val);
     }
@@ -549,18 +556,18 @@ pub fn deploy_over_tailnet(
     let tailnet_host = validate_tailnet_host(&opts.tailnet_host)?;
     let port = validate_remote_pairing_port(opts.port)?;
     let debug_probe = probe_debug_tools(probe, env, debug_env);
-    let pairing_dir = debug_probe.tailnet_pairing_dir.ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "Tailnet pairing directory could not be resolved",
-        )
-        .with_hint("pass --pairing-record <path> or set XDEV_TAILNET_PAIRING_DIR")
-    })?;
-    let pairing_path = resolve_pairing_record_path(
-        opts.pairing_record.as_deref(),
-        opts.udid.as_deref(),
-        &pairing_dir,
-    )?;
+    let pairing_path = if let Some(explicit) = &opts.pairing_record {
+        explicit.clone()
+    } else {
+        let dir = debug_probe.tailnet_pairing_dir.ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::ProjectNotFound,
+                "Tailnet pairing directory could not be resolved",
+            )
+            .with_hint("pass --pairing-record <path> or set XDEV_TAILNET_PAIRING_DIR")
+        })?;
+        resolve_pairing_record_path(None, opts.udid.as_deref(), &dir)?
+    };
     let mode_octal = validate_pairing_record_file(&pairing_path)?;
 
     let device = TailnetDeviceRecord {
@@ -643,6 +650,7 @@ fn execute_tailnet_deploy(
 fn run_redacted_checked(bin: &Path, args: &[String]) -> Result<(), XdevError> {
     let out = Command::new(bin)
         .args(args)
+        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .stdin(Stdio::null())
         .output()
         .map_err(|err| {
@@ -652,10 +660,9 @@ fn run_redacted_checked(bin: &Path, args: &[String]) -> Result<(), XdevError> {
             )
         })?;
     if !out.status.success() {
-        let stderr_safe = redact_sensitive_text(&String::from_utf8_lossy(&out.stderr));
         return Err(XdevError::new(
             ErrorCode::IoError,
-            format!("{} failed: {}", bin.display(), stderr_safe.trim()),
+            format!("{} failed with {}", bin.display(), out.status),
         ));
     }
     Ok(())
@@ -670,6 +677,12 @@ fn resolve_pairing_record_path(
         return Ok(path.to_path_buf());
     }
     if let Some(id) = udid {
+        if id.contains(['/', '\\']) {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "invalid pairing record identifier",
+            ));
+        }
         let candidate = pairing_dir.join(format!("remote_{id}.plist"));
         return Ok(candidate);
     }
@@ -974,6 +987,7 @@ fn run_llvm_symbolizer_batch(
     }
     let out = Command::new(sym_bin)
         .args(&args)
+        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .stdin(Stdio::null())
         .output()
         .map_err(|err| {
@@ -988,7 +1002,7 @@ fn run_llvm_symbolizer_batch(
             format!(
                 "{} failed: {}",
                 sym_bin.display(),
-                String::from_utf8_lossy(&out.stderr).trim()
+                redact_sensitive_text(&String::from_utf8_lossy(&out.stderr)).trim()
             ),
         ));
     }
@@ -1205,6 +1219,7 @@ pub fn run_web_inspector_hook(
 fn run_simctl_hook_captured(simctl: &Path, argv: &[String]) -> Result<Vec<String>, XdevError> {
     let out = Command::new(simctl)
         .args(argv)
+        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .stdin(Stdio::null())
         .output()
         .map_err(|err| {

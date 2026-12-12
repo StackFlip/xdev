@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -14,9 +14,9 @@ use plist::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorCode, XdevError};
-use crate::macho::{RpathAuditReport, verify_app_rpath_dependencies};
+use crate::macho::{CPU_TYPE_ARM64, RpathAuditReport, verify_app_rpath_for_cpu};
 use crate::model::{BuildConfiguration, OutputFormat};
-use crate::overlay::SafeOutputRoot;
+use crate::overlay::{SafeOutputRoot, StagedFile, StagingDir, retry_interrupted};
 
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_CD_SIG: u32 = 0x0201_4b50;
@@ -229,16 +229,6 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
-struct StagingCleanupGuard {
-    dir: PathBuf,
-}
-
-impl Drop for StagingCleanupGuard {
-    fn drop(&mut self) {
-        if self.dir.exists() && fs::remove_dir_all(&self.dir).is_err() {}
-    }
-}
-
 /// Packages `app_bundle` (`<App>.app`) into a deterministic `Payload/<App>.app/...` `.ipa` ZIP archive.
 ///
 /// Enforces path-traversal and symlink containment inside `app_bundle`, streams payloads through
@@ -254,6 +244,7 @@ pub fn package_app_to_ipa(
     output_ipa: &Path,
 ) -> Result<IpaPackageReport, XdevError> {
     let app_bundle_name = validate_app_bundle_dir(app_bundle)?;
+    crate::overlay::artifact_destination(app_bundle, output_ipa)?;
     validate_output_ipa_target(output_ipa)?;
     let canonical_app =
         fs::canonicalize(app_bundle).map_err(|err| XdevError::io(app_bundle, &err))?;
@@ -265,28 +256,19 @@ pub fn package_app_to_ipa(
         ));
     }
 
-    if let Some(parent) = output_ipa.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-    }
-    let tmp_path = temp_sibling_path(output_ipa, "ipa.tmp");
-    let write_res = write_zip_entries(&tmp_path, &entries);
-    let (entries_written, uncompressed_bytes) = match write_res {
-        Ok(stats) => stats,
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path).ok();
-            return Err(err);
-        }
-    };
-    if let Err(err) = fs::rename(&tmp_path, output_ipa) {
-        let _ = fs::remove_file(&tmp_path).ok();
-        return Err(XdevError::io(output_ipa, &err));
-    }
-    let archive_bytes = fs::metadata(output_ipa)
+    let (stage, file) = StagedFile::create(output_ipa)?;
+    let (entries_written, uncompressed_bytes) = write_zip_entries(file, stage.path(), &entries)?;
+    let archive_bytes = fs::metadata(stage.path())
         .map_err(|err| XdevError::io(output_ipa, &err))?
         .len();
-    let sha256 = sha256_file_streaming(output_ipa)?;
+    if archive_bytes > IPA_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "compressed IPA exceeds size limit",
+        ));
+    }
+    let sha256 = sha256_file_streaming(stage.path())?;
+    stage.publish(output_ipa)?;
     Ok(IpaPackageReport {
         ipa_path: output_ipa.to_path_buf(),
         app_bundle_name,
@@ -342,12 +324,6 @@ fn validate_output_ipa_target(output_ipa: &Path) -> Result<(), XdevError> {
         }
     }
     Ok(())
-}
-
-fn temp_sibling_path(path: &Path, ext: &str) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(format!(".{ext}.{}", std::process::id()));
-    PathBuf::from(os)
 }
 
 fn collect_app_entries(
@@ -512,16 +488,10 @@ fn unix_file_mode(_meta: &fs::Metadata) -> u32 {
 }
 
 fn write_zip_entries(
+    file: File,
     dest_path: &Path,
     entries: &[CollectedAppEntry],
 ) -> Result<(usize, u64), XdevError> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .read(true)
-        .open(dest_path)
-        .map_err(|err| XdevError::io(dest_path, &err))?;
     let mut out = BufWriter::new(file);
     let mut records = Vec::with_capacity(entries.len());
     let mut total_uncompressed: u64 = 0;
@@ -715,7 +685,7 @@ fn write_deflated_regular_entry(
         )
     })?;
 
-    out.seek(SeekFrom::Start(local_pos.saturating_add(14)))
+    retry_interrupted(|| out.seek(SeekFrom::Start(local_pos.saturating_add(14))))
         .map_err(|err| XdevError::io(dest_path, &err))?;
     out.write_all(&crc32.to_le_bytes())
         .map_err(|err| XdevError::io(dest_path, &err))?;
@@ -723,7 +693,7 @@ fn write_deflated_regular_entry(
         .map_err(|err| XdevError::io(dest_path, &err))?;
     out.write_all(&uncomp_u32.to_le_bytes())
         .map_err(|err| XdevError::io(dest_path, &err))?;
-    out.seek(SeekFrom::End(0))
+    retry_interrupted(|| out.seek(SeekFrom::End(0)))
         .map_err(|err| XdevError::io(dest_path, &err))?;
 
     Ok((
@@ -756,8 +726,7 @@ fn stream_deflate_file(
     let mut uncomp: u64 = 0;
 
     loop {
-        let read = src
-            .read(&mut buf)
+        let read = retry_interrupted(|| src.read(&mut buf))
             .map_err(|err| XdevError::io(src_path, &err))?;
         if read == 0 {
             break;
@@ -890,7 +859,7 @@ fn finalize_zip_central_directory(
 /// `CFBundleVersion`, `CFBundleShortVersionString`, `CFBundleExecutable`, `MinimumOSVersion`,
 /// `UIDeviceFamily`), checks `embedded.mobileprovision` when `require_signed` is `true`, rejects
 /// `get-task-allow=true` in [`ExportMethod::AppStore`] distribution mode, and runs
-/// [`verify_app_rpath_dependencies`] across the app executable and embedded frameworks.
+/// [`verify_app_rpath_for_cpu`] across the app executable and embedded frameworks.
 ///
 /// # Errors
 ///
@@ -901,34 +870,9 @@ pub fn validate_release_ipa(
     export_method: ExportMethod,
     require_signed: bool,
 ) -> Result<ReleaseValidationReport, XdevError> {
-    if !ipa_path.is_file() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!("release IPA not found: {}", ipa_path.display()),
-        ));
-    }
-    let mut file = File::open(ipa_path).map_err(|err| XdevError::io(ipa_path, &err))?;
-    let file_len = file
-        .metadata()
-        .map_err(|err| XdevError::io(ipa_path, &err))?
-        .len();
-    if file_len > IPA_BYTES_MAX {
-        return Err(XdevError::new(
-            ErrorCode::ManifestTooLarge,
-            format!("IPA exceeds {IPA_BYTES_MAX} bytes: {}", ipa_path.display()),
-        ));
-    }
-    let (cd_offset, cd_size, entry_count) = locate_zip_cd(&mut file, file_len, ipa_path)?;
-    let entries = read_zip_cd_entries(&mut file, cd_offset, cd_size, entry_count, ipa_path)?;
-
-    let staging_dir = temp_sibling_path(ipa_path, "verify-staging");
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir).ok();
-    }
-    let _guard = StagingCleanupGuard {
-        dir: staging_dir.clone(),
-    };
-    let root = SafeOutputRoot::open_or_create(&staging_dir)?;
+    let (mut file, entries) = open_ipa(ipa_path)?;
+    let stage = StagingDir::create(ipa_path.parent().unwrap_or_else(|| Path::new(".")))?;
+    let root = SafeOutputRoot::open_or_create(stage.path())?;
     let app_bundle_name = extract_ipa_payload(&mut file, &entries, &root, ipa_path)?;
     let app_dir = root.path().join("Payload").join(&app_bundle_name);
     let ipa_sha256 = sha256_file_streaming(ipa_path)?;
@@ -943,6 +887,74 @@ pub fn validate_release_ipa(
     )
 }
 
+fn invalid_zip(detail: &str) -> XdevError {
+    XdevError::new(ErrorCode::InvalidManifest, detail)
+}
+
+fn open_ipa(path: &Path) -> Result<(File, Vec<ParsedZipCdEntry>), XdevError> {
+    if !path.is_file() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("IPA not found: {}", path.display()),
+        ));
+    }
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let len = file
+        .metadata()
+        .map_err(|err| XdevError::io(path, &err))?
+        .len();
+    if len > IPA_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "IPA exceeds size limit",
+        ));
+    }
+    let (offset, size, count) = locate_zip_cd(&mut file, len, path)?;
+    let mut entries = read_zip_cd_entries(&mut file, offset, size, count, path)?;
+    let mut names = BTreeSet::new();
+    let mut total = 0_u64;
+    for entry in &mut entries {
+        total = total.saturating_add(entry.uncompressed_size);
+        if total > IPA_BYTES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                "IPA extracted size exceeds limit",
+            ));
+        }
+        if !names.insert(entry.name.trim_end_matches('/').to_ascii_lowercase()) {
+            return Err(invalid_zip("duplicate ZIP entry"));
+        }
+        entry.data_offset = validate_local_header(&mut file, entry, offset, path)?;
+    }
+    Ok((file, entries))
+}
+
+/// Reads only the Dev Client plist after checking the ZIP directory and local entry paths.
+///
+/// # Errors
+///
+/// Returns an error for ambiguous bundles, unsafe paths, corrupt metadata or an oversized plist.
+pub fn read_ipa_info_plist(path: &Path) -> Result<(String, Vec<u8>), XdevError> {
+    let (mut file, entries) = open_ipa(path)?;
+    let name = single_app_name(&entries)?;
+    let plist_name = format!("Payload/{name}/Info.plist");
+    let entry = entries
+        .iter()
+        .find(|entry| entry.name == plist_name && !entry.is_symlink())
+        .ok_or_else(|| invalid_zip("IPA missing Payload/<App>.app/Info.plist"))?;
+    if entry.uncompressed_size > IPA_PLIST_BYTES_MAX as u64
+        || entry.compressed_size > IPA_PLIST_BYTES_MAX as u64
+    {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "IPA Info.plist exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    stream_zip_entry(&mut file, entry, path, &mut bytes)?;
+    Ok((name, bytes))
+}
+
 struct ParsedZipCdEntry {
     name: String,
     method: u16,
@@ -951,6 +963,13 @@ struct ParsedZipCdEntry {
     uncompressed_size: u64,
     external_attrs: u32,
     local_header_offset: u64,
+    data_offset: u64,
+}
+
+impl ParsedZipCdEntry {
+    const fn is_symlink(&self) -> bool {
+        ((self.external_attrs >> 16) & 0o170_000) == 0o120_000
+    }
 }
 
 fn locate_zip_cd(
@@ -971,7 +990,7 @@ fn locate_zip_cd(
         usize::try_from(file_len.min(u64::try_from(ZIP_EOCD_SEARCH_MAX).unwrap_or(65_557)))
             .unwrap_or(22);
     let tail_start = file_len.saturating_sub(u64::try_from(tail_len).unwrap_or(22));
-    file.seek(SeekFrom::Start(tail_start))
+    retry_interrupted(|| file.seek(SeekFrom::Start(tail_start)))
         .map_err(|err| XdevError::io(path, &err))?;
     let mut tail = vec![0u8; tail_len];
     file.read_exact(&mut tail)
@@ -979,12 +998,17 @@ fn locate_zip_cd(
 
     let mut pos = tail.len().saturating_sub(22);
     loop {
-        if read_le_u32(&tail, pos) == Some(ZIP_EOCD_SIG) {
+        if read_le_u32(&tail, pos) == Some(ZIP_EOCD_SIG)
+            && read_le_u16(&tail, pos + 20).map(usize::from) == Some(tail.len() - pos - 22)
+        {
             let entry_count = read_le_u16(&tail, pos + 10).unwrap_or(0);
             let cd_size = usize::try_from(read_le_u32(&tail, pos + 12).unwrap_or(0)).unwrap_or(0);
             let cd_offset = u64::from(read_le_u32(&tail, pos + 16).unwrap_or(0));
-            if cd_size > ZIP_CD_BYTES_MAX
-                || cd_offset.saturating_add(u64::try_from(cd_size).unwrap_or(u64::MAX)) > file_len
+            if read_le_u32(&tail, pos + 4) != Some(0)
+                || read_le_u16(&tail, pos + 8) != Some(entry_count)
+                || cd_size > ZIP_CD_BYTES_MAX
+                || cd_offset.saturating_add(u64::try_from(cd_size).unwrap_or(u64::MAX))
+                    != tail_start + pos as u64
             {
                 return Err(XdevError::new(
                     ErrorCode::InvalidManifest,
@@ -1020,7 +1044,7 @@ fn read_zip_cd_entries(
             format!("IPA exceeds {IPA_ENTRIES_MAX} entries"),
         ));
     }
-    file.seek(SeekFrom::Start(cd_offset))
+    retry_interrupted(|| file.seek(SeekFrom::Start(cd_offset)))
         .map_err(|err| XdevError::io(path, &err))?;
     let mut cd_buf = vec![0u8; cd_size];
     file.read_exact(&mut cd_buf)
@@ -1054,7 +1078,9 @@ fn read_zip_cd_entries(
                 "truncated ZIP entry filename",
             ));
         };
-        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let name = std::str::from_utf8(name_bytes)
+            .map_err(|_| invalid_zip("invalid ZIP path encoding"))?
+            .to_owned();
         validate_zip_entry_rel_name(&name)?;
         out.push(ParsedZipCdEntry {
             name,
@@ -1064,16 +1090,25 @@ fn read_zip_cd_entries(
             uncompressed_size,
             external_attrs,
             local_header_offset,
+            data_offset: 0,
         });
         cursor = name_end
             .saturating_add(extra_len)
             .saturating_add(comment_len);
     }
+    if cursor != cd_size {
+        return Err(invalid_zip("ZIP directory size mismatch"));
+    }
     Ok(out)
 }
 
 fn validate_zip_entry_rel_name(name: &str) -> Result<(), XdevError> {
-    if name.is_empty() || name.contains('\\') || name.contains('\0') {
+    if name.is_empty()
+        || name.contains("//")
+        || name.split('/').any(|part| part == ".")
+        || name.contains('\\')
+        || name.contains('\0')
+    {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
             format!("invalid ZIP entry path: '{name}'"),
@@ -1100,15 +1135,8 @@ fn validate_zip_entry_rel_name(name: &str) -> Result<(), XdevError> {
     Ok(())
 }
 
-fn extract_ipa_payload(
-    file: &mut File,
-    entries: &[ParsedZipCdEntry],
-    root: &SafeOutputRoot,
-    ipa_path: &Path,
-) -> Result<String, XdevError> {
+fn single_app_name(entries: &[ParsedZipCdEntry]) -> Result<String, XdevError> {
     let mut app_name: Option<String> = None;
-    let mut total_bytes: u64 = 0;
-
     for entry in entries {
         if let Some(rest) = entry.name.strip_prefix("Payload/")
             && let Some((top, _)) = rest.split_once('/')
@@ -1127,45 +1155,49 @@ fn extract_ipa_payload(
                 app_name = Some(top.to_owned());
             }
         }
-        total_bytes = total_bytes.saturating_add(entry.uncompressed_size);
-        if total_bytes > IPA_BYTES_MAX {
-            return Err(XdevError::new(
-                ErrorCode::ManifestTooLarge,
-                format!("IPA extracted size exceeds {IPA_BYTES_MAX} bytes"),
-            ));
-        }
-        extract_single_zip_entry(file, entry, root, ipa_path)?;
     }
-
-    app_name.ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "IPA missing Payload/<App>.app directory: {}",
-                ipa_path.display()
-            ),
-        )
-    })
+    app_name.ok_or_else(|| invalid_zip("IPA missing Payload/<App>.app directory"))
 }
 
-fn extract_single_zip_entry(
+fn extract_ipa_payload(
     file: &mut File,
-    entry: &ParsedZipCdEntry,
+    entries: &[ParsedZipCdEntry],
     root: &SafeOutputRoot,
     ipa_path: &Path,
-) -> Result<(), XdevError> {
-    if entry.name.ends_with('/') {
-        let _ = root.open_subdir(Path::new(entry.name.trim_end_matches('/')))?;
-        return Ok(());
+) -> Result<String, XdevError> {
+    let app = single_app_name(entries)?;
+    // Materialize links last. No archive entry may redirect subsequent writes.
+    for entry in entries.iter().filter(|e| !e.is_symlink()) {
+        let rel = Path::new(&entry.name);
+        if entry.name.ends_with('/') {
+            root.open_subdir(rel)?;
+        } else {
+            let dest = root.assert_contained(rel)?;
+            let (stage, mut writer) = StagedFile::create(&dest)?;
+            stream_zip_entry(file, entry, ipa_path, &mut writer)?;
+            stage.publish(&dest)?;
+        }
     }
-    let bytes = read_zip_entry_payload(file, entry, ipa_path)?;
-    let is_symlink = ((entry.external_attrs >> 16) & 0o170_000) == 0o120_000;
-    if is_symlink {
-        let target_str = String::from_utf8_lossy(&bytes).into_owned();
-        return extract_contained_zip_symlink(root, Path::new(&entry.name), &target_str);
+    let app_path = root.path().join("Payload").join(&app);
+    for entry in entries.iter().filter(|e| e.is_symlink()) {
+        let rel = Path::new(&entry.name);
+        let dest = root.assert_contained(rel)?;
+        if !dest.starts_with(&app_path) || dest.exists() || entry.uncompressed_size > 4096 {
+            return Err(invalid_zip("unsafe IPA symlink entry"));
+        }
+        let mut bytes = Vec::new();
+        stream_zip_entry(file, entry, ipa_path, &mut bytes)?;
+        let target =
+            std::str::from_utf8(&bytes).map_err(|_| invalid_zip("invalid symlink encoding"))?;
+        extract_contained_zip_symlink(root, rel, target)?;
     }
-    root.write_if_changed(Path::new(&entry.name), &bytes)?;
-    Ok(())
+    for entry in entries.iter().filter(|e| e.is_symlink()) {
+        let link = root.path().join(&entry.name);
+        if !fs::canonicalize(&link).is_ok_and(|real| real.starts_with(&app_path)) {
+            return Err(invalid_zip("IPA symlink escapes app or is unresolved"));
+        }
+    }
+    Ok(app)
 }
 
 #[cfg(unix)]
@@ -1230,76 +1262,96 @@ fn extract_contained_zip_symlink(
     Ok(())
 }
 
-fn read_zip_entry_payload(
+fn validate_local_header(
+    file: &mut File,
+    entry: &ParsedZipCdEntry,
+    cd_offset: u64,
+    path: &Path,
+) -> Result<u64, XdevError> {
+    retry_interrupted(|| file.seek(SeekFrom::Start(entry.local_header_offset)))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut header = [0u8; 30];
+    file.read_exact(&mut header)
+        .map_err(|err| XdevError::io(path, &err))?;
+    let flags = read_le_u16(&header, 6).unwrap_or(1);
+    if read_le_u32(&header, 0) != Some(ZIP_LOCAL_SIG)
+        || read_le_u16(&header, 8) != Some(entry.method)
+        || flags & 1 != 0
+        || read_le_u16(&header, 26).map(usize::from) != Some(entry.name.len())
+    {
+        return Err(invalid_zip("invalid ZIP local header"));
+    }
+    if flags & 8 == 0
+        && (read_le_u32(&header, 14) != Some(entry.crc32)
+            || read_le_u32(&header, 18).map(u64::from) != Some(entry.compressed_size)
+            || read_le_u32(&header, 22).map(u64::from) != Some(entry.uncompressed_size))
+    {
+        return Err(invalid_zip("ZIP local CRC32/size mismatch"));
+    }
+    let mut name = vec![0; entry.name.len()];
+    file.read_exact(&mut name)
+        .map_err(|err| XdevError::io(path, &err))?;
+    let offset = entry.local_header_offset
+        + 30
+        + name.len() as u64
+        + u64::from(read_le_u16(&header, 28).unwrap_or(0));
+    if name != entry.name.as_bytes() || offset.saturating_add(entry.compressed_size) > cd_offset {
+        return Err(invalid_zip("ZIP local path or payload bounds mismatch"));
+    }
+    Ok(offset)
+}
+
+fn stream_zip_entry(
     file: &mut File,
     entry: &ParsedZipCdEntry,
     path: &Path,
-) -> Result<Vec<u8>, XdevError> {
-    file.seek(SeekFrom::Start(entry.local_header_offset))
+    writer: &mut impl Write,
+) -> Result<(), XdevError> {
+    retry_interrupted(|| file.seek(SeekFrom::Start(entry.data_offset)))
         .map_err(|err| XdevError::io(path, &err))?;
-    let mut lh = [0u8; 30];
-    file.read_exact(&mut lh)
-        .map_err(|err| XdevError::io(path, &err))?;
-    if read_le_u32(&lh, 0) != Some(ZIP_LOCAL_SIG) {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!("invalid ZIP local header for {}", entry.name),
-        ));
-    }
-    let name_len = u64::from(read_le_u16(&lh, 26).unwrap_or(0));
-    let extra_len = u64::from(read_le_u16(&lh, 28).unwrap_or(0));
-    let data_start = entry
-        .local_header_offset
-        .saturating_add(30)
-        .saturating_add(name_len)
-        .saturating_add(extra_len);
-    file.seek(SeekFrom::Start(data_start))
-        .map_err(|err| XdevError::io(path, &err))?;
-
-    if entry.compressed_size > IPA_BYTES_MAX || entry.uncompressed_size > IPA_BYTES_MAX {
-        return Err(XdevError::new(
-            ErrorCode::ManifestTooLarge,
-            format!("ZIP entry exceeds safety size cap: {}", entry.name),
-        ));
-    }
-    let comp_len = usize::try_from(entry.compressed_size).unwrap_or(usize::MAX);
-    let mut comp_buf = vec![0u8; comp_len];
-    file.read_exact(&mut comp_buf)
-        .map_err(|err| XdevError::io(path, &err))?;
-
-    let raw = match entry.method {
-        ZIP_METHOD_STORE => comp_buf,
-        ZIP_METHOD_DEFLATE => {
-            let mut out = Vec::new();
-            let cap = entry.uncompressed_size.saturating_add(1);
-            DeflateDecoder::new(Cursor::new(&comp_buf))
-                .take(cap)
-                .read_to_end(&mut out)
-                .map_err(|err| {
-                    XdevError::new(
-                        ErrorCode::InvalidManifest,
-                        format!("failed inflating ZIP entry {}: {err}", entry.name),
-                    )
-                })?;
-            out
+    let compressed = file.take(entry.compressed_size);
+    let mut decoder = None;
+    let mut stored;
+    let reader: &mut dyn Read = match entry.method {
+        ZIP_METHOD_STORE if entry.compressed_size == entry.uncompressed_size => {
+            stored = compressed;
+            &mut stored
         }
-        other => {
-            return Err(XdevError::new(
-                ErrorCode::InvalidManifest,
-                format!("unsupported ZIP method {other} for {}", entry.name),
+        ZIP_METHOD_DEFLATE => decoder.insert(DeflateDecoder::new(compressed)),
+        _ => {
+            return Err(invalid_zip(
+                "unsupported ZIP method or stored size mismatch",
             ));
         }
     };
-
-    if u64::try_from(raw.len()).unwrap_or(u64::MAX) != entry.uncompressed_size
-        || crc32_update(0, &raw) != entry.crc32
-    {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!("ZIP entry CRC32/size mismatch for {}", entry.name),
-        ));
+    let mut buf = vec![0; STREAM_BUFFER_BYTES];
+    let mut crc = 0;
+    let mut total = 0_u64;
+    loop {
+        let n =
+            retry_interrupted(|| reader.read(&mut buf)).map_err(|err| XdevError::io(path, &err))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > entry.uncompressed_size {
+            return Err(invalid_zip("ZIP entry inflated beyond declared size"));
+        }
+        let chunk = buf
+            .get(..n)
+            .ok_or_else(|| invalid_zip("invalid ZIP read length"))?;
+        crc = crc32_update(crc, chunk);
+        writer
+            .write_all(chunk)
+            .map_err(|err| XdevError::io(path, &err))?;
     }
-    Ok(raw)
+    if total != entry.uncompressed_size
+        || crc != entry.crc32
+        || decoder.is_some_and(|d| d.total_in() != entry.compressed_size)
+    {
+        return Err(invalid_zip("ZIP entry CRC32/size mismatch"));
+    }
+    Ok(())
 }
 
 fn validate_staged_app_bundle(
@@ -1349,7 +1401,8 @@ fn validate_staged_app_bundle(
         ));
     }
 
-    let rpath_audit = verify_app_rpath_dependencies(app_dir, &parsed_plist.executable_name)?;
+    let cpu = (export_method == ExportMethod::AppStore).then_some(CPU_TYPE_ARM64);
+    let rpath_audit = verify_app_rpath_for_cpu(app_dir, &parsed_plist.executable_name, cpu)?;
     if !rpath_audit.missing_libraries.is_empty() {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
@@ -1360,11 +1413,11 @@ fn validate_staged_app_bundle(
         ));
     }
     if export_method == ExportMethod::AppStore
-        && rpath_audit.platform.as_deref() == Some("ios_simulator")
+        && rpath_audit.platform.as_deref() != Some("ios_device")
     {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
-            "AppStore distribution IPA contains an ios_simulator binary instead of ios_device",
+            "AppStore distribution IPA requires an ios_device binary",
         ));
     }
 
@@ -1412,6 +1465,9 @@ fn parse_release_info_plist(bytes: &[u8], path: &Path) -> Result<ParsedReleasePl
     let bundle_version = require_plist_str(dict, "CFBundleVersion")?;
     let short_version = require_plist_str(dict, "CFBundleShortVersionString")?;
     let executable_name = require_plist_str(dict, "CFBundleExecutable")?;
+    if Path::new(&executable_name).file_name() != Some(executable_name.as_ref()) {
+        return Err(invalid_zip("CFBundleExecutable must be a filename"));
+    }
     let minimum_os_version = require_plist_str(dict, "MinimumOSVersion")?;
     let device_family = require_plist_device_family(dict)?;
 
@@ -1523,7 +1579,7 @@ fn extract_get_task_allow_from_macho_codesig(exe_path: &Path) -> Result<Option<b
     {
         return Ok(None);
     }
-    file.seek(SeekFrom::Start(u64::from(dataoff)))
+    retry_interrupted(|| file.seek(SeekFrom::Start(u64::from(dataoff))))
         .map_err(|err| XdevError::io(exe_path, &err))?;
     let mut sig_buf = vec![0u8; datasize];
     file.read_exact(&mut sig_buf)
@@ -1638,9 +1694,8 @@ pub fn sha256_file_streaming(path: &Path) -> Result<String, XdevError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
     loop {
-        let read = file
-            .read(&mut buf)
-            .map_err(|err| XdevError::io(path, &err))?;
+        let read =
+            retry_interrupted(|| file.read(&mut buf)).map_err(|err| XdevError::io(path, &err))?;
         if read == 0 {
             break;
         }
@@ -2339,10 +2394,10 @@ impl RedactedCacheToken {
     pub fn new(raw: impl Into<String>) -> Result<Self, XdevError> {
         let token = raw.into();
         let trimmed = token.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
             return Err(XdevError::new(
                 ErrorCode::InvalidArgument,
-                "remote cache token must not be empty",
+                "remote cache token must be non-empty printable ASCII",
             ));
         }
         Ok(Self(trimmed.to_owned()))
@@ -2368,7 +2423,7 @@ impl fmt::Display for RedactedCacheToken {
 }
 
 /// Configuration for the optional shared remote `SwiftPM` / `XCFramework` binary cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct RemoteCacheConfig {
     /// Optional base URL (`https://...` or loopback `http://127.0.0.1:...` for local testing).
     pub base_url: Option<String>,
@@ -2378,6 +2433,28 @@ pub struct RemoteCacheConfig {
     pub offline: bool,
     /// Maximum compressed archive size accepted (capped at [`REMOTE_CACHE_BYTES_MAX`]).
     pub max_entry_bytes: u64,
+}
+
+impl fmt::Debug for RemoteCacheConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteCacheConfig")
+            .field("configured", &self.base_url.is_some())
+            .field("token", &self.token)
+            .field("offline", &self.offline)
+            .field("max_entry_bytes", &self.max_entry_bytes)
+            .finish()
+    }
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+        authority.strip_prefix(host).is_some_and(|suffix| {
+            suffix.is_empty()
+                || suffix.strip_prefix(':').is_some_and(|port| {
+                    port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+                })
+        })
+    })
 }
 
 impl Default for RemoteCacheConfig {
@@ -2412,16 +2489,22 @@ impl RemoteCacheConfig {
                     "remote cache URL must not be empty",
                 ));
             }
-            if trimmed.contains('@') {
+            if trimmed.contains(['@', '?', '#', '\\'])
+                || raw_url.chars().any(|c| c.is_control() || c.is_whitespace())
+                || self
+                    .token
+                    .as_ref()
+                    .is_some_and(|token| trimmed.contains(token.expose_secret()))
+            {
                 return Err(XdevError::new(
                     ErrorCode::InvalidArgument,
-                    "remote cache URL must not embed credentials; use XDEV_REMOTE_CACHE_TOKEN",
+                    "remote cache URL must not embed credentials, queries or fragments",
                 ));
             }
-            let is_https = trimmed.starts_with("https://");
-            let is_loopback_http = trimmed.starts_with("http://127.0.0.1")
-                || trimmed.starts_with("http://localhost")
-                || trimmed.starts_with("http://[::1]");
+            let (scheme, rest) = trimmed.split_once("://").unwrap_or_default();
+            let authority = rest.split('/').next().unwrap_or_default();
+            let is_https = scheme == "https" && !authority.is_empty();
+            let is_loopback_http = scheme == "http" && is_loopback_authority(authority);
             if !is_https && !is_loopback_http {
                 return Err(XdevError::new(
                     ErrorCode::InvalidArgument,
@@ -2679,6 +2762,9 @@ mod tests {
         )
         .unwrap();
 
+        assert!(package_app_to_ipa(&app, &app.join("Demo")).is_err());
+        assert!(package_app_to_ipa(&app, &app.join("out/Demo.ipa")).is_err());
+        assert!(!app.join("out").exists());
         let ipa = dir.path().join("Demo.ipa");
         let pkg = package_app_to_ipa(&app, &ipa).unwrap();
         assert!(pkg.entries_written >= 3);

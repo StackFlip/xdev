@@ -139,52 +139,58 @@ pub fn verify_app_rpath_dependencies(
     app_bundle_dir: &Path,
     executable_name: &str,
 ) -> Result<RpathAuditReport, XdevError> {
-    let main_bin = app_bundle_dir.join(executable_name);
-    if !main_bin.is_file() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!("app executable missing: {}", main_bin.display()),
-        ));
-    }
+    verify_app_rpath_for_cpu(app_bundle_dir, executable_name, None)
+}
 
-    let mut binaries = vec![(executable_name.to_owned(), main_bin)];
+/// Audits the requested CPU slice of the app and each embedded framework.
+///
+/// # Errors
+///
+/// Returns an error for unsafe paths, unreadable binaries or unavailable CPU slices.
+pub fn verify_app_rpath_for_cpu(
+    app_bundle_dir: &Path,
+    executable_name: &str,
+    requested_cpu: Option<u32>,
+) -> Result<RpathAuditReport, XdevError> {
+    let (binaries, canonical_fws) = bundle_binaries(app_bundle_dir, executable_name)?;
     let frameworks_dir = app_bundle_dir.join("Frameworks");
-    let canonical_fws = if frameworks_dir.is_dir() {
-        binaries.extend(collect_framework_binaries(&frameworks_dir)?);
-        fs::canonicalize(&frameworks_dir).ok()
-    } else {
-        None
-    };
-
     let mut platform = None;
-    let mut main_cputype: Option<u32> = None;
+    let mut main_cputype = requested_cpu;
     let mut main_has_frameworks_rpath = false;
     let mut missing = Vec::new();
     for (idx, (label, bin_path)) in binaries.iter().enumerate() {
         let is_main = idx == 0;
+        if !is_main
+            && !fs::canonicalize(bin_path).is_ok_and(|p| {
+                canonical_fws
+                    .as_ref()
+                    .is_some_and(|root| p.starts_with(root))
+            })
+        {
+            missing.push(format!("framework binary outside app: {label}"));
+            continue;
+        }
         let info = inspect_macho_file_for_cputype(bin_path, main_cputype, false)?;
+        if let Some(expected) = main_cputype
+            && info.cputype != expected
+        {
+            missing.push(format!(
+                "architecture mismatch in {label}: expected {}, got {}",
+                cputype_label(expected),
+                cputype_label(info.cputype)
+            ));
+        }
         let own_usable_rpath = has_frameworks_rpath(&info.rpaths, is_main);
         if is_main {
             platform.clone_from(&info.platform);
             main_cputype = Some(info.cputype);
             main_has_frameworks_rpath = own_usable_rpath;
-        } else {
-            if let Some(expected_cpu) = main_cputype
-                && info.cputype != expected_cpu
-            {
-                missing.push(format!(
-                    "architecture mismatch in {label}: expected {}, got {}",
-                    cputype_label(expected_cpu),
-                    cputype_label(info.cputype),
-                ));
-            }
-            if let (Some(expected), Some(actual)) = (&platform, &info.platform)
-                && actual != expected
-            {
-                missing.push(format!(
-                    "platform mismatch in {label}: expected {expected}, got {actual}"
-                ));
-            }
+        } else if let (Some(expected), Some(actual)) = (&platform, &info.platform)
+            && actual != expected
+        {
+            missing.push(format!(
+                "platform mismatch in {label}: expected {expected}, got {actual}"
+            ));
         }
         // In dyld, embedded frameworks inherit the main executable's `@executable_path/Frameworks`
         // (or `@loader_path/Frameworks`) LC_RPATH at process load time. Prebuilt React Native
@@ -210,6 +216,41 @@ pub fn verify_app_rpath_dependencies(
         binaries_checked: binaries.len(),
         missing_libraries: missing,
     })
+}
+
+type BundleBinaries = (Vec<(String, PathBuf)>, Option<PathBuf>);
+
+fn bundle_binaries(
+    app_bundle_dir: &Path,
+    executable_name: &str,
+) -> Result<BundleBinaries, XdevError> {
+    let main_bin = app_bundle_dir.join(executable_name);
+    if Path::new(executable_name).file_name() != Some(executable_name.as_ref())
+        || main_bin.is_symlink()
+        || app_bundle_dir.join("Frameworks").is_symlink()
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "unsafe application binary path",
+        ));
+    }
+    if !main_bin.is_file() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("app executable missing: {}", main_bin.display()),
+        ));
+    }
+
+    let mut binaries = vec![(executable_name.to_owned(), main_bin)];
+    let frameworks_dir = app_bundle_dir.join("Frameworks");
+    let canonical_fws = if frameworks_dir.is_dir() {
+        binaries.extend(collect_framework_binaries(&frameworks_dir)?);
+        fs::canonicalize(&frameworks_dir).ok()
+    } else {
+        None
+    };
+
+    Ok((binaries, canonical_fws))
 }
 
 fn collect_framework_binaries(frameworks_dir: &Path) -> Result<Vec<(String, PathBuf)>, XdevError> {

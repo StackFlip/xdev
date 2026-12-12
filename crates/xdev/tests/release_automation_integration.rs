@@ -720,14 +720,20 @@ fn rpc_unix_socket_enforces_0600_and_handles_controls() {
     ];
     let child = Command::new(xdev_bin())
         .args(args)
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("PATH", dir.path())
         .env("XTOOLBOX_SIMCTL", &mock_simctl)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
 
-    for _ in 0..100 {
-        if sock_path.exists() {
+    // The socket appears before the server finishes setting private permissions.
+    for _ in 0..500 {
+        if fs::symlink_metadata(&sock_path)
+            .is_ok_and(|meta| meta.permissions().mode() & 0o777 == 0o600)
+        {
             break;
         }
         thread::sleep(Duration::from_millis(20));
@@ -853,4 +859,59 @@ fn ci_init_and_parked_setup_xsim_templates_match_targets() {
         assert!(tmpl.contains("ubuntu-24.04-arm"));
         assert!(tmpl.contains("macos-15"));
     }
+}
+
+#[test]
+fn failed_release_validation_preserves_existing_ipa_and_cleans_private_stages() {
+    let dir = TempDir::new().unwrap();
+    let app = create_valid_app_bundle(dir.path(), "Bad").unwrap();
+    let dest = dir.path().join("out.ipa");
+    fs::write(&dest, b"previous").unwrap();
+    let result = Command::new(xdev_bin())
+        .args(["build", "--release", "--app-bundle"])
+        .arg(&app)
+        .arg("--output")
+        .arg(&dest)
+        .args(["--export-method", "app-store", "--json"])
+        .env_clear()
+        .env("PATH", dir.path())
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("embedded.mobileprovision"));
+    assert_eq!(fs::read(dest).unwrap(), b"previous");
+    assert!(
+        !fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".xdev-stage-"))
+    );
+}
+
+#[test]
+fn failed_upload_does_not_echo_child_credentials() {
+    let dir = TempDir::new().unwrap();
+    let app = create_valid_app_bundle(dir.path(), "Demo").unwrap();
+    fs::write(app.join("embedded.mobileprovision"), b"opaque-profile").unwrap();
+    let tool = dir.path().join("xtoolbox");
+    fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' 'Authorization: Bearer opaque-value' 'opaque-profile' >&2\nexit 1\n").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(xdev_bin())
+        .args(["build", "--release", "--app-bundle"])
+        .arg(&app)
+        .args(["--upload", "--json"])
+        .env_clear()
+        .env("PATH", dir.path())
+        .env("HOME", dir.path())
+        .env("XTOOLBOX_BIN", &tool)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.to_string().contains("upload failed"));
+    assert!(!json.to_string().contains("opaque"));
+    assert_eq!(out.stderr, b"");
 }

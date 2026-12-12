@@ -865,7 +865,7 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
     let rules_file = dir.path().join("rules.json");
     fs::write(
         &rules_file,
-        r#"[{"id":"r1","url_pattern":"https://api.local/*","method":"POST","fault":{"kind":"reset"}}]"#,
+        r#"[{"id":"r1","url_pattern":"https://api.local/*","method":"POST","fault":{"kind":"reset"},"response_headers":{"Authorization":"Basic opaque-auth-value"}}]"#,
     )
     .unwrap();
     let net_dry = Command::new(xdev_bin())
@@ -884,6 +884,7 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
         .output()
         .unwrap();
     assert!(net_dry.status.success());
+    assert!(!String::from_utf8_lossy(&net_dry.stdout).contains("opaque-auth-value"));
     assert_eq!(net_dry.stderr, [] as [u8; 0]);
     let net_json: serde_json::Value = serde_json::from_slice(&net_dry.stdout).unwrap();
     assert_eq!(net_json["config"]["mock_rules"][0]["id"], "r1");
