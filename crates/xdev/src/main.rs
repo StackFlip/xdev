@@ -27,8 +27,7 @@ use xdev_core::podspec::podspec_needs_ruby;
 use xdev_core::release::RedactedCacheToken;
 use xdev_runtime::bare_rn::run_linux_bare_rn_build_with_hook;
 use xdev_runtime::build_common::{
-    BeforeLaunchHook, default_fingerprint_context, install_prebuilt_binary, is_simulator_run_ios,
-    resolve_build_root,
+    BeforeLaunchHook, default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
 };
 use xdev_runtime::debug::DebugEnvConfig;
 use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
@@ -622,17 +621,6 @@ fn run_ios_command(
     }
 
     let probe = probe_toolchain(host, env);
-    if is_simulator_run_ios(options) && summary.kind != ProjectKind::Expo {
-        let err = XdevError::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "`xdev run:ios --simulator` without `--binary` currently supports Expo projects on Linux (detected {:?})",
-                summary.kind
-            ),
-        )
-        .with_hint("pass `--binary <path-to.app>`, or use `xdev sim` / `xdev test`");
-        return emit_error(&err, options.output_format, stdout, stderr);
-    }
 
     if let Some(ipa_path) = &options.dev_client_ipa {
         return run_dev_client_cli(summary.kind, ipa_path, options, host, env, stdout, stderr);
@@ -857,17 +845,36 @@ fn emit_json_or_human_bare_rn_build(
             |_| Err(io::Error::other("json error")),
             |json| writeln!(stdout, "{json}"),
         ),
-        OutputFormat::Human => writeln!(
-            stdout,
-            "built bare RN {} ({}) at {} [nitro: {}, rpath: {}, cache_hit: {}, installed: {}]",
-            report.app_name,
-            report.bundle_identifier,
-            report.app_bundle_path.display(),
-            report.nitro_modules.len(),
-            report.rpath_audit.binaries_checked,
-            report.cache_hit,
-            report.installed
-        ),
+        OutputFormat::Human => {
+            if let Some(udid) = &report.simulator_udid {
+                writeln!(
+                    stdout,
+                    "built bare RN {} ({}) [{}] at {} and launched on simulator {} ({udid}, pid: {:?}) [nitro: {}, rpath: {}, cache_hit: {}]",
+                    report.app_name,
+                    report.bundle_identifier,
+                    report.target_triple,
+                    report.app_bundle_path.display(),
+                    report.simulator_name.as_deref().unwrap_or("simulator"),
+                    report.simulator_pid,
+                    report.nitro_modules.len(),
+                    report.rpath_audit.binaries_checked,
+                    report.cache_hit
+                )
+            } else {
+                writeln!(
+                    stdout,
+                    "built bare RN {} ({}) [{}] at {} [nitro: {}, rpath: {}, cache_hit: {}, installed: {}]",
+                    report.app_name,
+                    report.bundle_identifier,
+                    report.target_triple,
+                    report.app_bundle_path.display(),
+                    report.nitro_modules.len(),
+                    report.rpath_audit.binaries_checked,
+                    report.cache_hit,
+                    report.installed
+                )
+            }
+        }
     };
     if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }
@@ -882,16 +889,34 @@ fn emit_json_or_human_nitro_build(
             |_| Err(io::Error::other("json error")),
             |json| writeln!(stdout, "{json}"),
         ),
-        OutputFormat::Human => writeln!(
-            stdout,
-            "built NitroUI {} ({}) at {} [fingerprint: {}, cache_hit: {}, installed: {}]",
-            report.app_name,
-            report.bundle_identifier,
-            report.app_bundle_path.display(),
-            report.fingerprint,
-            report.cache_hit,
-            report.installed
-        ),
+        OutputFormat::Human => {
+            if let Some(udid) = &report.simulator_udid {
+                writeln!(
+                    stdout,
+                    "built NitroUI {} ({}) [{}] at {} and launched on simulator {} ({udid}, pid: {:?}) [fingerprint: {}, cache_hit: {}]",
+                    report.app_name,
+                    report.bundle_identifier,
+                    report.target_triple,
+                    report.app_bundle_path.display(),
+                    report.simulator_name.as_deref().unwrap_or("simulator"),
+                    report.simulator_pid,
+                    report.fingerprint,
+                    report.cache_hit
+                )
+            } else {
+                writeln!(
+                    stdout,
+                    "built NitroUI {} ({}) [{}] at {} [fingerprint: {}, cache_hit: {}, installed: {}]",
+                    report.app_name,
+                    report.bundle_identifier,
+                    report.target_triple,
+                    report.app_bundle_path.display(),
+                    report.fingerprint,
+                    report.cache_hit,
+                    report.installed
+                )
+            }
+        }
     };
     if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }

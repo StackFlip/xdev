@@ -8,11 +8,12 @@ use std::process::{Command, Stdio};
 
 use xdev_core::cli_ecosystem::PodsAction;
 use xdev_core::ecosystem::{
-    CarthageAction, FlutterBuildPlan, KmpBuildPlan, RustIosBuildPlan, SwiftBuildPlan,
-    XcodeBuildSettingsReport, XcodeListReport, XcodebuildCommand, XcodebuildMode,
-    check_bazel_rules_apple_unsupported, inspect_xcode_build_settings, inspect_xcode_list,
-    plan_carthage, plan_cocoapods, plan_dotnet_ios_build, plan_fastlane, plan_flutter_build,
-    plan_kmp_build, plan_rust_ios_build, plan_swift_build,
+    CarthageAction, DotnetIosBuildPlan, FlutterBuildPlan, KmpBuildPlan, RustIosBuildPlan,
+    SwiftBuildPlan, XcodeBuildSettingsReport, XcodeListReport, XcodebuildAction, XcodebuildCommand,
+    XcodebuildMode, check_bazel_rules_apple_unsupported, inspect_xcode_build_settings,
+    inspect_xcode_list, plan_carthage, plan_cocoapods, plan_dotnet_ios_build_for_target,
+    plan_fastlane, plan_flutter_build_for_target, plan_kmp_build_for_target,
+    plan_rust_ios_build_for_target, plan_swift_build,
 };
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
@@ -26,8 +27,10 @@ use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::encode_xml_plist;
 
 use crate::build_common::{
-    can_reuse_native_build_cache, copy_app_bundle_to, default_fingerprint_context,
-    install_and_launch_app, resolve_build_root,
+    LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, can_reuse_native_build_cache,
+    copy_app_bundle_to, default_fingerprint_context, install_and_launch_app,
+    install_and_launch_on_simulator, prepare_simulator_app_bundle, prepend_swift_path,
+    resolve_build_root, resolve_linux_build_target,
 };
 use crate::passthrough::PassthroughInvocation;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
@@ -131,7 +134,20 @@ pub struct EcosystemBuildReport {
     /// Verified `@rpath` `Mach-O` audit when an executable `.app` binary was produced.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rpath_audit: Option<RpathAuditReport>,
-    /// Whether the bundle was signed and installed via `xtool`.
+    /// Target triple built for this app (`arm64-apple-ios` or simulator slice).
+    pub target_triple: String,
+    /// True when targeting an iOS Simulator slice.
+    pub simulator: bool,
+    /// Simulator device UDID when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_udid: Option<String>,
+    /// Simulator device name when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_name: Option<String>,
+    /// Launched simulator process ID when booted/launched via `simctl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_pid: Option<u32>,
+    /// Whether the bundle was signed and installed via `xtool` or `simctl`.
     pub installed: bool,
     /// Actionable build diagnostics and notes.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -267,6 +283,16 @@ pub fn ensure_ecosystem_shims(
         || "/opt/darwin.artifactbundle/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk".to_owned(),
         |s| s.sdk_root.to_string_lossy().into_owned(),
     );
+    let sim_sdk_root = probe.darwin_sdk.as_ref().map_or_else(
+        || "/opt/darwin.artifactbundle/Developer/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk".to_owned(),
+        |s| {
+            s.sim_sdk_root
+                .as_ref()
+                .unwrap_or(&s.sdk_root)
+                .to_string_lossy()
+                .into_owned()
+        },
+    );
     let sdk_ver = probe
         .darwin_sdk
         .as_ref()
@@ -282,9 +308,15 @@ pub fn ensure_ecosystem_shims(
         .map_or_else(|| "clang".to_owned(), |p| p.to_string_lossy().into_owned());
 
     let mut files = Vec::new();
-    let scripts = build_shim_scripts(
-        &shim_dir, &sdk_root, &sdk_ver, &lld_path, &xdev_bin, &clang_bin,
-    );
+    let scripts = build_shim_scripts(&ShimScriptSpec {
+        shim_dir: &shim_dir,
+        sdk_root: &sdk_root,
+        sim_sdk_root: &sim_sdk_root,
+        sdk_ver: &sdk_ver,
+        lld_path: &lld_path,
+        xdev_bin: &xdev_bin,
+        clang_bin: &clang_bin,
+    });
     for (name, body) in scripts {
         let path = write_executable_shim(&scoped, name, &body)?;
         files.push(path);
@@ -298,26 +330,38 @@ pub fn ensure_ecosystem_shims(
     })
 }
 
-fn build_shim_scripts(
-    shim_dir: &Path,
-    sdk_root: &str,
-    sdk_ver: &str,
-    lld_path: &str,
-    xdev_bin: &str,
-    clang_bin: &str,
-) -> Vec<(&'static str, String)> {
-    let shim_str = shim_dir.display();
+struct ShimScriptSpec<'a> {
+    shim_dir: &'a Path,
+    sdk_root: &'a str,
+    sim_sdk_root: &'a str,
+    sdk_ver: &'a str,
+    lld_path: &'a str,
+    xdev_bin: &'a str,
+    clang_bin: &'a str,
+}
+
+fn build_shim_scripts(spec: &ShimScriptSpec<'_>) -> Vec<(&'static str, String)> {
+    let shim_str = spec.shim_dir.display();
+    let sdk_root = spec.sdk_root;
+    let sim_sdk_root = spec.sim_sdk_root;
+    let sdk_ver = spec.sdk_ver;
+    let lld_path = spec.lld_path;
+    let xdev_bin = spec.xdev_bin;
+    let clang_bin = spec.clang_bin;
     let xcodebuild_sh = format!(
         "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then\n  printf 'Xcode {sdk_ver}\\nBuild version 27A1\\n'\n  exit 0\nfi\nexec \"{xdev_bin}\" xcodebuild \"$@\"\n"
     );
     let xcrun_sh = format!(
-        "#!/bin/sh\nsdk_root=\"${{XDEV_DARWIN_SDK_ROOT:-{sdk_root}}}\"\ncase \"$1\" in\n  --version) echo \"xcrun version 71.\"; exit 0 ;;\n  --sdk|-sdk) shift 2 ;;\nesac\ncase \"$1\" in\n  --show-sdk-path) echo \"$sdk_root\"; exit 0 ;;\n  --show-sdk-version|--show-sdk-platform-version) echo \"{sdk_ver}\"; exit 0 ;;\n  -f|--find)\n    case \"$2\" in\n      xcodebuild) echo \"{shim_str}/xcodebuild\"; exit 0 ;;\n      clang|clang++|cc) echo \"{shim_str}/aarch64-apple-ios-cc\"; exit 0 ;;\n      plutil) echo \"{shim_str}/plutil\"; exit 0 ;;\n      codesign) echo \"{shim_str}/codesign\"; exit 0 ;;\n      ditto) echo \"{shim_str}/ditto\"; exit 0 ;;\n    esac\n    command -v \"$2\" ; exit $? ;;\n  xcodebuild) shift; exec \"{shim_str}/xcodebuild\" \"$@\" ;;\n  simctl) shift; if [ \"$1\" = \"list\" ]; then printf '{{\"devices\":{{}}}}\\n'; exit 0; fi; exit 1 ;;\nesac\nexec \"$@\"\n"
+        "#!/bin/sh\nsdk_root=\"${{XDEV_DARWIN_SDK_ROOT:-{sdk_root}}}\"\nsim_sdk_root=\"${{XDEV_DARWIN_SIM_SDK_ROOT:-{sim_sdk_root}}}\"\nactive_sdk=\"$sdk_root\"\ncc_shim=\"{shim_str}/aarch64-apple-ios-cc\"\ncase \"$1\" in\n  --version) echo \"xcrun version 71.\"; exit 0 ;;\n  --sdk|-sdk)\n    case \"$2\" in\n      *simulator*)\n        active_sdk=\"$sim_sdk_root\"\n        cc_shim=\"{shim_str}/aarch64-apple-ios-sim-cc\"\n        ;;\n    esac\n    shift 2 ;;\nesac\ncase \"$1\" in\n  --show-sdk-path) echo \"$active_sdk\"; exit 0 ;;\n  --show-sdk-version|--show-sdk-platform-version) echo \"{sdk_ver}\"; exit 0 ;;\n  -f|--find)\n    case \"$2\" in\n      xcodebuild) echo \"{shim_str}/xcodebuild\"; exit 0 ;;\n      clang|clang++|cc) echo \"$cc_shim\"; exit 0 ;;\n      plutil) echo \"{shim_str}/plutil\"; exit 0 ;;\n      codesign) echo \"{shim_str}/codesign\"; exit 0 ;;\n      ditto) echo \"{shim_str}/ditto\"; exit 0 ;;\n    esac\n    command -v \"$2\" ; exit $? ;;\n  xcodebuild) shift; exec \"{shim_str}/xcodebuild\" \"$@\" ;;\n  simctl) shift; if [ \"$1\" = \"list\" ]; then printf '{{\"devices\":{{}}}}\\n'; exit 0; fi; exit 1 ;;\nesac\nexec \"$@\"\n"
     );
     let cc_device_sh = format!(
         "#!/bin/sh\nsdk_root=\"${{SDKROOT:-{sdk_root}}}\"\nexec \"{clang_bin}\" --target=arm64-apple-ios -isysroot \"$sdk_root\" -fuse-ld=\"{lld_path}\" -mlinker-version=907 \"$@\"\n"
     );
     let cc_sim_sh = format!(
-        "#!/bin/sh\nsdk_root=\"${{SDKROOT:-{sdk_root}}}\"\nexec \"{clang_bin}\" --target=arm64-apple-ios-simulator -isysroot \"$sdk_root\" -fuse-ld=\"{lld_path}\" -mlinker-version=907 \"$@\"\n"
+        "#!/bin/sh\nsdk_root=\"${{SDKROOT:-{sim_sdk_root}}}\"\nexec \"{clang_bin}\" --target=arm64-apple-ios-simulator -isysroot \"$sdk_root\" -fuse-ld=\"{lld_path}\" -mlinker-version=907 \"$@\"\n"
+    );
+    let cc_sim_x64_sh = format!(
+        "#!/bin/sh\nsdk_root=\"${{SDKROOT:-{sim_sdk_root}}}\"\nexec \"{clang_bin}\" --target=x86_64-apple-ios-simulator -isysroot \"$sdk_root\" -fuse-ld=\"{lld_path}\" -mlinker-version=907 \"$@\"\n"
     );
     let plutil_sh = "#!/bin/sh\nif command -v python3 >/dev/null 2>&1; then\n  exec python3 -c 'import json,plistlib,sys\nargs=sys.argv[1:]\nif \"-lint\" in args:\n  plistlib.loads(open(args[-1],\"rb\").read()); sys.exit(0)\nif \"-convert\" in args:\n  i=args.index(\"-convert\"); fmt=args[i+1]; p=args[-1]; d=plistlib.loads(open(p,\"rb\").read())\n  out=json.dumps(d).encode() if fmt==\"json\" else plistlib.dumps(d)\n  if \"-o\" in args:\n    o=args[args.index(\"-o\")+1]\n    sys.stdout.buffer.write(out) if o==\"-\" else open(o,\"wb\").write(out)\n  else:\n    open(p,\"wb\").write(out)\n' \"$@\"\nfi\nexit 0\n".to_owned();
     let codesign_sh = "#!/bin/sh\nexit 0\n".to_owned();
@@ -329,6 +373,7 @@ fn build_shim_scripts(
         ("xcrun", xcrun_sh),
         ("aarch64-apple-ios-cc", cc_device_sh),
         ("aarch64-apple-ios-sim-cc", cc_sim_sh),
+        ("x86_64-apple-ios-cc", cc_sim_x64_sh),
         ("plutil", plutil_sh),
         ("codesign", codesign_sh),
         ("ditto", ditto_sh),
@@ -669,22 +714,26 @@ pub fn run_linux_xcode_project_build(
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
     check_bazel_rules_apple_unsupported(&options.project_dir)?;
+    let should_install = should_install_device(options);
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let build_root = resolve_build_root(&options.project_dir, env);
-    let cache_state = prepare_ecosystem_cache(
-        ProjectKind::XcodeProject,
+    let cache_state = prepare_ecosystem_cache(&EcosystemCacheRequest {
+        kind: ProjectKind::XcodeProject,
         options,
-        options.configuration,
-        &build_root,
-        &build_root.join("shims/swiftbuild"),
+        configuration: options.configuration,
+        target,
+        sim_install: sim_install.as_ref(),
+        build_root: &build_root,
+        shim_dir: &build_root.join("shims/swiftbuild"),
         probe,
         env,
-    )?;
+    })?;
     if let Some(hit_report) = cache_state.hit_report {
         return Ok(hit_report);
     }
     let mut fp_cache = cache_state.cache;
 
-    let xb_cmd = build_xcodebuild_cmd_from_run_ios(options);
+    let xb_cmd = build_xcodebuild_cmd_from_run_ios(options, target);
     let res = run_xcodebuild_standin(&options.project_dir, &xb_cmd, probe, env, xdev_exe)?;
     let plan = res.plan.ok_or_else(|| {
         XdevError::new(ErrorCode::IoError, "SwiftBuild did not return a build plan")
@@ -693,10 +742,20 @@ pub fn run_linux_xcode_project_build(
         .selected_scheme
         .clone()
         .unwrap_or_else(|| "App".to_owned());
-    let artifact_path = locate_built_app_bundle(&plan.derived_data_path)
+    let artifact_path = locate_built_app_bundle_for_target(&plan.derived_data_path, target)
         .unwrap_or_else(|| plan.derived_data_path.clone());
-    let (rpath_audit, installed) =
-        finalize_built_artifact(&artifact_path, &app_name, None, options, probe, env)?;
+    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &artifact_path,
+            app_name: &app_name,
+            bundle_id_hint: None,
+            target,
+            sim_install: sim_install.as_ref(),
+        },
+        options,
+        probe,
+        env,
+    )?;
     record_cache_if_app_bundle(
         &mut fp_cache,
         &cache_state.cache_path,
@@ -704,7 +763,7 @@ pub fn run_linux_xcode_project_build(
         &app_name,
         None,
         &artifact_path,
-        installed,
+        installed || target.is_simulator(),
     )?;
 
     Ok(EcosystemBuildReport {
@@ -716,6 +775,11 @@ pub fn run_linux_xcode_project_build(
         cache_hit: false,
         shim_dir: build_root.join("shims/swiftbuild"),
         rpath_audit,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed,
         notes: Vec::new(),
     })
@@ -745,57 +809,98 @@ fn ensure_generated_swbuild_container(plan: &SwiftBuildPlan) -> Result<(), XdevE
     }
 }
 
-fn build_xcodebuild_cmd_from_run_ios(options: &RunIosOptions) -> XcodebuildCommand {
+fn build_xcodebuild_cmd_from_run_ios(
+    options: &RunIosOptions,
+    target: LinuxBuildTarget,
+) -> XcodebuildCommand {
     let cfg = match options.configuration {
         BuildConfiguration::Debug => "Debug",
         BuildConfiguration::Release => "Release",
     };
+    let mut build_settings = std::collections::BTreeMap::new();
+    let (sdk, dest) = if target.is_simulator() {
+        build_settings.insert("ARCHS".to_owned(), target.arch().to_owned());
+        build_settings.insert("ONLY_ACTIVE_ARCH".to_owned(), "YES".to_owned());
+        ("iphonesimulator", "generic/platform=iOS Simulator")
+    } else {
+        ("iphoneos", "generic/platform=iOS")
+    };
     XcodebuildCommand {
         scheme: options.scheme.clone(),
         configuration: Some(cfg.to_owned()),
-        sdk: Some("iphoneos".to_owned()),
-        destinations: vec!["generic/platform=iOS".to_owned()],
-        actions: vec![xdev_core::ecosystem::XcodebuildAction::Build],
+        sdk: Some(sdk.to_owned()),
+        destinations: vec![dest.to_owned()],
+        actions: vec![XcodebuildAction::Build],
+        build_settings,
         ..XcodebuildCommand::default()
     }
 }
 
-/// Runs the Linux `Flutter` `arm64` device `Release` iOS builder.
+/// Runs the Linux `Flutter` builder (`arm64` device `Release` or iOS Simulator `Debug`/`Release`).
 ///
 /// # Errors
 ///
 /// Returns [`XdevError`] when `pubspec.yaml` validation, `flutter`, Mach-O verification, or
-/// `xtool` installation fails.
+/// installation fails.
 pub fn run_linux_flutter_build(
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let plan = plan_flutter_build(&options.project_dir, options.configuration)?;
+    let should_install = should_install_device(options);
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let plan = plan_flutter_build_for_target(
+        &options.project_dir,
+        options.configuration,
+        target.to_ecosystem_target(),
+    )?;
     let build_root = resolve_build_root(&options.project_dir, env);
-    let cache_state = prepare_ecosystem_cache(
-        ProjectKind::Flutter,
+    let cache_state = prepare_ecosystem_cache(&EcosystemCacheRequest {
+        kind: ProjectKind::Flutter,
         options,
-        BuildConfiguration::Release,
-        &build_root,
-        &build_root.join("shims/flutter"),
+        configuration: plan.effective_configuration,
+        target,
+        sim_install: sim_install.as_ref(),
+        build_root: &build_root,
+        shim_dir: &build_root.join("shims/flutter"),
         probe,
         env,
-    )?;
+    })?;
     if let Some(hit_report) = cache_state.hit_report {
         return Ok(hit_report);
     }
-    let mut fp_cache = cache_state.cache;
+    execute_flutter_build(
+        options,
+        &build_root,
+        plan,
+        target,
+        sim_install.as_ref(),
+        cache_state,
+        probe,
+        env,
+        xdev_exe,
+    )
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs Flutter subprocess, verifies Mach-O, installs, and records cache"
+)]
+fn execute_flutter_build(
+    options: &RunIosOptions,
+    build_root: &Path,
+    plan: FlutterBuildPlan,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    mut cache_state: EcosystemCacheState,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    xdev_exe: Option<&Path>,
+) -> Result<EcosystemBuildReport, XdevError> {
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(
-        &build_root,
-        "flutter",
-        probe,
-        &eco_probe,
-        xdev_exe,
-        &env.path,
+        build_root, "flutter", probe, &eco_probe, xdev_exe, &env.path,
     )?;
     let flutter_bin = eco_probe.flutter.as_deref().ok_or_else(|| {
         XdevError::new(
@@ -804,46 +909,95 @@ pub fn run_linux_flutter_build(
         )
         .with_hint("install Flutter SDK and ensure `flutter` is on PATH")
     })?;
-
-    run_flutter_subprocess(flutter_bin, &plan, &options.project_dir, &shims, probe)?;
-    let artifact_path = locate_built_app_bundle(&options.project_dir.join("build"))
-        .unwrap_or_else(|| options.project_dir.join("build/ios/Release-iphoneos"));
-    let (rpath_audit, installed) = finalize_built_artifact(
-        &artifact_path,
-        &plan.app_name,
-        plan.bundle_identifier.as_deref(),
+    run_flutter_subprocess(
+        flutter_bin,
+        &plan,
+        target,
+        &options.project_dir,
+        &shims,
+        probe,
+    )?;
+    let artifact_path =
+        locate_built_app_bundle_for_target(&options.project_dir.join("build"), target)
+            .unwrap_or_else(|| {
+                default_flutter_artifact_dir(
+                    &options.project_dir,
+                    plan.effective_configuration,
+                    target,
+                )
+            });
+    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &artifact_path,
+            app_name: &plan.app_name,
+            bundle_id_hint: plan.bundle_identifier.as_deref(),
+            target,
+            sim_install,
+        },
         options,
         probe,
         env,
     )?;
     record_cache_if_app_bundle(
-        &mut fp_cache,
+        &mut cache_state.cache,
         &cache_state.cache_path,
         &cache_state.fingerprint,
         &plan.app_name,
         plan.bundle_identifier.as_deref(),
         &artifact_path,
-        installed,
+        installed || target.is_simulator(),
     )?;
 
-    let notes = plan.release_only_note.into_iter().collect();
-    Ok(EcosystemBuildReport {
-        kind: ProjectKind::Flutter,
-        app_name: plan.app_name,
-        bundle_identifier: plan.bundle_identifier,
-        artifact_path,
-        fingerprint: cache_state.fingerprint,
-        cache_hit: false,
-        shim_dir: shims.shim_dir,
+    Ok(make_ecosystem_report(
+        EcosystemReportMeta {
+            kind: ProjectKind::Flutter,
+            app_name: plan.app_name,
+            bundle_identifier: plan.bundle_identifier,
+            artifact_path,
+            fingerprint: cache_state.fingerprint,
+            cache_hit: false,
+            shim_dir: shims.shim_dir,
+            notes: plan.release_only_note.into_iter().collect(),
+        },
+        target,
         rpath_audit,
         installed,
-        notes,
-    })
+        sim_out,
+    ))
+}
+
+fn default_flutter_artifact_dir(
+    project_dir: &Path,
+    config: BuildConfiguration,
+    target: LinuxBuildTarget,
+) -> PathBuf {
+    if target.is_simulator() {
+        let cfg_name = match config {
+            BuildConfiguration::Debug => "Debug",
+            BuildConfiguration::Release => "Release",
+        };
+        project_dir.join(format!("build/ios/{cfg_name}-iphonesimulator"))
+    } else {
+        project_dir.join("build/ios/Release-iphoneos")
+    }
+}
+
+fn select_sdk_root_for_target(probe: &ToolchainProbe, target: LinuxBuildTarget) -> Option<&Path> {
+    if target.is_simulator() {
+        probe
+            .darwin_sdk
+            .as_ref()
+            .and_then(|s| s.sim_sdk_root.as_deref())
+            .or_else(|| probe.darwin_sdk.as_ref().map(|s| s.sdk_root.as_path()))
+    } else {
+        probe.darwin_sdk.as_ref().map(|s| s.sdk_root.as_path())
+    }
 }
 
 fn run_flutter_subprocess(
     flutter_bin: &Path,
     plan: &FlutterBuildPlan,
+    target: LinuxBuildTarget,
     project_dir: &Path,
     shims: &GeneratedShimSet,
     probe: &ToolchainProbe,
@@ -853,13 +1007,17 @@ fn run_flutter_subprocess(
         .iter()
         .map(String::as_str)
         .collect();
+    let mode_str = match plan.effective_configuration {
+        BuildConfiguration::Debug => "debug",
+        BuildConfiguration::Release => "release",
+    };
     let mut extra_env = vec![
         ("PATH", shims.path_env.as_str()),
-        ("FLUTTER_BUILD_MODE", "release"),
+        ("FLUTTER_BUILD_MODE", mode_str),
     ];
     let sdk_str;
-    if let Some(sdk) = &probe.darwin_sdk {
-        sdk_str = sdk.sdk_root.to_string_lossy().into_owned();
+    if let Some(sdk_path) = select_sdk_root_for_target(probe, target) {
+        sdk_str = sdk_path.to_string_lossy().into_owned();
         extra_env.push(("XDEV_DARWIN_SDK_ROOT", sdk_str.as_str()));
     }
     run_checked_ecosystem_cmd(flutter_bin, &args, project_dir, &extra_env)
@@ -876,60 +1034,91 @@ pub fn run_linux_kmp_build(
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let plan = plan_kmp_build(&options.project_dir, options.configuration)?;
+    let should_install = should_install_device(options);
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let plan = plan_kmp_build_for_target(
+        &options.project_dir,
+        options.configuration,
+        target.to_ecosystem_target(),
+    )?;
     let build_root = resolve_build_root(&options.project_dir, env);
-    let fp_ctx = default_fingerprint_context(
+    let fingerprint = compute_target_fingerprint(
         &options.project_dir,
         ProjectKind::KotlinMultiplatform,
         options.configuration,
+        target,
         probe,
         env,
-    );
-    let fp = compute_native_fingerprint(&options.project_dir, &fp_ctx)?;
+    )?;
 
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(&build_root, "kmp", probe, &eco_probe, xdev_exe, &env.path)?;
     let gradle_bin = resolve_gradle_bin(&plan, &eco_probe)?;
     let mut gradle_args: Vec<&str> = plan.gradle_tasks.iter().map(String::as_str).collect();
     gradle_args.push("--no-daemon");
-
     let extra_env = vec![
         ("PATH", shims.path_env.as_str()),
         ("KONAN_USE_INTERNAL_SERVER", "true"),
     ];
     run_checked_ecosystem_cmd(&gradle_bin, &gradle_args, &plan.gradle_root, &extra_env)?;
 
-    let artifact_path = locate_built_app_bundle(&plan.gradle_root)
-        .unwrap_or_else(|| plan.gradle_root.join("build"));
-    let (rpath_audit, installed) = finalize_built_artifact(
-        &artifact_path,
-        &plan.framework_name,
-        None,
+    let located_app = plan
+        .ios_app_dir
+        .as_deref()
+        .and_then(|dir| locate_built_app_bundle_for_target(dir, target))
+        .or_else(|| locate_built_app_bundle_for_target(&plan.gradle_root, target));
+    let is_app = located_app.is_some();
+    let artifact_path = located_app.unwrap_or_else(|| plan.gradle_root.join("build"));
+    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &artifact_path,
+            app_name: &plan.framework_name,
+            bundle_id_hint: None,
+            target,
+            sim_install: sim_install.as_ref(),
+        },
         options,
         probe,
         env,
     )?;
+    let notes = build_kmp_notes(plan.requires_cadisable_min_frame_duration, target, is_app);
+    Ok(make_ecosystem_report(
+        EcosystemReportMeta {
+            kind: ProjectKind::KotlinMultiplatform,
+            app_name: plan.framework_name,
+            bundle_identifier: None,
+            artifact_path,
+            fingerprint,
+            cache_hit: false,
+            shim_dir: shims.shim_dir,
+            notes,
+        },
+        target,
+        rpath_audit,
+        installed,
+        sim_out,
+    ))
+}
 
+fn build_kmp_notes(
+    requires_cadisable_min_frame_duration: bool,
+    target: LinuxBuildTarget,
+    has_app_bundle: bool,
+) -> Vec<String> {
     let mut notes = Vec::new();
-    if plan.requires_cadisable_min_frame_duration {
+    if requires_cadisable_min_frame_duration {
         notes.push(
             "Compose Multiplatform active: keep CADisableMinimumFrameDurationOnPhone=true in Info.plist"
                 .to_owned(),
         );
     }
-
-    Ok(EcosystemBuildReport {
-        kind: ProjectKind::KotlinMultiplatform,
-        app_name: plan.framework_name,
-        bundle_identifier: None,
-        artifact_path,
-        fingerprint: fp.sha256,
-        cache_hit: false,
-        shim_dir: shims.shim_dir,
-        rpath_audit,
-        installed,
-        notes,
-    })
+    if target.is_simulator() && !has_app_bundle {
+        notes.push(
+            "KMP Gradle build produced framework artifacts; build the companion iosApp/ Xcode project into a .app bundle to launch on a simulator"
+                .to_owned(),
+        );
+    }
+    notes
 }
 
 fn resolve_gradle_bin(
@@ -953,82 +1142,127 @@ fn resolve_gradle_bin(
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] when `Cargo.toml` planning, `cargo`, `.app` staging, or `xtool` fails.
+/// Returns [`XdevError`] when `Cargo.toml` planning, `cargo`, `.app` staging, or installation
+/// fails.
 pub fn run_linux_rust_ios_build(
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
+    let should_install = should_install_device(options);
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let build_root = resolve_build_root(&options.project_dir, env);
     let eco_probe = probe_ecosystem_tools(env);
     let shims =
         ensure_ecosystem_shims(&build_root, "rust", probe, &eco_probe, xdev_exe, &env.path)?;
-    let sdk_root = probe.darwin_sdk.as_ref().map(|s| s.sdk_root.as_path());
-    let plan = plan_rust_ios_build(
+    let sdk_root = select_sdk_root_for_target(probe, target);
+    let plan = plan_rust_ios_build_for_target(
         &options.project_dir,
         options.configuration,
-        false,
+        target.to_ecosystem_target(),
         &shims.shim_dir,
         sdk_root,
     )?;
 
-    let cache_state = prepare_ecosystem_cache(
-        ProjectKind::RustIos,
+    let cache_state = prepare_ecosystem_cache(&EcosystemCacheRequest {
+        kind: ProjectKind::RustIos,
         options,
-        options.configuration,
-        &build_root,
-        &shims.shim_dir,
+        configuration: options.configuration,
+        target,
+        sim_install: sim_install.as_ref(),
+        build_root: &build_root,
+        shim_dir: &shims.shim_dir,
         probe,
         env,
-    )?;
+    })?;
     if let Some(hit_report) = cache_state.hit_report {
         return Ok(hit_report);
     }
-    let mut fp_cache = cache_state.cache;
+    execute_rust_ios_build(
+        options,
+        &build_root,
+        plan,
+        target,
+        sim_install.as_ref(),
+        shims,
+        &eco_probe,
+        cache_state,
+        probe,
+        env,
+    )
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs cargo build, stages .app bundle, audits Mach-O, and records cache"
+)]
+fn execute_rust_ios_build(
+    options: &RunIosOptions,
+    build_root: &Path,
+    plan: RustIosBuildPlan,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    shims: GeneratedShimSet,
+    eco_probe: &EcosystemToolProbe,
+    mut cache_state: EcosystemCacheState,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<EcosystemBuildReport, XdevError> {
     let cargo_bin = eco_probe.cargo.as_deref().ok_or_else(|| {
-        XdevError::new(ErrorCode::ProjectNotFound, "cargo binary not found on PATH")
-            .with_hint("install Rust toolchain with `aarch64-apple-ios` target")
+        XdevError::new(ErrorCode::ProjectNotFound, "cargo binary not found on PATH").with_hint(
+            format!(
+                "install Rust toolchain and run `rustup target add {}`",
+                plan.target_triple
+            ),
+        )
     })?;
     run_rust_cargo_subprocess(cargo_bin, &plan, &shims)?;
 
     let app_bundle = stage_rust_app_bundle(
-        &build_root,
+        build_root,
         &cache_state.fingerprint,
         &plan,
         options.configuration,
     )?;
-    let (rpath_audit, installed) = finalize_built_artifact(
-        &app_bundle,
-        &plan.display_name,
-        Some(&plan.bundle_identifier),
+    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &app_bundle,
+            app_name: &plan.display_name,
+            bundle_id_hint: Some(&plan.bundle_identifier),
+            target,
+            sim_install,
+        },
         options,
         probe,
         env,
     )?;
     record_cache_if_app_bundle(
-        &mut fp_cache,
+        &mut cache_state.cache,
         &cache_state.cache_path,
         &cache_state.fingerprint,
         &plan.display_name,
         Some(&plan.bundle_identifier),
         &app_bundle,
-        installed,
+        installed || target.is_simulator(),
     )?;
 
-    Ok(EcosystemBuildReport {
-        kind: ProjectKind::RustIos,
-        app_name: plan.display_name,
-        bundle_identifier: Some(plan.bundle_identifier),
-        artifact_path: app_bundle,
-        fingerprint: cache_state.fingerprint,
-        cache_hit: false,
-        shim_dir: shims.shim_dir,
+    Ok(make_ecosystem_report(
+        EcosystemReportMeta {
+            kind: ProjectKind::RustIos,
+            app_name: plan.display_name,
+            bundle_identifier: Some(plan.bundle_identifier),
+            artifact_path: app_bundle,
+            fingerprint: cache_state.fingerprint,
+            cache_hit: false,
+            shim_dir: shims.shim_dir,
+            notes: Vec::new(),
+        },
+        target,
         rpath_audit,
         installed,
-        notes: Vec::new(),
-    })
+        sim_out,
+    ))
 }
 
 fn run_rust_cargo_subprocess(
@@ -1105,6 +1339,10 @@ fn build_rust_info_plist(plan: &RustIosBuildPlan) -> Result<Vec<u8>, XdevError> 
         plist::Value::String("1".to_owned()),
     );
     dict.insert(
+        "CFBundlePackageType".to_owned(),
+        plist::Value::String("APPL".to_owned()),
+    );
+    dict.insert(
         "MinimumOSVersion".to_owned(),
         plist::Value::String(plan.min_ios.clone()),
     );
@@ -1156,6 +1394,8 @@ pub fn run_linux_dotnet_ios_build(
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
+    let should_install = should_install_device(options);
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let build_root = resolve_build_root(&options.project_dir, env);
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(
@@ -1167,64 +1407,111 @@ pub fn run_linux_dotnet_ios_build(
         &env.path,
     )?;
     let xcode_stub = ensure_dotnet_xcode_stub(&build_root, probe)?;
-    let plan = plan_dotnet_ios_build(
+    let plan = plan_dotnet_ios_build_for_target(
         &options.project_dir,
         options.configuration,
-        false,
+        target.to_ecosystem_target(),
         &xcode_stub,
     )?;
-
-    let fp_ctx = default_fingerprint_context(
+    let fingerprint = compute_target_fingerprint(
         &options.project_dir,
         ProjectKind::DotnetIos,
         options.configuration,
+        target,
         probe,
         env,
-    );
-    let fp = compute_native_fingerprint(&options.project_dir, &fp_ctx)?;
+    )?;
+    execute_dotnet_ios_build(
+        options,
+        plan,
+        target,
+        sim_install.as_ref(),
+        shims,
+        &eco_probe,
+        fingerprint,
+        probe,
+        env,
+    )
+}
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs dotnet build, locates target .app, audits Mach-O, and installs"
+)]
+fn execute_dotnet_ios_build(
+    options: &RunIosOptions,
+    plan: DotnetIosBuildPlan,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    shims: GeneratedShimSet,
+    eco_probe: &EcosystemToolProbe,
+    fingerprint: String,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<EcosystemBuildReport, XdevError> {
     let dotnet_bin = eco_probe.dotnet.as_deref().ok_or_else(|| {
         XdevError::new(
             ErrorCode::ProjectNotFound,
             "dotnet binary not found on PATH",
         )
-        .with_hint("install .NET SDK with iOS NativeAOT workload")
+        .with_hint(format!(
+            "install .NET SDK with `dotnet workload install ios` for `-r {}`",
+            plan.runtime_identifier
+        ))
     })?;
-    let args: Vec<&str> = plan.dotnet_args.iter().map(String::as_str).collect();
-    let mut extra_env: Vec<(&str, &str)> = vec![("PATH", shims.path_env.as_str())];
-    for (k, v) in &plan.shim_env {
-        extra_env.push((k.as_str(), v.as_str()));
-    }
-    run_checked_ecosystem_cmd(dotnet_bin, &args, &options.project_dir, &extra_env)?;
+    run_dotnet_subprocess(dotnet_bin, &plan, &options.project_dir, &shims)?;
 
     let app_name = plan.application_title.clone().unwrap_or_else(|| {
         plan.csproj_path
             .file_stem()
             .map_or_else(|| "App".to_owned(), |s| s.to_string_lossy().into_owned())
     });
-    let artifact_path = locate_built_app_bundle(&options.project_dir.join("bin"))
-        .unwrap_or_else(|| options.project_dir.join("bin"));
-    let (rpath_audit, installed) = finalize_built_artifact(
-        &artifact_path,
-        &app_name,
-        plan.application_id.as_deref(),
+    let artifact_path =
+        locate_built_app_bundle_for_target(&options.project_dir.join("bin"), target)
+            .unwrap_or_else(|| options.project_dir.join("bin"));
+    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &artifact_path,
+            app_name: &app_name,
+            bundle_id_hint: plan.application_id.as_deref(),
+            target,
+            sim_install,
+        },
         options,
         probe,
         env,
     )?;
 
-    Ok(EcosystemBuildReport {
-        kind: ProjectKind::DotnetIos,
-        app_name,
-        bundle_identifier: plan.application_id,
-        artifact_path,
-        fingerprint: fp.sha256,
-        cache_hit: false,
-        shim_dir: shims.shim_dir,
+    Ok(make_ecosystem_report(
+        EcosystemReportMeta {
+            kind: ProjectKind::DotnetIos,
+            app_name,
+            bundle_identifier: plan.application_id,
+            artifact_path,
+            fingerprint,
+            cache_hit: false,
+            shim_dir: shims.shim_dir,
+            notes: Vec::new(),
+        },
+        target,
         rpath_audit,
         installed,
-        notes: Vec::new(),
-    })
+        sim_out,
+    ))
+}
+
+fn run_dotnet_subprocess(
+    dotnet_bin: &Path,
+    plan: &DotnetIosBuildPlan,
+    project_dir: &Path,
+    shims: &GeneratedShimSet,
+) -> Result<(), XdevError> {
+    let args: Vec<&str> = plan.dotnet_args.iter().map(String::as_str).collect();
+    let mut extra_env: Vec<(&str, &str)> = vec![("PATH", shims.path_env.as_str())];
+    for (k, v) in &plan.shim_env {
+        extra_env.push((k.as_str(), v.as_str()));
+    }
+    run_checked_ecosystem_cmd(dotnet_bin, &args, project_dir, &extra_env)
 }
 
 // ---------------------------------------------------------------------------
@@ -1470,24 +1757,94 @@ struct EcosystemCacheState {
     hit_report: Option<EcosystemBuildReport>,
 }
 
-fn prepare_ecosystem_cache(
+struct EcosystemCacheRequest<'a> {
     kind: ProjectKind,
-    options: &RunIosOptions,
+    options: &'a RunIosOptions,
     configuration: BuildConfiguration,
-    build_root: &Path,
-    shim_dir: &Path,
+    target: LinuxBuildTarget,
+    sim_install: Option<&'a SimInstallTarget>,
+    build_root: &'a Path,
+    shim_dir: &'a Path,
+    probe: &'a ToolchainProbe,
+    env: &'a EnvSnapshot,
+}
+
+struct EcosystemReportMeta {
+    kind: ProjectKind,
+    app_name: String,
+    bundle_identifier: Option<String>,
+    artifact_path: PathBuf,
+    fingerprint: String,
+    cache_hit: bool,
+    shim_dir: PathBuf,
+    notes: Vec<String>,
+}
+
+fn make_ecosystem_report(
+    meta: EcosystemReportMeta,
+    target: LinuxBuildTarget,
+    rpath_audit: Option<RpathAuditReport>,
+    installed: bool,
+    sim_out: SimLaunchOutcome,
+) -> EcosystemBuildReport {
+    EcosystemBuildReport {
+        kind: meta.kind,
+        app_name: meta.app_name,
+        bundle_identifier: meta.bundle_identifier,
+        artifact_path: meta.artifact_path,
+        fingerprint: meta.fingerprint,
+        cache_hit: meta.cache_hit,
+        shim_dir: meta.shim_dir,
+        rpath_audit,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
+        installed,
+        notes: meta.notes,
+    }
+}
+
+fn compute_target_fingerprint(
+    project_dir: &Path,
+    kind: ProjectKind,
+    configuration: BuildConfiguration,
+    target: LinuxBuildTarget,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
+) -> Result<String, XdevError> {
+    let mut fp_ctx = default_fingerprint_context(project_dir, kind, configuration, probe, env);
+    fp_ctx.target_triple = target.is_simulator().then(|| target.triple().to_owned());
+    Ok(compute_native_fingerprint(project_dir, &fp_ctx)?.sha256)
+}
+
+fn prepare_ecosystem_cache(
+    req: &EcosystemCacheRequest<'_>,
 ) -> Result<EcosystemCacheState, XdevError> {
-    let fp_ctx = default_fingerprint_context(&options.project_dir, kind, configuration, probe, env);
-    let fp = compute_native_fingerprint(&options.project_dir, &fp_ctx)?;
-    let cache_path = build_root.join("fingerprint-cache.json");
+    let fingerprint = compute_target_fingerprint(
+        &req.options.project_dir,
+        req.kind,
+        req.configuration,
+        req.target,
+        req.probe,
+        req.env,
+    )?;
+    let cache_path = req.build_root.join("fingerprint-cache.json");
     let cache = NativeBuildCache::load_or_empty(&cache_path)?;
-    let hit_report = if can_reuse_native_build_cache(options)
-        && let Some(hit) = cache.lookup_valid_for(&fp.sha256, should_install_device(options))
+    let need_signed = should_install_device(req.options) && !req.target.is_simulator();
+    let hit_report = if can_reuse_native_build_cache(req.options)
+        && let Some(hit) = cache.lookup_valid_for(&fingerprint, need_signed)
     {
         Some(reuse_cached_ecosystem_build(
-            kind, options, hit, shim_dir, probe, env,
+            req.kind,
+            req.options,
+            hit,
+            req.target,
+            req.sim_install,
+            req.shim_dir,
+            req.probe,
+            req.env,
         )?)
     } else {
         None
@@ -1495,23 +1852,33 @@ fn prepare_ecosystem_cache(
     Ok(EcosystemCacheState {
         cache,
         cache_path,
-        fingerprint: fp.sha256,
+        fingerprint,
         hit_report,
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies cached ecosystem .app bundle and installs on simulator or USB"
+)]
 fn reuse_cached_ecosystem_build(
     kind: ProjectKind,
     options: &RunIosOptions,
     hit: &CachedBuildEntry,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     shim_dir: &Path,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let (rpath_audit, installed) = finalize_built_artifact(
-        &hit.app_bundle_path,
-        &hit.app_name,
-        Some(&hit.bundle_identifier),
+    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &hit.app_bundle_path,
+            app_name: &hit.app_name,
+            bundle_id_hint: Some(&hit.bundle_identifier),
+            target,
+            sim_install,
+        },
         options,
         probe,
         env,
@@ -1525,70 +1892,125 @@ fn reuse_cached_ecosystem_build(
         cache_hit: true,
         shim_dir: shim_dir.to_path_buf(),
         rpath_audit,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed,
         notes: Vec::new(),
     })
 }
 
+struct ArtifactTarget<'a> {
+    path: &'a Path,
+    app_name: &'a str,
+    bundle_id_hint: Option<&'a str>,
+    target: LinuxBuildTarget,
+    sim_install: Option<&'a SimInstallTarget>,
+}
+
 fn finalize_built_artifact(
-    artifact_path: &Path,
-    app_name: &str,
-    bundle_id_hint: Option<&str>,
+    artifact: &ArtifactTarget<'_>,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
-) -> Result<(Option<RpathAuditReport>, bool), XdevError> {
-    if let Some(out_path) = &options.output
-        && artifact_path.extension().and_then(|e| e.to_str()) == Some("app")
-        && artifact_path.is_dir()
-    {
-        copy_app_bundle_to(artifact_path, out_path)?;
+) -> Result<(Option<RpathAuditReport>, bool, SimLaunchOutcome), XdevError> {
+    let is_app =
+        artifact.path.extension().and_then(|e| e.to_str()) == Some("app") && artifact.path.is_dir();
+    let has_macho = is_app && has_macho_magic(&artifact.path.join(artifact.app_name));
+    if has_macho && artifact.target.is_simulator() {
+        prepare_simulator_app_bundle(artifact.path, artifact.app_name, artifact.target, false)?;
     }
 
-    let rpath_audit = if artifact_path.extension().and_then(|e| e.to_str()) == Some("app")
-        && has_macho_magic(&artifact_path.join(app_name))
+    if let Some(out_path) = &options.output
+        && is_app
     {
-        let report = verify_app_rpath_dependencies(artifact_path, app_name)?;
-        if !report.missing_libraries.is_empty() {
-            return Err(XdevError::new(
-                ErrorCode::InvalidManifest,
-                format!(
-                    "Link Verification Gate failed: missing @rpath libraries: {}",
-                    report.missing_libraries.join(", ")
-                ),
-            ));
-        }
-        Some(report)
+        copy_app_bundle_to(artifact.path, out_path)?;
+    }
+
+    let rpath_audit = if has_macho {
+        Some(audit_ecosystem_macho(
+            artifact.path,
+            artifact.app_name,
+            artifact.target,
+        )?)
     } else {
         None
     };
 
-    let mut installed = false;
-    if should_install_device(options)
-        && artifact_path.extension().and_then(|e| e.to_str()) == Some("app")
-        && artifact_path.is_dir()
-    {
-        let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
-            XdevError::new(ErrorCode::ProjectNotFound, "xtool not found on PATH")
-                .with_hint("install xtool >= 1.24.0 or pass --no-install")
-        })?;
-        let swift_path = probe.swift_bin.as_deref().map_or_else(
-            || env.path.clone(),
-            |b| crate::build_common::prepend_swift_path(b, &env.path),
-        );
-        let bundle_id = resolve_bundle_id(artifact_path, bundle_id_hint);
-        install_and_launch_app(
-            xtool_bin,
-            artifact_path,
-            &bundle_id,
-            &options.device,
-            &swift_path,
-            &[],
-        )?;
-        installed = true;
+    if should_install_device(options) && is_app {
+        let bundle_id = resolve_bundle_id(artifact.path, artifact.bundle_id_hint);
+        if artifact.target.is_simulator() {
+            let sim_out = install_and_launch_on_simulator(
+                artifact.sim_install,
+                artifact.path,
+                &bundle_id,
+                &[],
+                None,
+            )?;
+            return Ok((rpath_audit, true, sim_out));
+        }
+        install_ecosystem_usb(artifact.path, &bundle_id, options, probe, env)?;
+        return Ok((rpath_audit, true, SimLaunchOutcome::default()));
     }
 
-    Ok((rpath_audit, installed))
+    Ok((rpath_audit, false, SimLaunchOutcome::default()))
+}
+
+fn audit_ecosystem_macho(
+    app_bundle: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+) -> Result<RpathAuditReport, XdevError> {
+    let report = verify_app_rpath_dependencies(app_bundle, app_name)?;
+    if !report.missing_libraries.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "Link Verification Gate failed: missing @rpath libraries: {}",
+                report.missing_libraries.join(", ")
+            ),
+        ));
+    }
+    let expected = target.expected_macho_platform();
+    if let Some(actual) = report.platform.as_deref()
+        && actual != expected
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "Link Verification Gate failed: expected Mach-O platform `{expected}` for {}, got `{actual}`",
+                target.triple(),
+            ),
+        ));
+    }
+    Ok(report)
+}
+
+fn install_ecosystem_usb(
+    artifact_path: &Path,
+    bundle_id: &str,
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<(), XdevError> {
+    let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
+        XdevError::new(ErrorCode::ProjectNotFound, "xtool not found on PATH")
+            .with_hint("install xtool >= 1.24.0 or pass --no-install")
+    })?;
+    let swift_path = probe
+        .swift_bin
+        .as_deref()
+        .map_or_else(|| env.path.clone(), |b| prepend_swift_path(b, &env.path));
+    install_and_launch_app(
+        xtool_bin,
+        artifact_path,
+        bundle_id,
+        &options.device,
+        &swift_path,
+        &[],
+    )
 }
 
 fn resolve_bundle_id(app_bundle: &Path, hint: Option<&str>) -> String {
@@ -1619,10 +2041,11 @@ fn has_macho_magic(exe_path: &Path) -> bool {
     matches!(val, 0xfeed_facf | 0xcf_fa_ed_fe | 0xbeba_feca | 0xcafe_babe)
 }
 
-fn locate_built_app_bundle(root: &Path) -> Option<PathBuf> {
+fn locate_built_app_bundle_for_target(root: &Path, target: LinuxBuildTarget) -> Option<PathBuf> {
     if !root.is_dir() {
         return None;
     }
+    let mut apps = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
@@ -1637,13 +2060,51 @@ fn locate_built_app_bundle(root: &Path) -> Option<PathBuf> {
             let p = entry.path();
             if p.is_dir() {
                 if p.extension().and_then(|e| e.to_str()) == Some("app") {
-                    return Some(p);
+                    apps.push(p);
+                } else {
+                    stack.push(p);
                 }
-                stack.push(p);
             }
         }
     }
-    None
+    apps.sort();
+    apps.into_iter()
+        .max_by_key(|p| score_app_bundle_for_target(p, target))
+}
+
+fn score_app_bundle_for_target(path: &Path, target: LinuxBuildTarget) -> u8 {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let looks_sim = lower.contains("iphonesimulator") || lower.contains("iossimulator");
+    let looks_dev = lower.contains("iphoneos") || lower.contains("ios-arm64");
+    match target {
+        LinuxBuildTarget::SimulatorX86_64 => {
+            if looks_sim && (lower.contains("x64") || lower.contains("x86_64")) {
+                4
+            } else if looks_sim {
+                3
+            } else {
+                u8::from(!looks_dev)
+            }
+        }
+        LinuxBuildTarget::SimulatorArm64 => {
+            if looks_sim && lower.contains("arm64") {
+                4
+            } else if looks_sim {
+                3
+            } else {
+                u8::from(!looks_dev)
+            }
+        }
+        LinuxBuildTarget::DeviceArm64 => {
+            if looks_dev {
+                3
+            } else if !looks_sim {
+                2
+            } else {
+                0
+            }
+        }
+    }
 }
 
 fn record_cache_if_app_bundle(
@@ -1788,5 +2249,95 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::ProjectNotFound);
         assert!(err.message().contains("Tuist manifest"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simulator_shims_select_sim_sdk_root() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let sdk_bundle = dir.path().join("darwin.artifactbundle");
+        let ios_sdk = sdk_bundle.join("iPhoneOS.sdk");
+        let sim_sdk = sdk_bundle.join("iPhoneSimulator.sdk");
+        fs::create_dir_all(&ios_sdk).unwrap();
+        fs::create_dir_all(&sim_sdk).unwrap();
+        fs::create_dir_all(sdk_bundle.join("toolset/bin")).unwrap();
+        fs::create_dir_all(sdk_bundle.join("usr/lib/swift/iphoneos")).unwrap();
+        fs::create_dir_all(sdk_bundle.join("usr/lib/clang/17/lib/darwin")).unwrap();
+        fs::write(sdk_bundle.join("toolset-swb.json"), "{}").unwrap();
+        fs::write(sdk_bundle.join("toolset/bin/ld64.lld"), "").unwrap();
+        fs::write(ios_sdk.join("SDKSettings.json"), r#"{"Version":"26.5"}"#).unwrap();
+        fs::write(sim_sdk.join("SDKSettings.json"), r#"{"Version":"26.5"}"#).unwrap();
+        fs::write(
+            sdk_bundle.join("usr/lib/clang/17/lib/darwin/libclang_rt.ios.a"),
+            b"!<arch>\n",
+        )
+        .unwrap();
+        fs::write(
+            sdk_bundle.join("swift-sdk.json"),
+            r#"{"targetTriples":{"arm64-apple-ios":{"sdkRootPath":"iPhoneOS.sdk","swiftResourcesPath":"usr/lib/swift","librarySearchPaths":["usr/lib/swift/iphoneos"]},"x86_64-apple-ios-simulator":{"sdkRootPath":"iPhoneSimulator.sdk","swiftResourcesPath":"usr/lib/swift","librarySearchPaths":["usr/lib/swift/iphoneos"]}}}"#,
+        )
+        .unwrap();
+
+        let env = EnvSnapshot {
+            path: dir.path().join("bin").to_string_lossy().into_owned(),
+            xtoolbox_darwin_sdk: Some(sdk_bundle),
+            ..EnvSnapshot::default()
+        };
+        let probe = probe_toolchain(HostPlatform::Linux, &env);
+        let eco = probe_ecosystem_tools(&env);
+        let shims = ensure_ecosystem_shims(
+            &dir.path().join(".xdev/build"),
+            "sim",
+            &probe,
+            &eco,
+            None,
+            &env.path,
+        )
+        .unwrap();
+
+        let x64_cc = fs::read_to_string(shims.shim_dir.join("x86_64-apple-ios-cc")).unwrap();
+        assert!(x64_cc.contains("--target=x86_64-apple-ios-simulator"));
+        assert!(x64_cc.contains(&sim_sdk.display().to_string()));
+
+        fs::set_permissions(
+            shims.shim_dir.join("xcrun"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let out_sim = Command::new(shims.shim_dir.join("xcrun"))
+            .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
+            .output()
+            .unwrap();
+        assert!(out_sim.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out_sim.stdout).trim(),
+            sim_sdk.display().to_string()
+        );
+    }
+
+    #[test]
+    fn locates_simulator_app_bundle_over_device_bundle() {
+        let dir = TempDir::new().unwrap();
+        let search = dir.path().join("products");
+        let dev_app = search.join("Release-iphoneos/Demo.app");
+        let sim_x64_app = search.join("Debug-iphonesimulator-x86_64/Demo.app");
+        let sim_arm_app = search.join("Debug-iphonesimulator-arm64/Demo.app");
+        fs::create_dir_all(&dev_app).unwrap();
+        fs::create_dir_all(&sim_x64_app).unwrap();
+        fs::create_dir_all(&sim_arm_app).unwrap();
+        assert_eq!(
+            locate_built_app_bundle_for_target(&search, LinuxBuildTarget::SimulatorX86_64),
+            Some(sim_x64_app)
+        );
+        assert_eq!(
+            locate_built_app_bundle_for_target(&search, LinuxBuildTarget::SimulatorArm64),
+            Some(sim_arm_app)
+        );
+        assert_eq!(
+            locate_built_app_bundle_for_target(&search, LinuxBuildTarget::DeviceArm64),
+            Some(dev_app)
+        );
     }
 }

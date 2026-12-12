@@ -1030,3 +1030,409 @@ fn run_ios_binary_auto_prefers_usb_device_when_attached() {
     assert!(logged.contains("install "));
     assert!(logged.contains("launch dev.stackflip.Demo"));
 }
+
+#[cfg(target_os = "linux")]
+fn sim_x86_64_macho_bytes() -> Vec<u8> {
+    let mut cmds = Vec::new();
+    cmds.extend_from_slice(&0x19_u32.to_le_bytes()); // LC_SEGMENT_64 __TEXT
+    cmds.extend_from_slice(&(72u32 + 80).to_le_bytes());
+    cmds.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+    cmds.extend_from_slice(&0x0001_0000_0000_u64.to_le_bytes());
+    cmds.extend_from_slice(&4096_u64.to_le_bytes());
+    cmds.extend_from_slice(&0_u64.to_le_bytes());
+    cmds.extend_from_slice(&4096_u64.to_le_bytes());
+    cmds.extend_from_slice(&5_u32.to_le_bytes());
+    cmds.extend_from_slice(&5_u32.to_le_bytes());
+    cmds.extend_from_slice(&1_u32.to_le_bytes());
+    cmds.extend_from_slice(&0_u32.to_le_bytes());
+    let mut sect = [0u8; 80];
+    if let Some(slot) = sect.get_mut(48..52) {
+        slot.copy_from_slice(&4096_u32.to_le_bytes());
+    }
+    cmds.extend_from_slice(&sect);
+
+    cmds.extend_from_slice(&0x19_u32.to_le_bytes()); // LC_SEGMENT_64 __LINKEDIT
+    cmds.extend_from_slice(&72_u32.to_le_bytes());
+    cmds.extend_from_slice(b"__LINKEDIT\0\0\0\0\0\0");
+    cmds.extend_from_slice(&0x0001_0000_1000_u64.to_le_bytes());
+    cmds.extend_from_slice(&4096_u64.to_le_bytes());
+    cmds.extend_from_slice(&4096_u64.to_le_bytes());
+    cmds.extend_from_slice(&64_u64.to_le_bytes());
+    cmds.extend_from_slice(&[0u8; 16]);
+
+    cmds.extend_from_slice(&0x32_u32.to_le_bytes()); // LC_BUILD_VERSION
+    cmds.extend_from_slice(&24_u32.to_le_bytes());
+    cmds.extend_from_slice(&7_u32.to_le_bytes()); // PLATFORM_IOSSIMULATOR
+    cmds.extend_from_slice(&[0u8; 12]);
+
+    let mut out = Vec::with_capacity(4096 + 64);
+    out.extend_from_slice(&0xfeed_facf_u32.to_le_bytes());
+    out.extend_from_slice(&0x0100_0007_u32.to_le_bytes()); // CPU_TYPE_X86_64
+    out.extend_from_slice(&3_u32.to_le_bytes());
+    out.extend_from_slice(&2_u32.to_le_bytes()); // MH_EXECUTE
+    out.extend_from_slice(&3_u32.to_le_bytes()); // ncmds
+    out.extend_from_slice(&u32::try_from(cmds.len()).unwrap_or(0).to_le_bytes());
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(&cmds);
+    out.resize(4096 + 64, 0);
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn create_synthetic_sim_darwin_sdk(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let runtime_res = root.join("swift-root/usr/lib/swift");
+    fs::create_dir_all(&runtime_res)?;
+    fs::create_dir_all(root.join("swift-root/usr/include/swift"))?;
+    fs::write(root.join("swift-root/usr/include/swift/bridging"), "//\n")?;
+
+    let sdk_bundle = root.join("darwin.artifactbundle");
+    fs::create_dir_all(sdk_bundle.join("iPhoneOS.sdk"))?;
+    fs::create_dir_all(sdk_bundle.join("iPhoneSimulator.sdk"))?;
+    fs::create_dir_all(sdk_bundle.join("swift-res/clang/17/lib/darwin"))?;
+    fs::create_dir_all(sdk_bundle.join("swift-res/iphoneos"))?;
+    fs::write(sdk_bundle.join("toolset-swb.json"), "{}\n")?;
+    fs::write(
+        sdk_bundle.join("iPhoneOS.sdk/SDKSettings.json"),
+        r#"{"Version":"26.5"}"#,
+    )?;
+    fs::write(
+        sdk_bundle.join("iPhoneSimulator.sdk/SDKSettings.json"),
+        r#"{"Version":"26.5"}"#,
+    )?;
+    fs::write(
+        sdk_bundle.join("swift-res/clang/17/lib/darwin/libclang_rt.ios.a"),
+        "ar\n",
+    )?;
+    fs::write(
+        sdk_bundle.join("swift-sdk.json"),
+        r#"{"targetTriples":{"arm64-apple-ios":{"sdkRootPath":"iPhoneOS.sdk","swiftResourcesPath":"swift-res/iphoneos"},"x86_64-apple-ios-simulator":{"sdkRootPath":"iPhoneSimulator.sdk","swiftResourcesPath":"swift-res/iphoneos"}}}"#,
+    )?;
+    Ok((runtime_res, sdk_bundle))
+}
+
+#[cfg(target_os = "linux")]
+fn create_linux_sim_toolchain(
+    root: &Path,
+    bin_dir: &Path,
+    app_name: &str,
+    bundle_id: &str,
+    stale_resource: &str,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let (runtime_res, sdk_bundle) = create_synthetic_sim_darwin_sdk(root)?;
+    let macho_path = root.join("sim-x86_64.macho");
+    fs::write(&macho_path, sim_x86_64_macho_bytes())?;
+    let xtool_log = root.join("xtool.log");
+    write_executable(
+        &bin_dir.join("swift"),
+        "#!/bin/sh\necho 'Swift version 6.2.0'\n",
+    )?;
+    write_executable(
+        &bin_dir.join("swiftc"),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"paths\":{{\"runtimeResourcePath\":\"{}\"}}}}'\n",
+            runtime_res.display()
+        ),
+    )?;
+    write_executable(
+        &bin_dir.join("xtool"),
+        &format!(
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"--version\" ]; then echo 'xtool 1.24.0'; exit 0; fi\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"dev\" ] && [ \"${{2:-}}\" = \"build\" ]; then\n  app=\"xtool/{app_name}.app\"\n  mkdir -p \"$app\"\n  cp \"{}\" \"$app/{app_name}\"\n  chmod 755 \"$app/{app_name}\"\n  printf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{bundle_id}</string><key>CFBundleExecutable</key><string>{app_name}</string></dict></plist>' > \"$app/Info.plist\"\n  printf 'stale' > \"$app/{stale_resource}\"\nfi\n",
+            xtool_log.display(),
+            macho_path.display()
+        ),
+    )?;
+    Ok((sdk_bundle, xtool_log))
+}
+
+#[cfg(target_os = "linux")]
+fn run_sim_build_cmd(
+    bin_dir: &Path,
+    home_dir: &Path,
+    simctl: &Path,
+    sdk_bundle: &Path,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> io::Result<Output> {
+    let mut cmd = Command::new(xdev_bin());
+    cmd.args(args)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir.display()))
+        .env("HOME", home_dir)
+        .env("USBMUXD_SOCKET_ADDRESS", home_dir.join("missing.sock"))
+        .env("XTOOLBOX_SIMCTL", simctl)
+        .env("XTOOLBOX_DARWIN_SDK", sdk_bundle)
+        .env("REACT_NATIVE_PACKAGER_HOSTNAME", "127.0.0.1");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    cmd.output()
+}
+
+#[cfg(target_os = "linux")]
+fn setup_nitro_sim_project(root: &Path) -> io::Result<PathBuf> {
+    let proj = root.join("nitro_proj");
+    fs::create_dir_all(proj.join("NitroSimApp.xcodeproj"))?;
+    fs::write(
+        proj.join("package.json"),
+        r#"{"name":"nitro-sim","dependencies":{"nitro-ui-cli":"0.4.0"}}"#,
+    )?;
+    fs::write(
+        proj.join("app.json"),
+        r#"{"name":"NitroSimApp","ios":{"project":"NitroSimApp.xcodeproj","scheme":"NitroSimApp"}}"#,
+    )?;
+    fs::write(
+        proj.join("NitroSimApp.xcodeproj/project.pbxproj"),
+        "objects = {\n  A = { isa = PBXNativeTarget; name = \"NitroSimApp\"; productType = \"com.apple.product-type.application\"; buildConfigurationList = L; };\n  L = { isa = XCConfigurationList; buildConfigurations = (C); };\n  C = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = \"dev.stackflip.nitrosim\"; IPHONEOS_DEPLOYMENT_TARGET = \"16.0\"; }; };\n};\n",
+    )?;
+    Ok(proj)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_ios_linux_nitro_ui_simulator_installs_and_passes_dev_server_url() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let (sdk_bundle, xtool_log) = create_linux_sim_toolchain(
+        dir.path(),
+        &bin_dir,
+        "NitroSimApp",
+        "dev.stackflip.nitrosim",
+        "main.hbc",
+    )
+    .unwrap();
+    write_executable(
+        &bin_dir.join("bun"),
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"--version\" ]; then echo '1.3.0'; exit 0; fi\nif [ \"${1:-}\" = \"run\" ] && [ \"${2:-}\" = \"nitro-ui\" ] && [ \"${3:-}\" = \"prepare\" ]; then\n  mkdir -p .nitro/app .nitro/native/nitro-ui-runtime .nitro/native/nitro-ui-dev\n  printf '// stub\\n' > .nitro/app/Package.swift\n  printf '// stub\\n' > .nitro/native/nitro-ui-runtime/Package.swift\n  printf '// stub\\n' > .nitro/native/nitro-ui-dev/Package.swift\nfi\n",
+    )
+    .unwrap();
+    let proj = setup_nitro_sim_project(dir.path()).unwrap();
+    let args = [
+        "run:ios",
+        proj.to_str().unwrap(),
+        "--simulator",
+        "--arch",
+        "x86_64",
+        "--json",
+    ];
+    let out1 = run_sim_build_cmd(&bin_dir, &home_dir, &simctl, &sdk_bundle, &[], &args).unwrap();
+    assert!(
+        out1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out1.stdout)
+    );
+    assert_eq!(out1.stderr, [] as [u8; 0]);
+    let j1: serde_json::Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(j1["simulator"], true);
+    assert_eq!(j1["target_triple"], "x86_64-apple-ios-simulator");
+    assert_eq!(j1["installed"], true);
+    assert_eq!(j1["simulator_udid"], IPHONE_26_UDID);
+    assert_eq!(j1["simulator_pid"], 9012);
+    assert!(
+        !Path::new(j1["app_bundle_path"].as_str().unwrap())
+            .join("main.hbc")
+            .exists()
+    );
+
+    let pkg =
+        fs::read_to_string(proj.join(".xdev/build/nitro-ui-sim-x86_64/Package.swift")).unwrap();
+    assert!(pkg.contains("-adhoc_codesign"));
+    assert!(
+        fs::read_to_string(&xtool_log)
+            .unwrap()
+            .contains("dev build --configuration debug --triple x86_64-apple-ios-simulator")
+    );
+    let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
+    assert!(calls.contains("-NitroUIDevServerURL http://127.0.0.1:8081"));
+
+    let out2 = run_sim_build_cmd(&bin_dir, &home_dir, &simctl, &sdk_bundle, &[], &args).unwrap();
+    let j2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["cache_hit"], true);
+}
+
+#[cfg(target_os = "linux")]
+fn write_offline_tgz_with_sha(
+    cache_dir: &Path,
+    work: &Path,
+    stem: &str,
+    plist_rel: &str,
+    extra: Option<(&str, &str)>,
+) -> io::Result<()> {
+    let plist_path = work.join(plist_rel);
+    if let Some(parent) = plist_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&plist_path, "<plist version=\"1.0\"><dict/></plist>\n")?;
+    if let Some((rel, body)) = extra {
+        let p = work.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, body)?;
+    }
+    let tgz = cache_dir.join(format!("{stem}.tar.gz"));
+    let tgz_str = tgz
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-utf8 tgz path"))?;
+    let work_str = work
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-utf8 work path"))?;
+    let status = Command::new("tar")
+        .args(["-czf", tgz_str, "-C", work_str, "."])
+        .status()?;
+    if !status.success() {
+        return Err(io::Error::other("tar failed"));
+    }
+    let sha_out = Command::new("sha256sum").arg(&tgz).output()?;
+    if !sha_out.status.success() {
+        return Err(io::Error::other("sha256sum failed"));
+    }
+    let stdout = String::from_utf8_lossy(&sha_out.stdout);
+    let hex = stdout
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| io::Error::other("empty sha256sum output"))?;
+    fs::write(
+        cache_dir.join(format!("{stem}.tar.gz.sha256")),
+        format!("{hex}\n"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn populate_offline_rn_maven_cache(
+    cache_dir: &Path,
+    rn_ver: &str,
+    hermes_ver: &str,
+) -> io::Result<()> {
+    let stage = cache_dir.join("_stage");
+    write_offline_tgz_with_sha(
+        cache_dir,
+        &stage.join("core"),
+        &format!("react-native-core-{rn_ver}-debug"),
+        "React.xcframework/Info.plist",
+        Some(("React.xcframework/React-VFS-template.yaml", "roots: []\n")),
+    )?;
+    write_offline_tgz_with_sha(
+        cache_dir,
+        &stage.join("deps"),
+        &format!("react-native-dependencies-{rn_ver}-debug"),
+        "packages/react-native/third-party/ReactNativeDependencies.xcframework/Info.plist",
+        None,
+    )?;
+    write_offline_tgz_with_sha(
+        cache_dir,
+        &stage.join("hermes"),
+        &format!("hermes-{hermes_ver}-debug"),
+        "destroot/Library/Frameworks/universal/hermesvm.xcframework/Info.plist",
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn setup_bare_rn_sim_project(root: &Path) -> io::Result<PathBuf> {
+    let proj = root.join("bare_proj");
+    fs::create_dir_all(proj.join("ios/BareSim.xcodeproj"))?;
+    fs::create_dir_all(proj.join("ios/BareSim"))?;
+    fs::create_dir_all(proj.join("node_modules/react-native/sdks"))?;
+    fs::create_dir_all(proj.join("node_modules/react-native/scripts"))?;
+    fs::create_dir_all(proj.join("node_modules/.bin"))?;
+    fs::write(
+        proj.join("package.json"),
+        r#"{"name":"bare-sim","dependencies":{"react-native":"0.86.0"}}"#,
+    )?;
+    fs::write(
+        proj.join("node_modules/react-native/package.json"),
+        r#"{"name":"react-native","version":"0.86.0"}"#,
+    )?;
+    fs::write(
+        proj.join("node_modules/react-native/sdks/.hermesv1version"),
+        "hermes-v0.86.0\n",
+    )?;
+    fs::write(
+        proj.join("node_modules/react-native/scripts/generate-codegen-artifacts.js"),
+        "// codegen\n",
+    )?;
+    write_executable(
+        &proj.join("node_modules/.bin/react-native"),
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"config\" ]; then echo '{\"dependencies\":{}}'; exit 0; fi\nif [ \"${1:-}\" = \"bundle\" ]; then echo 'must skip dev bundle on simulator' >&2; exit 99; fi\nexit 0\n",
+    )?;
+    fs::write(
+        proj.join("ios/BareSim.xcodeproj/project.pbxproj"),
+        "objects = {\n  A = { isa = PBXNativeTarget; name = \"BareSim\"; productType = \"com.apple.product-type.application\"; buildConfigurationList = L; };\n  L = { isa = XCConfigurationList; buildConfigurations = (C); };\n  C = { isa = XCBuildConfiguration; name = Debug; buildSettings = { INFOPLIST_FILE = \"BareSim/Info.plist\"; PRODUCT_BUNDLE_IDENTIFIER = \"dev.stackflip.baresim\"; IPHONEOS_DEPLOYMENT_TARGET = \"16.4\"; }; };\n};\n",
+    )?;
+    fs::write(
+        proj.join("ios/BareSim/Info.plist"),
+        "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.baresim</string></dict></plist>\n",
+    )?;
+    fs::write(proj.join("ios/BareSim/AppDelegate.swift"), "import UIKit\n")?;
+    Ok(proj)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let (sdk_bundle, xtool_log) = create_linux_sim_toolchain(
+        dir.path(),
+        &bin_dir,
+        "BareSim",
+        "dev.stackflip.baresim",
+        "main.jsbundle",
+    )
+    .unwrap();
+    let cache_dir = dir.path().join("maven_cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    populate_offline_rn_maven_cache(&cache_dir, "0.86.0", "0.86.0").unwrap();
+    write_executable(
+        &bin_dir.join("node"),
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"--version\" ]; then echo 'v22.0.0'; exit 0; fi\nexit 0\n",
+    )
+    .unwrap();
+    let proj = setup_bare_rn_sim_project(dir.path()).unwrap();
+
+    let extra = [
+        ("XDEV_CACHE_DIR", cache_dir.to_str().unwrap()),
+        ("XDEV_OFFLINE", "1"),
+    ];
+    let args = [
+        "run:ios",
+        proj.to_str().unwrap(),
+        "--simulator",
+        "--arch",
+        "x86_64",
+        "--json",
+    ];
+    let out = run_sim_build_cmd(&bin_dir, &home_dir, &simctl, &sdk_bundle, &extra, &args).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert_eq!(out.stderr, [] as [u8; 0]);
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["simulator"], true);
+    assert_eq!(j["target_triple"], "x86_64-apple-ios-simulator");
+    assert_eq!(j["installed"], true);
+    assert_eq!(j["simulator_pid"], 9012);
+    assert!(
+        !Path::new(j["app_bundle_path"].as_str().unwrap())
+            .join("main.jsbundle")
+            .exists()
+    );
+
+    let app_sim_dir = proj.join(".xdev/build/app-sim-x86_64");
+    assert!(app_sim_dir.join("Resources/ip.txt").is_file());
+    assert!(!app_sim_dir.join("Resources/main.jsbundle").exists());
+    assert!(
+        fs::read_to_string(app_sim_dir.join("Package.swift"))
+            .unwrap()
+            .contains("-adhoc_codesign")
+    );
+    assert!(
+        fs::read_to_string(&xtool_log)
+            .unwrap()
+            .contains("dev build --configuration debug --triple x86_64-apple-ios-simulator")
+    );
+    let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
+    assert!(calls.contains(&format!("install {IPHONE_26_UDID}")));
+    assert!(calls.contains(&format!("launch {IPHONE_26_UDID} dev.stackflip.baresim")));
+}

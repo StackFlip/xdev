@@ -13,7 +13,7 @@ use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
     fingerprint_app_dir,
 };
-use xdev_core::macho::{RpathAuditReport, verify_app_rpath_dependencies};
+use xdev_core::macho::RpathAuditReport;
 use xdev_core::model::{
     BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
 };
@@ -22,10 +22,11 @@ use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
 
 use crate::build_common::{
-    BeforeLaunchHook, can_reuse_native_build_cache, copy_app_bundle_to,
-    install_and_launch_app_with_hook, prepend_swift_path, resolve_build_root,
-    resolve_default_packager_host, run_checked_cmd, run_xtool_build, run_xtool_build_signed,
-    run_xtool_dev_run,
+    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
+    can_reuse_native_build_cache, copy_app_bundle_to, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, prepare_simulator_app_bundle, prepend_swift_path,
+    resolve_build_root, resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
+    run_xtool_build_for_triple, run_xtool_build_signed, run_xtool_dev_run, verify_rpath_for_target,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
@@ -97,7 +98,20 @@ pub struct NitroUiBuildReport {
     pub cache_hit: bool,
     /// Verified `@rpath` Link Verification Gate report.
     pub rpath_audit: RpathAuditReport,
-    /// Whether the app was signed and installed over USB.
+    /// Target triple built for this app (`arm64-apple-ios` or simulator slice).
+    pub target_triple: String,
+    /// True when compiled and signed for an iOS Simulator target.
+    pub simulator: bool,
+    /// Simulator device UDID when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_udid: Option<String>,
+    /// Simulator device name when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_name: Option<String>,
+    /// Launched simulator process ID when booted/launched via `simctl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_pid: Option<u32>,
+    /// Whether the app was signed and installed over USB or onto a simulator.
     pub installed: bool,
 }
 
@@ -163,6 +177,27 @@ pub fn render_nitro_ui_wrapper_package(
     nitro_runtime_pkg_path: Option<&Path>,
     nitro_dev_pkg_path: Option<&Path>,
 ) -> String {
+    render_nitro_ui_wrapper_package_with_linker_flags(
+        app_name,
+        deployment_target,
+        nitro_app_pkg_path,
+        nitro_runtime_pkg_path,
+        nitro_dev_pkg_path,
+        &[],
+    )
+}
+
+/// Renders the thin SwiftPM wrapper `Package.swift` linking `.nitro/app` (`NitroUIApp`) cleanly
+/// with optional target `linkerSettings` `.unsafeFlags(...)` (for example `-Xlinker -adhoc_codesign`).
+#[must_use]
+pub fn render_nitro_ui_wrapper_package_with_linker_flags(
+    app_name: &str,
+    deployment_target: &str,
+    nitro_app_pkg_path: &Path,
+    nitro_runtime_pkg_path: Option<&Path>,
+    nitro_dev_pkg_path: Option<&Path>,
+    linker_flags: &[String],
+) -> String {
     let mut pkg_deps = vec![format!(
         "        .package(path: {:?}),",
         nitro_app_pkg_path.to_string_lossy()
@@ -190,6 +225,16 @@ pub fn render_nitro_ui_wrapper_package(
         );
     }
 
+    let linker_clause = if linker_flags.is_empty() {
+        String::new()
+    } else {
+        let quoted: Vec<String> = linker_flags.iter().map(|f| format!("{f:?}")).collect();
+        format!(
+            ",\n            linkerSettings: [.unsafeFlags([{}])]",
+            quoted.join(", ")
+        )
+    };
+
     format!(
         "// swift-tools-version: 6.2\n\
 import PackageDescription\n\
@@ -207,7 +252,7 @@ let package = Package(\n\
             dependencies: [\n\
 {}\n\
             ],\n\
-            swiftSettings: [.interoperabilityMode(.Cxx)]\n\
+            swiftSettings: [.interoperabilityMode(.Cxx)]{linker_clause}\n\
         ),\n\
     ],\n\
     cxxLanguageStandard: .cxx20\n\
@@ -242,10 +287,20 @@ struct NitroBuildSession<'a> {
     build_dir: PathBuf,
     cache_path: PathBuf,
     cache: NativeBuildCache,
+    target: LinuxBuildTarget,
+    sim_install: Option<SimInstallTarget>,
     fingerprint: String,
     swift_path: String,
     should_install: bool,
     dev_server_url: Option<String>,
+}
+
+const fn nitro_wrapper_subdir(target: LinuxBuildTarget) -> &'static str {
+    match target {
+        LinuxBuildTarget::DeviceArm64 => "nitro-ui",
+        LinuxBuildTarget::SimulatorX86_64 => "nitro-ui-sim-x86_64",
+        LinuxBuildTarget::SimulatorArm64 => "nitro-ui-sim-arm64",
+    }
 }
 
 fn prepare_nitro_build_session<'a>(
@@ -259,11 +314,15 @@ fn prepare_nitro_build_session<'a>(
     let xcodeproj_path = options.project_dir.join(&app_cfg.ios.project);
     let (app_name, bundle_id, deployment_target, info_plist_rel) =
         resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg)?;
+    let should_install = options.install == InstallPolicy::Install
+        && options.device != DeviceSelector::GenericBuildOnly;
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let build_dir = resolve_build_root(&options.project_dir, env);
-    let wrapper_dir = build_dir.join("nitro-ui");
+    let wrapper_dir = build_dir.join(nitro_wrapper_subdir(target));
     let cache_path = build_dir.join("fingerprint-cache.json");
     let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
-    let fingerprint = compute_nitro_fingerprint(options, probe, &app_cfg, packager_host.clone())?;
+    let fingerprint =
+        compute_nitro_fingerprint(options, probe, &app_cfg, target, packager_host.clone())?;
     let cache = NativeBuildCache::load_or_empty(&cache_path)?;
     Ok(NitroBuildSession {
         bun_bin,
@@ -276,10 +335,11 @@ fn prepare_nitro_build_session<'a>(
         build_dir,
         cache_path,
         cache,
+        target,
+        sim_install,
         fingerprint,
         swift_path: prepend_swift_path(swift_bin, &env.path),
-        should_install: options.install == InstallPolicy::Install
-            && options.device != DeviceSelector::GenericBuildOnly,
+        should_install,
         dev_server_url: nitro_dev_server_url(options, packager_host.as_deref()),
     })
 }
@@ -297,14 +357,17 @@ pub fn run_linux_nitro_ui_build_with_hook(
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<NitroUiBuildReport, XdevError> {
     let mut session = prepare_nitro_build_session(options, probe, env)?;
+    let need_signed_cache = session.should_install && !session.target.is_simulator();
     if can_reuse_native_build_cache(options)
         && let Some(hit) = session
             .cache
-            .lookup_valid_for(&session.fingerprint, session.should_install)
+            .lookup_valid_for(&session.fingerprint, need_signed_cache)
     {
         return reuse_cached_nitro_build(
             options,
             hit,
+            session.target,
+            session.sim_install.as_ref(),
             session.xtool_bin,
             &session.swift_path,
             session.dev_server_url.as_deref(),
@@ -313,6 +376,14 @@ pub fn run_linux_nitro_ui_build_with_hook(
         );
     }
 
+    build_fresh_nitro_ui(options, &mut session, before_launch)
+}
+
+fn build_fresh_nitro_ui(
+    options: &RunIosOptions,
+    session: &mut NitroBuildSession<'_>,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<NitroUiBuildReport, XdevError> {
     let wrapper_root = SafeOutputRoot::open_or_create(&session.wrapper_dir)?;
     let resource_entries =
         prepare_nitro_runtime_resources(options, &wrapper_root, &session.bun_bin)?;
@@ -322,17 +393,20 @@ pub fn run_linux_nitro_ui_build_with_hook(
         &session.app_name,
         &session.bundle_id,
         &session.deployment_target,
+        session.target,
         session.info_plist_rel.as_deref(),
         options.port,
         &resource_entries,
     )?;
 
-    let (app_bundle_path, rpath_audit) = compile_and_install_nitro_app(
+    let (app_bundle_path, rpath_audit, sim_out) = compile_and_install_nitro_app(
         options,
         &session.build_dir,
         &wrapper_root,
         &session.app_name,
         &session.bundle_id,
+        session.target,
+        session.sim_install.as_ref(),
         &session.fingerprint,
         session.xtool_bin,
         &session.swift_path,
@@ -347,16 +421,21 @@ pub fn run_linux_nitro_ui_build_with_hook(
         &session.app_name,
         &session.bundle_id,
         &app_bundle_path,
-        session.should_install,
+        session.should_install || session.target.is_simulator(),
     )?;
 
     Ok(NitroUiBuildReport {
-        app_name: session.app_name,
-        bundle_identifier: session.bundle_id,
+        app_name: session.app_name.clone(),
+        bundle_identifier: session.bundle_id.clone(),
         app_bundle_path,
-        fingerprint: session.fingerprint,
+        fingerprint: session.fingerprint.clone(),
         cache_hit: false,
         rpath_audit,
+        target_triple: session.target.triple().to_owned(),
+        simulator: session.target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed: session.should_install,
     })
 }
@@ -391,6 +470,10 @@ fn prepare_nitro_runtime_resources(
     if options.configuration != BuildConfiguration::Release
         && options.bundler != BundlerPolicy::Skip
     {
+        let stale_hbc = wrapper_root.path().join("Resources/main.hbc");
+        if stale_hbc.is_file() {
+            fs::remove_file(&stale_hbc).map_err(|err| XdevError::io(&stale_hbc, &err))?;
+        }
         return Ok(Vec::new());
     }
     let res_root = wrapper_root.open_subdir(Path::new("Resources"))?;
@@ -412,6 +495,14 @@ fn prepare_nitro_runtime_resources(
     Ok(vec!["Resources/main.hbc".to_owned()])
 }
 
+fn strip_stale_nitro_hbc_in_app(app_bundle_path: &Path) -> Result<(), XdevError> {
+    let stale_hbc = app_bundle_path.join("main.hbc");
+    if stale_hbc.is_file() {
+        fs::remove_file(&stale_hbc).map_err(|err| XdevError::io(&stale_hbc, &err))?;
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "compiles, verifies Mach-O rpaths, installs, and stages fingerprinted .app"
@@ -422,75 +513,133 @@ fn compile_and_install_nitro_app(
     wrapper_root: &SafeOutputRoot,
     app_name: &str,
     bundle_id: &str,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     xtool_bin: &Path,
     swift_path: &str,
     dev_server_url: Option<&str>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
-) -> Result<(PathBuf, RpathAuditReport), XdevError> {
-    run_xtool_build(
+) -> Result<(PathBuf, RpathAuditReport, SimLaunchOutcome), XdevError> {
+    let triple_opt = target.is_simulator().then(|| target.triple());
+    run_xtool_build_for_triple(
         xtool_bin,
         wrapper_root.path(),
         swift_path,
         options.configuration,
+        triple_opt,
     )?;
     let built_app_path = wrapper_root
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
-    let rpath_audit = verify_nitro_rpath(&built_app_path, app_name)?;
-
-    if should_install {
-        if let Some(url) = dev_server_url {
-            run_xtool_build_signed(
-                xtool_bin,
-                wrapper_root.path(),
-                swift_path,
-                options.configuration,
-            )?;
-            install_and_launch_app_with_hook(
-                xtool_bin,
-                &built_app_path,
-                bundle_id,
-                &options.device,
-                swift_path,
-                &["-NitroUIDevServerURL", url],
-                before_launch,
-            )?;
-        } else {
-            if let Some(hook) = before_launch {
-                hook()?;
-            }
-            run_xtool_dev_run(
-                xtool_bin,
-                wrapper_root.path(),
-                options.configuration,
-                &options.device,
-                swift_path,
-            )?;
+    if target.is_simulator() {
+        if dev_server_url.is_some() {
+            strip_stale_nitro_hbc_in_app(&built_app_path)?;
         }
+        prepare_simulator_app_bundle(&built_app_path, app_name, target, false)?;
     }
-
+    let rpath_audit = verify_rpath_for_target(&built_app_path, app_name, target)?;
     let app_bundle_path =
         fingerprint_app_dir(build_dir, fingerprint).join(format!("{app_name}.app"));
-    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    if target.is_simulator() {
+        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    }
+    let sim_out = install_nitro_artifact(
+        options,
+        wrapper_root.path(),
+        &built_app_path,
+        &app_bundle_path,
+        bundle_id,
+        target,
+        sim_install,
+        xtool_bin,
+        swift_path,
+        dev_server_url,
+        should_install,
+        before_launch,
+    )?;
+    if !target.is_simulator() {
+        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    }
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
-    Ok((app_bundle_path, rpath_audit))
+    Ok((app_bundle_path, rpath_audit, sim_out))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "routes fresh NitroUI app install across simctl and USB xtool"
+)]
+fn install_nitro_artifact(
+    options: &RunIosOptions,
+    wrapper_dir: &Path,
+    built_app_path: &Path,
+    app_bundle_path: &Path,
+    bundle_id: &str,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    xtool_bin: &Path,
+    swift_path: &str,
+    dev_server_url: Option<&str>,
+    should_install: bool,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<SimLaunchOutcome, XdevError> {
+    if !should_install {
+        return Ok(SimLaunchOutcome::default());
+    }
+    if target.is_simulator() {
+        let launch_args: Vec<String> = match dev_server_url {
+            Some(url) => vec!["-NitroUIDevServerURL".to_owned(), url.to_owned()],
+            None => Vec::new(),
+        };
+        return install_and_launch_on_simulator(
+            sim_install,
+            app_bundle_path,
+            bundle_id,
+            &launch_args,
+            before_launch,
+        );
+    }
+    if let Some(url) = dev_server_url {
+        run_xtool_build_signed(xtool_bin, wrapper_dir, swift_path, options.configuration)?;
+        install_and_launch_app_with_hook(
+            xtool_bin,
+            built_app_path,
+            bundle_id,
+            &options.device,
+            swift_path,
+            &["-NitroUIDevServerURL", url],
+            before_launch,
+        )?;
+    } else {
+        if let Some(hook) = before_launch {
+            hook()?;
+        }
+        run_xtool_dev_run(
+            xtool_bin,
+            wrapper_dir,
+            options.configuration,
+            &options.device,
+            swift_path,
+        )?;
+    }
+    Ok(SimLaunchOutcome::default())
 }
 
 fn compute_nitro_fingerprint(
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     app_cfg: &NitroUiAppConfig,
+    target: LinuxBuildTarget,
     packager_host: Option<String>,
 ) -> Result<String, XdevError> {
     let fp_ctx = FingerprintContext {
         kind: ProjectKind::NitroUi,
         configuration: options.configuration,
-        target_triple: None,
+        target_triple: target.is_simulator().then(|| target.triple().to_owned()),
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
         packager_host,
@@ -505,51 +654,63 @@ fn compute_nitro_fingerprint(
     Ok(compute_native_fingerprint(&options.project_dir, &fp_ctx)?.sha256)
 }
 
-fn verify_nitro_rpath(
-    app_bundle_path: &Path,
-    app_name: &str,
-) -> Result<RpathAuditReport, XdevError> {
-    let audit = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
-    if !audit.missing_libraries.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "NitroUI Link Verification Gate failed: missing @rpath libraries: {}",
-                audit.missing_libraries.join(", ")
-            ),
-        ));
-    }
-    Ok(audit)
-}
-
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies cached NitroUI .app bundle and routes simctl or USB install"
+)]
 fn reuse_cached_nitro_build(
     options: &RunIosOptions,
     hit: &CachedBuildEntry,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     xtool_bin: &Path,
     swift_path: &str,
     dev_server_url: Option<&str>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<NitroUiBuildReport, XdevError> {
-    let rpath_audit = verify_nitro_rpath(&hit.app_bundle_path, &hit.app_name)?;
+    if target.is_simulator() {
+        if dev_server_url.is_some() {
+            strip_stale_nitro_hbc_in_app(&hit.app_bundle_path)?;
+        }
+        prepare_simulator_app_bundle(&hit.app_bundle_path, &hit.app_name, target, false)?;
+    }
+    let rpath_audit = verify_rpath_for_target(&hit.app_bundle_path, &hit.app_name, target)?;
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
     }
-    if should_install {
-        let launch_args: Vec<&str> = match dev_server_url {
-            Some(url) => vec!["-NitroUIDevServerURL", url],
-            None => Vec::new(),
-        };
-        install_and_launch_app_with_hook(
-            xtool_bin,
-            &hit.app_bundle_path,
-            &hit.bundle_identifier,
-            &options.device,
-            swift_path,
-            &launch_args,
-            before_launch,
-        )?;
-    }
+    let sim_out = if should_install {
+        if target.is_simulator() {
+            let launch_args: Vec<String> = match dev_server_url {
+                Some(url) => vec!["-NitroUIDevServerURL".to_owned(), url.to_owned()],
+                None => Vec::new(),
+            };
+            install_and_launch_on_simulator(
+                sim_install,
+                &hit.app_bundle_path,
+                &hit.bundle_identifier,
+                &launch_args,
+                before_launch,
+            )?
+        } else {
+            let launch_args: Vec<&str> = match dev_server_url {
+                Some(url) => vec!["-NitroUIDevServerURL", url],
+                None => Vec::new(),
+            };
+            install_and_launch_app_with_hook(
+                xtool_bin,
+                &hit.app_bundle_path,
+                &hit.bundle_identifier,
+                &options.device,
+                swift_path,
+                &launch_args,
+                before_launch,
+            )?;
+            SimLaunchOutcome::default()
+        }
+    } else {
+        SimLaunchOutcome::default()
+    };
     Ok(NitroUiBuildReport {
         app_name: hit.app_name.clone(),
         bundle_identifier: hit.bundle_identifier.clone(),
@@ -557,6 +718,11 @@ fn reuse_cached_nitro_build(
         fingerprint: hit.fingerprint.clone(),
         cache_hit: true,
         rpath_audit,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed: should_install,
     })
 }
@@ -626,6 +792,7 @@ fn stage_nitro_wrapper_package(
     app_name: &str,
     bundle_id: &str,
     deployment_target: &str,
+    target: LinuxBuildTarget,
     info_plist_rel: Option<&str>,
     port: u16,
     resources: &[String],
@@ -653,12 +820,18 @@ fn stage_nitro_wrapper_package(
         .is_file()
         .then_some(dev_pkg.as_path());
 
-    let pkg_swift = render_nitro_ui_wrapper_package(
+    let linker_flags = if target.is_simulator() {
+        vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
+    } else {
+        Vec::new()
+    };
+    let pkg_swift = render_nitro_ui_wrapper_package_with_linker_flags(
         app_name,
         deployment_target,
         &nitro_app_pkg,
         rt_opt,
         dev_opt,
+        &linker_flags,
     );
     build_root.write_if_changed(
         &build_root.path().join("Package.swift"),
@@ -813,6 +986,7 @@ mod tests {
             "MyNitroApp",
             "dev.stackflip.nitro",
             "16.0",
+            LinuxBuildTarget::DeviceArm64,
             None,
             8081,
             &["Resources/main.hbc".to_owned()],
@@ -838,5 +1012,55 @@ mod tests {
             read_nitro_ui_app_config(dir.path()).unwrap_err().code(),
             ErrorCode::InvalidManifest
         );
+    }
+
+    #[test]
+    fn nitro_wrapper_supports_adhoc_codesign_and_strips_stale_hbc_in_debug() {
+        let dir = TempDir::new().unwrap();
+        let pkg = render_nitro_ui_wrapper_package_with_linker_flags(
+            "NitroUIExample",
+            "16.0",
+            Path::new("/app/.nitro/app"),
+            None,
+            None,
+            &["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()],
+        );
+        assert!(
+            pkg.contains("linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-adhoc_codesign\"])]")
+        );
+
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("wrapper")).unwrap();
+        fs::create_dir_all(wrapper.path().join("Resources")).unwrap();
+        fs::write(wrapper.path().join("Resources/main.hbc"), b"stale").unwrap();
+        let app_dir = wrapper.path().join("xtool/Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(app_dir.join("main.hbc"), b"stale-app-hbc").unwrap();
+
+        let opts = RunIosOptions {
+            project_dir: dir.path().to_path_buf(),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: 8081,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: xdev_core::model::BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Start,
+            rebundle: xdev_core::model::RebundlePolicy::Default,
+            simulator: true,
+            sim_os: None,
+            sim_arch: None,
+            output_format: xdev_core::model::OutputFormat::Json,
+        };
+        let staged =
+            prepare_nitro_runtime_resources(&opts, &wrapper, Path::new("/nonexistent/bun"))
+                .unwrap();
+        assert_eq!(staged, Vec::<String>::new());
+        assert!(!wrapper.path().join("Resources/main.hbc").exists());
+
+        strip_stale_nitro_hbc_in_app(&app_dir).unwrap();
+        assert!(!app_dir.join("main.hbc").exists());
     }
 }

@@ -46,6 +46,74 @@ pub enum RustIosFramework {
     GenericCargo,
 }
 
+/// Target Apple architecture and SDK slice for multi-framework iOS builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EcosystemIosTarget {
+    /// Physical iOS device (`arm64-apple-ios`).
+    DeviceArm64,
+    /// `x86_64` iOS Simulator (`x86_64-apple-ios-simulator`).
+    SimulatorX86_64,
+    /// `arm64` iOS Simulator (`arm64-apple-ios-simulator`).
+    SimulatorArm64,
+}
+
+impl EcosystemIosTarget {
+    /// Returns `true` when targeting an iOS Simulator slice.
+    #[must_use]
+    pub const fn is_simulator(self) -> bool {
+        !matches!(self, Self::DeviceArm64)
+    }
+
+    /// Returns the Mach-O / Xcode architecture (`arm64` or `x86_64`).
+    #[must_use]
+    pub const fn arch(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 | Self::SimulatorArm64 => "arm64",
+            Self::SimulatorX86_64 => "x86_64",
+        }
+    }
+
+    /// Returns the Apple SDK family (`iphoneos` or `iphonesimulator`).
+    #[must_use]
+    pub const fn sdk_name(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "iphoneos",
+            Self::SimulatorX86_64 | Self::SimulatorArm64 => "iphonesimulator",
+        }
+    }
+
+    /// Returns the canonical LLVM/Swift target triple.
+    #[must_use]
+    pub const fn triple(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "arm64-apple-ios",
+            Self::SimulatorX86_64 => "x86_64-apple-ios-simulator",
+            Self::SimulatorArm64 => "arm64-apple-ios-simulator",
+        }
+    }
+
+    /// Returns the Rust Cargo target triple.
+    #[must_use]
+    pub const fn rust_triple(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "aarch64-apple-ios",
+            Self::SimulatorX86_64 => "x86_64-apple-ios",
+            Self::SimulatorArm64 => "aarch64-apple-ios-sim",
+        }
+    }
+
+    /// Returns the `.NET` runtime identifier (`RID`).
+    #[must_use]
+    pub const fn dotnet_rid(self) -> &'static str {
+        match self {
+            Self::DeviceArm64 => "ios-arm64",
+            Self::SimulatorX86_64 => "iossimulator-x64",
+            Self::SimulatorArm64 => "iossimulator-arm64",
+        }
+    }
+}
+
 /// Multi-framework and auxiliary ecosystem tool indicators discovered in a project directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct EcosystemTools {
@@ -1841,6 +1909,7 @@ pub fn plan_swift_build(
         derived_data_path: &derived_data_path,
         toolset_swb_json,
         actions: &actions,
+        build_settings: &cmd.build_settings,
     });
 
     Ok(SwiftBuildPlan {
@@ -1967,6 +2036,7 @@ struct SwbuildArgSpec<'a> {
     derived_data_path: &'a Path,
     toolset_swb_json: Option<&'a Path>,
     actions: &'a [String],
+    build_settings: &'a BTreeMap<String, String>,
 }
 
 fn build_swbuild_args(spec: &SwbuildArgSpec<'_>) -> Vec<String> {
@@ -2003,6 +2073,9 @@ fn build_swbuild_args(spec: &SwbuildArgSpec<'_>) -> Vec<String> {
         args.push(toolset.to_string_lossy().into_owned());
     }
     args.extend(spec.actions.iter().cloned());
+    for (key, value) in spec.build_settings {
+        args.push(format!("{key}={value}"));
+    }
     args
 }
 
@@ -2422,6 +2495,24 @@ pub fn plan_flutter_build(
     project_dir: &Path,
     requested_configuration: BuildConfiguration,
 ) -> Result<FlutterBuildPlan, XdevError> {
+    plan_flutter_build_for_target(
+        project_dir,
+        requested_configuration,
+        EcosystemIosTarget::DeviceArm64,
+    )
+}
+
+/// Plans a `Flutter` iOS build targeting either `arm64` device (`Release`) or an iOS Simulator slice
+/// (`x86_64` / `arm64` in `Debug` or `Release`).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `pubspec.yaml` is missing, malformed, oversized, or lacks `flutter` SDK.
+pub fn plan_flutter_build_for_target(
+    project_dir: &Path,
+    requested_configuration: BuildConfiguration,
+    target: EcosystemIosTarget,
+) -> Result<FlutterBuildPlan, XdevError> {
     let pubspec_path = project_dir.join("pubspec.yaml");
     let pubspec = read_flutter_pubspec(&pubspec_path)?;
     if !pubspec.has_flutter_sdk {
@@ -2434,6 +2525,30 @@ pub fn plan_flutter_build(
         ));
     }
 
+    let (bundle_identifier, deployment_target) = read_flutter_runner_identity(project_dir);
+    let (effective_configuration, target_platform, flutter_assemble_args, release_only_note) =
+        build_flutter_target_args(requested_configuration, target);
+
+    Ok(FlutterBuildPlan {
+        app_name: pubspec.name,
+        pubspec_path,
+        build_name: pubspec.build_name,
+        build_number: pubspec.build_number,
+        requested_configuration,
+        effective_configuration,
+        target_arch: target.arch().to_owned(),
+        target_platform: target_platform.to_owned(),
+        target_triple: target.triple().to_owned(),
+        bundle_identifier,
+        deployment_target,
+        plugin_dependencies: pubspec.plugin_dependencies,
+        has_ios_podfile: project_dir.join("ios/Podfile").is_file(),
+        flutter_assemble_args,
+        release_only_note,
+    })
+}
+
+fn read_flutter_runner_identity(project_dir: &Path) -> (Option<String>, Option<String>) {
     let mut bundle_identifier = None;
     let mut deployment_target = None;
     let runner_pbx = project_dir.join("ios/Runner.xcodeproj/project.pbxproj");
@@ -2453,37 +2568,48 @@ pub fn plan_flutter_build(
             deployment_target = meta.project_deployment_target;
         }
     }
+    (bundle_identifier, deployment_target)
+}
 
-    let release_only_note = (requested_configuration == BuildConfiguration::Debug).then(|| {
-        "Flutter Linux iOS builder enforces arm64 device Release builds (gen_snapshot_arm64)"
-            .to_owned()
-    });
-    let flutter_assemble_args = vec![
+fn build_flutter_target_args(
+    requested_configuration: BuildConfiguration,
+    target: EcosystemIosTarget,
+) -> (
+    BuildConfiguration,
+    &'static str,
+    Vec<String>,
+    Option<String>,
+) {
+    if !target.is_simulator() {
+        let note = (requested_configuration == BuildConfiguration::Debug).then(|| {
+            "Flutter Linux iOS builder enforces arm64 device Release builds (gen_snapshot_arm64)"
+                .to_owned()
+        });
+        let args = vec![
+            "assemble".to_owned(),
+            "-dTargetPlatform=ios".to_owned(),
+            "-dTargetFile=lib/main.dart".to_owned(),
+            "-dBuildMode=release".to_owned(),
+            "-dIosArchs=arm64".to_owned(),
+            "release_ios_bundle_flutter_assets".to_owned(),
+        ];
+        return (BuildConfiguration::Release, "ios", args, note);
+    }
+
+    let mode = match requested_configuration {
+        BuildConfiguration::Debug => "debug",
+        BuildConfiguration::Release => "release",
+    };
+    let args = vec![
         "assemble".to_owned(),
         "-dTargetPlatform=ios".to_owned(),
         "-dTargetFile=lib/main.dart".to_owned(),
-        "-dBuildMode=release".to_owned(),
-        "-dIosArchs=arm64".to_owned(),
-        "release_ios_bundle_flutter_assets".to_owned(),
+        "-dSdkRoot=iphonesimulator".to_owned(),
+        format!("-dBuildMode={mode}"),
+        format!("-dIosArchs={}", target.arch()),
+        format!("{mode}_ios_bundle_flutter_assets"),
     ];
-
-    Ok(FlutterBuildPlan {
-        app_name: pubspec.name,
-        pubspec_path,
-        build_name: pubspec.build_name,
-        build_number: pubspec.build_number,
-        requested_configuration,
-        effective_configuration: BuildConfiguration::Release,
-        target_arch: "arm64".to_owned(),
-        target_platform: "ios".to_owned(),
-        target_triple: "arm64-apple-ios".to_owned(),
-        bundle_identifier,
-        deployment_target,
-        plugin_dependencies: pubspec.plugin_dependencies,
-        has_ios_podfile: project_dir.join("ios/Podfile").is_file(),
-        flutter_assemble_args,
-        release_only_note,
-    })
+    (requested_configuration, "ios-simulator", args, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -2532,6 +2658,8 @@ pub struct KmpBuildPlan {
     pub has_gradlew: bool,
     /// Declared iOS target names (`iosArm64`, `iosSimulatorArm64`, `iosX64`).
     pub ios_targets: Vec<String>,
+    /// Target Darwin triple selected for this build.
+    pub target_triple: String,
     /// Output framework base name.
     pub framework_name: String,
     /// Whether `Compose` Multiplatform resources and runtime are active.
@@ -2683,6 +2811,20 @@ pub fn plan_kmp_build(
     project_dir: &Path,
     configuration: BuildConfiguration,
 ) -> Result<KmpBuildPlan, XdevError> {
+    plan_kmp_build_for_target(project_dir, configuration, EcosystemIosTarget::DeviceArm64)
+}
+
+/// Plans a `KMP` Linux iOS build targeting `target` (`iosArm64`, `iosX64`, or `iosSimulatorArm64`).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when no `KMP` Gradle configuration exists or when an explicit simulator
+/// target slice is absent from `build.gradle*`.
+pub fn plan_kmp_build_for_target(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    target: EcosystemIosTarget,
+) -> Result<KmpBuildPlan, XdevError> {
     let Some(cand) = detect_kmp_gradle_candidate(project_dir)? else {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
@@ -2713,11 +2855,8 @@ pub fn plan_kmp_build(
     } else {
         module_path.clone()
     };
-    let primary_target = if meta.ios_targets.iter().any(|t| t == "iosArm64") {
-        "IosArm64"
-    } else {
-        "IosSimulatorArm64"
-    };
+    let (primary_target, target_triple) =
+        resolve_kmp_primary_target(&meta.ios_targets, target, &abs_gradle)?;
     let gradle_tasks = vec![
         format!("{prefix}:compileKotlin{primary_target}"),
         format!("{prefix}:link{cfg_pascal}Framework{primary_target}"),
@@ -2741,6 +2880,7 @@ pub fn plan_kmp_build(
         module_path,
         has_gradlew: project_dir.join("gradlew").is_file(),
         ios_targets: meta.ios_targets,
+        target_triple: target_triple.to_owned(),
         framework_name: meta.framework_base_name,
         is_compose_multiplatform: meta.is_compose_multiplatform,
         link_kind,
@@ -2748,6 +2888,54 @@ pub fn plan_kmp_build(
         gradle_tasks,
         ios_app_dir,
     })
+}
+
+fn resolve_kmp_primary_target(
+    ios_targets: &[String],
+    target: EcosystemIosTarget,
+    gradle_file: &Path,
+) -> Result<(&'static str, &'static str), XdevError> {
+    match target {
+        EcosystemIosTarget::DeviceArm64 => {
+            if ios_targets.iter().any(|t| t == "iosArm64") {
+                Ok(("IosArm64", "arm64-apple-ios"))
+            } else {
+                Ok(("IosSimulatorArm64", "arm64-apple-ios-simulator"))
+            }
+        }
+        EcosystemIosTarget::SimulatorX86_64 => {
+            if ios_targets.iter().any(|t| t == "iosX64") {
+                Ok(("IosX64", "x86_64-apple-ios-simulator"))
+            } else {
+                Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!(
+                        "KMP Gradle script {} does not declare `iosX64` target for x86_64 simulator build",
+                        gradle_file.display()
+                    ),
+                )
+                .with_hint(
+                    "add `iosX64()` inside the `kotlin {}` block in build.gradle.kts, or pass `--arch arm64` if `iosSimulatorArm64()` is configured",
+                ))
+            }
+        }
+        EcosystemIosTarget::SimulatorArm64 => {
+            if ios_targets.iter().any(|t| t == "iosSimulatorArm64") {
+                Ok(("IosSimulatorArm64", "arm64-apple-ios-simulator"))
+            } else {
+                Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!(
+                        "KMP Gradle script {} does not declare `iosSimulatorArm64` target for arm64 simulator build",
+                        gradle_file.display()
+                    ),
+                )
+                .with_hint(
+                    "add `iosSimulatorArm64()` inside the `kotlin {}` block in build.gradle.kts, or pass `--arch x86_64` if `iosX64()` is configured",
+                ))
+            }
+        }
+    }
 }
 
 fn gradle_module_path_from_rel(rel_gradle: &Path) -> String {
@@ -2997,6 +3185,27 @@ pub fn plan_rust_ios_build(
     shim_dir: &Path,
     sdk_root: Option<&Path>,
 ) -> Result<RustIosBuildPlan, XdevError> {
+    let target = if is_simulator {
+        EcosystemIosTarget::SimulatorArm64
+    } else {
+        EcosystemIosTarget::DeviceArm64
+    };
+    plan_rust_ios_build_for_target(project_dir, configuration, target, shim_dir, sdk_root)
+}
+
+/// Plans a `Rust` iOS build (`Tauri`, `Dioxus`, `Bevy`, generic `Cargo`) for an explicit
+/// [`EcosystemIosTarget`] (`aarch64-apple-ios`, `x86_64-apple-ios`, or `aarch64-apple-ios-sim`).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `Cargo.toml` or `tauri.conf.json` cannot be read or parsed.
+pub fn plan_rust_ios_build_for_target(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    target: EcosystemIosTarget,
+    shim_dir: &Path,
+    sdk_root: Option<&Path>,
+) -> Result<RustIosBuildPlan, XdevError> {
     let (crate_dir, manifest_path, tauri_conf_path) = resolve_rust_crate_paths(project_dir)?;
     let has_dioxus_toml =
         crate_dir.join("Dioxus.toml").is_file() || project_dir.join("Dioxus.toml").is_file();
@@ -3006,11 +3215,7 @@ pub fn plan_rust_ios_build(
         resolve_rust_app_identity(&meta, tauri_conf_path.as_deref(), &crate_dir, project_dir)?;
 
     let min_ios = meta.min_os.clone().unwrap_or_else(|| "17.0".to_owned());
-    let target_triple = if is_simulator {
-        "aarch64-apple-ios-sim"
-    } else {
-        "aarch64-apple-ios"
-    };
+    let target_triple = target.rust_triple();
     let needs_staticlib_entry = meta.framework == RustIosFramework::Tauri
         || meta.entry_symbol.is_some()
         || meta.is_staticlib;
@@ -3045,7 +3250,7 @@ pub fn plan_rust_ios_build(
             &meta.features,
             meta.framework,
         ),
-        darwin_env: build_rust_darwin_env(target_triple, shim_dir, sdk_root),
+        darwin_env: build_rust_darwin_env(target, shim_dir, sdk_root),
     })
 }
 
@@ -3240,18 +3445,25 @@ fn build_rust_cargo_args(
 }
 
 fn build_rust_darwin_env(
-    target_triple: &str,
+    target: EcosystemIosTarget,
     shim_dir: &Path,
     sdk_root: Option<&Path>,
 ) -> BTreeMap<String, String> {
-    let upper = target_triple.to_ascii_uppercase().replace('-', "_");
-    let under = target_triple.replace('-', "_");
+    let rust_triple = target.rust_triple();
+    let clang_triple = target.triple();
+    let upper = rust_triple.to_ascii_uppercase().replace('-', "_");
+    let under = rust_triple.replace('-', "_");
     let cc_shim = shim_dir
-        .join(format!("{target_triple}-cc"))
+        .join(format!("{rust_triple}-cc"))
         .to_string_lossy()
         .into_owned();
+    let default_sdk = if target.is_simulator() {
+        "/path/to/iPhoneSimulator.sdk"
+    } else {
+        "/path/to/iPhoneOS.sdk"
+    };
     let sdk_str = sdk_root.map_or_else(
-        || "/path/to/iPhoneOS.sdk".to_owned(),
+        || default_sdk.to_owned(),
         |p| p.to_string_lossy().into_owned(),
     );
     let mut env = BTreeMap::new();
@@ -3263,7 +3475,7 @@ fn build_rust_darwin_env(
     env.insert(format!("CXXFLAGS_{under}"), format!("-isysroot {sdk_str}"));
     env.insert(
         format!("BINDGEN_EXTRA_CLANG_ARGS_{under}"),
-        format!("--target={target_triple} -isysroot {sdk_str}"),
+        format!("--target={clang_triple} -isysroot {sdk_str}"),
     );
     env.insert("SDKROOT".to_owned(), sdk_str);
     env
@@ -3624,13 +3836,27 @@ pub fn inspect_dotnet_ios_plan(
     is_simulator: bool,
     xcode_stub_dir: &Path,
 ) -> Result<DotnetIosBuildPlan, XdevError> {
-    build_dotnet_ios_plan_internal(
-        project_dir,
-        configuration,
-        is_simulator,
-        xcode_stub_dir,
-        false,
-    )
+    let target = if is_simulator {
+        EcosystemIosTarget::SimulatorArm64
+    } else {
+        EcosystemIosTarget::DeviceArm64
+    };
+    inspect_dotnet_ios_plan_for_target(project_dir, configuration, target, xcode_stub_dir)
+}
+
+/// Inspects a `.NET` for `iOS` project read-only for an explicit [`EcosystemIosTarget`] without
+/// enforcing `PublishAot=true` upfront.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when no `net*-ios` `.csproj` exists or reading/parsing fails.
+pub fn inspect_dotnet_ios_plan_for_target(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    target: EcosystemIosTarget,
+    xcode_stub_dir: &Path,
+) -> Result<DotnetIosBuildPlan, XdevError> {
+    build_dotnet_ios_plan_internal(project_dir, configuration, target, xcode_stub_dir, false)
 }
 
 /// Plans a `.NET` for `iOS` Linux build, strictly enforcing `PublishAot=true` (`NativeAOT`).
@@ -3645,19 +3871,34 @@ pub fn plan_dotnet_ios_build(
     is_simulator: bool,
     xcode_stub_dir: &Path,
 ) -> Result<DotnetIosBuildPlan, XdevError> {
-    build_dotnet_ios_plan_internal(
-        project_dir,
-        configuration,
-        is_simulator,
-        xcode_stub_dir,
-        true,
-    )
+    let target = if is_simulator {
+        EcosystemIosTarget::SimulatorArm64
+    } else {
+        EcosystemIosTarget::DeviceArm64
+    };
+    plan_dotnet_ios_build_for_target(project_dir, configuration, target, xcode_stub_dir)
+}
+
+/// Plans a `.NET` for `iOS` Linux build for an explicit [`EcosystemIosTarget`] (`ios-arm64`,
+/// `iossimulator-x64`, or `iossimulator-arm64`), strictly enforcing `PublishAot=true`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when no `net*-ios` `.csproj` exists or `<PublishAot>true</PublishAot>` is
+/// missing.
+pub fn plan_dotnet_ios_build_for_target(
+    project_dir: &Path,
+    configuration: BuildConfiguration,
+    target: EcosystemIosTarget,
+    xcode_stub_dir: &Path,
+) -> Result<DotnetIosBuildPlan, XdevError> {
+    build_dotnet_ios_plan_internal(project_dir, configuration, target, xcode_stub_dir, true)
 }
 
 fn build_dotnet_ios_plan_internal(
     project_dir: &Path,
     configuration: BuildConfiguration,
-    is_simulator: bool,
+    target: EcosystemIosTarget,
     xcode_stub_dir: &Path,
     require_publish_aot: bool,
 ) -> Result<DotnetIosBuildPlan, XdevError> {
@@ -3684,11 +3925,8 @@ fn build_dotnet_ios_plan_internal(
         ));
     }
 
-    let rid = if is_simulator {
-        "iossimulator-arm64"
-    } else {
-        "ios-arm64"
-    };
+    let rid = target.dotnet_rid();
+    let is_simulator = target.is_simulator();
     let dotnet_args = build_dotnet_args(
         &abs_csproj,
         &meta.ios_tfm,
@@ -5099,5 +5337,193 @@ mod tests {
         let plan = plan_cocoapods(dir.path(), &dir.path().join("shims/cocoapods")).unwrap();
         assert_eq!(plan.working_dir, cap_ios);
         assert_eq!(plan.platform_version.as_deref(), Some("14.0"));
+    }
+
+    #[test]
+    fn plans_flutter_and_swiftbuild_for_simulator_targets() {
+        let dir = TempDir::new().unwrap();
+        let fl_dir = dir.path().join("fl_sim");
+        fs::create_dir_all(&fl_dir).unwrap();
+        fs::write(
+            fl_dir.join("pubspec.yaml"),
+            "name: hello_flutter\ndependencies:\n  flutter:\n    sdk: flutter\n",
+        )
+        .unwrap();
+        let fl_dbg = plan_flutter_build_for_target(
+            &fl_dir,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorX86_64,
+        )
+        .unwrap();
+        assert_eq!(fl_dbg.effective_configuration, BuildConfiguration::Debug);
+        assert_eq!(fl_dbg.target_arch, "x86_64");
+        assert_eq!(fl_dbg.target_platform, "ios-simulator");
+        assert_eq!(fl_dbg.target_triple, "x86_64-apple-ios-simulator");
+        assert_eq!(fl_dbg.release_only_note, None);
+        assert!(
+            fl_dbg
+                .flutter_assemble_args
+                .contains(&"-dSdkRoot=iphonesimulator".to_owned())
+        );
+        assert!(
+            fl_dbg
+                .flutter_assemble_args
+                .contains(&"debug_ios_bundle_flutter_assets".to_owned())
+        );
+
+        let fl_rel = plan_flutter_build_for_target(
+            &fl_dir,
+            BuildConfiguration::Release,
+            EcosystemIosTarget::SimulatorArm64,
+        )
+        .unwrap();
+        assert_eq!(fl_rel.effective_configuration, BuildConfiguration::Release);
+        assert_eq!(fl_rel.target_arch, "arm64");
+        assert_eq!(fl_rel.target_triple, "arm64-apple-ios-simulator");
+        assert!(
+            fl_rel
+                .flutter_assemble_args
+                .contains(&"release_ios_bundle_flutter_assets".to_owned())
+        );
+
+        let xc_dir = dir.path().join("xc_sim");
+        fs::create_dir_all(xc_dir.join("SimApp.xcodeproj")).unwrap();
+        let mut settings = BTreeMap::new();
+        settings.insert("ARCHS".to_owned(), "x86_64".to_owned());
+        settings.insert("ONLY_ACTIVE_ARCH".to_owned(), "YES".to_owned());
+        let xb_cmd = XcodebuildCommand {
+            project: Some(PathBuf::from("SimApp.xcodeproj")),
+            sdk: Some("iphonesimulator".to_owned()),
+            destinations: vec!["generic/platform=iOS Simulator".to_owned()],
+            build_settings: settings,
+            ..XcodebuildCommand::default()
+        };
+        let sw_plan = plan_swift_build(&xc_dir, &xb_cmd, &dir.path().join("build"), None).unwrap();
+        assert_eq!(sw_plan.sdk, "iphonesimulator");
+        assert!(sw_plan.swbuild_args.contains(&"ARCHS=x86_64".to_owned()));
+        assert!(
+            sw_plan
+                .swbuild_args
+                .contains(&"ONLY_ACTIVE_ARCH=YES".to_owned())
+        );
+    }
+
+    #[test]
+    fn plans_kmp_for_simulator_targets_and_rejects_missing_arch() {
+        let dir = TempDir::new().unwrap();
+        let kmp_dir = dir.path().join("kmp_sim");
+        fs::create_dir_all(kmp_dir.join("composeApp")).unwrap();
+        fs::write(
+            kmp_dir.join("composeApp/build.gradle.kts"),
+            "plugins { kotlin(\"multiplatform\") }\nkotlin { iosArm64(); iosX64() }\n",
+        )
+        .unwrap();
+        let kmp_x64 = plan_kmp_build_for_target(
+            &kmp_dir,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorX86_64,
+        )
+        .unwrap();
+        assert_eq!(kmp_x64.target_triple, "x86_64-apple-ios-simulator");
+        assert_eq!(
+            kmp_x64.gradle_tasks,
+            vec![
+                ":composeApp:compileKotlinIosX64",
+                ":composeApp:linkDebugFrameworkIosX64"
+            ]
+        );
+        let kmp_arm_err = plan_kmp_build_for_target(
+            &kmp_dir,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorArm64,
+        )
+        .unwrap_err();
+        assert_eq!(kmp_arm_err.code(), ErrorCode::InvalidManifest);
+        assert!(kmp_arm_err.message().contains("iosSimulatorArm64"));
+
+        let kmp_arm_only = dir.path().join("kmp_arm_only");
+        fs::create_dir_all(kmp_arm_only.join("shared")).unwrap();
+        fs::write(
+            kmp_arm_only.join("shared/build.gradle.kts"),
+            "plugins { kotlin(\"multiplatform\") }\nkotlin { iosSimulatorArm64() }\n",
+        )
+        .unwrap();
+        let kmp_x64_err = plan_kmp_build_for_target(
+            &kmp_arm_only,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorX86_64,
+        )
+        .unwrap_err();
+        assert_eq!(kmp_x64_err.code(), ErrorCode::InvalidManifest);
+        assert!(kmp_x64_err.message().contains("iosX64"));
+    }
+
+    #[test]
+    fn plans_rust_and_dotnet_for_simulator_targets() {
+        let dir = TempDir::new().unwrap();
+        let rs_dir = dir.path().join("rs_sim");
+        fs::create_dir_all(rs_dir.join("src")).unwrap();
+        fs::write(rs_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            rs_dir.join("Cargo.toml"),
+            "[package]\nname = \"rs_sim\"\nversion = \"0.1.0\"\n[package.metadata.ios]\nbundle-id = \"dev.stackflip.rssim\"\n",
+        )
+        .unwrap();
+        let rs_x64 = plan_rust_ios_build_for_target(
+            &rs_dir,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorX86_64,
+            &dir.path().join("shims"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rs_x64.target_triple, "x86_64-apple-ios");
+        assert!(
+            rs_x64
+                .darwin_env
+                .contains_key("CARGO_TARGET_X86_64_APPLE_IOS_LINKER")
+        );
+        assert!(
+            rs_x64.darwin_env["BINDGEN_EXTRA_CLANG_ARGS_x86_64_apple_ios"]
+                .contains("--target=x86_64-apple-ios-simulator")
+        );
+        let rs_arm = plan_rust_ios_build_for_target(
+            &rs_dir,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorArm64,
+            &dir.path().join("shims"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rs_arm.target_triple, "aarch64-apple-ios-sim");
+
+        let dn_dir = dir.path().join("dn_sim");
+        fs::create_dir_all(&dn_dir).unwrap();
+        fs::write(
+            dn_dir.join("Sim.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0-ios</TargetFramework><PublishAot>true</PublishAot></PropertyGroup></Project>\n",
+        )
+        .unwrap();
+        let dn_x64 = plan_dotnet_ios_build_for_target(
+            &dn_dir,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorX86_64,
+            &dir.path().join("Xcode.app"),
+        )
+        .unwrap();
+        assert_eq!(dn_x64.runtime_identifier, "iossimulator-x64");
+        assert!(
+            !dn_x64
+                .dotnet_args
+                .contains(&"-p:EnableCodeSigning=false".to_owned())
+        );
+        let dn_arm = plan_dotnet_ios_build_for_target(
+            &dn_dir,
+            BuildConfiguration::Debug,
+            EcosystemIosTarget::SimulatorArm64,
+            &dir.path().join("Xcode.app"),
+        )
+        .unwrap();
+        assert_eq!(dn_arm.runtime_identifier, "iossimulator-arm64");
     }
 }

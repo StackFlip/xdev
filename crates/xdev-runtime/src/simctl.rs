@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -30,6 +30,9 @@ use crate::toolchain::EnvSnapshot;
 
 /// Maximum bounded attempts for transient `simctl launch` errors.
 pub const SIMCTL_LAUNCH_RETRIES_MAX: u32 = 3;
+
+/// Maximum bounded retries when Linux `execve` transiently returns `ETXTBSY`.
+const SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX: u32 = 8;
 
 /// Maximum streamed log lines collected per `stream_logs` invocation.
 pub const SIMCTL_LOG_LINES_MAX: usize = 10_000;
@@ -657,12 +660,30 @@ impl SimctlBackend {
             };
             cmd.env(env_key, v);
         }
-        cmd.spawn().map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed spawning `{}`: {err}", self.program.display()),
-            )
-        })
+        for attempt in 1..=SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX {
+            match cmd.spawn() {
+                Ok(child) => return Ok(child),
+                Err(err)
+                    if err.kind() == ErrorKind::ExecutableFileBusy
+                        && attempt < SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(XdevError::new(
+                        ErrorCode::IoError,
+                        format!("failed spawning `{}`: {err}", self.program.display()),
+                    ));
+                }
+            }
+        }
+        Err(XdevError::new(
+            ErrorCode::IoError,
+            format!(
+                "failed spawning `{}` after {SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX} ETXTBSY retries",
+                self.program.display()
+            ),
+        ))
     }
 
     fn run_captured(

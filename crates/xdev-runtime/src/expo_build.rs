@@ -15,42 +15,39 @@ use xdev_core::autolinking::{
     EXPO_LINUX_PROVIDER_SCRIPT, ExpoAutolinkingManifest, RnAutolinkingManifest,
     parse_expo_autolinking, parse_rn_autolinking,
 };
-use xdev_core::codesign::adhoc_sign_app_bundle;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
     fingerprint_app_dir,
 };
 use xdev_core::macho::{
-    ExpoJsiAbiReport, FabricAuditReport, RpathAuditReport, verify_app_rpath_dependencies,
-    verify_expo_jsi_abi, verify_fabric_components,
+    ExpoJsiAbiReport, FabricAuditReport, RpathAuditReport, verify_expo_jsi_abi,
+    verify_fabric_components,
 };
 use xdev_core::model::{
-    BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform, InstallPolicy, ProjectKind,
-    RunIosOptions,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge, relative_path,
     render_app_package_swift_with_linker_flags, render_xtool_yml,
     transform_expo_jsi_java_script_error,
 };
-use xdev_core::plist_util::{
-    build_bundle_info_plist, build_xcframework_info_plist_for_slice, patch_simulator_app_info_plist,
-};
-use xdev_core::simctl::{ResolvedSimDevice, SimArch, SimFullInventory, resolve_sim_device};
+use xdev_core::plist_util::{build_bundle_info_plist, build_xcframework_info_plist_for_slice};
 
 use crate::artifacts::{
     extract_tar_gz_safely, fetch_maven_artifact_set, maven_artifact_urls_with_base,
     resolve_hermes_version, resolve_maven_base_url,
 };
+pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
-    BeforeLaunchHook, LinuxBuildTarget, artifact_fetch_policy, can_reuse_native_build_cache,
-    capture_checked_cmd, copy_app_bundle_to, copy_root_swift_if_needed, discover_ios_app_target,
-    install_and_launch_app_with_hook, is_simulator_run_ios, prepend_swift_path,
-    probe_usb_devices_best_effort, resolve_build_root, resolve_default_packager_host,
-    resolve_excluded_expo_modules, resolve_node_package_root, resolve_shared_cache_dir,
+    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
+    can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
+    copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, prepare_simulator_app_bundle, prepend_swift_path,
+    resolve_build_root, resolve_default_packager_host, resolve_excluded_expo_modules,
+    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
     resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run,
-    usb_device_udid_attached, xtool_configuration_flag,
+    verify_rpath_for_target, xtool_configuration_flag,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
@@ -58,7 +55,6 @@ use crate::expo_targets::{
     prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
     prepare_rn_library_targets,
 };
-use crate::simctl::SimctlBackend;
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
 /// Structured report emitted after a Stage 1 Linux Expo build (and optional USB install).
@@ -97,11 +93,6 @@ pub struct LinuxExpoBuildReport {
     pub installed: bool,
 }
 
-struct SimInstallTarget {
-    backend: SimctlBackend,
-    device: ResolvedSimDevice,
-}
-
 #[derive(Clone, Copy)]
 struct ExpoToolchain<'a> {
     swift_bin: &'a Path,
@@ -116,18 +107,6 @@ struct ExpoToolchain<'a> {
 enum InstallArtifactSource<'a> {
     FreshBuild { app_pkg_dir: &'a Path },
     Cached,
-}
-
-/// Returns `true` when `main.jsbundle` should be exported and embedded in the app bundle.
-///
-/// Live-Metro Debug simulator builds skip embedding a stale `__DEV__` `main.jsbundle` so
-/// `RCTBundleURLProvider` never falls back to a broken `file://` `__DEV__` bundle on startup;
-/// Release, `--no-bundler`, and physical USB device builds keep full embedded bundles.
-#[must_use]
-pub const fn should_embed_js_bundle(options: &RunIosOptions, target: LinuxBuildTarget) -> bool {
-    !(target.is_simulator()
-        && matches!(options.configuration, BuildConfiguration::Debug)
-        && matches!(options.bundler, BundlerPolicy::Start))
 }
 
 /// Runs the Stage 1 Linux Expo native build pipeline inside `<project_dir>/.xdev/build`.
@@ -174,7 +153,7 @@ pub fn run_linux_expo_build_with_hook(
 
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
-    let (target, sim_install) = resolve_expo_build_target(options, should_install, env)?;
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let excludes = resolve_excluded_expo_modules(options.configuration, options.bundler, env);
     let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
     let fingerprint = compute_expo_fingerprint(
@@ -306,121 +285,6 @@ fn build_and_record_expo_app(
     )?;
     record_expo_fingerprint(fp_cache, fp_cache_path, fingerprint, target, &mut report)?;
     Ok(report)
-}
-
-fn resolve_expo_build_target(
-    options: &RunIosOptions,
-    should_install: bool,
-    env: &EnvSnapshot,
-) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
-    if is_simulator_run_ios(options) {
-        return resolve_explicit_simulator_target(options, should_install, env);
-    }
-    match &options.device {
-        DeviceSelector::GenericBuildOnly => Ok((LinuxBuildTarget::DeviceArm64, None)),
-        DeviceSelector::Named(name) => {
-            if usb_device_udid_attached(env, name) {
-                return Ok((LinuxBuildTarget::DeviceArm64, None));
-            }
-            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
-                return Ok(sim_resolved);
-            }
-            Ok((LinuxBuildTarget::DeviceArm64, None))
-        }
-        DeviceSelector::Auto => {
-            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
-                return Ok(sim_resolved);
-            }
-            if !should_install || !probe_usb_devices_best_effort(env).is_empty() {
-                return Ok((LinuxBuildTarget::DeviceArm64, None));
-            }
-            Err(XdevError::new(
-                ErrorCode::ProjectNotFound,
-                "no available iOS simulator or connected USB iOS device found",
-            )
-            .with_hint(
-                "boot or create a simulator (`xdev sim list`), connect a USB iOS device (`xdev devices`), or pass `--device generic` / `--no-install`",
-            ))
-        }
-    }
-}
-
-fn resolve_explicit_simulator_target(
-    options: &RunIosOptions,
-    should_install: bool,
-    env: &EnvSnapshot,
-) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
-    if options.sim_arch == Some(SimArch::Universal) {
-        return Err(XdevError::new(
-            ErrorCode::InvalidArgument,
-            "`xdev run:ios --simulator` builds a single slice (`x86_64` or `arm64`), not `universal`",
-        )
-        .with_hint(
-            "pass `--arch x86_64` or `--arch arm64`, or omit `--arch` for host/runtime auto-selection",
-        ));
-    }
-    if !should_install {
-        let target = match options.sim_arch {
-            Some(SimArch::Arm64) => LinuxBuildTarget::SimulatorArm64,
-            Some(SimArch::X86_64) => LinuxBuildTarget::SimulatorX86_64,
-            Some(SimArch::Universal) | None => default_host_sim_target(),
-        };
-        return Ok((target, None));
-    }
-
-    let backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
-    let inventory = backend.list_inventory()?;
-    let device = resolve_sim_device_for_host(&inventory, options)?;
-    let target = sim_target_for_device(&device);
-    Ok((target, Some(SimInstallTarget { backend, device })))
-}
-
-fn try_resolve_sim_target(
-    options: &RunIosOptions,
-    should_install: bool,
-    env: &EnvSnapshot,
-) -> Option<(LinuxBuildTarget, Option<SimInstallTarget>)> {
-    let backend = SimctlBackend::discover(HostPlatform::Linux, env).ok()?;
-    let inventory = backend.list_inventory().ok()?;
-    let device = resolve_sim_device_for_host(&inventory, options).ok()?;
-    let target = sim_target_for_device(&device);
-    let sim_install = should_install.then_some(SimInstallTarget { backend, device });
-    Some((target, sim_install))
-}
-
-const fn sim_target_for_device(device: &ResolvedSimDevice) -> LinuxBuildTarget {
-    match device.effective_arch {
-        SimArch::X86_64 => LinuxBuildTarget::SimulatorX86_64,
-        SimArch::Arm64 | SimArch::Universal => LinuxBuildTarget::SimulatorArm64,
-    }
-}
-
-const fn default_host_sim_target() -> LinuxBuildTarget {
-    if cfg!(target_arch = "x86_64") {
-        LinuxBuildTarget::SimulatorX86_64
-    } else {
-        LinuxBuildTarget::SimulatorArm64
-    }
-}
-
-fn resolve_sim_device_for_host(
-    inventory: &SimFullInventory,
-    options: &RunIosOptions,
-) -> Result<ResolvedSimDevice, XdevError> {
-    if let Some(arch) = options.sim_arch {
-        return resolve_sim_device(inventory, &options.device, options.sim_os, Some(arch));
-    }
-    if cfg!(target_arch = "x86_64")
-        && let Ok(x64) = resolve_sim_device(
-            inventory,
-            &options.device,
-            options.sim_os,
-            Some(SimArch::X86_64),
-        )
-    {
-        return Ok(x64);
-    }
-    resolve_sim_device(inventory, &options.device, options.sim_os, None)
 }
 
 fn open_expo_build_dirs(
@@ -1025,64 +889,6 @@ fn verify_and_install_built_app(
     })
 }
 
-#[derive(Default)]
-struct SimLaunchOutcome {
-    udid: Option<String>,
-    name: Option<String>,
-    pid: Option<u32>,
-}
-
-fn prepare_simulator_app_bundle(
-    app_bundle_path: &Path,
-    app_name: &str,
-    target: LinuxBuildTarget,
-    strip_dev_jsbundle: bool,
-) -> Result<(), XdevError> {
-    if strip_dev_jsbundle {
-        let stale_js = app_bundle_path.join("main.jsbundle");
-        if stale_js.is_file() {
-            fs::remove_file(&stale_js).map_err(|err| XdevError::io(&stale_js, &err))?;
-        }
-    }
-    let plist_path = app_bundle_path.join("Info.plist");
-    let raw_plist = fs::read(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?;
-    let patched =
-        patch_simulator_app_info_plist(&raw_plist, target == LinuxBuildTarget::SimulatorX86_64)?;
-    if patched != raw_plist {
-        fs::write(&plist_path, patched).map_err(|err| XdevError::io(&plist_path, &err))?;
-    }
-    let _sign_report = adhoc_sign_app_bundle(app_bundle_path, app_name, target.cputype())?;
-    Ok(())
-}
-
-fn install_and_launch_on_simulator(
-    sim_install: Option<&SimInstallTarget>,
-    app_bundle_path: &Path,
-    bundle_id: &str,
-    before_launch: Option<BeforeLaunchHook<'_>>,
-) -> Result<SimLaunchOutcome, XdevError> {
-    let Some(sim) = sim_install else {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "simulator installation requested but no simulator device was resolved",
-        ));
-    };
-    let _boot = sim.backend.boot_if_needed(&sim.device.device.udid)?;
-    sim.backend
-        .install_app(&sim.device.device.udid, app_bundle_path)?;
-    if let Some(hook) = before_launch {
-        hook()?;
-    }
-    let launch =
-        sim.backend
-            .launch_app(&sim.device.device.udid, bundle_id, &[], &BTreeMap::new())?;
-    Ok(SimLaunchOutcome {
-        udid: Some(sim.device.device.udid.clone()),
-        name: Some(sim.device.device.name.clone()),
-        pid: launch.pid,
-    })
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "dispatches fresh and cached app installation across simctl and USB xtool"
@@ -1107,6 +913,7 @@ fn install_expo_artifact(
             sim_install,
             app_bundle_path,
             bundle_id,
+            &[],
             before_launch,
         );
     }
@@ -1136,35 +943,6 @@ fn install_expo_artifact(
         }
     }
     Ok(SimLaunchOutcome::default())
-}
-
-fn verify_rpath_for_target(
-    app_bundle_path: &Path,
-    app_name: &str,
-    target: LinuxBuildTarget,
-) -> Result<RpathAuditReport, XdevError> {
-    let rpath_audit = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
-    if !rpath_audit.missing_libraries.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "Link Verification Gate failed: missing or mismatched @rpath libraries: {}",
-                rpath_audit.missing_libraries.join(", ")
-            ),
-        ));
-    }
-    let expected = target.expected_macho_platform();
-    if rpath_audit.platform.as_deref() != Some(expected) {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "Link Verification Gate failed: expected Mach-O platform `{expected}` for {}, got `{}`",
-                target.triple(),
-                rpath_audit.platform.as_deref().unwrap_or("unknown"),
-            ),
-        ));
-    }
-    Ok(rpath_audit)
 }
 
 fn verify_expo_gates(
@@ -2287,6 +2065,7 @@ mod tests {
     use xdev_core::model::{BuildCachePolicy, DEFAULT_METRO_PORT, OutputFormat, RebundlePolicy};
 
     use super::*;
+    use crate::build_common::resolve_linux_build_target as resolve_expo_build_target;
     #[cfg(unix)]
     use crate::usbmux::encode_usbmux_plist_packet;
 
@@ -2622,6 +2401,7 @@ exit 0\n",
             sim_install.as_ref(),
             &app_dir,
             "dev.stackflip.demo",
+            &[],
             Some(&mut hook),
         )
         .unwrap();
@@ -2651,10 +2431,10 @@ exit 0\n",
             sim_abort.as_ref(),
             &app_dir,
             "dev.stackflip.demo",
+            &[],
             Some(&mut failing_hook),
         )
-        .err()
-        .expect("hook failure should abort before launch");
+        .expect_err("hook failure should abort before launch");
         assert_eq!(err.code(), ErrorCode::IoError);
         let aborted_events = fs::read_to_string(&err_log).unwrap();
         assert!(aborted_events.contains("install "));

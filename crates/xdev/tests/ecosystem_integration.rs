@@ -73,6 +73,133 @@ mod tests {
         fn write_tool(&self, name: &str, body: &str) {
             write_exec(&self.bin_dir, name, body);
         }
+
+        #[cfg(target_os = "linux")]
+        fn cmd_with_env(&self, args: &[&str], extra: &[(&str, &str)]) -> Output {
+            let path_val = format!("{}:/usr/bin:/bin", self.bin_dir.display());
+            let mut cmd = Command::new(xdev_bin());
+            cmd.args(args)
+                .env_clear()
+                .env("HOME", self.root.path().join("home"))
+                .env("XDG_DATA_HOME", self.root.path().join("xdg-data"))
+                .env("XDG_CACHE_HOME", self.root.path().join("xdg-cache"))
+                .env("XTOOLBOX_DARWIN_SDK", &self.sdk_bundle)
+                .env("XDEV_OFFLINE", "1")
+                .env("FIXTURE_MACHO", &self.macho_fixture)
+                .env("PATH", path_val)
+                .env(
+                    "USBMUXD_SOCKET_ADDRESS",
+                    self.root.path().join("missing-usbmuxd.sock"),
+                );
+            for (k, v) in extra {
+                cmd.env(k, v);
+            }
+            cmd.output().unwrap()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn x86_64_macho_with_platform(platform: u32) -> Vec<u8> {
+        let mut cmds = Vec::new();
+        cmds.extend_from_slice(&0x19_u32.to_le_bytes()); // LC_SEGMENT_64 __TEXT
+        cmds.extend_from_slice(&(72u32 + 80).to_le_bytes());
+        cmds.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+        cmds.extend_from_slice(&0x0001_0000_0000_u64.to_le_bytes());
+        cmds.extend_from_slice(&4096_u64.to_le_bytes());
+        cmds.extend_from_slice(&0_u64.to_le_bytes());
+        cmds.extend_from_slice(&4096_u64.to_le_bytes());
+        cmds.extend_from_slice(&5_u32.to_le_bytes());
+        cmds.extend_from_slice(&5_u32.to_le_bytes());
+        cmds.extend_from_slice(&1_u32.to_le_bytes());
+        cmds.extend_from_slice(&0_u32.to_le_bytes());
+        let mut sect = [0u8; 80];
+        if let Some(slot) = sect.get_mut(48..52) {
+            slot.copy_from_slice(&4096_u32.to_le_bytes());
+        }
+        cmds.extend_from_slice(&sect);
+
+        cmds.extend_from_slice(&0x19_u32.to_le_bytes()); // LC_SEGMENT_64 __LINKEDIT
+        cmds.extend_from_slice(&72_u32.to_le_bytes());
+        cmds.extend_from_slice(b"__LINKEDIT\0\0\0\0\0\0");
+        cmds.extend_from_slice(&0x0001_0000_1000_u64.to_le_bytes());
+        cmds.extend_from_slice(&4096_u64.to_le_bytes());
+        cmds.extend_from_slice(&4096_u64.to_le_bytes());
+        cmds.extend_from_slice(&64_u64.to_le_bytes());
+        cmds.extend_from_slice(&[0u8; 16]);
+
+        cmds.extend_from_slice(&0x32_u32.to_le_bytes()); // LC_BUILD_VERSION
+        cmds.extend_from_slice(&24_u32.to_le_bytes());
+        cmds.extend_from_slice(&platform.to_le_bytes());
+        cmds.extend_from_slice(&[0u8; 12]);
+
+        let mut out = Vec::with_capacity(4096 + 64);
+        out.extend_from_slice(&0xfeed_facf_u32.to_le_bytes());
+        out.extend_from_slice(&0x0100_0007_u32.to_le_bytes()); // CPU_TYPE_X86_64
+        out.extend_from_slice(&3_u32.to_le_bytes());
+        out.extend_from_slice(&2_u32.to_le_bytes()); // MH_EXECUTE
+        out.extend_from_slice(&3_u32.to_le_bytes()); // ncmds
+        out.extend_from_slice(&u32::try_from(cmds.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(&[0u8; 8]);
+        out.extend_from_slice(&cmds);
+        out.resize(4096 + 64, 0);
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    fn install_simctl_recorder(root: &Path) -> (PathBuf, PathBuf) {
+        let state_dir = root.join("sim_state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let log_path = state_dir.join("simctl.log");
+        let inv_path = state_dir.join("inventory.json");
+        fs::write(
+            &inv_path,
+            r#"{
+  "runtimes": [
+    {"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5", "isAvailable": true, "name": "iOS 26.5", "platform": "iOS", "supportedArchitectures": ["arm64", "x86_64"], "version": "26.5"}
+  ],
+  "devices": {
+    "com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+      {"udid": "11111111-1111-4111-8111-111111111111", "name": "iPhone 17e", "state": "Shutdown", "isAvailable": true}
+    ]
+  }
+}"#,
+        )
+        .unwrap();
+        let simctl = state_dir.join("simctl");
+        write_exec(
+            &state_dir,
+            "simctl",
+            &format!(
+                "#!/bin/sh\nset -eu\nPATH=\"$PATH:/usr/bin:/bin\"\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \"${{1:-}}\" in\n  list) exec cat \"{}\" ;;\n  launch) printf '%s: 4242\\n' \"${{3:-}}\" ;;\nesac\nexit 0\n",
+                log_path.display(),
+                inv_path.display()
+            ),
+        );
+        (simctl, log_path)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_sim_json_ok(
+        env: &HermeticEnv,
+        simctl: &Path,
+        extra: &[(&str, &str)],
+        args: &[&str],
+    ) -> Value {
+        let mut all_extra = vec![("XTOOLBOX_SIMCTL", simctl.to_str().unwrap())];
+        all_extra.extend_from_slice(extra);
+        let out = env.cmd_with_env(args, &all_extra);
+        assert!(
+            out.status.success(),
+            "xdev {args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stderr,
+            Vec::<u8>::new(),
+            "unexpected stderr for {args:?}"
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
     }
 
     #[cfg(target_os = "linux")]
@@ -874,5 +1001,350 @@ mod tests {
         let xg_plan = run_json_ok(&env, &["plan", xg.to_str().unwrap(), "--json"]);
         assert_eq!(xg_plan["project"]["kind"], "xcode_project");
         assert_eq!(xg_plan["swift_build"]["container_kind"], "xcode_gen_spec");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_ios_linux_xcode_simulator_x86_64() {
+        let env = HermeticEnv::new();
+        let (simctl, sim_log) = install_simctl_recorder(env.root.path());
+        let sim_macho = env.root.path().join("sim-x86_64.macho");
+        fs::write(&sim_macho, x86_64_macho_with_platform(7)).unwrap();
+        let extra = [("SIM_MACHO", sim_macho.to_str().unwrap())];
+
+        let xc = env.root.path().join("sim_xc");
+        create_xcode_project_fixture(&xc, "Wave");
+        let sw_log = env.root.path().join("swbuild.args");
+        env.write_tool(
+            "swbuild",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ndd=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--derived-data-path\" ]; then dd=\"$2\"; shift 2; else shift; fi\ndone\napp=\"$dd/Build/Products/Debug-iphonesimulator/Wave.app\"\nmkdir -p \"$app\"\ncp \"$SIM_MACHO\" \"$app/Wave\"\nprintf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.Wave</string></dict></plist>' > \"$app/Info.plist\"\n",
+                sw_log.display()
+            ),
+        );
+        let x1 = run_sim_json_ok(
+            &env,
+            &simctl,
+            &extra,
+            &[
+                "run:ios",
+                xc.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--json",
+            ],
+        );
+        assert_eq!(x1["kind"], "xcode_project");
+        assert_eq!(x1["simulator"], true);
+        assert_eq!(x1["target_triple"], "x86_64-apple-ios-simulator");
+        assert_eq!(x1["installed"], true);
+        assert_eq!(x1["simulator_pid"], 4242);
+        assert_eq!(x1["rpath_audit"]["platform"], "ios_simulator");
+        assert!(
+            fs::read_to_string(&sw_log)
+                .unwrap()
+                .contains("ARCHS=x86_64")
+        );
+        let x2 = run_sim_json_ok(
+            &env,
+            &simctl,
+            &extra,
+            &[
+                "run:ios",
+                xc.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--json",
+            ],
+        );
+        assert_eq!(x2["cache_hit"], true);
+        assert!(
+            fs::read_to_string(&sim_log)
+                .unwrap()
+                .contains("launch 11111111-1111-4111-8111-111111111111 dev.stackflip.Wave")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_ios_linux_flutter_simulator_x86_64() {
+        let env = HermeticEnv::new();
+        let (simctl, sim_log) = install_simctl_recorder(env.root.path());
+        let sim_macho = env.root.path().join("sim-x86_64.macho");
+        fs::write(&sim_macho, x86_64_macho_with_platform(7)).unwrap();
+        let extra = [("SIM_MACHO", sim_macho.to_str().unwrap())];
+
+        let fl = env.root.path().join("sim_fl");
+        create_flutter_fixture(&fl);
+        let fl_log = env.root.path().join("flutter.args");
+        env.write_tool(
+            "flutter",
+            &format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$FLUTTER_BUILD_MODE\" \"$*\" >> \"{}\"\napp=\"{}/build/ios/Debug-iphonesimulator/Runner.app\"\nmkdir -p \"$app\"\ncp \"$SIM_MACHO\" \"$app/shop_app\"\nprintf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.shopapp</string></dict></plist>' > \"$app/Info.plist\"\n",
+                fl_log.display(),
+                fl.display()
+            ),
+        );
+        let fr = run_sim_json_ok(
+            &env,
+            &simctl,
+            &extra,
+            &[
+                "run:ios",
+                fl.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--json",
+            ],
+        );
+        assert_eq!(fr["kind"], "flutter");
+        assert_eq!(fr["simulator"], true);
+        assert_eq!(fr["target_triple"], "x86_64-apple-ios-simulator");
+        assert_eq!(fr["installed"], true);
+        let fl_recorded = fs::read_to_string(&fl_log).unwrap();
+        assert!(fl_recorded.contains("-dSdkRoot=iphonesimulator"));
+        assert!(fl_recorded.contains("-dIosArchs=x86_64"));
+        assert!(
+            fs::read_to_string(&sim_log)
+                .unwrap()
+                .contains("launch 11111111-1111-4111-8111-111111111111 dev.stackflip.shopapp")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_ios_linux_rust_simulator_x86_64() {
+        let env = HermeticEnv::new();
+        let (simctl, sim_log) = install_simctl_recorder(env.root.path());
+        let sim_macho = env.root.path().join("sim-x86_64.macho");
+        fs::write(&sim_macho, x86_64_macho_with_platform(7)).unwrap();
+        let extra = [("SIM_MACHO", sim_macho.to_str().unwrap())];
+
+        let rs = env.root.path().join("sim_rs");
+        create_rust_ios_fixture(&rs, "bevy");
+        let cargo_log = env.root.path().join("cargo.args");
+        env.write_tool(
+            "cargo",
+            &format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"${{CARGO_TARGET_X86_64_APPLE_IOS_LINKER:-}}\" \"$*\" >> \"{}\"\nmkdir -p target/x86_64-apple-ios/debug\ncp \"$SIM_MACHO\" target/x86_64-apple-ios/debug/bevy_game\n",
+                cargo_log.display()
+            ),
+        );
+        let rr = run_sim_json_ok(
+            &env,
+            &simctl,
+            &extra,
+            &[
+                "run:ios",
+                rs.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--json",
+            ],
+        );
+        assert_eq!(rr["kind"], "rust_ios");
+        assert_eq!(rr["simulator"], true);
+        assert_eq!(rr["target_triple"], "x86_64-apple-ios-simulator");
+        assert_eq!(rr["installed"], true);
+        let cg_recorded = fs::read_to_string(&cargo_log).unwrap();
+        assert!(cg_recorded.contains("x86_64-apple-ios-cc|"));
+        assert!(cg_recorded.contains("--target x86_64-apple-ios"));
+        assert!(
+            fs::read_to_string(&sim_log)
+                .unwrap()
+                .contains("launch 11111111-1111-4111-8111-111111111111 com.example.bevy-game")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_ios_linux_dotnet_simulator_x86_64() {
+        let env = HermeticEnv::new();
+        let (simctl, sim_log) = install_simctl_recorder(env.root.path());
+        let sim_macho = env.root.path().join("sim-x86_64.macho");
+        fs::write(&sim_macho, x86_64_macho_with_platform(7)).unwrap();
+        let extra = [("SIM_MACHO", sim_macho.to_str().unwrap())];
+
+        let dn = env.root.path().join("sim_dn");
+        fs::create_dir_all(&dn).unwrap();
+        create_dotnet_fixture(&dn, true);
+        let dn_log = env.root.path().join("dotnet.args");
+        env.write_tool(
+            "dotnet",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\napp=\"{}/bin/Debug/net9.0-ios/iossimulator-x64/DotnetApp.app\"\nmkdir -p \"$app\"\ncp \"$SIM_MACHO\" \"$app/DotnetApp\"\nprintf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.dotnet</string></dict></plist>' > \"$app/Info.plist\"\n",
+                dn_log.display(),
+                dn.display()
+            ),
+        );
+        let dr = run_sim_json_ok(
+            &env,
+            &simctl,
+            &extra,
+            &[
+                "run:ios",
+                dn.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--json",
+            ],
+        );
+        assert_eq!(dr["kind"], "dotnet_ios");
+        assert_eq!(dr["simulator"], true);
+        assert_eq!(dr["target_triple"], "x86_64-apple-ios-simulator");
+        assert_eq!(dr["installed"], true);
+        assert!(
+            fs::read_to_string(&dn_log)
+                .unwrap()
+                .contains("-r iossimulator-x64")
+        );
+        assert!(
+            fs::read_to_string(&sim_log)
+                .unwrap()
+                .contains("launch 11111111-1111-4111-8111-111111111111 dev.stackflip.dotnet")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn run_ios_linux_kmp_simulator_plans_and_rejects_missing_arch() {
+        let env = HermeticEnv::new();
+        let (simctl, _sim_log) = install_simctl_recorder(env.root.path());
+
+        let kmp_ok = env.root.path().join("kmp_sim_ok");
+        fs::create_dir_all(kmp_ok.join("shared/src/iosMain/kotlin")).unwrap();
+        fs::write(kmp_ok.join("settings.gradle.kts"), "include(\":shared\")\n").unwrap();
+        fs::write(
+            kmp_ok.join("shared/build.gradle.kts"),
+            "plugins { kotlin(\"multiplatform\") }\nkotlin { iosArm64(); iosX64(); iosSimulatorArm64() }\n",
+        )
+        .unwrap();
+        let gw_log = kmp_ok.join("gradlew.log");
+        write_exec(
+            &kmp_ok,
+            "gradlew",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\nmkdir -p build/bin/iosX64\n",
+                gw_log.display()
+            ),
+        );
+        let ok_res = run_sim_json_ok(
+            &env,
+            &simctl,
+            &[],
+            &[
+                "run:ios",
+                kmp_ok.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--no-install",
+                "--json",
+            ],
+        );
+        assert_eq!(ok_res["kind"], "kotlin_multiplatform");
+        assert_eq!(ok_res["simulator"], true);
+        assert_eq!(ok_res["target_triple"], "x86_64-apple-ios-simulator");
+        assert!(
+            ok_res["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str().unwrap_or("").contains("iosApp/"))
+        );
+        let gw_args = fs::read_to_string(&gw_log).unwrap();
+        assert!(gw_args.contains(":shared:compileKotlinIosX64"));
+        assert!(gw_args.contains(":shared:linkDebugFrameworkIosX64"));
+
+        let kmp_no_x64 = env.root.path().join("kmp_no_x64");
+        create_kmp_fixture(&kmp_no_x64);
+        let err_out = env.cmd_with_env(
+            &[
+                "run:ios",
+                kmp_no_x64.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--no-install",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(!err_out.status.success());
+        let err_json: Value = serde_json::from_slice(&err_out.stdout).unwrap();
+        assert_eq!(err_json["code"], "invalid_manifest");
+        assert!(err_json["message"].as_str().unwrap().contains("iosX64"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn simulator_negative_space_rejects_universal_missing_simctl_and_wrong_macho_platform() {
+        let env = HermeticEnv::new();
+        let xc = env.root.path().join("neg_xc");
+        create_xcode_project_fixture(&xc, "Wave");
+
+        let uni_out = env.cmd_with_env(
+            &[
+                "run:ios",
+                xc.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "universal",
+                "--no-install",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(!uni_out.status.success());
+        let uni_json: Value = serde_json::from_slice(&uni_out.stdout).unwrap();
+        assert_eq!(uni_json["code"], "invalid_argument");
+
+        let no_simctl_out = env.cmd_with_env(
+            &[
+                "run:ios",
+                xc.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--json",
+            ],
+            &[],
+        );
+        assert!(!no_simctl_out.status.success());
+        let no_simctl_json: Value = serde_json::from_slice(&no_simctl_out.stdout).unwrap();
+        assert_eq!(no_simctl_json["code"], "project_not_found");
+
+        let dev_macho = env.root.path().join("device-x86_64.macho");
+        fs::write(&dev_macho, x86_64_macho_with_platform(2)).unwrap();
+        env.write_tool(
+            "swbuild",
+            "#!/bin/sh\ndd=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--derived-data-path\" ]; then dd=\"$2\"; shift 2; else shift; fi\ndone\napp=\"$dd/Build/Products/Debug-iphonesimulator/Wave.app\"\nmkdir -p \"$app\"\ncp \"$DEV_MACHO\" \"$app/Wave\"\nprintf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.stackflip.Wave</string></dict></plist>' > \"$app/Info.plist\"\n",
+        );
+        let plat_out = env.cmd_with_env(
+            &[
+                "run:ios",
+                xc.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--no-install",
+                "--json",
+            ],
+            &[("DEV_MACHO", dev_macho.to_str().unwrap())],
+        );
+        assert!(!plat_out.status.success());
+        let plat_json: Value = serde_json::from_slice(&plat_out.stdout).unwrap();
+        assert_eq!(plat_json["code"], "invalid_manifest");
+        assert!(
+            plat_json["message"]
+                .as_str()
+                .unwrap()
+                .contains("ios_simulator")
+        );
     }
 }

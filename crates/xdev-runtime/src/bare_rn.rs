@@ -18,15 +18,13 @@ use xdev_core::fingerprint::{
     CachedBuildEntry, FingerprintContext, NativeBuildCache, compute_native_fingerprint,
     fingerprint_app_dir,
 };
-use xdev_core::macho::{
-    FabricAuditReport, RpathAuditReport, verify_app_rpath_dependencies, verify_fabric_components,
-};
+use xdev_core::macho::{FabricAuditReport, RpathAuditReport, verify_fabric_components};
 use xdev_core::model::{
     BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{
-    SafeOutputRoot, prepare_react_header_bridge, relative_path, render_app_package_swift,
-    render_xtool_yml, write_swift_interop_headers,
+    SafeOutputRoot, prepare_react_header_bridge, relative_path,
+    render_app_package_swift_with_linker_flags, render_xtool_yml, write_swift_interop_headers,
 };
 use xdev_core::plist_util::prepare_ios_info_plist;
 
@@ -35,11 +33,14 @@ use crate::artifacts::{
     resolve_maven_base_url,
 };
 use crate::build_common::{
-    BeforeLaunchHook, artifact_fetch_policy, can_reuse_native_build_cache, capture_checked_cmd,
-    copy_app_bundle_to, copy_root_swift_if_needed, discover_ios_app_target,
-    install_and_launch_app_with_hook, prepend_swift_path, resolve_build_root,
-    resolve_default_packager_host, resolve_node_package_root, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build, run_xtool_dev_run,
+    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
+    can_reuse_native_build_cache, capture_checked_cmd, copy_app_bundle_to,
+    copy_root_swift_if_needed, discover_ios_app_target, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, prepare_simulator_app_bundle, prepend_swift_path,
+    resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
+    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
+    run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run, should_embed_js_bundle,
+    verify_rpath_for_target,
 };
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
@@ -66,7 +67,20 @@ pub struct BareRnBuildReport {
     pub rpath_audit: RpathAuditReport,
     /// Verified Fabric component class Link Verification Gate report.
     pub fabric_audit: Option<FabricAuditReport>,
-    /// Whether the app was signed and installed onto a USB device.
+    /// Target triple built for this app (`arm64-apple-ios` or simulator slice).
+    pub target_triple: String,
+    /// True when compiled and signed for an iOS Simulator target.
+    pub simulator: bool,
+    /// Simulator device UDID when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_udid: Option<String>,
+    /// Simulator device name when installed onto a simulator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_name: Option<String>,
+    /// Launched simulator process ID when booted/launched via `simctl`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulator_pid: Option<u32>,
+    /// Whether the app was signed and installed onto a USB or simulator device.
     pub installed: bool,
 }
 
@@ -95,9 +109,26 @@ pub fn prepare_nitro_module_interop(
     app_root: &SafeOutputRoot,
     module_name: &str,
 ) -> Result<NitroModuleTargetPlan, XdevError> {
+    prepare_nitro_module_interop_for_platform(app_root, module_name, "iphoneos")
+}
+
+/// Plans and writes the Swift 6.4 `__OBJC__`-guarded interop bridge for a Nitrogen React Native
+/// module targeting `platform_dir_suffix` (`iphoneos` or `iphonesimulator`) strictly inside
+/// `app_root`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if writing the interop header inside `app_root` fails.
+pub fn prepare_nitro_module_interop_for_platform(
+    app_root: &SafeOutputRoot,
+    module_name: &str,
+    platform_dir_suffix: &str,
+) -> Result<NitroModuleTargetPlan, XdevError> {
+    let generated_dir = format!("GeneratedModuleMaps-{platform_dir_suffix}");
     let derived_header = app_root
         .path()
-        .join(".build/out/Intermediates.noindex/GeneratedModuleMaps-iphoneos")
+        .join(".build/out/Intermediates.noindex")
+        .join(generated_dir)
         .join(format!("{module_name}-Swift.h"));
     let swift_interop_dir = app_root.path().join("Headers/SwiftInterop");
     let alias = format!("{module_name}-Swift.h");
@@ -168,20 +199,29 @@ pub fn run_linux_bare_rn_build_with_hook(
     let frameworks_dir = resolve_shared_frameworks_dir(env, build_root.path());
     let fp_cache_path = build_root.path().join("fingerprint-cache.json");
 
-    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
-    let fingerprint =
-        compute_bare_rn_fingerprint(&options.project_dir, options, probe, packager_host.clone())?;
-    let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
-    let swift_path = prepend_swift_path(swift_bin, &env.path);
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
+    let fingerprint = compute_bare_rn_fingerprint(
+        &options.project_dir,
+        options,
+        probe,
+        target,
+        packager_host.clone(),
+    )?;
+    let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
+    let swift_path = prepend_swift_path(swift_bin, &env.path);
+    let need_signed_cache = should_install && !target.is_simulator();
 
     if can_reuse_native_build_cache(options)
-        && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, should_install)
+        && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
     {
         return reuse_cached_bare_rn_build(
             options,
             hit,
+            target,
+            sim_install.as_ref(),
             xtool_bin,
             &swift_path,
             should_install,
@@ -191,17 +231,19 @@ pub fn run_linux_bare_rn_build_with_hook(
 
     build_and_record_bare_rn(
         options,
-        probe,
         env,
         &build_root,
         &cache_dir,
         &frameworks_dir,
         &fp_cache_path,
         &mut fp_cache,
+        target,
+        sim_install.as_ref(),
         &fingerprint,
         packager_host.as_deref(),
         swift_cpp_inc,
         xtool_bin,
+        probe.ruby_bin.as_deref(),
         &node_bin,
         &swift_path,
         should_install,
@@ -215,17 +257,19 @@ pub fn run_linux_bare_rn_build_with_hook(
 )]
 fn build_and_record_bare_rn(
     options: &RunIosOptions,
-    probe: &ToolchainProbe,
     env: &EnvSnapshot,
     build_root: &SafeOutputRoot,
     cache_dir: &Path,
     frameworks_dir: &Path,
     fp_cache_path: &Path,
     fp_cache: &mut NativeBuildCache,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     packager_host: Option<&str>,
     swift_cpp_inc: &Path,
     xtool_bin: &Path,
+    ruby_bin: Option<&Path>,
     node_bin: &Path,
     swift_path: &str,
     should_install: bool,
@@ -247,15 +291,18 @@ fn build_and_record_bare_rn(
         &rn_raw,
     )?;
 
+    let embed_js = should_embed_js_bundle(options, target);
     let js_bundle = build_root.path().join("main.jsbundle");
     let assets_dir = build_root.path().join("bundle-assets");
-    bundle_bare_rn_js(
-        node_bin,
-        &options.project_dir,
-        options,
-        &js_bundle,
-        &assets_dir,
-    )?;
+    if embed_js {
+        bundle_bare_rn_js(
+            node_bin,
+            &options.project_dir,
+            options,
+            &js_bundle,
+            &assets_dir,
+        )?;
+    }
 
     let core_fw = fetch_bare_rn_frameworks(
         &rn_version,
@@ -277,9 +324,12 @@ fn build_and_record_bare_rn(
         &header_bridge,
         &js_bundle,
         &assets_dir,
+        embed_js,
+        target,
+        sim_install,
         fingerprint,
         swift_cpp_inc,
-        probe.ruby_bin.as_deref(),
+        ruby_bin,
         xtool_bin,
         swift_path,
         &rn_minor,
@@ -306,6 +356,9 @@ fn assemble_and_build_bare_rn(
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
     js_bundle: &Path,
     assets_dir: &Path,
+    embed_js: bool,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     swift_cpp_inc: &Path,
     ruby_bin: Option<&Path>,
@@ -316,7 +369,7 @@ fn assemble_and_build_bare_rn(
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
-    let app_root = build_root.open_subdir(Path::new("app"))?;
+    let app_root = build_root.open_subdir(Path::new(target.app_subdir()))?;
     let project_ios = options.project_dir.join("ios");
     let (app_name, app_ios_src, bundle_id, deployment_target) =
         discover_bare_rn_target(&project_ios, options.scheme.as_deref())?;
@@ -338,41 +391,23 @@ fn assemble_and_build_bare_rn(
         configuration: options.configuration,
         project_ios_dir: Some(&project_ios),
         ruby_bin,
-        platform_dir_suffix: "iphoneos",
+        platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
     };
 
-    let mut merged = merge_bare_rn_targets(&ctx, rn_manifest)?;
-
-    let nitro_modules = stage_nitro_interop_bridges(&app_root, rn_manifest)?;
-    copy_app_sources_and_objc_helper(
-        &app_root,
-        &project_ios,
+    let nitro_modules = stage_bare_rn_package(
+        &ctx,
+        rn_manifest,
         &app_ios_src,
-        &app_name,
-        header_bridge,
-        core_fw,
-        &mut merged,
-    )?;
-    let resources = stage_bare_rn_resources(
-        &app_root,
-        &app_ios_src,
-        &app_name,
-        &bundle_id,
-        js_bundle,
-        assets_dir,
-        options.port,
-        packager_host,
-    )?;
-    write_bare_rn_manifests(
-        &app_root,
         &app_name,
         &bundle_id,
         &deployment_target,
-        core_fw,
-        header_bridge,
-        merged,
-        &resources,
+        target,
+        js_bundle,
+        assets_dir,
+        embed_js,
+        options.port,
+        packager_host,
     )?;
 
     compile_verify_and_install_bare_rn(
@@ -381,6 +416,8 @@ fn assemble_and_build_bare_rn(
         &app_root,
         &app_name,
         &bundle_id,
+        target,
+        sim_install,
         fingerprint,
         nitro_modules,
         xtool_bin,
@@ -388,6 +425,62 @@ fn assemble_and_build_bare_rn(
         should_install,
         before_launch,
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages bare RN targets, interop bridges, resources, and Package.swift"
+)]
+fn stage_bare_rn_package(
+    ctx: &BuildContext<'_>,
+    rn_manifest: &RnAutolinkingManifest,
+    app_ios_src: &Path,
+    app_name: &str,
+    bundle_id: &str,
+    deployment_target: &str,
+    target: LinuxBuildTarget,
+    js_bundle: &Path,
+    assets_dir: &Path,
+    embed_js: bool,
+    metro_port: u16,
+    packager_host: Option<&str>,
+) -> Result<Vec<String>, XdevError> {
+    let mut merged = merge_bare_rn_targets(ctx, rn_manifest)?;
+    let nitro_modules =
+        stage_nitro_interop_bridges(ctx.app_root, rn_manifest, target.platform_dir_suffix())?;
+    let project_ios = ctx.project_dir.join("ios");
+    copy_app_sources_and_objc_helper(
+        ctx.app_root,
+        &project_ios,
+        app_ios_src,
+        app_name,
+        ctx.header_bridge,
+        ctx.core_frameworks,
+        &mut merged,
+    )?;
+    let resources = stage_bare_rn_resources(
+        ctx.app_root,
+        app_ios_src,
+        app_name,
+        bundle_id,
+        js_bundle,
+        assets_dir,
+        embed_js,
+        metro_port,
+        packager_host,
+    )?;
+    write_bare_rn_manifests(
+        ctx.app_root,
+        app_name,
+        bundle_id,
+        deployment_target,
+        target,
+        ctx.core_frameworks,
+        ctx.header_bridge,
+        merged,
+        &resources,
+    )?;
+    Ok(nitro_modules)
 }
 
 fn merge_bare_rn_targets(
@@ -407,7 +500,7 @@ fn merge_bare_rn_targets(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "runs xtool build, Mach-O gates, USB install, and fingerprint staging under 70 lines"
+    reason = "runs xtool build, simulator signing, Mach-O gates, and simctl/USB install"
 )]
 fn compile_verify_and_install_bare_rn(
     options: &RunIosOptions,
@@ -415,6 +508,8 @@ fn compile_verify_and_install_bare_rn(
     app_root: &SafeOutputRoot,
     app_name: &str,
     bundle_id: &str,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     nitro_modules: Vec<String>,
     xtool_bin: &Path,
@@ -422,32 +517,48 @@ fn compile_verify_and_install_bare_rn(
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
-    run_xtool_build(
+    let triple_opt = target.is_simulator().then(|| target.triple());
+    run_xtool_build_for_triple(
         xtool_bin,
         app_root.path(),
         swift_path,
         options.configuration,
+        triple_opt,
     )?;
     let built_app_path = app_root
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
-    let (rpath_audit, fabric_audit) = verify_bare_rn_gates(app_root, &built_app_path, app_name)?;
-    if should_install {
-        if let Some(hook) = before_launch {
-            hook()?;
-        }
-        run_xtool_dev_run(
-            xtool_bin,
-            app_root.path(),
-            options.configuration,
-            &options.device,
-            swift_path,
+    if target.is_simulator() {
+        prepare_simulator_app_bundle(
+            &built_app_path,
+            app_name,
+            target,
+            !should_embed_js_bundle(options, target),
         )?;
     }
+    let (rpath_audit, fabric_audit) =
+        verify_bare_rn_gates(app_root, &built_app_path, app_name, target)?;
     let app_bundle_path =
         fingerprint_app_dir(build_root.path(), fingerprint).join(format!("{app_name}.app"));
-    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    if target.is_simulator() {
+        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    }
+    let sim_out = install_bare_rn_artifact(
+        target,
+        sim_install,
+        should_install,
+        xtool_bin,
+        app_root.path(),
+        &app_bundle_path,
+        bundle_id,
+        options,
+        swift_path,
+        before_launch,
+    )?;
+    if !target.is_simulator() {
+        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    }
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
@@ -461,13 +572,60 @@ fn compile_verify_and_install_bare_rn(
         nitro_modules,
         rpath_audit,
         fabric_audit,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed: should_install,
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "routes fresh bare RN install across simctl and USB xtool dev run"
+)]
+fn install_bare_rn_artifact(
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    should_install: bool,
+    xtool_bin: &Path,
+    app_pkg_dir: &Path,
+    app_bundle_path: &Path,
+    bundle_id: &str,
+    options: &RunIosOptions,
+    swift_path: &str,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<SimLaunchOutcome, XdevError> {
+    if !should_install {
+        return Ok(SimLaunchOutcome::default());
+    }
+    if target.is_simulator() {
+        return install_and_launch_on_simulator(
+            sim_install,
+            app_bundle_path,
+            bundle_id,
+            &[],
+            before_launch,
+        );
+    }
+    if let Some(hook) = before_launch {
+        hook()?;
+    }
+    run_xtool_dev_run(
+        xtool_bin,
+        app_pkg_dir,
+        options.configuration,
+        &options.device,
+        swift_path,
+    )?;
+    Ok(SimLaunchOutcome::default())
 }
 
 fn stage_nitro_interop_bridges(
     app_root: &SafeOutputRoot,
     rn_manifest: &RnAutolinkingManifest,
+    platform_dir_suffix: &str,
 ) -> Result<Vec<String>, XdevError> {
     let mut staged = Vec::new();
     for (pkg_name, dep) in &rn_manifest.dependencies {
@@ -479,7 +637,8 @@ fn stage_nitro_interop_bridges(
                 .and_then(|ios| ios.podspec_path.file_stem())
                 .and_then(|s| s.to_str())
                 .unwrap_or(pkg_name);
-            let plan = prepare_nitro_module_interop(app_root, pod_stem)?;
+            let plan =
+                prepare_nitro_module_interop_for_platform(app_root, pod_stem, platform_dir_suffix)?;
             staged.push(plan.module_name);
         }
     }
@@ -512,12 +671,13 @@ fn compute_bare_rn_fingerprint(
     project_dir: &Path,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
+    target: LinuxBuildTarget,
     packager_host: Option<String>,
 ) -> Result<String, XdevError> {
     let ctx = FingerprintContext {
         kind: ProjectKind::BareReactNative,
         configuration: options.configuration,
-        target_triple: None,
+        target_triple: target.is_simulator().then(|| target.triple().to_owned()),
         scheme: options.scheme.clone(),
         metro_port: Some(options.port),
         packager_host,
@@ -532,38 +692,56 @@ fn compute_bare_rn_fingerprint(
     Ok(compute_native_fingerprint(project_dir, &ctx)?.sha256)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verifies cached bare RN .app bundle and routes simctl or USB install"
+)]
 fn reuse_cached_bare_rn_build(
     options: &RunIosOptions,
     hit: &CachedBuildEntry,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
     xtool_bin: &Path,
     swift_path: &str,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
-    let rpath_audit = verify_app_rpath_dependencies(&hit.app_bundle_path, &hit.app_name)?;
-    if !rpath_audit.missing_libraries.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "bare RN Link Verification Gate failed: missing @rpath libraries: {}",
-                rpath_audit.missing_libraries.join(", ")
-            ),
-        ));
+    if target.is_simulator() {
+        prepare_simulator_app_bundle(
+            &hit.app_bundle_path,
+            &hit.app_name,
+            target,
+            !should_embed_js_bundle(options, target),
+        )?;
     }
+    let rpath_audit = verify_rpath_for_target(&hit.app_bundle_path, &hit.app_name, target)?;
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&hit.app_bundle_path, out_path)?;
     }
-    if should_install {
-        install_and_launch_app_with_hook(
-            xtool_bin,
-            &hit.app_bundle_path,
-            &hit.bundle_identifier,
-            &options.device,
-            swift_path,
-            &[],
-            before_launch,
-        )?;
-    }
+    let sim_out = if should_install {
+        if target.is_simulator() {
+            install_and_launch_on_simulator(
+                sim_install,
+                &hit.app_bundle_path,
+                &hit.bundle_identifier,
+                &[],
+                before_launch,
+            )?
+        } else {
+            install_and_launch_app_with_hook(
+                xtool_bin,
+                &hit.app_bundle_path,
+                &hit.bundle_identifier,
+                &options.device,
+                swift_path,
+                &[],
+                before_launch,
+            )?;
+            SimLaunchOutcome::default()
+        }
+    } else {
+        SimLaunchOutcome::default()
+    };
     Ok(BareRnBuildReport {
         app_name: hit.app_name.clone(),
         bundle_identifier: hit.bundle_identifier.clone(),
@@ -573,6 +751,11 @@ fn reuse_cached_bare_rn_build(
         nitro_modules: Vec::new(),
         rpath_audit,
         fabric_audit: None,
+        target_triple: target.triple().to_owned(),
+        simulator: target.is_simulator(),
+        simulator_udid: sim_out.udid,
+        simulator_name: sim_out.name,
+        simulator_pid: sim_out.pid,
         installed: should_install,
     })
 }
@@ -589,7 +772,7 @@ fn record_bare_rn_cache(
             app_name: report.app_name.clone(),
             bundle_identifier: report.bundle_identifier.clone(),
             app_bundle_path: report.app_bundle_path.clone(),
-            signed: report.installed,
+            signed: report.installed || report.simulator,
         },
     );
     cache.save_atomic(cache_path)
@@ -856,6 +1039,7 @@ fn stage_bare_rn_resources(
     bundle_id: &str,
     js_bundle: &Path,
     assets_dir: &Path,
+    embed_js: bool,
     metro_port: u16,
     packager_host: Option<&str>,
 ) -> Result<Vec<String>, XdevError> {
@@ -875,19 +1059,30 @@ fn stage_bare_rn_resources(
 
     let res_dir = app_root.path().join("Resources");
     let mut staged = Vec::new();
-    if js_bundle.is_file() {
-        let bytes = fs::read(js_bundle).map_err(|err| XdevError::io(js_bundle, &err))?;
-        app_root.write_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
-        staged.push("Resources/main.jsbundle".to_owned());
-    }
-    let nested_assets = assets_dir.join("assets");
-    if nested_assets.is_dir() {
-        copy_bare_assets_tree(
-            app_root,
-            &nested_assets,
-            &res_dir.join("assets"),
-            &mut staged,
-        )?;
+    if embed_js {
+        if js_bundle.is_file() {
+            let bytes = fs::read(js_bundle).map_err(|err| XdevError::io(js_bundle, &err))?;
+            app_root.write_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
+            staged.push("Resources/main.jsbundle".to_owned());
+        }
+        let nested_assets = assets_dir.join("assets");
+        if nested_assets.is_dir() {
+            copy_bare_assets_tree(
+                app_root,
+                &nested_assets,
+                &res_dir.join("assets"),
+                &mut staged,
+            )?;
+        }
+    } else {
+        let stale_bundle = res_dir.join("main.jsbundle");
+        if stale_bundle.is_file() {
+            fs::remove_file(&stale_bundle).map_err(|err| XdevError::io(&stale_bundle, &err))?;
+        }
+        let stale_assets = res_dir.join("assets");
+        if stale_assets.is_dir() {
+            fs::remove_dir_all(&stale_assets).map_err(|err| XdevError::io(&stale_assets, &err))?;
+        }
     }
     if let Some(host) = packager_host {
         app_root.write_if_changed(&res_dir.join("ip.txt"), format!("{host}\n").as_bytes())?;
@@ -936,6 +1131,7 @@ fn write_bare_rn_manifests(
     app_name: &str,
     bundle_id: &str,
     deployment_target: &str,
+    target: LinuxBuildTarget,
     core_fw: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
     merged: GeneratedTargetSet,
@@ -986,8 +1182,13 @@ fn write_bare_rn_manifests(
     ];
     swift_flags.extend(merged.app_swift_flags);
 
+    let linker_flags = if target.is_simulator() {
+        vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
+    } else {
+        Vec::new()
+    };
     let remote_pkgs: Vec<String> = merged.remote_packages.into_iter().collect();
-    let pkg = render_app_package_swift(
+    let pkg = render_app_package_swift_with_linker_flags(
         app_name,
         deployment_target,
         &remote_pkgs,
@@ -995,6 +1196,7 @@ fn write_bare_rn_manifests(
         &merged.targets,
         &deps,
         &swift_flags,
+        &linker_flags,
     );
     app_root.write_if_changed(&app_root.path().join("Package.swift"), pkg.as_bytes())?;
     let yml = render_xtool_yml(bundle_id, Some("Info.plist"), None, resources);
@@ -1006,17 +1208,9 @@ fn verify_bare_rn_gates(
     app_root: &SafeOutputRoot,
     app_bundle_path: &Path,
     app_name: &str,
+    target: LinuxBuildTarget,
 ) -> Result<(RpathAuditReport, Option<FabricAuditReport>), XdevError> {
-    let rpath = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
-    if !rpath.missing_libraries.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "bare RN Link Verification Gate failed: missing @rpath libraries: {}",
-                rpath.missing_libraries.join(", ")
-            ),
-        ));
-    }
+    let rpath = verify_rpath_for_target(app_bundle_path, app_name, target)?;
     let provider = app_root
         .path()
         .join("Sources/ReactCodegen/RCTThirdPartyComponentsProvider.mm");
@@ -1070,5 +1264,17 @@ mod tests {
             "ios/NitroMmkvAutolinking.mm"
         ));
         assert!(!is_nitrogen_registration_source("cpp/HybridMMKV.cpp"));
+    }
+
+    #[test]
+    fn simulator_nitro_interop_targets_iphonesimulator_modulemap_dir() {
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(dir.path()).unwrap();
+        let plan = prepare_nitro_module_interop_for_platform(&root, "NitroMmkv", "iphonesimulator")
+            .unwrap();
+        assert_eq!(plan.swift_target, "NitroMmkv");
+        let header =
+            fs::read_to_string(dir.path().join("Headers/SwiftInterop/NitroMmkv-Swift.h")).unwrap();
+        assert!(header.contains("GeneratedModuleMaps-iphonesimulator/NitroMmkv-Swift.h"));
     }
 }

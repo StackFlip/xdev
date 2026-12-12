@@ -3,27 +3,34 @@
 //! Eliminates duplication across the Expo, bare React Native, NitroUI, and `--binary` execution
 //! paths without touching ambient `std::env` globals.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use plist::Value;
-use xdev_core::ecosystem::read_xcworkspace;
+use xdev_core::codesign::adhoc_sign_app_bundle;
+use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
-use xdev_core::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64};
+use xdev_core::macho::{
+    CPU_TYPE_ARM64, CPU_TYPE_X86_64, RpathAuditReport, verify_app_rpath_dependencies,
+};
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
     MetroHostMode, ProjectKind, RebundlePolicy, RunIosOptions,
 };
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::pbxproj::{PbxProjectMetadata, read_pbxproj};
+use xdev_core::plist_util::patch_simulator_app_info_plist;
+use xdev_core::simctl::{ResolvedSimDevice, SimArch, SimFullInventory, resolve_sim_device};
 
 use crate::artifacts::ArtifactFetchPolicy;
 use crate::dev_client::inspect_dev_client_ipa;
 use crate::metro::resolve_advertise_host;
 use crate::nitro_ui::read_nitro_ui_app_config;
+use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_usbmuxd_socket};
 use crate::usbmux::{UsbDevice, list_usb_devices};
 
@@ -140,6 +147,274 @@ impl LinuxBuildTarget {
     pub const fn is_simulator(self) -> bool {
         !matches!(self, Self::DeviceArm64)
     }
+
+    /// Converts this runtime build target into the matching [`EcosystemIosTarget`].
+    #[must_use]
+    pub const fn to_ecosystem_target(self) -> EcosystemIosTarget {
+        match self {
+            Self::DeviceArm64 => EcosystemIosTarget::DeviceArm64,
+            Self::SimulatorX86_64 => EcosystemIosTarget::SimulatorX86_64,
+            Self::SimulatorArm64 => EcosystemIosTarget::SimulatorArm64,
+        }
+    }
+}
+
+/// Resolved simulator backend and device pair selected for iOS Simulator installation.
+#[derive(Debug, Clone)]
+pub struct SimInstallTarget {
+    /// Discovered `simctl` backend (`xtoolbox simctl` or `xcrun simctl`).
+    pub backend: SimctlBackend,
+    /// Selected simulator device and effective architecture slice.
+    pub device: ResolvedSimDevice,
+}
+
+/// Metadata recorded after booting, installing onto, and launching an app on a simulator.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimLaunchOutcome {
+    /// Selected simulator device UDID.
+    pub udid: Option<String>,
+    /// Selected simulator device display name.
+    pub name: Option<String>,
+    /// Process ID emitted by `simctl launch` when available.
+    pub pid: Option<u32>,
+}
+
+/// Returns `true` when `main.jsbundle` should be exported and embedded in the app bundle.
+///
+/// Live-Metro Debug simulator builds skip embedding a stale `__DEV__` `main.jsbundle` so
+/// `RCTBundleURLProvider` never falls back to a broken `file://` `__DEV__` bundle on startup;
+/// Release, `--no-bundler`, and physical USB device builds keep full embedded bundles.
+#[must_use]
+pub const fn should_embed_js_bundle(options: &RunIosOptions, target: LinuxBuildTarget) -> bool {
+    !(target.is_simulator()
+        && matches!(options.configuration, BuildConfiguration::Debug)
+        && matches!(options.bundler, BundlerPolicy::Start))
+}
+
+/// Resolves the target Apple build slice (`DeviceArm64`, `SimulatorX86_64`, or `SimulatorArm64`)
+/// and optional simulator installation handle for any Linux `xdev run:ios` build.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `--arch universal` is passed for simulator builds, when explicit
+/// simulator installation lacks `simctl` or a matching device, or when `--device` auto-discovery
+/// finds neither an available simulator nor an attached USB device for installation.
+pub fn resolve_linux_build_target(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
+    if is_simulator_run_ios(options) {
+        return resolve_explicit_simulator_target(options, should_install, env);
+    }
+    match &options.device {
+        DeviceSelector::GenericBuildOnly => Ok((LinuxBuildTarget::DeviceArm64, None)),
+        DeviceSelector::Named(name) => {
+            if usb_device_udid_attached(env, name) {
+                return Ok((LinuxBuildTarget::DeviceArm64, None));
+            }
+            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
+                return Ok(sim_resolved);
+            }
+            Ok((LinuxBuildTarget::DeviceArm64, None))
+        }
+        DeviceSelector::Auto => {
+            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
+                return Ok(sim_resolved);
+            }
+            if !should_install || !probe_usb_devices_best_effort(env).is_empty() {
+                return Ok((LinuxBuildTarget::DeviceArm64, None));
+            }
+            Err(XdevError::new(
+                ErrorCode::ProjectNotFound,
+                "no available iOS simulator or connected USB iOS device found",
+            )
+            .with_hint(
+                "boot or create a simulator (`xdev sim list`), connect a USB iOS device (`xdev devices`), or pass `--device generic` / `--no-install`",
+            ))
+        }
+    }
+}
+
+fn resolve_explicit_simulator_target(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
+    if options.sim_arch == Some(SimArch::Universal) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "`xdev run:ios --simulator` builds a single slice (`x86_64` or `arm64`), not `universal`",
+        )
+        .with_hint(
+            "pass `--arch x86_64` or `--arch arm64`, or omit `--arch` for host/runtime auto-selection",
+        ));
+    }
+    if !should_install {
+        let target = match options.sim_arch {
+            Some(SimArch::Arm64) => LinuxBuildTarget::SimulatorArm64,
+            Some(SimArch::X86_64) => LinuxBuildTarget::SimulatorX86_64,
+            Some(SimArch::Universal) | None => default_host_sim_target(),
+        };
+        return Ok((target, None));
+    }
+
+    let backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
+    let inventory = backend.list_inventory()?;
+    let device = resolve_sim_device_for_host(&inventory, options)?;
+    let target = sim_target_for_device(&device);
+    Ok((target, Some(SimInstallTarget { backend, device })))
+}
+
+fn try_resolve_sim_target(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+) -> Option<(LinuxBuildTarget, Option<SimInstallTarget>)> {
+    let backend = SimctlBackend::discover(HostPlatform::Linux, env).ok()?;
+    let inventory = backend.list_inventory().ok()?;
+    let device = resolve_sim_device_for_host(&inventory, options).ok()?;
+    let target = sim_target_for_device(&device);
+    let sim_install = should_install.then_some(SimInstallTarget { backend, device });
+    Some((target, sim_install))
+}
+
+const fn sim_target_for_device(device: &ResolvedSimDevice) -> LinuxBuildTarget {
+    match device.effective_arch {
+        SimArch::X86_64 => LinuxBuildTarget::SimulatorX86_64,
+        SimArch::Arm64 | SimArch::Universal => LinuxBuildTarget::SimulatorArm64,
+    }
+}
+
+const fn default_host_sim_target() -> LinuxBuildTarget {
+    if cfg!(target_arch = "x86_64") {
+        LinuxBuildTarget::SimulatorX86_64
+    } else {
+        LinuxBuildTarget::SimulatorArm64
+    }
+}
+
+fn resolve_sim_device_for_host(
+    inventory: &SimFullInventory,
+    options: &RunIosOptions,
+) -> Result<ResolvedSimDevice, XdevError> {
+    if let Some(arch) = options.sim_arch {
+        return resolve_sim_device(inventory, &options.device, options.sim_os, Some(arch));
+    }
+    if cfg!(target_arch = "x86_64")
+        && let Ok(x64) = resolve_sim_device(
+            inventory,
+            &options.device,
+            options.sim_os,
+            Some(SimArch::X86_64),
+        )
+    {
+        return Ok(x64);
+    }
+    resolve_sim_device(inventory, &options.device, options.sim_os, None)
+}
+
+/// Prepares a simulator `.app` bundle by optionally stripping stale `main.jsbundle`, patching
+/// `Info.plist` for `iphonesimulator`, and applying ad-hoc Mach-O code signatures.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `Info.plist` cannot be read/patched or ad-hoc signing fails.
+pub fn prepare_simulator_app_bundle(
+    app_bundle_path: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+    strip_dev_jsbundle: bool,
+) -> Result<(), XdevError> {
+    if strip_dev_jsbundle {
+        let stale_js = app_bundle_path.join("main.jsbundle");
+        if stale_js.is_file() {
+            fs::remove_file(&stale_js).map_err(|err| XdevError::io(&stale_js, &err))?;
+        }
+    }
+    let plist_path = app_bundle_path.join("Info.plist");
+    let raw_plist = fs::read(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?;
+    let patched =
+        patch_simulator_app_info_plist(&raw_plist, target == LinuxBuildTarget::SimulatorX86_64)?;
+    if patched != raw_plist {
+        fs::write(&plist_path, patched).map_err(|err| XdevError::io(&plist_path, &err))?;
+    }
+    let _sign_report = adhoc_sign_app_bundle(app_bundle_path, app_name, target.cputype())?;
+    Ok(())
+}
+
+/// Boots the simulator if needed, installs `app_bundle_path`, invokes `before_launch`, and
+/// launches `bundle_id` via `simctl` with optional `launch_args`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if no simulator target was resolved, booting/installing fails,
+/// `before_launch` aborts, or `simctl launch` fails.
+pub fn install_and_launch_on_simulator(
+    sim_install: Option<&SimInstallTarget>,
+    app_bundle_path: &Path,
+    bundle_id: &str,
+    launch_args: &[String],
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<SimLaunchOutcome, XdevError> {
+    let Some(sim) = sim_install else {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            "simulator installation requested but no simulator device was resolved",
+        ));
+    };
+    let _boot = sim.backend.boot_if_needed(&sim.device.device.udid)?;
+    sim.backend
+        .install_app(&sim.device.device.udid, app_bundle_path)?;
+    if let Some(hook) = before_launch {
+        hook()?;
+    }
+    let launch = sim.backend.launch_app(
+        &sim.device.device.udid,
+        bundle_id,
+        launch_args,
+        &BTreeMap::new(),
+    )?;
+    Ok(SimLaunchOutcome {
+        udid: Some(sim.device.device.udid.clone()),
+        name: Some(sim.device.device.name.clone()),
+        pid: launch.pid,
+    })
+}
+
+/// Runs pure-Rust `@rpath` Link Verification Gate on `app_bundle_path` and asserts that the
+/// main executable's Mach-O platform matches `target`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if any dynamic library is missing or the Mach-O platform mismatches.
+pub fn verify_rpath_for_target(
+    app_bundle_path: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+) -> Result<RpathAuditReport, XdevError> {
+    let rpath_audit = verify_app_rpath_dependencies(app_bundle_path, app_name)?;
+    if !rpath_audit.missing_libraries.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "Link Verification Gate failed: missing or mismatched @rpath libraries: {}",
+                rpath_audit.missing_libraries.join(", ")
+            ),
+        ));
+    }
+    let expected = target.expected_macho_platform();
+    if rpath_audit.platform.as_deref() != Some(expected) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "Link Verification Gate failed: expected Mach-O platform `{expected}` for {}, got `{}`",
+                target.triple(),
+                rpath_audit.platform.as_deref().unwrap_or("unknown"),
+            ),
+        ));
+    }
+    Ok(rpath_audit)
 }
 
 /// Returns `true` when `options` targets a simulator device via flags or selector.

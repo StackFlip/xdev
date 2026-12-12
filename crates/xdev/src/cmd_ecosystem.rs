@@ -270,16 +270,32 @@ fn emit_ecosystem_build_report(
     if output_format == OutputFormat::Json {
         return emit_json_result(serde_json::to_string_pretty(report), stdout);
     }
-    let res = writeln!(
-        stdout,
-        "built {:?} {} at {} [fingerprint: {}, cache_hit: {}, installed: {}]",
-        report.kind,
-        report.app_name,
-        report.artifact_path.display(),
-        report.fingerprint,
-        report.cache_hit,
-        report.installed
-    );
+    let res = if let Some(udid) = &report.simulator_udid {
+        writeln!(
+            stdout,
+            "built {:?} {} [{}] at {} and launched on simulator {} ({udid}, pid: {:?}) [fingerprint: {}, cache_hit: {}]",
+            report.kind,
+            report.app_name,
+            report.target_triple,
+            report.artifact_path.display(),
+            report.simulator_name.as_deref().unwrap_or("simulator"),
+            report.simulator_pid,
+            report.fingerprint,
+            report.cache_hit
+        )
+    } else {
+        writeln!(
+            stdout,
+            "built {:?} {} [{}] at {} [fingerprint: {}, cache_hit: {}, installed: {}]",
+            report.kind,
+            report.app_name,
+            report.target_triple,
+            report.artifact_path.display(),
+            report.fingerprint,
+            report.cache_hit,
+            report.installed
+        )
+    };
     if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }
 
