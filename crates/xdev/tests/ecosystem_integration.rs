@@ -6,7 +6,6 @@
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
@@ -70,12 +69,16 @@ mod tests {
                 .unwrap()
         }
 
+        #[cfg(target_os = "linux")]
         fn write_tool(&self, name: &str, body: &str) {
             write_exec(&self.bin_dir, name, body);
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn write_exec(dir: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
         fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
@@ -370,6 +373,7 @@ mod tests {
         assert_ne!(rfp1["sha256"], rfp2["sha256"]);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn xcodebuild_standin_queries_and_swbuild_execution() {
         let env = HermeticEnv::new();
@@ -438,6 +442,7 @@ mod tests {
         assert!(logged.contains(".xdev/build/shims/swiftbuild"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fastlane_carthage_and_cocoapods_inject_isolated_shims() {
         let env = HermeticEnv::new();
@@ -505,6 +510,7 @@ mod tests {
         assert!(!proj.join("node_modules").exists());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_ios_linux_xcode_project_with_cache_hit() {
         let env = HermeticEnv::new();
@@ -542,6 +548,7 @@ mod tests {
         assert_eq!(r2["cache_hit"], true);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_ios_linux_flutter_with_cache_hit() {
         let env = HermeticEnv::new();
@@ -582,6 +589,7 @@ mod tests {
         assert_eq!(fr2["cache_hit"], true);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_ios_linux_kmp_and_rust_with_mock_tools() {
         let env = HermeticEnv::new();
@@ -632,6 +640,7 @@ mod tests {
         assert!(plist_text.contains("RustSceneAdapter"));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_ios_linux_dotnet_with_mock_tool() {
         let env = HermeticEnv::new();
@@ -821,16 +830,19 @@ mod tests {
                 .iter()
                 .any(|v| v.as_str() == Some("dotnet:PublishAot=true"))
         );
-        let aot_err = env.cmd(&[
-            "run:ios",
-            no_aot.to_str().unwrap(),
-            "--device",
-            "generic",
-            "--no-install",
-            "--json",
-        ]);
-        assert!(!aot_err.status.success());
-        assert!(String::from_utf8_lossy(&aot_err.stdout).contains("PublishAot"));
+        #[cfg(target_os = "linux")]
+        {
+            let aot_err = env.cmd(&[
+                "run:ios",
+                no_aot.to_str().unwrap(),
+                "--device",
+                "generic",
+                "--no-install",
+                "--json",
+            ]);
+            assert!(!aot_err.status.success());
+            assert!(String::from_utf8_lossy(&aot_err.stdout).contains("PublishAot"));
+        }
     }
 
     #[test]

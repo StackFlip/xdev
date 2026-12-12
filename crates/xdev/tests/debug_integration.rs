@@ -171,15 +171,21 @@ echo 'lldb attached ok'\n",
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["executed"], true);
     let script_path = PathBuf::from(parsed["plan"]["init_script_path"].as_str().unwrap());
-    assert!(script_path.starts_with(proj.join(".xdev/build")));
+    let expected_root = fs::canonicalize(proj.join(".xdev/build")).unwrap();
+    assert!(script_path.starts_with(&expected_root));
     assert!(
         fs::read_to_string(&script_path)
             .unwrap()
             .contains("process attach --pid 777")
     );
 
+    assert_eq!(
+        parsed["plan"]["isolated_env"]["LD_LIBRARY_PATH"].as_str(),
+        Some(py_home.join("lib").to_string_lossy().as_ref())
+    );
     let invoked = fs::read_to_string(&log_file).unwrap();
     assert!(invoked.contains(&format!("PYTHONHOME={}", py_home.display())));
+    #[cfg(target_os = "linux")]
     assert!(invoked.contains(&format!(
         "LD_LIBRARY_PATH={}",
         py_home.join("lib").display()
@@ -575,7 +581,8 @@ fi\n",
     assert_eq!(prof_out.stderr, [] as [u8; 0]);
     let prof_json: serde_json::Value = serde_json::from_slice(&prof_out.stdout).unwrap();
     let svg_path = PathBuf::from(prof_json["plan"]["svg_output_path"].as_str().unwrap());
-    assert!(svg_path.starts_with(proj.join(".xdev/build")));
+    let expected_root = fs::canonicalize(proj.join(".xdev/build")).unwrap();
+    assert!(svg_path.starts_with(&expected_root));
     let svg = fs::read_to_string(&svg_path).unwrap();
     assert!(svg.contains("<svg"));
     assert!(svg.contains("render&lt;View&gt;&amp;1"));
@@ -703,7 +710,8 @@ install-name:    '/usr/lib/libSystem.B.dylib'
     assert_eq!(parsed["executed"], true);
     assert_eq!(parsed["manifest"]["sdk_mode"], "no_xcode_experimental");
     let sysroot = PathBuf::from(parsed["manifest"]["sysroot_dir"].as_str().unwrap());
-    assert!(sysroot.starts_with(proj.join(".xdev/build")));
+    let expected_root = fs::canonicalize(proj.join(".xdev/build")).unwrap();
+    assert!(sysroot.starts_with(&expected_root));
     assert!(
         sysroot
             .join("System/Library/Frameworks/UIKit.framework/UIKit.tbd")

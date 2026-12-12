@@ -320,13 +320,11 @@ fn evaluate_doctor_readiness(
     if let Some(dir) = project_dir {
         let summary = detect_project(dir, host)?;
         let needs_ruby = project_podspecs_need_ruby(dir, summary.kind);
-        return Ok(host == HostPlatform::MacOs
-            || probe.ready_for_project_linux_build(summary.kind, needs_ruby));
+        return Ok(probe.ready_for_project(summary.kind, needs_ruby));
     }
     if let Ok(summary) = detect_project(cwd, host) {
         let needs_ruby = project_podspecs_need_ruby(cwd, summary.kind);
-        return Ok(host == HostPlatform::MacOs
-            || probe.ready_for_project_linux_build(summary.kind, needs_ruby));
+        return Ok(probe.ready_for_project(summary.kind, needs_ruby));
     }
     Ok(host == HostPlatform::MacOs || probe.ready_for_linux_build())
 }

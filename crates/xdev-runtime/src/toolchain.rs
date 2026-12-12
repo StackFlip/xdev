@@ -177,6 +177,22 @@ impl ToolchainProbe {
             && self.darwin_sdk.is_some()
     }
 
+    /// Returns `true` when prerequisites for building `kind` on [`Self::host`] are satisfied.
+    ///
+    /// On `macOS`, passthrough delegates to upstream Xcode/SwiftPM/framework CLIs, so Linux-only
+    /// `xtool` and `darwin.artifactbundle` checks are skipped while project JS runtimes (`node`
+    /// for Expo/Bare RN, `bun` for NitroUI) are still enforced. On Linux, delegates to
+    /// [`Self::ready_for_project_linux_build`].
+    #[must_use]
+    pub fn ready_for_project(&self, kind: ProjectKind, needs_ruby: bool) -> bool {
+        match self.host {
+            HostPlatform::MacOs => self.js_runtime_ready(kind),
+            HostPlatform::Linux | HostPlatform::Unsupported => {
+                self.ready_for_project_linux_build(kind, needs_ruby)
+            }
+        }
+    }
+
     /// Returns `true` when prerequisites for building `kind` on Linux are satisfied, including
     /// project-specific JS runtime (`node` vs `bun`) and `ruby` only when uncached dynamic
     /// podspecs require it.
@@ -185,7 +201,12 @@ impl ToolchainProbe {
         if !self.ready_for_linux_build() {
             return false;
         }
-        let js_ok = match kind {
+        let ruby_ok = !needs_ruby || self.ruby_bin.is_some();
+        self.js_runtime_ready(kind) && ruby_ok
+    }
+
+    fn js_runtime_ready(&self, kind: ProjectKind) -> bool {
+        match kind {
             ProjectKind::SwiftPackage
             | ProjectKind::XcodeProject
             | ProjectKind::Flutter
@@ -195,9 +216,7 @@ impl ToolchainProbe {
             ProjectKind::Expo | ProjectKind::BareReactNative | ProjectKind::NitroUi => {
                 resolve_js_runtime(kind, self).is_ok()
             }
-        };
-        let ruby_ok = !needs_ruby || self.ruby_bin.is_some();
-        js_ok && ruby_ok
+        }
     }
 }
 
@@ -826,6 +845,45 @@ mod tests {
         assert!(!probe.ready_for_project_linux_build(ProjectKind::NitroUi, true));
         probe.node_bin = Some(fake_node);
         assert!(probe.ready_for_project_linux_build(ProjectKind::Expo, false));
+    }
+
+    #[test]
+    fn macos_ready_for_project_enforces_js_runtime_without_linux_tools() {
+        let mut probe = ToolchainProbe {
+            host: HostPlatform::MacOs,
+            swift_bin: None,
+            swift_version: None,
+            swift_cpp_include: None,
+            xtool_bin: None,
+            xtool_version: None,
+            xtool_meets_floor: false,
+            simctl_bin: None,
+            darwin_sdk: None,
+            ruby_bin: None,
+            node_bin: None,
+            bun_bin: None,
+            usbmuxd_socket: PathBuf::from("/var/run/usbmuxd"),
+            usbmuxd_available: false,
+            issues: Vec::new(),
+        };
+
+        assert!(!probe.ready_for_project(ProjectKind::Expo, false));
+        assert!(!probe.ready_for_project(ProjectKind::BareReactNative, false));
+        assert!(!probe.ready_for_project(ProjectKind::NitroUi, false));
+        assert!(probe.ready_for_project(ProjectKind::SwiftPackage, false));
+        assert!(probe.ready_for_project(ProjectKind::XcodeProject, false));
+        assert!(probe.ready_for_project(ProjectKind::Flutter, false));
+        assert!(probe.ready_for_project(ProjectKind::KotlinMultiplatform, false));
+        assert!(probe.ready_for_project(ProjectKind::RustIos, false));
+        assert!(probe.ready_for_project(ProjectKind::DotnetIos, false));
+
+        probe.bun_bin = Some(PathBuf::from("/usr/local/bin/bun"));
+        assert!(probe.ready_for_project(ProjectKind::NitroUi, false));
+        assert!(!probe.ready_for_project(ProjectKind::Expo, false));
+
+        probe.node_bin = Some(PathBuf::from("/usr/local/bin/node"));
+        assert!(probe.ready_for_project(ProjectKind::Expo, false));
+        assert!(probe.ready_for_project(ProjectKind::BareReactNative, true));
     }
 
     #[cfg(unix)]

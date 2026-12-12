@@ -468,7 +468,7 @@ fn sim_install_launch_transient_retry_and_logs() {
     assert_eq!(logs_json["lines"].as_array().unwrap().len(), 2);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn run_ios_binary_routes_to_simulator_flags_and_named_device() {
     let dir = TempDir::new().unwrap();
@@ -788,23 +788,26 @@ fn negative_space_rejects_bad_arch_and_missing_binary() {
     let test_json: serde_json::Value = serde_json::from_slice(&bad_test.stdout).unwrap();
     assert_eq!(test_json["code"], "invalid_argument");
 
-    let missing_bin = run_xdev_isolated(
-        &[
-            "run:ios",
-            "--binary",
-            dir.path().join("Missing.app").to_str().unwrap(),
-            "--simulator",
-            "--json",
-        ],
-        Some(&simctl),
-        &bin_dir,
-        &home_dir,
-    )
-    .unwrap();
-    assert!(!missing_bin.status.success());
-    assert_eq!(missing_bin.stderr, [] as [u8; 0]);
-    let missing_json: serde_json::Value = serde_json::from_slice(&missing_bin.stdout).unwrap();
-    assert_eq!(missing_json["code"], "project_not_found");
+    #[cfg(target_os = "linux")]
+    {
+        let missing_bin = run_xdev_isolated(
+            &[
+                "run:ios",
+                "--binary",
+                dir.path().join("Missing.app").to_str().unwrap(),
+                "--simulator",
+                "--json",
+            ],
+            Some(&simctl),
+            &bin_dir,
+            &home_dir,
+        )
+        .unwrap();
+        assert!(!missing_bin.status.success());
+        assert_eq!(missing_bin.stderr, [] as [u8; 0]);
+        let missing_json: serde_json::Value = serde_json::from_slice(&missing_bin.stdout).unwrap();
+        assert_eq!(missing_json["code"], "project_not_found");
+    }
 }
 
 #[cfg(unix)]
@@ -859,17 +862,20 @@ fn negative_space_rejects_malformed_json_and_missing_driver() {
     let bad_payload: serde_json::Value = serde_json::from_slice(&bad_json.stdout).unwrap();
     assert_eq!(bad_payload["code"], "invalid_manifest");
 
-    let empty_bin = dir.path().join("empty-bin");
-    fs::create_dir_all(&empty_bin).unwrap();
-    let no_simctl =
-        run_xdev_isolated(&["sim", "list", "--json"], None, &empty_bin, &home_dir).unwrap();
-    assert!(!no_simctl.status.success());
-    assert_eq!(no_simctl.stderr, [] as [u8; 0]);
-    let none_payload: serde_json::Value = serde_json::from_slice(&no_simctl.stdout).unwrap();
-    assert_eq!(none_payload["code"], "project_not_found");
+    #[cfg(target_os = "linux")]
+    {
+        let empty_bin = dir.path().join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
+        let no_simctl =
+            run_xdev_isolated(&["sim", "list", "--json"], None, &empty_bin, &home_dir).unwrap();
+        assert!(!no_simctl.status.success());
+        assert_eq!(no_simctl.stderr, [] as [u8; 0]);
+        let none_payload: serde_json::Value = serde_json::from_slice(&no_simctl.stdout).unwrap();
+        assert_eq!(none_payload["code"], "project_not_found");
+    }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn spawn_mock_usbmuxd_listener(
     sock_path: &Path,
     udid: &str,
@@ -909,7 +915,7 @@ fn spawn_mock_usbmuxd_listener(
     }))
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
     let dir = TempDir::new().unwrap();
@@ -987,7 +993,7 @@ fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
     assert!(logged.contains("install --udid 00008120-USB-DEMO"));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn run_ios_binary_auto_prefers_usb_device_when_attached() {
     let dir = TempDir::new().unwrap();
