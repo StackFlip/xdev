@@ -110,7 +110,7 @@ and `xcrun simctl` macOS argument planning.
 
 ## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (v1.0 Baseline — Complete Offline; Live Hosted CI Parked)
 
-All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (with unified CLI/RPC/MCP alignment and strict MIT clean-room provenance — zero code copied from `x86sim/*`, and live hosted GitHub Actions CI runner execution parked offline):
+All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (with unified CLI/RPC/MCP alignment, strict clean-room MIT provenance, and live hosted GitHub Actions CI runner execution parked offline):
 
 - **5.1 — Multi-Framework Linux iOS Builders Beyond Expo (`Complete` · Offline-Verified; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
   Expanded `xdev` project detection, `Build Graph` planning, `Native Fingerprint` hashing,

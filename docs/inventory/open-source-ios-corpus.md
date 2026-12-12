@@ -1,6 +1,6 @@
 # Open-Source iOS Mobile Corpus (`C01`–`C72`) & Corpus Qualification Plan
 
-Audited **2026-12-11** against local on-disk anchor **Application Projects**, [joshuaswarren/omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev) (`MIT`), and primary upstream GitHub repositories/manifests. Every entry is verified strictly read-only without cloning external repositories onto disk, without running simulators or containers, and with zero reads or provenance from `x86sim`.
+Audited **2026-12-11** against local on-disk anchor **Application Projects**, [joshuaswarren/omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev) (`MIT`), and primary upstream GitHub repositories/manifests. Every entry is verified strictly read-only without cloning external repositories onto disk, without running simulators or containers, and under StackFlip's strict clean-room MIT provenance policy.
 
 ---
 
