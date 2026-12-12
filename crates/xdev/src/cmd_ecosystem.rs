@@ -4,7 +4,8 @@
 use std::io::Write;
 use std::path::Path;
 
-use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, emit_error};
+use crate::emit_error;
+use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK};
 use xdev_core::cli_ecosystem::PodsAction;
 use xdev_core::ecosystem::{
     CarthageAction, XcodeBuildSettingsReport, XcodeListReport, XcodebuildCommand, XcodebuildMode,

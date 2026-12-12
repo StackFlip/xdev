@@ -11,6 +11,18 @@ fn xdev_bin() -> &'static str {
     env!("CARGO_BIN_EXE_xdev")
 }
 
+fn isolated(root: &std::path::Path) -> Command {
+    let mut cmd = Command::new(xdev_bin());
+    cmd.env_clear()
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env("PATH", root.join("bin"))
+        .env("USBMUXD_SOCKET_ADDRESS", root.join("absent.sock"))
+        .env("XDEV_OFFLINE", "1")
+        .env("XDEV_REMOTE_CACHE_TOKEN", "SECRET_MARKER");
+    cmd
+}
+
 #[test]
 fn help_and_version_succeed_with_clean_stderr() {
     let help = Command::new(xdev_bin()).arg("--help").output().unwrap();
@@ -110,7 +122,7 @@ fn fingerprint_json_is_deterministic_and_ignores_js_screen_edits() {
     fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v1\n").unwrap();
     fs::write(dir.path().join("src/Screen.tsx"), "export const x = 1;\n").unwrap();
 
-    let out1 = Command::new(xdev_bin())
+    let out1 = isolated(dir.path())
         .args(["fingerprint", dir.path().to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -122,7 +134,7 @@ fn fingerprint_json_is_deterministic_and_ignores_js_screen_edits() {
 
     // Pure JS edit keeps fingerprint identical.
     fs::write(dir.path().join("src/Screen.tsx"), "export const x = 2;\n").unwrap();
-    let out2 = Command::new(xdev_bin())
+    let out2 = isolated(dir.path())
         .args(["fingerprint", dir.path().to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -131,7 +143,7 @@ fn fingerprint_json_is_deterministic_and_ignores_js_screen_edits() {
 
     // Native edit changes fingerprint.
     fs::write(dir.path().join("ios/Demo/AppDelegate.swift"), "// v2\n").unwrap();
-    let out3 = Command::new(xdev_bin())
+    let out3 = isolated(dir.path())
         .args(["fingerprint", dir.path().to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -153,7 +165,7 @@ fn plan_json_inspects_nitro_ui_fixture_read_only() {
     )
     .unwrap();
 
-    let out = Command::new(xdev_bin())
+    let out = isolated(dir.path())
         .args(["plan", dir.path().to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -257,14 +269,11 @@ fn doctor_nitro_ui_succeeds_without_node_or_ruby_on_isolated_path() {
 
     let empty_home = dir.path().join("home");
     fs::create_dir_all(&empty_home).unwrap();
-    let nitro_out = Command::new(xdev_bin())
+    let nitro_out = isolated(dir.path())
         .args(["doctor", nitro_proj.to_str().unwrap(), "--json"])
         .env("PATH", &bin_dir)
         .env("HOME", &empty_home)
         .env("XTOOLBOX_DARWIN_SDK", &sdk_bundle)
-        .env_remove("XTOOLBOX_HOME")
-        .env_remove("XTOOLBOX_SWIFT")
-        .env_remove("XTOOLBOX_XTOOL")
         .output()
         .unwrap();
     assert!(
@@ -287,15 +296,322 @@ fn doctor_nitro_ui_succeeds_without_node_or_ruby_on_isolated_path() {
         r#"{"name":"expo-fixture","dependencies":{"expo":"~58.0.26"}}"#,
     )
     .unwrap();
-    let expo_out = Command::new(xdev_bin())
+    let expo_out = isolated(dir.path())
         .args(["doctor", expo_proj.to_str().unwrap(), "--json"])
         .env("PATH", &bin_dir)
         .env("HOME", &empty_home)
         .env("XTOOLBOX_DARWIN_SDK", &sdk_bundle)
-        .env_remove("XTOOLBOX_HOME")
-        .env_remove("XTOOLBOX_SWIFT")
-        .env_remove("XTOOLBOX_XTOOL")
         .output()
         .unwrap();
     assert!(!expo_out.status.success());
+}
+
+#[cfg(target_os = "linux")]
+mod first_run {
+    use super::*;
+    use serde_json::Value;
+
+    fn assert_failure(cmd: &mut Command, expected: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let human = cmd.output()?;
+        assert!(!human.status.success());
+        assert_eq!(human.stdout, [] as [u8; 0]);
+        let json = cmd.arg("--json").output()?;
+        assert!(!json.status.success());
+        assert_eq!(json.stderr, [] as [u8; 0]);
+        let parsed: Value = serde_json::from_slice(&json.stdout)?;
+        let hint = parsed
+            .get("hint")
+            .and_then(Value::as_str)
+            .ok_or_else(|| std::io::Error::other(format!("missing hint in {parsed}")))?;
+        assert!(hint.contains(expected), "{parsed}");
+        assert!(!hint.contains("SECRET_MARKER"));
+        assert!(!hint.contains("/home/"));
+        assert!(!hint.contains('\u{2014}'));
+        assert!(String::from_utf8(human.stderr)?.contains(&format!("hint: {hint}")));
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_global_preserves_probe_and_shows_all_commands_without_a_project() {
+        let dir = TempDir::new().unwrap();
+        let json = isolated(dir.path())
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap();
+        let human = isolated(dir.path()).arg("doctor").output().unwrap();
+        assert!(!json.status.success());
+        assert!(!human.status.success());
+        assert_eq!(json.stderr, [] as [u8; 0]);
+        assert_eq!(human.stderr, [] as [u8; 0]);
+        let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+        let text = String::from_utf8(human.stdout).unwrap();
+        for key in [
+            "host",
+            "swift_bin",
+            "swift_version",
+            "swift_cpp_include",
+            "xtool_bin",
+            "xtool_version",
+            "xtool_meets_floor",
+            "simctl_bin",
+            "darwin_sdk",
+            "ruby_bin",
+            "node_bin",
+            "bun_bin",
+            "usbmuxd_socket",
+            "usbmuxd_available",
+            "issues",
+        ] {
+            assert!(report.get(key).is_some(), "{key}");
+        }
+        assert!(report["project_kind"].is_null());
+        assert_eq!(report["ready"], false);
+        for tool in [
+            "swift",
+            "xtool",
+            "darwin_sdk",
+            "node",
+            "bun",
+            "xtoolbox",
+            "simctl",
+            "usbmuxd",
+        ] {
+            let entry = report["remediations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|action| action.get("tool").and_then(Value::as_str) == Some(tool))
+                .unwrap();
+            let command = entry["command"].as_str().unwrap();
+            assert_ne!(command, "");
+            assert!(text.contains(command), "{text}");
+            assert_eq!(
+                entry["required"],
+                matches!(tool, "swift" | "xtool" | "darwin_sdk")
+            );
+        }
+        assert!(!text.contains("SECRET_MARKER"));
+        assert!(!report.to_string().contains("SECRET_MARKER"));
+        assert!(!dir.path().join(".xdev").exists());
+    }
+
+    #[test]
+    fn doctor_js_and_swift_package_scope_prerequisites_and_match_build_hints() {
+        for (kind, manifest, contents, tool, command) in [
+            (
+                "expo",
+                "package.json",
+                r#"{"dependencies":{"expo":"58"}}"#,
+                "node",
+                "node@22",
+            ),
+            (
+                "bare_react_native",
+                "package.json",
+                r#"{"dependencies":{"react-native":"0.88"}}"#,
+                "node",
+                "node@22",
+            ),
+            (
+                "nitro_ui",
+                "package.json",
+                r#"{"dependencies":{"nitro-ui-cli":"0.2"}}"#,
+                "bun",
+                "bun@latest",
+            ),
+            (
+                "swift_package",
+                "Package.swift",
+                "// swift-tools-version: 6.4",
+                "swift",
+                "xtoolbox install swift",
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let root = dir.path();
+            fs::write(root.join(manifest), contents).unwrap();
+            let human = isolated(root).args(["doctor", "."]).output().unwrap();
+            let json = isolated(root).args(["doctor", "--json"]).output().unwrap();
+            assert!(!json.status.success());
+            assert_eq!(json.stderr, [] as [u8; 0]);
+            let parsed: Value = serde_json::from_slice(&json.stdout).unwrap();
+            assert_eq!(parsed["project_kind"], kind);
+            assert_eq!(parsed["checks"][tool], false);
+            assert!(parsed["checks"].get("ruby").is_none());
+            assert!(parsed["checks"].get("flutter").is_none());
+            assert!(String::from_utf8(human.stdout).unwrap().contains(command));
+            assert!(!root.join(".xdev").exists());
+            if kind == "swift_package" {
+                assert_failure(isolated(root).arg("run:ios"), "xtool dev build").unwrap();
+                assert_failure(isolated(root).args(["build", "--release"]), "--app-bundle")
+                    .unwrap();
+                continue;
+            }
+            let (bin, sdk) = write_mock_doctor_toolchain(root).unwrap();
+            fs::remove_file(bin.join("bun")).unwrap();
+            for args in [
+                &["run:ios", "--device", "generic"][..],
+                &["run:ios", "--simulator"],
+                &["build", "--release"],
+            ] {
+                assert_failure(
+                    isolated(root).env("XTOOLBOX_DARWIN_SDK", &sdk).args(args),
+                    command,
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn ruby_is_required_only_for_unresolved_dynamic_podspecs() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let (bin, sdk) = write_mock_doctor_toolchain(root).unwrap();
+        fs::rename(bin.join("bun"), bin.join("node")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"expo":"58"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("node_modules/@scope/pkg/ios")).unwrap();
+        let spec = root.join("node_modules/@scope/pkg/ios/Example.podspec");
+        fs::write(
+            &spec,
+            "Pod::Spec.new do |s|\n s.name = ENV.fetch('NAME')\nend\n",
+        )
+        .unwrap();
+        let mut cmd = isolated(root);
+        cmd.env("XTOOLBOX_DARWIN_SDK", &sdk)
+            .args(["doctor", "--json"]);
+        let out = cmd.output().unwrap();
+        assert!(!out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["checks"]["ruby"], false);
+        assert!(
+            report["remediations"]
+                .to_string()
+                .contains("apt-get install ruby")
+        );
+        fs::write(spec.with_extension("podspec.json"), r#"{"name":"Example"}"#).unwrap();
+        let ok = cmd.output().unwrap();
+        assert!(
+            ok.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ok.stdout)
+        );
+        assert!(!root.join(".xdev").exists());
+    }
+
+    #[test]
+    fn first_run_plan_sim_debug_usb_and_release_failures_have_safe_commands() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"nitro-ui-cli":"0.2"}}"#,
+        )
+        .unwrap();
+        for (args, action) in [
+            (&["plan"][..], "app.json"),
+            (&["sim", "list"], "xtoolbox install xsim"),
+            (&["devices"], "systemctl start usbmuxd"),
+            (
+                &[
+                    "debug",
+                    "lldb",
+                    "--target",
+                    "usb",
+                    "--bundle-id",
+                    "org.test.App",
+                ],
+                "xtoolbox lldb-setup",
+            ),
+            (&["debug", "no-xcode"], "export XDEV_NO_XCODE_STUBS_DIR"),
+            (
+                &["build", "--release", "--app-bundle", "Missing.app"],
+                "--app-bundle",
+            ),
+            (
+                &[
+                    "build",
+                    "--release",
+                    "--dry-run",
+                    "--profile",
+                    "SECRET_MARKER",
+                ],
+                "--profile",
+            ),
+        ] {
+            assert_failure(isolated(root).args(args), action).unwrap();
+        }
+        assert_failure(
+            isolated(root)
+                .env("XTOOLBOX_SIMCTL", root.join("absent"))
+                .args(["sim", "list"]),
+            "unset XTOOLBOX_SIMCTL",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn expo_reports_the_first_missing_tool_sdk_or_dependency_in_both_formats() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies":{"expo":"58"}}"#,
+        )
+        .unwrap();
+        let args = ["run:ios", "--device", "generic"];
+        assert_failure(isolated(root).args(args), "xtoolbox install swift").unwrap();
+        let (bin, sdk) = write_mock_doctor_toolchain(root).unwrap();
+        fs::rename(bin.join("bun"), bin.join("node")).unwrap();
+        assert_failure(isolated(root).args(args), "xtoolbox apple install-sdk").unwrap();
+        assert_failure(
+            isolated(root).args(args).env("XTOOLBOX_DARWIN_SDK", sdk),
+            "npm install",
+        )
+        .unwrap();
+        fs::remove_file(bin.join("xtool")).unwrap();
+        assert_failure(
+            isolated(root).args(["build", "--release"]),
+            "xtoolbox install xtool",
+        )
+        .unwrap();
+        fs::remove_file(root.join("swift-root/usr/include/swift/bridging")).unwrap();
+        assert_failure(isolated(root).args(args), "xtoolbox install swift").unwrap();
+    }
+
+    #[test]
+    fn simulator_inspector_and_offline_upload_fail_before_external_tools_run() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        assert_failure(
+            isolated(root).args([
+                "debug",
+                "inspector",
+                "--target",
+                "safari",
+                "-d",
+                "11111111-1111-4111-8111-111111111111",
+            ]),
+            "xtoolbox install xsim",
+        )
+        .unwrap();
+        fs::create_dir(root.join("Demo.app")).unwrap();
+        fs::write(root.join("Demo.app/Demo"), b"fixture").unwrap();
+        assert_failure(
+            isolated(root).args([
+                "build",
+                "--release",
+                "--app-bundle",
+                "Demo.app",
+                "--no-verify",
+                "--upload",
+            ]),
+            "bin/xtoolbox",
+        )
+        .unwrap();
+    }
 }

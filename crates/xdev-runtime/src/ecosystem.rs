@@ -33,7 +33,7 @@ use crate::build_common::{
     resolve_build_root, resolve_linux_build_target,
 };
 use crate::passthrough::PassthroughInvocation;
-use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, executable, remedy};
 
 /// Discovered Stage 5.1 multi-framework and auxiliary CLI binaries from [`EnvSnapshot`].
 ///
@@ -46,6 +46,14 @@ pub struct EcosystemToolProbe {
     pub flutter: Option<PathBuf>,
     /// Resolved `gradle` binary (`Kotlin` Multiplatform).
     pub gradle: Option<PathBuf>,
+    /// JDK launchers from `JAVA_HOME` or the system path.
+    pub java: Option<PathBuf>,
+    /// Java compiler, absent in runtime-only installations.
+    pub javac: Option<PathBuf>,
+    /// Rust compiler.
+    pub rustc: Option<PathBuf>,
+    /// Rust target manager.
+    pub rustup: Option<PathBuf>,
     /// Resolved `cargo` binary (`Rust` iOS).
     pub cargo: Option<PathBuf>,
     /// Resolved `dotnet` binary (`.NET` iOS).
@@ -62,6 +70,14 @@ pub struct EcosystemToolProbe {
     pub clang: Option<PathBuf>,
     /// Resolved `llvm-ar` or `ar` archive tool.
     pub llvm_ar: Option<PathBuf>,
+}
+
+impl EcosystemToolProbe {
+    /// Gradle needs a full JDK, not just a Java runtime.
+    #[must_use]
+    pub fn has_jdk(&self) -> bool {
+        self.java.is_some() && self.javac.is_some()
+    }
 }
 
 /// Isolated shim directory materialized strictly inside [`SafeOutputRoot`] under `.xdev/build/shims/`.
@@ -183,10 +199,18 @@ pub fn probe_ecosystem_tools(env: &EnvSnapshot) -> EcosystemToolProbe {
         dirs.push(home.join(".local/share/swiftbuild/current"));
     }
 
+    let java_dirs = env.java_home.as_ref().map(|root| [root.join("bin")]);
+    let java_path = java_dirs
+        .as_ref()
+        .map_or(dirs.as_slice(), <[_; 1]>::as_slice);
     EcosystemToolProbe {
         swbuild: find_swbuild_executable(&dirs),
         flutter: find_first_executable(&dirs, &["flutter"]),
         gradle: find_first_executable(&dirs, &["gradle"]),
+        java: find_first_executable(java_path, &["java"]),
+        javac: find_first_executable(java_path, &["javac"]),
+        rustc: find_first_executable(&dirs, &["rustc"]),
+        rustup: find_first_executable(&dirs, &["rustup"]),
         cargo: find_first_executable(&dirs, &["cargo"]),
         dotnet: find_first_executable(&dirs, &["dotnet"]),
         pod: find_first_executable(&dirs, &["pod"]),
@@ -221,7 +245,7 @@ fn find_swbuild_executable(dirs: &[PathBuf]) -> Option<PathBuf> {
     }
     for dir in dirs {
         let candidate = dir.join("swift-build");
-        if candidate.is_file() && is_standalone_swbuild_binary(&candidate) {
+        if executable(&candidate) && is_standalone_swbuild_binary(&candidate) {
             return Some(candidate);
         }
     }
@@ -252,7 +276,7 @@ fn find_first_executable(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     for name in names {
         for dir in dirs {
             let candidate = dir.join(name);
-            if candidate.is_file() {
+            if executable(&candidate) {
                 return Some(candidate);
             }
         }
@@ -673,7 +697,7 @@ fn execute_swbuild_plan(
             ErrorCode::ProjectNotFound,
             "swbuild / swift-build not found on PATH (required for SwiftBuild Linux builds)",
         )
-        .with_hint("install Apple Swift Build (`swbuild`) and place it on PATH")
+        .with_hint(remedy::SWBUILD)
     })?;
 
     let arg_refs: Vec<&str> = plan.swbuild_args.iter().map(String::as_str).collect();
@@ -902,15 +926,8 @@ fn execute_flutter_build(
     let shims = ensure_ecosystem_shims(
         build_root, "flutter", probe, &eco_probe, xdev_exe, &env.path,
     )?;
-    let flutter_bin = eco_probe.flutter.as_deref().ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "flutter binary not found on PATH",
-        )
-        .with_hint("install Flutter SDK and ensure `flutter` is on PATH")
-    })?;
     run_flutter_subprocess(
-        flutter_bin,
+        &eco_probe,
         &plan,
         target,
         &options.project_dir,
@@ -919,13 +936,7 @@ fn execute_flutter_build(
     )?;
     let artifact_path =
         locate_built_app_bundle_for_target(&options.project_dir.join("build"), target)
-            .unwrap_or_else(|| {
-                default_flutter_artifact_dir(
-                    &options.project_dir,
-                    plan.effective_configuration,
-                    target,
-                )
-            });
+            .unwrap_or_else(|| default_flutter_artifact_dir(&options.project_dir, &plan, target));
     let (rpath_audit, installed, sim_out) = finalize_built_artifact(
         &ArtifactTarget {
             path: &artifact_path,
@@ -968,11 +979,11 @@ fn execute_flutter_build(
 
 fn default_flutter_artifact_dir(
     project_dir: &Path,
-    config: BuildConfiguration,
+    plan: &FlutterBuildPlan,
     target: LinuxBuildTarget,
 ) -> PathBuf {
     if target.is_simulator() {
-        let cfg_name = match config {
+        let cfg_name = match plan.effective_configuration {
             BuildConfiguration::Debug => "Debug",
             BuildConfiguration::Release => "Release",
         };
@@ -995,13 +1006,20 @@ fn select_sdk_root_for_target(probe: &ToolchainProbe, target: LinuxBuildTarget) 
 }
 
 fn run_flutter_subprocess(
-    flutter_bin: &Path,
+    eco_probe: &EcosystemToolProbe,
     plan: &FlutterBuildPlan,
     target: LinuxBuildTarget,
     project_dir: &Path,
     shims: &GeneratedShimSet,
     probe: &ToolchainProbe,
 ) -> Result<(), XdevError> {
+    let flutter_bin = eco_probe.flutter.as_deref().ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            "flutter binary not found on PATH",
+        )
+        .with_hint(remedy::FLUTTER)
+    })?;
     let args: Vec<&str> = plan
         .flutter_assemble_args
         .iter()
@@ -1053,14 +1071,7 @@ pub fn run_linux_kmp_build(
 
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(&build_root, "kmp", probe, &eco_probe, xdev_exe, &env.path)?;
-    let gradle_bin = resolve_gradle_bin(&plan, &eco_probe)?;
-    let mut gradle_args: Vec<&str> = plan.gradle_tasks.iter().map(String::as_str).collect();
-    gradle_args.push("--no-daemon");
-    let extra_env = vec![
-        ("PATH", shims.path_env.as_str()),
-        ("KONAN_USE_INTERNAL_SERVER", "true"),
-    ];
-    run_checked_ecosystem_cmd(&gradle_bin, &gradle_args, &plan.gradle_root, &extra_env)?;
+    run_gradle(&plan, &eco_probe, &shims)?;
 
     let located_app = plan
         .ios_app_dir
@@ -1121,12 +1132,42 @@ fn build_kmp_notes(
     notes
 }
 
+fn run_gradle(
+    plan: &KmpBuildPlan,
+    eco_probe: &EcosystemToolProbe,
+    shims: &GeneratedShimSet,
+) -> Result<(), XdevError> {
+    let gradle_bin = resolve_gradle_bin(plan, eco_probe)?;
+    let mut gradle_args: Vec<&str> = plan.gradle_tasks.iter().map(String::as_str).collect();
+    gradle_args.push("--no-daemon");
+    let extra_env = vec![
+        ("PATH", shims.path_env.as_str()),
+        ("KONAN_USE_INTERNAL_SERVER", "true"),
+    ];
+    run_checked_ecosystem_cmd(&gradle_bin, &gradle_args, &plan.gradle_root, &extra_env).map_err(
+        |err| {
+            if eco_probe.has_jdk() {
+                err
+            } else {
+                err.with_hint(remedy::JDK)
+            }
+        },
+    )
+}
+
 fn resolve_gradle_bin(
     plan: &KmpBuildPlan,
     eco_probe: &EcosystemToolProbe,
 ) -> Result<PathBuf, XdevError> {
     let gradlew = plan.gradle_root.join("gradlew");
     if gradlew.is_file() {
+        if !executable(&gradlew) {
+            return Err(XdevError::new(
+                ErrorCode::ProjectNotFound,
+                "Gradle wrapper is not executable",
+            )
+            .with_hint("chmod +x ./gradlew"));
+        }
         return Ok(gradlew);
     }
     eco_probe.gradle.clone().ok_or_else(|| {
@@ -1134,7 +1175,7 @@ fn resolve_gradle_bin(
             ErrorCode::ProjectNotFound,
             "neither ./gradlew nor `gradle` on PATH was found for KMP build",
         )
-        .with_hint("add Gradle wrapper `./gradlew` or install Gradle onto PATH")
+        .with_hint(remedy::GRADLE)
     })
 }
 
@@ -1209,15 +1250,7 @@ fn execute_rust_ios_build(
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let cargo_bin = eco_probe.cargo.as_deref().ok_or_else(|| {
-        XdevError::new(ErrorCode::ProjectNotFound, "cargo binary not found on PATH").with_hint(
-            format!(
-                "install Rust toolchain and run `rustup target add {}`",
-                plan.target_triple
-            ),
-        )
-    })?;
-    run_rust_cargo_subprocess(cargo_bin, &plan, &shims)?;
+    run_rust_cargo_subprocess(eco_probe, &plan, &shims)?;
 
     let app_bundle = stage_rust_app_bundle(
         build_root,
@@ -1266,16 +1299,40 @@ fn execute_rust_ios_build(
 }
 
 fn run_rust_cargo_subprocess(
-    cargo_bin: &Path,
+    tools: &EcosystemToolProbe,
     plan: &RustIosBuildPlan,
     shims: &GeneratedShimSet,
 ) -> Result<(), XdevError> {
+    let cargo_bin = tools.cargo.as_deref().ok_or_else(|| {
+        XdevError::new(ErrorCode::ProjectNotFound, "cargo binary not found on PATH").with_hint(
+            format!(
+                "{} && rustup target add {}",
+                remedy::RUST,
+                plan.target_triple
+            ),
+        )
+    })?;
     let args: Vec<&str> = plan.cargo_args.iter().map(String::as_str).collect();
     let mut extra_env: Vec<(&str, &str)> = vec![("PATH", shims.path_env.as_str())];
     for (k, v) in &plan.darwin_env {
         extra_env.push((k.as_str(), v.as_str()));
     }
-    run_checked_ecosystem_cmd(cargo_bin, &args, &plan.crate_dir, &extra_env)
+    run_checked_ecosystem_cmd(cargo_bin, &args, &plan.crate_dir, &extra_env).map_err(|err| {
+        let target = format!("rustup target add {}", plan.target_triple);
+        if tools.rustc.is_none() || tools.rustup.is_none() {
+            return err.with_hint(format!("{} && {target}", remedy::RUST));
+        }
+        let installed = tools
+            .rustup
+            .as_deref()
+            .and_then(|bin| crate::toolchain::installed_rust_targets(bin, &plan.crate_dir));
+        if installed.is_some_and(|list| list.lines().any(|line| line.trim() == plan.target_triple))
+        {
+            err
+        } else {
+            err.with_hint(target)
+        }
+    })
 }
 
 fn stage_rust_app_bundle(
@@ -1454,12 +1511,10 @@ fn execute_dotnet_ios_build(
             ErrorCode::ProjectNotFound,
             "dotnet binary not found on PATH",
         )
-        .with_hint(format!(
-            "install .NET SDK with `dotnet workload install ios` for `-r {}`",
-            plan.runtime_identifier
-        ))
+        .with_hint(remedy::DOTNET)
     })?;
-    run_dotnet_subprocess(dotnet_bin, &plan, &options.project_dir, &shims)?;
+    run_dotnet_subprocess(dotnet_bin, &plan, &options.project_dir, &shims)
+        .map_err(|err| err.with_hint("dotnet workload install ios"))?;
 
     let app_name = plan.application_title.clone().unwrap_or_else(|| {
         plan.csproj_path
@@ -1997,7 +2052,7 @@ fn install_ecosystem_usb(
 ) -> Result<(), XdevError> {
     let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
         XdevError::new(ErrorCode::ProjectNotFound, "xtool not found on PATH")
-            .with_hint("install xtool >= 1.24.0 or pass --no-install")
+            .with_hint(remedy::XTOOL)
     })?;
     let swift_path = probe
         .swift_bin
@@ -2152,6 +2207,11 @@ mod tests {
             "swbuild", "flutter", "cargo", "dotnet", "pod", "carthage", "fastlane",
         ] {
             fs::write(bin_dir.join(tool), "#!/bin/sh\nexit 0\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                fs::set_permissions(bin_dir.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
         let env = EnvSnapshot {
             path: bin_dir.to_string_lossy().into_owned(),
@@ -2227,11 +2287,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ignores_swiftpm_swift_build_symlink_and_rejects_pre_gen_swbuild() {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dir = TempDir::new().unwrap();
         let bin_dir = dir.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let swift_pkg = bin_dir.join("swift-package");
         fs::write(&swift_pkg, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&swift_pkg, fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink(&swift_pkg, bin_dir.join("swift-build")).unwrap();
 
         let env = EnvSnapshot {

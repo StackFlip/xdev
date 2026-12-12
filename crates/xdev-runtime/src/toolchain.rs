@@ -5,12 +5,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use semver::Version;
+use xdev_core::ecosystem::EcosystemIosTarget;
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::model::{HostPlatform, ProjectKind};
+use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
+
+use crate::ecosystem::probe_ecosystem_tools;
 
 /// Routes subprocess stdout onto parent `stderr` (like `cargo` does) so `xdev`'s `stdout` stays
 /// strictly reserved for final structured output (and valid JSON under `--json`).
@@ -41,6 +45,8 @@ pub struct EnvSnapshot {
     pub path: String,
     /// `HOME` directory path.
     pub home: Option<PathBuf>,
+    /// JDK root used by Gradle when set.
+    pub java_home: Option<PathBuf>,
     /// Optional `XTOOLBOX_HOME` override.
     pub xtoolbox_home: Option<PathBuf>,
     /// Optional explicit `XTOOLBOX_DATA_DIR` root injected by `xtoolbox xdev`.
@@ -220,6 +226,275 @@ impl ToolchainProbe {
     }
 }
 
+/// Shell commands shared by doctor and build diagnostics. Keep user data out of commands.
+pub mod remedy {
+    /// Install the user's extracted release binary in a user-owned directory.
+    pub const XTOOLBOX: &str = r#"printf 'Trusted xtoolbox binary path: ' && IFS= read -r bin && install -Dm755 -- "$bin" "$HOME/.local/bin/xtoolbox" && export PATH="$HOME/.local/bin:$PATH""#;
+    /// Swift toolchain including C++ interoperability headers.
+    pub const SWIFT: &str = "xtoolbox install swift";
+    /// Signing and device deployment tool.
+    pub const XTOOL: &str = "xtoolbox install xtool";
+    /// Darwin SDK from the user's Apple Artifact Store.
+    pub const SDK: &str = "xtoolbox apple install-sdk";
+    /// Linux Simulator Interface.
+    pub const SIMCTL: &str = "xtoolbox install xsim";
+    /// USB device service on Debian and Ubuntu.
+    pub const USBMUXD: &str = "sudo apt-get install usbmuxd && sudo systemctl start usbmuxd";
+    /// Expo and bare React Native runtime.
+    pub const NODE: &str = "mise use --global node@22";
+    /// NitroUI runtime.
+    pub const BUN: &str = "mise use --global bun@latest";
+    /// Standalone Swift Build distribution, preserving its adjacent libraries.
+    pub const SWBUILD: &str = r#"printf 'Standalone Swift Build bin directory: ' && IFS= read -r dir && test -x "$dir/swbuild" && export PATH="$dir:$PATH""#;
+    /// Flutter SDK.
+    pub const FLUTTER: &str = "mise use --global flutter@stable";
+    /// JDK for Gradle or the local wrapper.
+    pub const JDK: &str =
+        r#"mise use --global java@temurin-17 && export JAVA_HOME="$(mise where java)""#;
+    /// Gradle for projects without a wrapper.
+    pub const GRADLE: &str = "mise use --global gradle@8";
+    /// Rust compiler, Cargo and rustup.
+    pub const RUST: &str = r#"curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env""#;
+    /// .NET SDK and iOS workload.
+    pub const DOTNET: &str = "mise use --global dotnet@latest && dotnet workload install ios";
+}
+
+/// One missing prerequisite. Optional entries cover additional deployment modes.
+#[derive(Debug, serde::Serialize)]
+pub struct Remediation {
+    /// Stable identifier for the failed check.
+    pub tool: &'static str,
+    /// Copyable shell command, run from the project root unless indicated.
+    pub command: String,
+    /// Whether this check blocks the default build.
+    pub required: bool,
+}
+
+/// Additive CLI report. Keep the original probe fields at the JSON root.
+#[derive(Debug, serde::Serialize)]
+pub struct DoctorReport {
+    /// Original toolchain fields and detailed probe issues.
+    #[serde(flatten)]
+    pub probe: ToolchainProbe,
+    /// Detected application kind, or none for a global check.
+    pub project_kind: Option<ProjectKind>,
+    /// Availability of each applicable prerequisite.
+    pub checks: BTreeMap<&'static str, bool>,
+    /// Missing tools and actions in setup order.
+    pub remediations: Vec<Remediation>,
+    /// Whether the default build prerequisites are satisfied.
+    pub ready: bool,
+}
+
+impl DoctorReport {
+    /// Checks a detected project without building it or contacting devices.
+    ///
+    /// # Errors
+    ///
+    /// Returns a manifest error if the selected .NET project cannot be inspected.
+    pub fn inspect(
+        probe: ToolchainProbe,
+        env: &EnvSnapshot,
+        project: Option<&ProjectSummary>,
+        needs_ruby: bool,
+    ) -> Result<Self, XdevError> {
+        let mut report = Self {
+            probe,
+            project_kind: project.map(|p| p.kind),
+            checks: BTreeMap::new(),
+            remediations: Vec::new(),
+            ready: true,
+        };
+        if report.probe.host != HostPlatform::MacOs {
+            report.check_linux(env);
+        }
+        match report.project_kind {
+            Some(ProjectKind::Expo | ProjectKind::BareReactNative) => {
+                report.check("node", report.probe.node_bin.is_some(), true, remedy::NODE);
+            }
+            Some(ProjectKind::NitroUi) => {
+                report.check("bun", report.probe.bun_bin.is_some(), true, remedy::BUN);
+            }
+            None => {
+                report.check("node", report.probe.node_bin.is_some(), false, remedy::NODE);
+                report.check("bun", report.probe.bun_bin.is_some(), false, remedy::BUN);
+            }
+            _ => {}
+        }
+        if needs_ruby && report.probe.host == HostPlatform::Linux {
+            report.check(
+                "ruby",
+                report.probe.ruby_bin.is_some(),
+                true,
+                "sudo apt-get install ruby",
+            );
+        }
+        if let Some(project) = project {
+            report.check_ecosystem(env, project)?;
+        }
+        Ok(report)
+    }
+
+    fn check(&mut self, tool: &'static str, available: bool, required: bool, command: &str) {
+        self.checks.insert(tool, available);
+        if !available {
+            self.ready &= !required;
+            self.remediations.push(Remediation {
+                tool,
+                command: command.to_owned(),
+                required,
+            });
+        }
+    }
+
+    fn check_linux(&mut self, env: &EnvSnapshot) {
+        let toolbox = find_in_dirs(&build_search_dirs(env), "xtoolbox");
+        self.check("xtoolbox", toolbox.is_some(), false, remedy::XTOOLBOX);
+        self.check(
+            "swift",
+            self.probe.swift_bin.is_some() && self.probe.swift_cpp_include.is_some(),
+            true,
+            remedy::SWIFT,
+        );
+        self.check("xtool", self.probe.xtool_bin.is_some(), true, remedy::XTOOL);
+        if self.probe.xtool_bin.is_some() {
+            self.check(
+                "xtool_version",
+                self.probe.xtool_meets_floor,
+                false,
+                remedy::XTOOL,
+            );
+        }
+        self.check(
+            "darwin_sdk",
+            self.probe.darwin_sdk.is_some(),
+            true,
+            remedy::SDK,
+        );
+        if let Some(sdk) = &self.probe.darwin_sdk {
+            let simulator =
+                sdk.sim_sdk_root.as_ref().is_some_and(|p| p.is_dir()) && sdk.sim_clang_rt.is_some();
+            self.check("simulator_sdk", simulator, false, remedy::SDK);
+        }
+        if env
+            .xtoolbox_simctl
+            .as_ref()
+            .is_some_and(|p| !p.as_os_str().is_empty() && !executable(p))
+        {
+            self.check(
+                "simctl",
+                false,
+                false,
+                "unset XTOOLBOX_SIMCTL && xtoolbox install xsim",
+            );
+        } else {
+            self.check(
+                "simctl",
+                self.probe.simctl_bin.is_some(),
+                false,
+                remedy::SIMCTL,
+            );
+        }
+        self.check(
+            "usbmuxd",
+            self.probe.usbmuxd_available,
+            false,
+            remedy::USBMUXD,
+        );
+    }
+
+    fn check_ecosystem(
+        &mut self,
+        env: &EnvSnapshot,
+        project: &ProjectSummary,
+    ) -> Result<(), XdevError> {
+        let tools = probe_ecosystem_tools(env);
+        let dir = &project.project_dir;
+        let linux = self.probe.host == HostPlatform::Linux;
+        match project.kind {
+            ProjectKind::XcodeProject if linux => {
+                self.check("swbuild", tools.swbuild.is_some(), true, remedy::SWBUILD);
+            }
+            ProjectKind::Flutter => {
+                self.check("flutter", tools.flutter.is_some(), true, remedy::FLUTTER);
+            }
+            ProjectKind::KotlinMultiplatform => {
+                let wrapper = dir.join("gradlew");
+                self.check("jdk", tools.has_jdk(), true, remedy::JDK);
+                if wrapper.is_file() {
+                    self.check("gradlew", executable(&wrapper), true, "chmod +x ./gradlew");
+                } else {
+                    self.check("gradle", tools.gradle.is_some(), true, remedy::GRADLE);
+                }
+            }
+            ProjectKind::RustIos => {
+                self.check("cargo", tools.cargo.is_some(), true, remedy::RUST);
+                self.check("rustc", tools.rustc.is_some(), true, remedy::RUST);
+                self.check_rust_targets(tools.rustup.as_deref(), dir);
+            }
+            ProjectKind::DotnetIos => {
+                self.check("dotnet", tools.dotnet.is_some(), true, remedy::DOTNET);
+                if linux {
+                    let plan = xdev_core::ecosystem::inspect_dotnet_ios_plan(
+                        dir,
+                        BuildConfiguration::Release,
+                        false,
+                        &dir.join(".xdev/build/shims/dotnet/Xcode.app"),
+                    )?;
+                    self.check(
+                        "native_aot",
+                        plan.publish_aot,
+                        true,
+                        xdev_core::ecosystem::ENABLE_NATIVE_AOT,
+                    );
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_rust_targets(&mut self, rustup: Option<&Path>, dir: &Path) {
+        let installed = rustup.and_then(|bin| installed_rust_targets(bin, dir));
+        self.check("rustup", installed.is_some(), true, remedy::RUST);
+        for target in [
+            EcosystemIosTarget::DeviceArm64,
+            EcosystemIosTarget::SimulatorX86_64,
+            EcosystemIosTarget::SimulatorArm64,
+        ] {
+            let triple = target.rust_triple();
+            let available = installed
+                .as_ref()
+                .is_some_and(|s| s.lines().any(|line| line.trim() == triple));
+            self.check(
+                triple,
+                available,
+                true,
+                &format!("rustup target add {triple}"),
+            );
+        }
+    }
+}
+
+pub(crate) fn installed_rust_targets(bin: &Path, dir: &Path) -> Option<String> {
+    let mut cmd = Command::new(bin.canonicalize().ok()?);
+    cmd.current_dir(dir)
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .args(["target", "list", "--installed"]);
+    String::from_utf8(probe_output(&mut cmd)?).ok()
+}
+
+pub(crate) fn executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    path.is_file()
+}
+
 /// Resolves the required JavaScript runtime binary for a given mobile `kind`.
 ///
 /// Expo and Bare React Native require Node.js; NitroUI requires Bun.
@@ -244,7 +519,7 @@ pub fn resolve_js_runtime(
                     ErrorCode::ProjectNotFound,
                     "node not found on PATH (required for Expo and Bare React Native)",
                 )
-                .with_hint("install Node.js 20+ (managed by user/system package manager)")
+                .with_hint(remedy::NODE)
             }),
         ProjectKind::NitroUi => probe
             .bun_bin
@@ -258,7 +533,7 @@ pub fn resolve_js_runtime(
                     ErrorCode::ProjectNotFound,
                     "bun not found on PATH (required for NitroUI projects)",
                 )
-                .with_hint("install Bun (https://bun.sh)")
+                .with_hint(remedy::BUN)
             }),
         ProjectKind::SwiftPackage
         | ProjectKind::XcodeProject
@@ -379,7 +654,7 @@ fn resolve_managed_binary(
     env: &EnvSnapshot,
 ) -> Option<PathBuf> {
     if let Some(explicit) = override_path
-        && explicit.is_file()
+        && executable(explicit)
     {
         return Some(explicit.to_path_buf());
     }
@@ -400,14 +675,10 @@ fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str, env: &EnvSnapshot) -> O
     if let Some(cache_dir) = &env.xtoolbox_cache_dir {
         cmd.env("XTOOLBOX_CACHE_DIR", cache_dir);
     }
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&probe_output(&mut cmd)?).ok()?;
     let path_str = val.get("path")?.as_str()?;
     let resolved = PathBuf::from(path_str);
-    resolved.is_file().then_some(resolved)
+    executable(&resolved).then_some(resolved)
 }
 
 /// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0` floor.
@@ -465,9 +736,7 @@ pub fn inspect_darwin_sdk_bundle(bundle_root: &Path) -> Result<DarwinSdkInfo, Xd
             ErrorCode::ProjectNotFound,
             format!("Darwin SDK bundle incomplete at {}", bundle_root.display()),
         )
-        .with_hint(
-            "run `xtool setup` (or `xtoolbox apple import`) to install darwin.artifactbundle",
-        ));
+        .with_hint(remedy::SDK));
     }
 
     let sdk_bytes = fs::read(&sdk_json_path).map_err(|err| XdevError::io(&sdk_json_path, &err))?;
@@ -587,7 +856,7 @@ fn build_search_dirs(env: &EnvSnapshot) -> Vec<PathBuf> {
 fn find_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if executable(&candidate) {
             return Some(candidate);
         }
     }
@@ -600,7 +869,7 @@ fn find_swift_binary(search_dirs: &[PathBuf], home: Option<&Path>) -> Option<Pat
     }
     if let Some(home_dir) = home {
         let mise_latest = home_dir.join(".local/share/mise/installs/swift/latest/usr/bin/swift");
-        if mise_latest.is_file() {
+        if executable(&mise_latest) {
             return Some(mise_latest);
         }
     }
@@ -615,12 +884,8 @@ fn inspect_swift_toolchain(
     let compiler_bin = swift_bin.with_file_name("swiftc");
     let mut cpp_include = None;
 
-    if let Ok(output) = Command::new(&compiler_bin)
-        .arg("-print-target-info")
-        .stdin(Stdio::null())
-        .output()
-        && output.status.success()
-        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+    if let Some(output) = probe_output(Command::new(&compiler_bin).arg("-print-target-info"))
+        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&output)
         && let Some(runtime_res) = doc
             .get("paths")
             .and_then(|paths| paths.get("runtimeResourcePath"))
@@ -708,16 +973,57 @@ fn locate_darwin_sdk(
 }
 
 fn capture_first_line(bin: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let out = probe_output(Command::new(bin).args(args))?;
+    let text = String::from_utf8_lossy(&out);
     text.lines().next().map(|line| line.trim().to_owned())
+}
+
+// Tool metadata must stay small. A broken shim must not hang every command that probes it.
+const PROBE_BYTES_MAX: usize = 256 * 1024;
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn probe_output(cmd: &mut Command) -> Option<Vec<u8>> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let result = read_probe_output(&mut child);
+    if result.is_none() {
+        let _ = child.kill().ok();
+        let _ = child.wait().ok();
+    }
+    result
+}
+
+fn read_probe_output(child: &mut std::process::Child) -> Option<Vec<u8>> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let mut pipe = child.stdout.take()?;
+    fcntl_setfl(&pipe, fcntl_getfl(&pipe).ok()? | OFlags::NONBLOCK).ok()?;
+    let start = std::time::Instant::now();
+    let mut output = Vec::new();
+    let mut buf = [0; 8192];
+    while start.elapsed() < PROBE_TIMEOUT {
+        match pipe.read(&mut buf) {
+            Ok(0) => {
+                if let Some(status) = child.try_wait().ok()? {
+                    return status.success().then_some(output);
+                }
+            }
+            Ok(n) => {
+                if output.len().saturating_add(n) > PROBE_BYTES_MAX {
+                    return None;
+                }
+                output.extend_from_slice(buf.get(..n)?);
+                continue;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => return None,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -900,6 +1206,7 @@ mod tests {
         let fake_tb = dir.path().join("xtoolbox");
         let fake_tool = dir.path().join("real-tool");
         fs::write(&fake_tool, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             &fake_tb,
             format!(
@@ -923,5 +1230,79 @@ mod tests {
         let mut issues = Vec::new();
         assert!(locate_darwin_sdk(&env, &mut issues, HostPlatform::Linux).is_none());
         assert_ne!(issues, Vec::<String>::new());
+    }
+
+    #[test]
+    fn doctor_build_blockers_are_scoped_to_the_detected_framework() {
+        use xdev_core::detect::detect_project;
+
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("Package.swift"), "").unwrap();
+        let mut project = detect_project(dir.path(), HostPlatform::Linux).unwrap();
+        fs::write(dir.path().join("Test.csproj"),
+            "<Project><PropertyGroup><TargetFramework>net9.0-ios</TargetFramework></PropertyGroup></Project>").unwrap();
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some(dir.path().join("absent").display().to_string()),
+            ..EnvSnapshot::default()
+        };
+        let probe = probe_toolchain(HostPlatform::Linux, &env);
+        for (kind, tools) in [
+            (ProjectKind::Expo, &["node"][..]),
+            (ProjectKind::BareReactNative, &["node"]),
+            (ProjectKind::NitroUi, &["bun"]),
+            (ProjectKind::SwiftPackage, &[]),
+            (ProjectKind::XcodeProject, &["swbuild"]),
+            (ProjectKind::Flutter, &["flutter"]),
+            (ProjectKind::KotlinMultiplatform, &["jdk", "gradle"]),
+            (
+                ProjectKind::RustIos,
+                &[
+                    "cargo",
+                    "rustc",
+                    "rustup",
+                    "aarch64-apple-ios",
+                    "x86_64-apple-ios",
+                    "aarch64-apple-ios-sim",
+                ],
+            ),
+            (ProjectKind::DotnetIos, &["dotnet", "native_aot"]),
+        ] {
+            project.kind = kind;
+            let report = DoctorReport::inspect(probe.clone(), &env, Some(&project), false).unwrap();
+            assert!(!report.ready);
+            let required: Vec<_> = report
+                .remediations
+                .iter()
+                .filter(|r| r.required)
+                .map(|r| r.tool)
+                .collect();
+            let mut expected = vec!["swift", "xtool", "darwin_sdk"];
+            expected.extend_from_slice(tools);
+            assert_eq!(required, expected, "{kind:?}");
+            for action in report.remediations {
+                assert_ne!(action.command, "");
+                assert!(!action.command.contains('\n'));
+                assert!(!action.command.contains('\u{2014}'));
+                assert!(!action.command.contains("/home/"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_rejects_excess_output_and_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let bad = dir.path().join("rustup");
+        fs::write(
+            &bad,
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 1024 ]; do printf '%0300d' 0; i=$((i+1)); done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!executable(&bad));
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(installed_rust_targets(&bad, dir.path()).is_none());
     }
 }

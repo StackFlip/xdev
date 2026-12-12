@@ -2479,9 +2479,7 @@ pub fn validate_flutter_device_release_target(
             ErrorCode::InvalidArgument,
             format!("Flutter Linux iOS builds support Release mode only (got '{mode}')"),
         )
-        .with_hint(
-            "Linux gen_snapshot_arm64 emits AOT release snapshots; pass --configuration Release",
-        ));
+        .with_hint("xdev run:ios --configuration Release"));
     }
     Ok(())
 }
@@ -2915,7 +2913,7 @@ fn resolve_kmp_primary_target(
                     ),
                 )
                 .with_hint(
-                    "add `iosX64()` inside the `kotlin {}` block in build.gradle.kts, or pass `--arch arm64` if `iosSimulatorArm64()` is configured",
+                    "add `iosX64()` inside the `kotlin {}` block in build.gradle.kts, or run `xdev run:ios --simulator --arch arm64` if `iosSimulatorArm64()` is configured",
                 ))
             }
         }
@@ -2931,7 +2929,7 @@ fn resolve_kmp_primary_target(
                     ),
                 )
                 .with_hint(
-                    "add `iosSimulatorArm64()` inside the `kotlin {}` block in build.gradle.kts, or pass `--arch x86_64` if `iosX64()` is configured",
+                    "add `iosSimulatorArm64()` inside the `kotlin {}` block in build.gradle.kts, or run `xdev run:ios --simulator --arch x86_64` if `iosX64()` is configured",
                 ))
             }
         }
@@ -3859,6 +3857,9 @@ pub fn inspect_dotnet_ios_plan_for_target(
     build_dotnet_ios_plan_internal(project_dir, configuration, target, xcode_stub_dir, false)
 }
 
+/// Open the iOS project for editing without interpolating untrusted manifest paths.
+pub const ENABLE_NATIVE_AOT: &str = "find . -maxdepth 3 -name '*.csproj' -exec vi {} + # set <PublishAot>true</PublishAot> in the iOS PropertyGroup";
+
 /// Plans a `.NET` for `iOS` Linux build, strictly enforcing `PublishAot=true` (`NativeAOT`).
 ///
 /// # Errors
@@ -3920,9 +3921,7 @@ fn build_dotnet_ios_plan_internal(
                 rel_csproj.display()
             ),
         )
-        .with_hint(
-            "Mono's AOT cross-compiler is only published for macOS; add <PublishAot>true</PublishAot> to the iOS <PropertyGroup> in the .csproj",
-        ));
+        .with_hint(ENABLE_NATIVE_AOT));
     }
 
     let rid = target.dotnet_rid();

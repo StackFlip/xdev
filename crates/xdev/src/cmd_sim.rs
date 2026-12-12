@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
 
-use xdev_core::cli::{EXIT_ERROR, EXIT_OK, emit_error};
+use crate::emit_error;
+use xdev_core::cli::{EXIT_ERROR, EXIT_OK};
 use xdev_core::error::XdevError;
 use xdev_core::model::{DeviceSelector, HostPlatform, InstallPolicy, OutputFormat, RunIosOptions};
 use xdev_core::simctl::{
@@ -18,6 +19,31 @@ use xdev_runtime::simctl::{
     SIMCTL_LOG_LINES_MAX, SimctlBackend, XctestReport, read_sim_app_bundle_metadata,
 };
 use xdev_runtime::toolchain::EnvSnapshot;
+
+pub(crate) fn simulator_command(err: &XdevError) -> Option<&'static str> {
+    let message = err.message();
+    if message.starts_with("`XTOOLBOX_SIMCTL` points to missing") {
+        return Some("unset XTOOLBOX_SIMCTL && xdev sim list");
+    }
+    if message.starts_with("no `simctl` driver found")
+        || message.starts_with("simctl executable not found")
+        || (message.starts_with("`simctl ") && message.contains("xsim is not installed"))
+    {
+        return Some(if cfg!(target_os = "macos") {
+            "sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer"
+        } else {
+            xdev_runtime::toolchain::remedy::SIMCTL
+        });
+    }
+    if err.code() == xdev_core::error::ErrorCode::ProjectNotFound
+        && (message.starts_with("simulator ")
+            || message.starts_with("`simctl ")
+            || (message.starts_with("no ") && message.contains("simulator")))
+    {
+        return Some("xdev sim list");
+    }
+    None
+}
 
 /// Executes `xdev sim <subcommand>`.
 pub(crate) fn run_sim_command(

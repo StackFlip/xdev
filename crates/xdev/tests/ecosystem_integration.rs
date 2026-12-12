@@ -1347,4 +1347,206 @@ mod tests {
                 .contains("ios_simulator")
         );
     }
+
+    #[cfg(target_os = "linux")]
+    fn first_run(env: &HermeticEnv, project: &Path) -> Command {
+        let mut cmd = Command::new(xdev_bin());
+        cmd.env_clear()
+            .current_dir(project)
+            .env("PATH", &env.bin_dir)
+            .env("HOME", env.root.path().join("home"))
+            .env("XDEV_OFFLINE", "1")
+            .env(
+                "USBMUXD_SOCKET_ADDRESS",
+                env.root.path().join("absent.sock"),
+            )
+            .env("XTOOLBOX_DARWIN_SDK", &env.sdk_bundle);
+        cmd
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_build_error(
+        mut cmd: Command,
+        args: &[&str],
+        expected: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let human = cmd.args(args).output()?;
+        assert_eq!(human.stdout, [] as [u8; 0]);
+        assert!(!human.status.success());
+        let json = cmd.arg("--json").output()?;
+        assert_eq!(json.stderr, [] as [u8; 0]);
+        assert!(!json.status.success());
+        let report: Value = serde_json::from_slice(&json.stdout)?;
+        let hint = report.get("hint").and_then(Value::as_str).ok_or_else(|| {
+            std::io::Error::other(format!("missing hint for {args:?} in {report}"))
+        })?;
+        assert!(hint.contains(expected), "{args:?}: {report}");
+        assert!(String::from_utf8(human.stderr)?.contains(&format!("hint: {hint}")));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn first_run_ecosystem_doctor_and_run_release_commands_agree() {
+        let env = HermeticEnv::new();
+        for (kind, tool, fix) in [
+            ("xcode_project", "swbuild", "swbuild"),
+            ("flutter", "flutter", "flutter@stable"),
+            ("kotlin_multiplatform", "gradle", "gradle@8"),
+            ("rust_ios", "cargo", "rustup.rs"),
+            ("dotnet_ios", "dotnet", "dotnet workload install ios"),
+        ] {
+            let root = env.root.path().join(kind);
+            fs::create_dir_all(&root).unwrap();
+            match kind {
+                "xcode_project" => create_xcode_project_fixture(&root, "Demo"),
+                "flutter" => create_flutter_fixture(&root),
+                "kotlin_multiplatform" => create_kmp_fixture(&root),
+                "rust_ios" => create_rust_ios_fixture(&root, "bevy"),
+                _ => create_dotnet_fixture(&root, true),
+            }
+            let human = first_run(&env, &root).arg("doctor").output().unwrap();
+            let json = first_run(&env, &root)
+                .args(["doctor", ".", "--json"])
+                .output()
+                .unwrap();
+            assert!(!json.status.success());
+            assert_eq!(json.stderr, [] as [u8; 0]);
+            let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+            assert_eq!(report["project_kind"], kind);
+            assert_eq!(report["checks"][tool], false);
+            assert!(report["checks"].get("node").is_none());
+            let text = String::from_utf8(human.stdout).unwrap();
+            let actions = report["remediations"].as_array().unwrap();
+            for action in actions {
+                assert!(
+                    text.contains(action["command"].as_str().unwrap()),
+                    "{action}"
+                );
+            }
+            assert!(text.contains(fix), "{text}");
+            let plan = first_run(&env, &root)
+                .args(["plan", "--json"])
+                .output()
+                .unwrap();
+            assert!(
+                plan.status.success(),
+                "{}",
+                String::from_utf8_lossy(&plan.stdout)
+            );
+            assert!(!root.join(".xdev").exists());
+            for args in [
+                &["run:ios", "--device", "generic"][..],
+                &["run:ios", "--simulator", "--no-install", "--arch", "arm64"],
+                &["build", "--release"],
+            ] {
+                check_build_error(first_run(&env, &root), args, fix).unwrap();
+            }
+            check_build_error(
+                first_run(&env, &root),
+                &["run:ios", "--simulator"],
+                "xtoolbox install xsim",
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rust_doctor_matches_exact_installed_targets_and_build_hints_select_slice() {
+        let env = HermeticEnv::new();
+        let root = env.root.path().join("rust");
+        create_rust_ios_fixture(&root, "bevy");
+        let mut doctor = first_run(&env, &root);
+        doctor.args(["doctor", "--json"]);
+        let missing: Value = serde_json::from_slice(&doctor.output().unwrap().stdout).unwrap();
+        for tool in [
+            "cargo",
+            "rustc",
+            "rustup",
+            "aarch64-apple-ios",
+            "x86_64-apple-ios",
+            "aarch64-apple-ios-sim",
+        ] {
+            assert_eq!(missing["checks"][tool], false);
+        }
+        env.write_tool("rustup", "#!/bin/sh\n[ \"$*\" = 'target list --installed' ] || exit 2\necho aarch64-apple-ios-sim\n");
+        env.write_tool("cargo", "#!/bin/sh\nexit 1\n");
+        env.write_tool("rustc", "#!/bin/sh\nexit 0\n");
+        let report: Value = serde_json::from_slice(&doctor.output().unwrap().stdout).unwrap();
+        assert_eq!(report["checks"]["aarch64-apple-ios-sim"], true);
+        assert_eq!(report["checks"]["aarch64-apple-ios"], false);
+        assert_eq!(report["checks"]["x86_64-apple-ios"], false);
+        env.write_tool("rustup", "#!/bin/sh\nexit 0\n");
+        for (arch, triple) in [
+            ("arm64", "aarch64-apple-ios-sim"),
+            ("x86_64", "x86_64-apple-ios"),
+        ] {
+            check_build_error(
+                first_run(&env, &root),
+                &["run:ios", "--simulator", "--no-install", "--arch", arch],
+                &format!("rustup target add {triple}"),
+            )
+            .unwrap();
+        }
+        check_build_error(
+            first_run(&env, &root),
+            &["build", "--release"],
+            "rustup target add aarch64-apple-ios",
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn kmp_accepts_java_home_and_executable_wrapper_and_dotnet_checks_project_aot() {
+        let env = HermeticEnv::new();
+        let kmp = env.root.path().join("kmp");
+        create_kmp_fixture(&kmp);
+        fs::write(kmp.join("gradlew"), "#!/bin/sh\nexit 1\n").unwrap();
+        check_build_error(
+            first_run(&env, &kmp),
+            &["build", "--release"],
+            "chmod +x ./gradlew",
+        )
+        .unwrap();
+        write_exec(&kmp, "gradlew", "#!/bin/sh\nexit 1\n");
+        check_build_error(
+            first_run(&env, &kmp),
+            &["build", "--release"],
+            "java@temurin-17",
+        )
+        .unwrap();
+        let jdk = env.root.path().join("jdk");
+        fs::create_dir_all(jdk.join("bin")).unwrap();
+        let mut cmd = first_run(&env, &kmp);
+        cmd.env("JAVA_HOME", &jdk).args(["doctor", "--json"]);
+        write_exec(&jdk.join("bin"), "java", "#!/bin/sh\nexit 0\n");
+        let jre: Value = serde_json::from_slice(&cmd.output().unwrap().stdout).unwrap();
+        assert_eq!(jre["checks"]["jdk"], false);
+        write_exec(&jdk.join("bin"), "javac", "#!/bin/sh\nexit 0\n");
+        let full: Value = serde_json::from_slice(&cmd.output().unwrap().stdout).unwrap();
+        assert_eq!(full["checks"]["jdk"], true);
+        assert_eq!(full["checks"]["gradlew"], true);
+        assert!(full["checks"].get("gradle").is_none());
+
+        let root = env.root.path().join("dotnet");
+        fs::create_dir_all(&root).unwrap();
+        create_dotnet_fixture(&root, false);
+        env.write_tool("dotnet", "#!/bin/sh\nexit 0\n");
+        let mut cmd = first_run(&env, &root);
+        cmd.args(["doctor", "--json"]);
+        let report: Value = serde_json::from_slice(&cmd.output().unwrap().stdout).unwrap();
+        assert_eq!(report["checks"]["dotnet"], true);
+        assert_eq!(report["checks"]["native_aot"], false);
+        check_build_error(
+            first_run(&env, &root),
+            &["build", "--release"],
+            "<PublishAot>true</PublishAot>",
+        )
+        .unwrap();
+        create_dotnet_fixture(&root, true);
+        let enabled: Value = serde_json::from_slice(&cmd.output().unwrap().stdout).unwrap();
+        assert_eq!(enabled["checks"]["native_aot"], true);
+    }
 }

@@ -15,7 +15,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, emit_error, execute, parse_command};
+use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, execute, parse_command};
 use xdev_core::detect::detect_project;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{NativeBuildCache, compute_native_fingerprint};
@@ -42,7 +42,7 @@ use xdev_runtime::passthrough::{
 use xdev_runtime::plan::plan_project_build;
 use xdev_runtime::release::RemoteCacheEnv;
 use xdev_runtime::toolchain::{
-    EnvSnapshot, ToolchainProbe, probe_toolchain, resolve_usbmuxd_socket,
+    DoctorReport, EnvSnapshot, ToolchainProbe, probe_toolchain, remedy, resolve_usbmuxd_socket,
 };
 use xdev_runtime::usbmux::list_usb_devices;
 
@@ -102,6 +102,7 @@ fn collect_env_snapshot() -> EnvSnapshot {
     EnvSnapshot {
         path: std::env::var("PATH").unwrap_or_default(),
         home: std::env::var_os("HOME").map(PathBuf::from),
+        java_home: std::env::var_os("JAVA_HOME").map(PathBuf::from),
         xtoolbox_home: std::env::var_os("XTOOLBOX_HOME").map(PathBuf::from),
         xtoolbox_data_dir: std::env::var_os("XTOOLBOX_DATA_DIR").map(PathBuf::from),
         xtoolbox_xtool: std::env::var_os("XTOOLBOX_XTOOL").map(PathBuf::from),
@@ -161,6 +162,93 @@ fn main() -> ExitCode {
     };
 
     ExitCode::from(code)
+}
+
+// Translate legacy backend diagnostics at the CLI boundary. Use fixed commands, never
+// interpolate a project path, subprocess stderr, pairing record or signing material.
+fn emit_error(
+    err: &XdevError,
+    format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let with_command;
+    let diagnostic = if let Some(command) = prerequisite_command(err) {
+        with_command = err.clone().with_hint(command);
+        &with_command
+    } else {
+        err
+    };
+    xdev_core::cli::emit_error(diagnostic, format, stdout, stderr)
+}
+
+fn prerequisite_command(err: &XdevError) -> Option<&'static str> {
+    let message = err.message();
+    match message {
+        "Swift toolchain not found"
+        | "Swift C++ bridging header (include/swift/bridging) not found" => Some(remedy::SWIFT),
+        "Darwin SDK bundle not found" => Some(remedy::SDK),
+        "node not found on PATH" | "`node` not found on PATH (required for dev server)" => {
+            Some(remedy::NODE)
+        }
+        "`bun` not found on PATH (required for dev server)" => Some(remedy::BUN),
+        _ if message.starts_with("offline mode enabled (XDEV_OFFLINE) and artifact not cached") => {
+            Some("unset XDEV_OFFLINE # retry the build when online")
+        }
+        "no available iOS simulator or connected USB iOS device found" => Some(
+            "xdev run:ios --device generic --no-install # build without a device, or check USB with xdev devices",
+        ),
+        _ if message.starts_with("Darwin SDK bundle is missing") => Some(remedy::SDK),
+        _ if message.starts_with("xtool not found") => Some(remedy::XTOOL),
+        _ if message.starts_with("failed connecting to usbmuxd") => Some(remedy::USBMUXD),
+        _ if message.starts_with("dynamic podspec requires ruby") => {
+            Some("sudo apt-get install ruby")
+        }
+        _ if message.starts_with("no node_modules found")
+            || message.starts_with("unable to resolve npm package")
+            || message.starts_with("could not determine Hermes version under")
+            || message.contains("Cannot find module")
+            || message.contains("node_modules/.bin/react-native:") =>
+        {
+            Some("npm install")
+        }
+        _ if message.starts_with("failed reading ") && message.contains("/app.json:") => {
+            Some("vi app.json # set the NitroUI app name and iOS project")
+        }
+        _ if message.starts_with("project directory does not exist")
+            || message.starts_with("project path is not a directory")
+            || message.starts_with("no Expo, React Native")
+            || message.ends_with("does not declare expo, react-native, or nitro-ui") =>
+        {
+            Some("xdev detect . # run in the application directory")
+        }
+        _ if message.starts_with("app bundle missing:")
+            || message.starts_with("Dev Client IPA not found:") =>
+        {
+            Some("xdev run:ios --device generic --no-install")
+        }
+        _ => cmd_sim::simulator_command(err),
+    }
+}
+
+fn run_passthrough(
+    inv: &xdev_runtime::passthrough::PassthroughInvocation,
+) -> Result<u8, XdevError> {
+    execute_passthrough(inv).map_err(|err| {
+        let command = match inv.program.as_str() {
+            "npx" => remedy::NODE,
+            "bunx" => remedy::BUN,
+            "xcodebuild" => "sudo xcode-select --switch /Applications/Xcode.app/Contents/Developer",
+            "flutter" => remedy::FLUTTER,
+            "gradle" => remedy::GRADLE,
+            "./gradlew" => "chmod +x ./gradlew",
+            "cargo" => remedy::RUST,
+            "dx" => "cargo install dioxus-cli",
+            "dotnet" => remedy::DOTNET,
+            _ => return err,
+        };
+        err.with_hint(command)
+    })
 }
 
 fn dispatch_core_command(
@@ -293,40 +381,42 @@ fn run_doctor(
     stderr: &mut dyn Write,
 ) -> u8 {
     let probe = probe_toolchain(host, env);
-    let ready = match evaluate_doctor_readiness(project_dir, cwd, host, &probe) {
-        Ok(ok) => ok,
+    let report = match doctor_report(project_dir, cwd, probe, env) {
+        Ok(report) => report,
         Err(err) => return emit_error(&err, output_format, stdout, stderr),
     };
     let write_res = match output_format {
-        OutputFormat::Json => serde_json::to_string_pretty(&probe).map_or_else(
+        OutputFormat::Json => serde_json::to_string_pretty(&report).map_or_else(
             |_| Err(io::Error::other("json error")),
             |json| writeln!(stdout, "{json}"),
         ),
-        OutputFormat::Human => write_human_doctor(&probe, stdout),
+        OutputFormat::Human => write_human_doctor(&report, stdout),
     };
     if write_res.is_err() {
         return EXIT_ERROR;
     }
-    if ready { EXIT_OK } else { EXIT_ERROR }
+    if report.ready { EXIT_OK } else { EXIT_ERROR }
 }
 
-fn evaluate_doctor_readiness(
+fn doctor_report(
     project_dir: Option<&Path>,
     cwd: &Path,
-    host: HostPlatform,
-    probe: &ToolchainProbe,
-) -> Result<bool, XdevError> {
-    if let Some(dir) = project_dir {
-        let summary = detect_project(dir, host)?;
-        let needs_ruby = project_podspecs_need_ruby(dir, summary.kind);
-        return Ok(probe.ready_for_project(summary.kind, needs_ruby));
-    }
-    if let Ok(summary) = detect_project(cwd, host) {
-        let needs_ruby = project_podspecs_need_ruby(cwd, summary.kind);
-        return Ok(probe.ready_for_project(summary.kind, needs_ruby));
-    }
-    Ok(host == HostPlatform::MacOs || probe.ready_for_linux_build())
+    probe: ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<DoctorReport, XdevError> {
+    let dir = project_dir.unwrap_or(cwd);
+    let project = match detect_project(dir, probe.host) {
+        Ok(summary) => Some(summary),
+        Err(err) if project_dir.is_none() && err.code() == ErrorCode::ProjectNotFound => None,
+        Err(err) => return Err(err),
+    };
+    let needs_ruby = project
+        .as_ref()
+        .is_some_and(|p| project_podspecs_need_ruby(dir, p.kind));
+    DoctorReport::inspect(probe, env, project.as_ref(), needs_ruby)
 }
+
+const PODSPEC_SCAN_ENTRIES_MAX: usize = 512;
 
 fn project_podspecs_need_ruby(project_dir: &Path, kind: ProjectKind) -> bool {
     if matches!(
@@ -349,7 +439,7 @@ fn project_podspecs_need_ruby(project_dir: &Path, kind: ProjectKind) -> bool {
         return false;
     };
     let mut checked = 0usize;
-    for entry in entries.flatten() {
+    for entry in entries.take(PODSPEC_SCAN_ENTRIES_MAX).flatten() {
         let path = entry.path();
         if !path.is_dir() {
             continue;
@@ -367,7 +457,7 @@ fn project_podspecs_need_ruby(project_dir: &Path, kind: ProjectKind) -> bool {
             return true;
         }
         checked += 1;
-        if checked >= 512 {
+        if checked >= PODSPEC_SCAN_ENTRIES_MAX {
             break;
         }
     }
@@ -383,13 +473,13 @@ fn check_scoped_nm_podspecs(
     let Ok(entries) = fs::read_dir(scope_dir) else {
         return false;
     };
-    for entry in entries.flatten() {
+    for entry in entries.take(PODSPEC_SCAN_ENTRIES_MAX).flatten() {
         let path = entry.path();
         if path.is_dir() && check_pkg_dir_podspecs(&path, project_dir, ios_opt) {
             return true;
         }
         *checked += 1;
-        if *checked >= 512 {
+        if *checked >= PODSPEC_SCAN_ENTRIES_MAX {
             break;
         }
     }
@@ -413,7 +503,7 @@ fn dir_has_ruby_podspec(dir: &Path, project_dir: &Path, ios_opt: Option<&Path>) 
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
-    for entry in entries.flatten() {
+    for entry in entries.take(PODSPEC_SCAN_ENTRIES_MAX).flatten() {
         let path = entry.path();
         if path.is_file()
             && path.extension().and_then(|e| e.to_str()) == Some("podspec")
@@ -425,56 +515,44 @@ fn dir_has_ruby_podspec(dir: &Path, project_dir: &Path, ios_opt: Option<&Path>) 
     false
 }
 
-fn write_human_doctor(probe: &ToolchainProbe, stdout: &mut dyn Write) -> io::Result<()> {
-    writeln!(stdout, "host: {:?}", probe.host)?;
-    writeln!(
-        stdout,
-        "swift: {}",
-        probe.swift_version.as_deref().unwrap_or("missing")
-    )?;
-    writeln!(
-        stdout,
-        "xtool: {} (floor >= 1.24.0: {})",
-        probe.xtool_version.as_deref().unwrap_or("missing"),
-        probe.xtool_meets_floor
-    )?;
-    writeln!(
-        stdout,
-        "darwin_sdk: {}",
-        probe
-            .darwin_sdk
-            .as_ref()
-            .map_or("missing", |s| s.sdk_version.as_str())
-    )?;
-    writeln!(
-        stdout,
-        "node: {}",
-        probe
-            .node_bin
-            .as_ref()
-            .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
-    )?;
-    writeln!(
-        stdout,
-        "bun: {}",
-        probe
-            .bun_bin
-            .as_ref()
-            .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
-    )?;
-    writeln!(
-        stdout,
-        "ruby: {}",
-        probe
-            .ruby_bin
-            .as_ref()
-            .map_or_else(|| "missing".to_owned(), |p| p.display().to_string())
-    )?;
-    writeln!(stdout, "usbmuxd: {}", probe.usbmuxd_available)?;
-    for issue in &probe.issues {
-        writeln!(stdout, "issue: {issue}")?;
+fn write_human_doctor(report: &DoctorReport, stdout: &mut dyn Write) -> io::Result<()> {
+    let probe = &report.probe;
+    if let Some(kind) = report.project_kind {
+        writeln!(stdout, "project: {kind:?}")?;
     }
-    Ok(())
+    writeln!(stdout, "host: {:?}", probe.host)?;
+    if let Some(version) = &probe.swift_version {
+        writeln!(stdout, "swift: {version}")?;
+    }
+    if let Some(version) = &probe.xtool_version {
+        writeln!(stdout, "xtool: {version} (recommended >= 1.24.0)")?;
+    }
+    if let Some(sdk) = &probe.darwin_sdk {
+        writeln!(stdout, "darwin_sdk: {}", sdk.sdk_version)?;
+    }
+    for (tool, available) in &report.checks {
+        if *available && !matches!(*tool, "swift" | "xtool" | "xtool_version" | "darwin_sdk") {
+            writeln!(stdout, "{tool}: available")?;
+        }
+    }
+    for issue in &probe.issues {
+        if !issue.contains("not found") {
+            writeln!(stdout, "issue: {issue}")?;
+        }
+    }
+    for action in &report.remediations {
+        let level = if action.required {
+            "required"
+        } else {
+            "optional"
+        };
+        writeln!(
+            stdout,
+            "{}: missing ({level})\n  {}",
+            action.tool, action.command
+        )?;
+    }
+    writeln!(stdout, "build ready: {}", report.ready)
 }
 
 fn run_fingerprint(
@@ -613,7 +691,7 @@ fn run_ios_command(
 
     if host == HostPlatform::MacOs {
         return match plan_run_ios_passthrough(summary.kind, options)
-            .and_then(|inv| execute_passthrough(&inv))
+            .and_then(|inv| run_passthrough(&inv))
         {
             Ok(code) => code,
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
@@ -748,7 +826,7 @@ fn run_linux_non_metro_kind_build(
             let err = XdevError::new(
                 ErrorCode::StageUnimplemented,
                 "Linux `run:ios` for standalone SwiftPackage workspaces is handled directly by `xtool dev build`",
-            );
+            ).with_hint("xtool dev build");
             emit_error(&err, options.output_format, stdout, stderr)
         }
     }
@@ -959,7 +1037,7 @@ fn run_start_command(
 
     if host == HostPlatform::MacOs {
         return match plan_start_passthrough(summary.kind, options)
-            .and_then(|inv| execute_passthrough(&inv))
+            .and_then(|inv| run_passthrough(&inv))
         {
             Ok(code) => code,
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),

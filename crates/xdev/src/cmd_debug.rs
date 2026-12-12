@@ -2,10 +2,11 @@
 
 use std::io::Write;
 
-use xdev_core::cli::{EXIT_ERROR, EXIT_OK, emit_error};
+use xdev_core::cli::{EXIT_ERROR, EXIT_OK};
 use xdev_core::debug::{
     DebugCommand, format_symbolication_report_human, format_symbolication_report_json,
 };
+use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::{HostPlatform, OutputFormat};
 use xdev_runtime::debug::{
     CpuProfileReport, DebugEnvConfig, LldbAttachReport, NetworkHookReport, NoXcodeWorkspaceReport,
@@ -30,37 +31,85 @@ pub fn run_debug_command(
     match command {
         DebugCommand::Lldb(opts) => match run_lldb_attach(opts, &probe, env, debug_env) {
             Ok(rep) => emit_lldb(&rep, opts.output_format, stdout),
-            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+            Err(err) => emit_debug_error(err, command, opts.output_format, stdout, stderr),
         },
         DebugCommand::Tailnet(opts) => match deploy_over_tailnet(opts, &probe, env, debug_env) {
             Ok(rep) => emit_tailnet(&rep, opts.output_format, stdout),
-            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+            Err(err) => emit_debug_error(err, command, opts.output_format, stdout, stderr),
         },
         DebugCommand::Symbolicate(opts) => match symbolicate_ips_file(opts, &probe, env, debug_env)
         {
             Ok(rep) => emit_symbolicate(&rep, opts.output_format, stdout, stderr),
-            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+            Err(err) => emit_debug_error(err, command, opts.output_format, stdout, stderr),
         },
         DebugCommand::Inspector(opts) => match run_web_inspector_hook(opts, &probe, env, debug_env)
         {
             Ok(rep) => emit_inspector(&rep, opts.output_format, stdout),
-            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+            Err(err) => emit_debug_error(err, command, opts.output_format, stdout, stderr),
         },
         DebugCommand::Profile(opts) => match run_cpu_profiler_hook(opts, &probe, env, debug_env) {
             Ok(rep) => emit_profile(&rep, opts.output_format, stdout),
-            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+            Err(err) => emit_debug_error(err, command, opts.output_format, stdout, stderr),
         },
         DebugCommand::Network(opts) => match run_network_hook(opts, &probe, env, debug_env) {
             Ok(rep) => emit_network(&rep, opts.output_format, stdout),
-            Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+            Err(err) => emit_debug_error(err, command, opts.output_format, stdout, stderr),
         },
         DebugCommand::NoXcode(opts) => {
             match prepare_no_xcode_workspace(opts, &probe, env, debug_env) {
                 Ok(rep) => emit_no_xcode(&rep, opts.output_format, stdout),
-                Err(err) => emit_error(&err, opts.output_format, stdout, stderr),
+                Err(err) => emit_debug_error(err, command, opts.output_format, stdout, stderr),
             }
         }
     }
+}
+
+fn emit_debug_error(
+    err: XdevError,
+    command: &DebugCommand,
+    format: OutputFormat,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let message = err.message();
+    let fix = match command {
+        DebugCommand::Lldb(_)
+            if message.starts_with("lldb executable not found")
+                || message.starts_with("private Python home missing") =>
+        {
+            Some("xtoolbox lldb-setup")
+        }
+        DebugCommand::Tailnet(_) | DebugCommand::Lldb(_)
+            if message.starts_with("insecure permissions") =>
+        {
+            Some(
+                r#"printf 'Pairing record path: ' && IFS= read -r record && chmod 600 -- "$record""#,
+            )
+        }
+        DebugCommand::Tailnet(_) if message.starts_with("Tailnet artifact missing") => {
+            Some("xdev run:ios --device generic --no-install")
+        }
+        DebugCommand::Tailnet(_) | DebugCommand::Lldb(_)
+            if message.starts_with("no remote_")
+                || message.starts_with("Tailnet pairing directory")
+                || message.starts_with("failed reading ") =>
+        {
+            Some("pymobiledevice3 remote pair # connect the device via USB first")
+        }
+        DebugCommand::NoXcode(_) if err.code() == ErrorCode::ProjectNotFound => Some(
+            "printf 'Local .tbd directory: ' && IFS= read -r XDEV_NO_XCODE_STUBS_DIR && export XDEV_NO_XCODE_STUBS_DIR",
+        ),
+        DebugCommand::Symbolicate(_) if message.starts_with("local symbol binary missing") => {
+            Some("find . -name '*.dSYM' -print")
+        }
+        _ => None,
+    };
+    let err = if let Some(hint) = fix {
+        err.with_hint(hint)
+    } else {
+        err
+    };
+    crate::emit_error(&err, format, stdout, stderr)
 }
 
 fn write_json_str(res: serde_json::Result<String>, stdout: &mut dyn Write) -> u8 {
@@ -118,7 +167,7 @@ fn emit_symbolicate(
         OutputFormat::Json => match format_symbolication_report_json(rep) {
             Ok(json) if writeln!(stdout, "{json}").is_ok() => EXIT_OK,
             Ok(_) => EXIT_ERROR,
-            Err(err) => emit_error(&err, OutputFormat::Json, stdout, stderr),
+            Err(err) => crate::emit_error(&err, OutputFormat::Json, stdout, stderr),
         },
         OutputFormat::Human => {
             let text = format_symbolication_report_human(rep);

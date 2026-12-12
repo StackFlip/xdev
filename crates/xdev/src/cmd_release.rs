@@ -47,8 +47,27 @@ pub(crate) fn run_build_command(
                 )
             },
         ),
-        Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        Err(err) => crate::emit_error(&release_hint(err), options.output_format, stdout, stderr),
     }
+}
+
+fn release_hint(err: XdevError) -> XdevError {
+    let message = err.message();
+    if message.starts_with("xtoolbox executable not found") {
+        return err.with_hint(xdev_runtime::toolchain::remedy::XTOOLBOX);
+    }
+    if message.starts_with("provisioning profile not found")
+        || message.ends_with("/embedded.mobileprovision")
+    {
+        return err.with_hint(r#"printf 'Distribution profile path: ' && IFS= read -r profile && xdev build --release --profile "$profile""#);
+    }
+    if message.starts_with("--app-bundle directory not found")
+        || message.starts_with("pass --app-bundle")
+        || message.starts_with("on non-Linux hosts pass --app-bundle")
+    {
+        return err.with_hint(r#"printf 'Built .app path: ' && IFS= read -r app && xdev build --release --app-bundle "$app""#);
+    }
+    err
 }
 
 /// Executes `xdev cache <status|pull|push>`.
