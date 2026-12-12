@@ -9,8 +9,8 @@ use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -29,6 +29,21 @@ pub const MAX_FORWARD_CONNS: usize = 64;
 
 /// Listener polling cadence while awaiting stop signal.
 const TUNNEL_POLL_MS: u64 = 50;
+
+// Retry single operations only. The standard library already retries interrupted
+// read_exact, read_to_end, read_until and write_all without replaying partial data.
+pub(crate) fn retry_interrupted<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    const RETRIES_MAX: usize = 64;
+    for _ in 0..RETRIES_MAX {
+        match op() {
+            Err(err) if err.kind() == ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
+    op()
+}
 
 /// Metadata for a USB-attached iOS/iPadOS device reported by `usbmuxd`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -86,7 +101,7 @@ impl Drop for UsbPortForwarder {
 ///
 /// Returns [`XdevError`] when `socket_path` cannot be opened or `usbmuxd` emits invalid framing.
 pub fn list_usb_devices(socket_path: &Path) -> Result<Vec<UsbDevice>, XdevError> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+    let mut stream = retry_interrupted(|| UnixStream::connect(socket_path)).map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
             format!(
@@ -131,7 +146,7 @@ pub fn connect_device_port(
     device_id: u32,
     device_port: u16,
 ) -> Result<UnixStream, XdevError> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|err| {
+    let stream = retry_interrupted(|| UnixStream::connect(socket_path)).map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
             format!(
@@ -140,6 +155,15 @@ pub fn connect_device_port(
             ),
         )
     })?;
+    handshake(stream, socket_path, device_id, device_port)
+}
+
+fn handshake(
+    mut stream: UnixStream,
+    socket_path: &Path,
+    device_id: u32,
+    device_port: u16,
+) -> Result<UnixStream, XdevError> {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .map_err(|err| XdevError::io(socket_path, &err))?;
@@ -242,20 +266,20 @@ pub fn start_usb_port_forwarder(
 
     let stop = Arc::new(AtomicBool::new(false));
     let active_conns = Arc::new(AtomicUsize::new(0));
-    let rx_stop = Arc::clone(&stop);
     let worker_stop = Arc::clone(&stop);
     let worker_conns = Arc::clone(&active_conns);
-    let worker = thread::spawn(move || {
-        run_forward_accept_loop(
-            &listener,
-            &socket_path,
-            device_id,
-            device_port,
-            &worker_stop,
-            &rx_stop,
-            &worker_conns,
-        );
-    });
+    let worker = thread::Builder::new()
+        .spawn(move || {
+            run_forward_accept_loop(
+                &listener,
+                &socket_path,
+                device_id,
+                device_port,
+                &worker_stop,
+                &worker_conns,
+            );
+        })
+        .map_err(|err| XdevError::new(ErrorCode::IoError, format!("USB listener thread: {err}")))?;
 
     Ok(UsbPortForwarder {
         local_addr,
@@ -270,7 +294,7 @@ pub fn start_usb_port_forwarder(
 pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     // RFC 5737 documentation address; UDP connect selects the outbound interface without transmitting.
-    socket.connect("192.0.2.1:80").ok()?;
+    retry_interrupted(|| socket.connect("192.0.2.1:80")).ok()?;
     match socket.local_addr().ok()? {
         SocketAddr::V4(v4) if !v4.ip().is_loopback() && !v4.ip().is_unspecified() => Some(*v4.ip()),
         _ => None,
@@ -409,92 +433,162 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+struct ForwardWorker {
+    client: TcpStream,
+    upstream: Arc<Mutex<Option<UnixStream>>>,
+    handle: JoinHandle<()>,
+}
+
+impl ForwardWorker {
+    fn cancel(&self) {
+        drop(self.client.shutdown(Shutdown::Both));
+        if let Ok(slot) = self.upstream.lock()
+            && let Some(socket) = slot.as_ref()
+        {
+            drop(socket.shutdown(Shutdown::Both));
+        }
+    }
+}
+
 fn run_forward_accept_loop(
     listener: &TcpListener,
     socket_path: &Path,
     device_id: u32,
     device_port: u16,
-    stop: &AtomicBool,
-    worker_stop: &Arc<AtomicBool>,
+    stop: &Arc<AtomicBool>,
     active_conns: &Arc<AtomicUsize>,
 ) {
-    while !stop.load(Ordering::Relaxed) {
-        if active_conns.load(Ordering::Acquire) >= MAX_FORWARD_CONNS {
+    let mut workers = Vec::<ForwardWorker>::new();
+    while !stop.load(Ordering::Acquire) {
+        for worker in workers.extract_if(.., |worker| worker.handle.is_finished()) {
+            drop(worker.handle.join());
+        }
+        if workers.len() >= MAX_FORWARD_CONNS {
             thread::sleep(Duration::from_millis(TUNNEL_POLL_MS));
             continue;
         }
-        match listener.accept() {
+        match retry_interrupted(|| listener.accept()) {
             Ok((client, _)) => {
                 active_conns.fetch_add(1, Ordering::AcqRel);
-                let guard = Arc::new(ActiveConnGuard {
+                let guard = ActiveConnGuard {
                     counter: Arc::clone(active_conns),
-                });
-                let sock = socket_path.to_path_buf();
-                let stop_flag = Arc::clone(worker_stop);
-                thread::spawn(move || {
-                    let _slot = Arc::clone(&guard);
-                    if let Ok(upstream) = connect_device_port(&sock, device_id, device_port) {
-                        spawn_bidirectional_proxy(client, upstream, guard, stop_flag);
-                    }
-                });
+                };
+                if let Ok(worker) = start_worker(
+                    client,
+                    socket_path.to_owned(),
+                    device_id,
+                    device_port,
+                    guard,
+                    Arc::clone(stop),
+                ) {
+                    workers.push(worker);
+                }
             }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::ConnectionAborted | ErrorKind::Interrupted
+                ) =>
+            {
                 thread::sleep(Duration::from_millis(TUNNEL_POLL_MS));
             }
             Err(_) => break,
         }
     }
-}
-
-fn spawn_bidirectional_proxy(
-    mut tcp_rx: TcpStream,
-    mut unix_tx: UnixStream,
-    guard: Arc<ActiveConnGuard>,
-    stop: Arc<AtomicBool>,
-) {
-    let _ = tcp_rx
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .ok();
-    let _ = unix_tx
-        .set_read_timeout(Some(Duration::from_millis(250)))
-        .ok();
-    let Ok(mut tcp_tx) = tcp_rx.try_clone() else {
-        return;
-    };
-    let Ok(mut unix_rx) = unix_tx.try_clone() else {
-        return;
-    };
-    let guard_up = Arc::clone(&guard);
-    let stop_up = Arc::clone(&stop);
-    thread::spawn(move || {
-        let _keep = guard_up;
-        relay_stream(&mut tcp_rx, &mut unix_tx, &stop_up);
-        let _ = unix_tx.shutdown(Shutdown::Write).ok();
-    });
-    thread::spawn(move || {
-        let _keep = guard;
-        relay_stream(&mut unix_rx, &mut tcp_tx, &stop);
-        let _ = tcp_tx.shutdown(Shutdown::Write).ok();
-    });
-}
-
-fn relay_stream<R: Read, W: Write>(reader: &mut R, writer: &mut W, stop: &AtomicBool) {
-    let mut buf = [0u8; 8192];
-    while !stop.load(Ordering::Acquire) {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let Some(chunk) = buf.get(..n) else {
-                    break;
-                };
-                if writer.write_all(chunk).is_err() {
-                    break;
-                }
-            }
-            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-            Err(_) => break,
+    stop.store(true, Ordering::Release);
+    for worker in &workers {
+        worker.cancel();
+    }
+    // A full UNIX listen backlog can block connect before a socket is available
+    // for shutdown. Such a worker must check stop before starting its handshake.
+    for _ in 0..100 {
+        if workers.iter().all(|worker| worker.handle.is_finished()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    for worker in workers {
+        if worker.handle.is_finished() {
+            drop(worker.handle.join());
         }
     }
+}
+
+fn start_worker(
+    client: TcpStream,
+    path: PathBuf,
+    device_id: u32,
+    device_port: u16,
+    guard: ActiveConnGuard,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<ForwardWorker> {
+    // Accepted sockets may inherit the listener's nonblocking mode on BSD.
+    client.set_nonblocking(false)?;
+    let mut tcp = client.try_clone()?;
+    let upstream = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&upstream);
+    let handle = thread::Builder::new().spawn(move || {
+        let _slot = guard;
+        let Ok(socket) = retry_interrupted(|| UnixStream::connect(&path)) else {
+            return;
+        };
+        let Ok(cancel) = socket.try_clone() else {
+            return;
+        };
+        if let Ok(mut current) = slot.lock() {
+            *current = Some(cancel);
+        } else {
+            return;
+        }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(mut unix) = handshake(socket, &path, device_id, device_port) else {
+            return;
+        };
+        let (Ok(mut tcp_tx), Ok(mut unix_tx)) = (tcp.try_clone(), unix.try_clone()) else {
+            return;
+        };
+        thread::scope(|scope| {
+            let Ok(upload) = thread::Builder::new().spawn_scoped(scope, || {
+                if relay_stream(&mut tcp, &mut unix_tx, &stop).is_err() {
+                    drop(tcp.shutdown(Shutdown::Both));
+                    drop(unix_tx.shutdown(Shutdown::Both));
+                }
+                drop(unix_tx.shutdown(Shutdown::Write));
+            }) else {
+                return;
+            };
+            if relay_stream(&mut unix, &mut tcp_tx, &stop).is_err() {
+                drop(unix.shutdown(Shutdown::Both));
+                drop(tcp_tx.shutdown(Shutdown::Both));
+            }
+            drop(tcp_tx.shutdown(Shutdown::Write));
+            drop(upload.join());
+        });
+    })?;
+    Ok(ForwardWorker {
+        client,
+        upstream,
+        handle,
+    })
+}
+
+fn relay_stream<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    stop: &AtomicBool,
+) -> std::io::Result<()> {
+    let mut buf = [0u8; 8192];
+    while !stop.load(Ordering::Acquire) {
+        let n = retry_interrupted(|| reader.read(&mut buf))?;
+        if n == 0 {
+            break;
+        }
+        let chunk = buf.get(..n).ok_or(ErrorKind::InvalidData)?;
+        writer.write_all(chunk)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -504,6 +598,56 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn relay_retries_interrupted_reads_and_partial_writes_without_replaying() {
+        struct Interrupted(Vec<u8>, bool);
+        impl Read for Interrupted {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0.pop().is_some() {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                Ok(0)
+            }
+        }
+        impl Write for Interrupted {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.0.len() == 1 && !self.1 {
+                    self.1 = true;
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                self.0
+                    .extend_from_slice(buf.first_chunk::<1>().ok_or(ErrorKind::InvalidData)?);
+                Ok(1)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut input = Interrupted(vec![1], false).chain(&b"abc"[..]);
+        let mut output = Interrupted(Vec::new(), false);
+        relay_stream(&mut input, &mut output, &AtomicBool::new(false)).unwrap();
+        assert_eq!(output.0, b"abc");
+    }
+
+    #[test]
+    fn stop_cancels_a_blocked_handshake_and_releases_the_listener() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("mux.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut fwd = start_usb_port_forwarder(path, 1, 0, 8081).unwrap();
+        let mut client = TcpStream::connect(fwd.local_addr()).unwrap();
+        let (mut pending, _) = listener.accept().unwrap();
+        pending
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        read_usbmux_plist(&mut pending, dir.path()).unwrap();
+        fwd.stop();
+        assert_eq!(fwd.active_connections(), 0);
+        assert_eq!(pending.read(&mut [0]).unwrap(), 0);
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert!(fwd.worker.is_none());
+    }
 
     #[test]
     fn lists_devices_and_connects_over_hermetic_usbmuxd_socket() {

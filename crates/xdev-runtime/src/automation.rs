@@ -2,10 +2,9 @@
 //! 2.0 server, and live `Metro` / device / simulator controls for the `xtoolbox` `GPUI` desktop app.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use xdev_core::automation::{
@@ -26,14 +25,14 @@ use xdev_core::release::{
     plan_test_shards,
 };
 
-use crate::metro::{plan_linux_dev_server, resolve_advertise_host};
+use crate::metro::{ManagedDevServer, plan_linux_dev_server, resolve_advertise_host};
 use crate::plan::plan_project_build;
 use crate::release::{RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build};
+use crate::simctl::{SimctlBackend, redact_output};
 use crate::toolchain::{
-    EnvSnapshot, ToolchainProbe, child_stderr_stdio, probe_toolchain, resolve_js_runtime,
-    resolve_usbmuxd_socket,
+    EnvSnapshot, ToolchainProbe, probe_toolchain, resolve_js_runtime, resolve_usbmuxd_socket,
 };
-use crate::usbmux::list_usb_devices;
+use crate::usbmux::{list_usb_devices, retry_interrupted};
 
 const RPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -70,7 +69,7 @@ pub struct MetroControlState {
     host_mode: MetroHostMode,
     advertise_host: Option<String>,
     reload_count: u64,
-    child: Option<Child>,
+    child: Option<ManagedDevServer>,
 }
 
 impl Default for MetroControlState {
@@ -105,14 +104,14 @@ impl MetroControlState {
             port: self.port,
             host_mode: self.host_mode,
             advertise_host: self.advertise_host.clone(),
-            pid: self.child.as_ref().map(Child::id),
+            pid: self.child.as_ref().and_then(ManagedDevServer::id),
             reload_count: self.reload_count,
         }
     }
 
     fn refresh_child_liveness(&mut self) {
         if let Some(child) = self.child.as_mut()
-            && let Ok(Some(_)) = child.try_wait()
+            && !child.is_running()
         {
             self.child = None;
             self.running = false;
@@ -120,10 +119,7 @@ impl MetroControlState {
     }
 
     fn terminate_child(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().ok();
-            let _ = child.wait().ok();
-        }
+        self.child = None;
         self.running = false;
     }
 }
@@ -203,7 +199,11 @@ pub fn dispatch_xdev_rpc(state: &mut XdevRpcState, raw_line: &str) -> (XdevRpcRe
                 XdevRpcResponse::err(
                     serde_json::Value::Null,
                     "invalid_request",
-                    format!("malformed JSON request: {err}"),
+                    format!(
+                        "malformed JSON request at line {}, column {}",
+                        err.line(),
+                        err.column()
+                    ),
                 ),
                 false,
             );
@@ -267,7 +267,7 @@ fn dispatch_rpc_method(
         }
         "schema" => match handle_schema_rpc(params) {
             Ok(val) => (XdevRpcResponse::ok(id, val), false),
-            Err((code, msg)) => (XdevRpcResponse::err(id, code, msg), false),
+            Err((code, msg)) => (XdevRpcResponse::err(id, code, redact_output(&msg)), false),
         },
         other => dispatch_control_or_unknown(state, id, other, params),
     }
@@ -300,7 +300,7 @@ fn dispatch_control_or_unknown(
     };
     match outcome {
         Ok(val) => (XdevRpcResponse::ok(id, val), false),
-        Err((code, msg)) => (XdevRpcResponse::err(id, code, msg), false),
+        Err((code, msg)) => (XdevRpcResponse::err(id, code, redact_output(&msg)), false),
     }
 }
 
@@ -366,7 +366,13 @@ fn handle_metro_start(
     let summary =
         detect_project(&dir, state.host).map_err(|e| ("internal_error", e.to_string()))?;
     let advertise_host = resolve_advertise_host(host_mode, &state.env);
-    state.metro.terminate_child();
+    state.metro.refresh_child_liveness();
+    if dry_run && state.metro.child.is_some() {
+        return Err((
+            "invalid_request",
+            "cannot replace a live Metro session with a dry run".to_owned(),
+        ));
+    }
 
     if !dry_run {
         let start_opts = build_metro_start_options(&dir, port, host_mode, clear_cache);
@@ -384,7 +390,9 @@ fn handle_metro_start(
             &advertise_host,
         )
         .map_err(|e| ("internal_error", e.to_string()))?;
-        let child = spawn_managed_metro_child(&plan)?;
+        state.metro.terminate_child();
+        let child = ManagedDevServer::spawn_background(&plan, true)
+            .map_err(|err| ("internal_error", err.to_string()))?;
         state.metro.child = Some(child);
     }
 
@@ -396,29 +404,6 @@ fn handle_metro_start(
     state.metro.advertise_host = Some(advertise_host);
     state.metro.reload_count = 0;
     to_rpc_json(state.metro.snapshot())
-}
-
-fn spawn_managed_metro_child(
-    plan: &crate::metro::DevServerPlan,
-) -> Result<Child, (&'static str, String)> {
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args)
-        .current_dir(&plan.cwd)
-        .stdin(Stdio::null())
-        .stdout(child_stderr_stdio())
-        .stderr(child_stderr_stdio());
-    for (k, v) in &plan.env_overrides {
-        cmd.env(k, v);
-    }
-    cmd.spawn().map_err(|err| {
-        (
-            "internal_error",
-            format!(
-                "failed starting Metro process `{}`: {err}",
-                plan.program.display()
-            ),
-        )
-    })
 }
 
 fn build_metro_start_options(
@@ -465,15 +450,19 @@ fn handle_metro_reload(
         ));
     }
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, state.metro.port));
-    let mut http_triggered = false;
-    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, METRO_HTTP_TIMEOUT) {
-        let _ = (
-            stream.set_write_timeout(Some(METRO_HTTP_TIMEOUT)).ok(),
-            stream
-                .write_all(b"GET /reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-                .ok(),
-        );
-        http_triggered = true;
+    let http_triggered = state.metro.child.is_some();
+    if http_triggered {
+        let mut stream =
+            retry_interrupted(|| TcpStream::connect_timeout(&addr, METRO_HTTP_TIMEOUT))
+                .map_err(|err| ("internal_error", format!("Metro connection failed: {err}")))?;
+        stream
+            .set_write_timeout(Some(METRO_HTTP_TIMEOUT))
+            .and_then(|()| {
+                stream.write_all(
+                    b"GET /reload HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+            })
+            .map_err(|err| ("internal_error", format!("Metro reload failed: {err}")))?;
     }
     state.metro.reload_count = state.metro.reload_count.saturating_add(1);
     Ok(serde_json::json!({
@@ -615,9 +604,14 @@ fn handle_cache_status(
     } else {
         None
     };
-    let rep = client
+    let mut rep = client
         .status(key.as_ref())
         .map_err(|e| ("invalid_request", e.to_string()))?;
+    if let Some(url) = &mut rep.base_url
+        && let Some(index) = url.find(['?', '#'])
+    {
+        url.truncate(index);
+    }
     to_rpc_json(rep)
 }
 
@@ -644,32 +638,14 @@ fn run_simctl_checked(
             "simctl not found via XTOOLBOX_SIMCTL, xtoolbox, or PATH".to_owned(),
         )
     })?;
-    let mut cmd = Command::new(simctl_bin);
-    if simctl_bin.file_name().and_then(|n| n.to_str()) == Some("xcrun") {
-        cmd.arg("simctl");
-    }
-    cmd.args(args).stdin(Stdio::null());
-    let output = cmd
-        .output()
-        .map_err(|err| ("internal_error", format!("execute simctl failed: {err}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim().to_owned()
-        } else {
-            stderr.trim().to_owned()
-        };
-        return Err((
-            "internal_error",
-            format!(
-                "simctl {} exited with {}: {detail}",
-                args.join(" "),
-                output.status.code().unwrap_or(1)
-            ),
-        ));
-    }
-    Ok(output.stdout)
+    let env = EnvSnapshot {
+        xtoolbox_simctl: Some(simctl_bin.to_owned()),
+        ..EnvSnapshot::default()
+    };
+    SimctlBackend::discover(probe.host, &env)
+        .and_then(|backend| backend.rpc_command(args))
+        .map(String::into_bytes)
+        .map_err(|err| ("internal_error", err.to_string()))
 }
 
 fn require_safe_device_param(params: &serde_json::Value) -> Result<&str, (&'static str, String)> {
@@ -814,7 +790,12 @@ pub fn serve_xdev_rpc_socket(
     let socket_path = options.socket_path.clone().unwrap_or_else(|| {
         resolve_default_rpc_socket(&state.env, &state.remote_env, &state.project_dir)
     });
-    prepare_socket_parent(&socket_path)?;
+    let parent = prepare_socket_parent(&socket_path)?;
+    // Serialize stale-socket detection through bind. Do not unlink a live peer.
+    rustix::io::retry_on_intr(|| {
+        rustix::fs::flock(&parent, rustix::fs::FlockOperation::LockExclusive)
+    })
+    .map_err(|err| XdevError::io(&socket_path, &err.into()))?;
     match fs::symlink_metadata(&socket_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -832,6 +813,16 @@ pub fn serve_xdev_rpc_socket(
                     ),
                 ));
             }
+            match retry_interrupted(|| std::os::unix::net::UnixStream::connect(&socket_path)) {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(err) => return Err(XdevError::io(&socket_path, &err)),
+                Ok(_) => {
+                    return Err(XdevError::new(
+                        ErrorCode::IoError,
+                        "RPC socket is already in use",
+                    ));
+                }
+            }
             fs::remove_file(&socket_path).map_err(|err| XdevError::io(&socket_path, &err))?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -842,52 +833,58 @@ pub fn serve_xdev_rpc_socket(
         UnixListener::bind(&socket_path).map_err(|err| XdevError::io(&socket_path, &err))?;
     let _guard = SocketGuard {
         path: socket_path.clone(),
+        original: fs::symlink_metadata(&socket_path)
+            .map_err(|err| XdevError::io(&socket_path, &err))?,
     };
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
         .map_err(|err| XdevError::io(&socket_path, &err))?;
 
+    drop(parent);
     accept_rpc_loop(state, &listener, &socket_path, options.max_requests)
 }
 
 #[cfg(unix)]
 struct SocketGuard {
     path: PathBuf,
+    original: fs::Metadata,
 }
 
 #[cfg(unix)]
 impl Drop for SocketGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path).ok();
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(current) = fs::symlink_metadata(&self.path)
+            && current.dev() == self.original.dev()
+            && current.ino() == self.original.ino()
+        {
+            drop(fs::remove_file(&self.path));
+        }
     }
 }
 
 #[cfg(unix)]
-fn prepare_socket_parent(socket_path: &Path) -> Result<(), XdevError> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let Some(parent) = socket_path.parent() else {
+fn prepare_socket_parent(socket_path: &Path) -> Result<fs::File, XdevError> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let parent = socket_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)
+        .map_err(|err| XdevError::io(parent, &err))?;
+    let meta = fs::symlink_metadata(parent).map_err(|err| XdevError::io(parent, &err))?;
+    if !meta.is_dir() || meta.permissions().mode() & 0o022 != 0 {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!(
-                "RPC socket path '{}' has no parent directory",
-                socket_path.display()
-            ),
-        ));
-    };
-    if let Ok(meta) = fs::symlink_metadata(parent)
-        && meta.file_type().is_symlink()
-    {
-        return Err(XdevError::new(
-            ErrorCode::InvalidArgument,
-            format!(
-                "refusing symlink parent for RPC socket: {}",
+                "refusing symlink or shared writable RPC socket directory: {}",
                 parent.display()
             ),
         ));
     }
-    fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-        .map_err(|err| XdevError::io(parent, &err))
+    fs::File::open(parent).map_err(|err| XdevError::io(parent, &err))
 }
 
 #[cfg(unix)]
@@ -900,15 +897,29 @@ fn accept_rpc_loop(
     let mut requests_served: u64 = 0;
     let mut shutdown_requested = false;
 
-    for stream_res in listener.incoming() {
-        let mut stream = stream_res.map_err(|err| XdevError::io(socket_path, &err))?;
-        let should_stop = handle_rpc_client(state, &mut stream, socket_path)?;
+    while max_requests.is_none_or(|cap| requests_served < cap) {
+        state.metro.refresh_child_liveness();
+        listener
+            .set_nonblocking(state.metro.child.is_some())
+            .map_err(|err| XdevError::io(socket_path, &err))?;
+        let (mut stream, _) = match retry_interrupted(|| listener.accept()) {
+            Ok(peer) => peer,
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(err) => return Err(XdevError::io(socket_path, &err)),
+        };
+        stream
+            .set_nonblocking(false)
+            .map_err(|err| XdevError::io(socket_path, &err))?;
+        let Some(should_stop) = handle_rpc_client(state, &mut stream, socket_path)? else {
+            continue;
+        };
         requests_served = requests_served.saturating_add(1);
         if should_stop {
             shutdown_requested = true;
-            break;
-        }
-        if max_requests.is_some_and(|cap| requests_served >= cap) {
             break;
         }
     }
@@ -920,23 +931,53 @@ fn accept_rpc_loop(
     })
 }
 
+// Each RPC uses a fresh connection. Bound the entire frame, including fragmented
+// writes, and never dispatch a partial command on EOF.
+#[cfg(unix)]
+fn read_rpc_frame(
+    stream: &mut std::os::unix::net::UnixStream,
+    limit: usize,
+    timeout: Duration,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::ErrorKind;
+    let mut raw = Vec::new();
+    let start = std::time::Instant::now();
+    let mut buf = [0u8; 4096];
+    while raw.len() <= limit {
+        let n = retry_interrupted(|| {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            stream.set_read_timeout(Some(remaining))?;
+            stream.read(&mut buf)
+        })?;
+        if n == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let chunk = buf.get(..n).ok_or(ErrorKind::InvalidData)?;
+        if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+            raw.extend_from_slice(chunk.get(..=end).ok_or(ErrorKind::InvalidData)?);
+            break;
+        }
+        raw.extend_from_slice(chunk);
+    }
+    Ok(raw)
+}
+
 #[cfg(unix)]
 fn handle_rpc_client(
     state: &mut XdevRpcState,
     stream: &mut std::os::unix::net::UnixStream,
     socket_path: &Path,
-) -> Result<bool, XdevError> {
-    let reader_stream = stream
-        .try_clone()
+) -> Result<Option<bool>, XdevError> {
+    stream
+        .set_write_timeout(Some(RPC_CLIENT_WRITE_TIMEOUT))
         .map_err(|err| XdevError::io(socket_path, &err))?;
-    let cap = u64::try_from(RPC_REQUEST_BYTES_MAX)
-        .unwrap_or(65_536)
-        .saturating_add(1);
-    let mut reader = BufReader::new(reader_stream.take(cap));
-    let mut raw = Vec::new();
-    reader
-        .read_until(b'\n', &mut raw)
-        .map_err(|err| XdevError::io(socket_path, &err))?;
+    // A stalled or disconnected client must not take down the single-threaded daemon.
+    let Ok(raw) = read_rpc_frame(stream, RPC_REQUEST_BYTES_MAX, RPC_CLIENT_WRITE_TIMEOUT) else {
+        return Ok(None);
+    };
 
     let (response, should_stop) = if raw.len() > RPC_REQUEST_BYTES_MAX {
         (
@@ -965,9 +1006,9 @@ fn handle_rpc_client(
     encoded.push(b'\n');
     let _ = stream
         .write_all(&encoded)
-        .and_then(|()| stream.flush())
+        .and_then(|()| retry_interrupted(|| stream.flush()))
         .ok();
-    Ok(should_stop)
+    Ok(Some(should_stop))
 }
 
 fn encode_bounded_rpc_response(resp: &XdevRpcResponse) -> Result<Vec<u8>, XdevError> {
@@ -1020,36 +1061,22 @@ pub fn send_xdev_rpc_request(
         ));
     }
 
-    let mut stream =
-        UnixStream::connect(socket_path).map_err(|err| XdevError::io(socket_path, &err))?;
-    stream
-        .set_read_timeout(Some(RPC_CLIENT_READ_TIMEOUT))
+    let mut stream = retry_interrupted(|| UnixStream::connect(socket_path))
         .map_err(|err| XdevError::io(socket_path, &err))?;
     stream
         .set_write_timeout(Some(RPC_CLIENT_WRITE_TIMEOUT))
         .map_err(|err| XdevError::io(socket_path, &err))?;
     stream
         .write_all(&payload)
-        .and_then(|()| stream.flush())
+        .and_then(|()| retry_interrupted(|| stream.flush()))
         .map_err(|err| XdevError::io(socket_path, &err))?;
 
-    let cap = u64::try_from(RPC_RESPONSE_BYTES_MAX)
-        .unwrap_or(1_048_576)
-        .saturating_add(1);
-    let mut raw = Vec::new();
-    BufReader::new(stream.take(cap))
-        .read_until(b'\n', &mut raw)
+    let raw = read_rpc_frame(&mut stream, RPC_RESPONSE_BYTES_MAX, RPC_CLIENT_READ_TIMEOUT)
         .map_err(|err| XdevError::io(socket_path, &err))?;
     if raw.len() > RPC_RESPONSE_BYTES_MAX {
         return Err(XdevError::new(
             ErrorCode::ManifestTooLarge,
             format!("RPC response exceeds {RPC_RESPONSE_BYTES_MAX} byte limit"),
-        ));
-    }
-    if raw.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            "RPC server closed connection without responding",
         ));
     }
     serde_json::from_slice(&raw).map_err(|err| {
@@ -1112,14 +1139,10 @@ fn read_bounded_mcp_line(reader: &mut dyn BufRead) -> Result<Option<String>, Xde
         return Ok(None);
     }
     if raw.len() > RPC_REQUEST_BYTES_MAX && !raw.ends_with(b"\n") {
-        // Drain remainder of oversized line cleanly up to newline/EOF before returning error frame.
-        let mut sink = [0u8; 4096];
-        loop {
-            let extra = reader.read(&mut sink).unwrap_or(0);
-            if extra == 0 || sink.get(..extra).is_some_and(|s| s.contains(&b'\n')) {
-                break;
-            }
-        }
+        // skip_until consumes exactly one frame, even if the next one is already buffered.
+        reader.skip_until(b'\n').map_err(|err| {
+            XdevError::new(ErrorCode::IoError, format!("MCP stdin drain error: {err}"))
+        })?;
     }
     Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
 }
@@ -1131,10 +1154,23 @@ fn write_mcp_response(writer: &mut dyn Write, response: &McpResponse) -> Result<
             format!("encode MCP response: {err}"),
         )
     })?;
+    if line.len() >= RPC_RESPONSE_BYTES_MAX {
+        let error = McpResponse::err(
+            response.id.clone(),
+            -32603,
+            "MCP response size limit exceeded",
+        );
+        line = serde_json::to_vec(&error).map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("encode MCP error: {err}"),
+            )
+        })?;
+    }
     line.push(b'\n');
     writer
         .write_all(&line)
-        .and_then(|()| writer.flush())
+        .and_then(|()| retry_interrupted(|| writer.flush()))
         .map_err(|err| XdevError::new(ErrorCode::IoError, format!("MCP stdout write error: {err}")))
 }
 
@@ -1145,7 +1181,11 @@ fn dispatch_mcp_line(state: &mut XdevRpcState, line: &str) -> Option<McpResponse
             return Some(McpResponse::err(
                 serde_json::Value::Null,
                 -32700,
-                format!("Parse error: {err}"),
+                format!(
+                    "Parse error at line {}, column {}",
+                    err.line(),
+                    err.column()
+                ),
             ));
         }
     };
@@ -1191,7 +1231,7 @@ fn dispatch_mcp_request(
         "ping" => McpResponse::ok(id, serde_json::json!({})),
         "tools/list" => McpResponse::ok(id, mcp_tools_list()),
         "tools/call" => dispatch_mcp_tools_call(state, id, params),
-        other => McpResponse::err(id, -32601, format!("Method not found: '{other}'")),
+        _ => McpResponse::err(id, -32601, "Method not found"),
     }
 }
 
@@ -1209,7 +1249,7 @@ fn dispatch_mcp_tools_call(
         return McpResponse::err(id, -32602, "Invalid params: missing tool 'name'");
     };
     let Some(spec) = find_operation_for_mcp_tool(tool_name) else {
-        return McpResponse::err(id, -32601, format!("Unknown MCP tool '{tool_name}'"));
+        return McpResponse::err(id, -32601, "Unknown MCP tool");
     };
     let arguments = params
         .get("arguments")
@@ -1256,6 +1296,170 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn interrupted_flush_and_oversize_drain_preserve_the_next_mcp_frame() {
+        #[derive(Default)]
+        struct Output {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+        impl Write for Output {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.bytes.write(data)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.flushes == 1 {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                Ok(())
+            }
+        }
+        let mut input = vec![b'a'; RPC_REQUEST_BYTES_MAX + 5];
+        input.extend_from_slice(b"\n{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"ping\"}\n");
+        let mut reader = Cursor::new(input);
+        let mut output = Output::default();
+        let dir = TempDir::new().unwrap();
+        let mut state = XdevRpcState::new(
+            dir.path().to_owned(),
+            HostPlatform::Linux,
+            EnvSnapshot::default(),
+            RemoteCacheEnv::default(),
+        );
+        let report = serve_mcp_stdio(&mut state, &mut reader, &mut output).unwrap();
+        assert_eq!(report.messages_processed, 2);
+        assert_eq!(output.flushes, 3);
+        let text = String::from_utf8(output.bytes).unwrap();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.contains("\"id\":42"));
+    }
+
+    #[test]
+    fn rpc_frame_deadline_and_mcp_response_limit_are_enforced() {
+        let (mut client, mut server) = std::os::unix::net::UnixStream::pair().unwrap();
+        client.write_all(b"unfinished").unwrap();
+        let err = read_rpc_frame(&mut server, 32, Duration::from_millis(20)).unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        let id = serde_json::json!(13);
+        let message = McpResponse::ok(
+            id.clone(),
+            serde_json::Value::String("x".repeat(RPC_RESPONSE_BYTES_MAX)),
+        );
+        let mut output = Vec::new();
+        write_mcp_response(&mut output, &message).unwrap();
+        assert!(output.len() <= RPC_RESPONSE_BYTES_MAX);
+        let response: McpResponse = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response.id, id);
+        assert!(response.error.is_some());
+    }
+
+    #[test]
+    fn rpc_preserves_live_socket_and_existing_parent_permissions() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        use std::os::unix::net::UnixListener;
+        let dir = TempDir::new().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o750)).unwrap();
+        let path = dir.path().join("rpc.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let mut state = XdevRpcState::new(
+            dir.path().to_owned(),
+            HostPlatform::Linux,
+            EnvSnapshot::default(),
+            RemoteCacheEnv::default(),
+        );
+        let options = RpcServeOptions {
+            socket_path: Some(path.clone()),
+            max_requests: Some(0),
+        };
+        let err = serve_xdev_rpc_socket(&mut state, &options).unwrap_err();
+        assert!(err.message().contains("already in use"));
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert_eq!(fs::metadata(dir.path()).unwrap().mode() & 0o777, 0o750);
+        drop(listener);
+        assert_eq!(
+            serve_xdev_rpc_socket(&mut state, &options)
+                .unwrap()
+                .requests_served,
+            0
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rpc_socket_cleanup_preserves_replacements_and_drops_incomplete_frames() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rpc.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let guard = SocketGuard {
+            path: path.clone(),
+            original: fs::symlink_metadata(&path).unwrap(),
+        };
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "keep").unwrap();
+        drop(guard);
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+        let mut state = XdevRpcState::new(
+            dir.path().to_owned(),
+            HostPlatform::Linux,
+            EnvSnapshot::default(),
+            RemoteCacheEnv::default(),
+        );
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        client.write_all(br#"{"method":"shutdown"}"#).unwrap();
+        drop(client);
+        assert_eq!(
+            handle_rpc_client(&mut state, &mut server, &path).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn metro_dry_run_never_sends_http_or_replaces_a_running_process() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies":{"expo":"58"}}"#,
+        )
+        .unwrap();
+        let mut state = XdevRpcState::new(
+            dir.path().to_owned(),
+            HostPlatform::Linux,
+            EnvSnapshot::default(),
+            RemoteCacheEnv::default(),
+        );
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let params = serde_json::json!({"dry_run":true, "port":port, "host_mode":"localhost"});
+        handle_metro_start(&mut state, &params).unwrap();
+        let reload = handle_metro_reload(&mut state).unwrap();
+        assert_eq!(reload["http_triggered"], false);
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let plan = crate::metro::DevServerPlan {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), "exec /bin/sleep 10".to_owned()],
+            cwd: dir.path().to_owned(),
+            env_overrides: std::collections::BTreeMap::new(),
+            advertise_host: "localhost".to_owned(),
+            port,
+        };
+        state.metro.child = Some(ManagedDevServer::spawn_background(&plan, true).unwrap());
+        let pid = state.metro.snapshot().pid;
+        assert!(pid.is_some());
+        assert!(handle_metro_start(&mut state, &params).is_err());
+        assert_eq!(state.metro.snapshot().pid, pid);
+        state.metro.terminate_child();
+        assert!(!state.metro.snapshot().running);
+    }
 
     #[test]
     fn mcp_stdio_handles_initialize_tools_list_and_tools_call() {

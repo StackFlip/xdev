@@ -4,13 +4,16 @@
 //! concurrent `.part` corruption), and tar entry path-traversal / symlink-escape rejection.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::usbmux::retry_interrupted;
 use flate2::read::GzDecoder;
-use rustix::fs::{FlockOperation, flock};
+use rustix::fs::{FlockOperation, Mode, OFlags, flock};
 use sha2::{Digest, Sha256};
 use tar::{Archive, EntryType};
 use xdev_core::error::{ErrorCode, XdevError};
@@ -65,9 +68,18 @@ pub struct MavenArtifactSpec {
     /// Upstream version string.
     pub version: String,
     /// Full HTTPS download URL.
+    #[serde(serialize_with = "serialize_url")]
     pub url: String,
     /// Relative path to the expected `.xcframework` inside the extracted directory.
     pub framework_rel_path: PathBuf,
+}
+
+fn serialize_url<S: serde::Serializer>(url: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    if url.contains(['@', '?', '#']) {
+        serializer.serialize_str("[REDACTED]")
+    } else {
+        serializer.serialize_str(url)
+    }
 }
 
 /// Complete trio of Maven Central artifacts needed to compile an RN/Expo iOS app on Linux.
@@ -91,7 +103,7 @@ pub struct MavenArtifactSet {
 pub fn resolve_hermes_version(rn_root: &Path) -> Result<String, XdevError> {
     let v1_path = rn_root.join("sdks").join(".hermesv1version");
     if v1_path.is_file() {
-        let raw = fs::read_to_string(&v1_path).map_err(|err| XdevError::io(&v1_path, &err))?;
+        let raw = read_small_file(&v1_path)?;
         let trimmed = raw.trim().trim_start_matches("hermes-v");
         if !trimmed.is_empty() {
             return Ok(trimmed.to_owned());
@@ -103,8 +115,7 @@ pub fn resolve_hermes_version(rn_root: &Path) -> Result<String, XdevError> {
         .join("hermes-engine")
         .join("version.properties");
     if props_path.is_file() {
-        let raw =
-            fs::read_to_string(&props_path).map_err(|err| XdevError::io(&props_path, &err))?;
+        let raw = read_small_file(&props_path)?;
         for line in raw.lines() {
             if let Some(val) = line.trim().strip_prefix("HERMES_VERSION_NAME=")
                 && !val.trim().is_empty()
@@ -294,15 +305,9 @@ pub fn ensure_artifact_extracted_with_policy(
     let archive_path = cache_dir.join(format!("{stem}.tar.gz"));
     let sha_sidecar = append_suffix(&archive_path, ".sha256");
     let lock_path = cache_dir.join(format!("{stem}.lock"));
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
+    let lock_file = open_cache_file(&lock_path, OFlags::WRONLY | OFlags::CREATE)?;
+    retry_interrupted(|| flock(&lock_file, FlockOperation::LockExclusive).map_err(Into::into))
         .map_err(|err| XdevError::io(&lock_path, &err))?;
-    flock(&lock_file, FlockOperation::LockExclusive).map_err(|err| {
-        XdevError::new(ErrorCode::IoError, format!("failed locking cache: {err}"))
-    })?;
 
     let result = ensure_artifact_locked(
         spec,
@@ -312,12 +317,66 @@ pub fn ensure_artifact_extracted_with_policy(
         flavor,
         policy,
     );
-    let unlock_res = flock(&lock_file, FlockOperation::Unlock).map_err(|err| {
-        XdevError::new(ErrorCode::IoError, format!("failed unlocking cache: {err}"))
-    });
+    let unlock_res =
+        retry_interrupted(|| flock(&lock_file, FlockOperation::Unlock).map_err(Into::into))
+            .map_err(|err| {
+                XdevError::new(ErrorCode::IoError, format!("failed unlocking cache: {err}"))
+            });
     let out = result?;
     unlock_res?;
     Ok(out)
+}
+
+fn open_cache_file(path: &Path, flags: OFlags) -> Result<File, XdevError> {
+    let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let fd = retry_interrupted(|| {
+        rustix::fs::open(path, flags, Mode::RUSR | Mode::WUSR).map_err(Into::into)
+    })
+    .map_err(|err| XdevError::io(path, &err))?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|err| XdevError::io(path, &err))?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "unsafe artifact cache file",
+        ));
+    }
+    Ok(file)
+}
+
+fn staging_path(dest: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
+    append_suffix(dest, &format!(".staging.{}.{suffix}", std::process::id()))
+}
+
+fn write_digest(dest: &Path, digest: &str) -> Result<(), XdevError> {
+    let tmp = staging_path(dest);
+    let mut file = open_cache_file(&tmp, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)?;
+    file.write_all(format!("{digest}\n").as_bytes())
+        .and_then(|()| retry_interrupted(|| file.sync_all()))
+        .and_then(|()| fs::rename(&tmp, dest))
+        .map_err(|err| {
+            drop(fs::remove_file(&tmp));
+            XdevError::io(dest, &err)
+        })
+}
+
+fn read_small_file(path: &Path) -> Result<String, XdevError> {
+    let mut text = String::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take(DIGEST_RESPONSE_BYTES_MAX + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|err| XdevError::io(path, &err))?;
+    if u64::try_from(text.len()).unwrap_or(u64::MAX) > DIGEST_RESPONSE_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "artifact metadata too large",
+        ));
+    }
+    Ok(text)
 }
 
 fn ensure_artifact_locked(
@@ -328,7 +387,14 @@ fn ensure_artifact_locked(
     flavor: &str,
     policy: &ArtifactFetchPolicy,
 ) -> Result<(PathBuf, String), XdevError> {
-    if !archive_path.is_file() {
+    if let Ok(meta) = fs::symlink_metadata(archive_path) {
+        if !meta.is_file() || meta.len() > ARTIFACT_ARCHIVE_BYTES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "unsafe or oversized cached archive",
+            ));
+        }
+    } else {
         if policy.offline {
             return Err(XdevError::new(
                 ErrorCode::IoError,
@@ -349,6 +415,12 @@ fn ensure_artifact_locked(
         "{}-{}-{flavor}-{short_sha}",
         spec.name, spec.version
     ));
+    if extract_root.is_symlink() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "symlinked artifact extraction root",
+        ));
+    }
     let bundle_path = extract_root.join(&spec.framework_rel_path);
     if !bundle_path.join("Info.plist").is_file() {
         extract_tar_gz_safely(archive_path, &extract_root)?;
@@ -362,6 +434,10 @@ fn ensure_artifact_locked(
             ),
         ));
     }
+    let info = bundle_path.join("Info.plist");
+    let real = fs::canonicalize(&info).map_err(|err| XdevError::io(&info, &err))?;
+    let root = fs::canonicalize(&extract_root).map_err(|err| XdevError::io(&extract_root, &err))?;
+    ensure_within_staging(&root, &real, &spec.framework_rel_path)?;
     Ok((bundle_path, sha256_hex))
 }
 
@@ -375,13 +451,8 @@ pub fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(),
     let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
 
-    let mut stage_os = dest_dir.as_os_str().to_os_string();
-    stage_os.push(format!(".staging.{}", std::process::id()));
-    let staging_dir = PathBuf::from(stage_os);
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir).ok();
-    }
-    fs::create_dir_all(&staging_dir).map_err(|err| XdevError::io(&staging_dir, &err))?;
+    let staging_dir = staging_path(dest_dir);
+    fs::create_dir(&staging_dir).map_err(|err| XdevError::io(&staging_dir, &err))?;
 
     let extract_res = extract_into_staging(archive_path, &staging_dir);
     if let Err(err) = extract_res {
@@ -509,6 +580,7 @@ fn unpack_validated_entry<R: Read>(
 }
 
 fn validate_artifact_spec(spec: &MavenArtifactSpec) -> Result<(), XdevError> {
+    validate_relative_archive_path(&spec.framework_rel_path)?;
     let valid_token = |s: &str| {
         !s.is_empty()
             && !s.starts_with('.')
@@ -519,10 +591,7 @@ fn validate_artifact_spec(spec: &MavenArtifactSpec) -> Result<(), XdevError> {
     if !valid_token(&spec.name) || !valid_token(&spec.version) {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            format!(
-                "invalid Maven artifact name/version token: {}/{}",
-                spec.name, spec.version
-            ),
+            "invalid Maven artifact name/version token",
         ));
     }
     Ok(())
@@ -552,8 +621,13 @@ fn verify_cached_or_upstream_archive(
 ) -> Result<String, XdevError> {
     let sha256_hex = hash_file_streaming(archive_path)?;
     let sidecar_val = if sha_sidecar.is_file() {
-        let raw =
-            fs::read_to_string(sha_sidecar).map_err(|err| XdevError::io(sha_sidecar, &err))?;
+        if sha_sidecar.is_symlink() {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "symlinked artifact digest",
+            ));
+        }
+        let raw = read_small_file(sha_sidecar)?;
         let trimmed = raw.trim().to_owned();
         (!trimmed.is_empty()).then_some(trimmed)
     } else {
@@ -565,9 +639,7 @@ fn verify_cached_or_upstream_archive(
             let path_display = archive_path.display();
             return Err(XdevError::new(
                 ErrorCode::InvalidManifest,
-                format!(
-                    "cached archive checksum mismatch for {path_display} (expected {recorded}, got {sha256_hex})"
-                ),
+                format!("cached archive checksum mismatch for {path_display}"),
             ));
         }
         return Ok(sha256_hex);
@@ -585,7 +657,7 @@ fn verify_cached_or_upstream_archive(
     let agent = build_http_agent();
     let expected = fetch_expected_digest(&agent, &spec.url)?;
     verify_digest_or_cleanup(archive_path, &expected)?;
-    let _ = fs::write(sha_sidecar, format!("{sha256_hex}\n")).ok();
+    write_digest(sha_sidecar, &sha256_hex)?;
     Ok(sha256_hex)
 }
 
@@ -745,9 +817,8 @@ pub fn hash_file_streaming(path: &Path) -> Result<String, XdevError> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
     loop {
-        let read = file
-            .read(&mut buf)
-            .map_err(|err| XdevError::io(path, &err))?;
+        let read =
+            retry_interrupted(|| file.read(&mut buf)).map_err(|err| XdevError::io(path, &err))?;
         if read == 0 {
             break;
         }
@@ -794,9 +865,7 @@ fn download_and_verify(url: &str, final_path: &Path) -> Result<(), XdevError> {
     verify_digest_or_cleanup(&part_path, &expected)?;
     let sha256_hex = hash_file_streaming(&part_path)?;
     let sha_sidecar = append_suffix(final_path, ".sha256");
-    if fs::write(&sha_sidecar, format!("{sha256_hex}\n")).is_err() {
-        // Sidecar persistence failure should not abort after verified download.
-    }
+    write_digest(&sha_sidecar, &sha256_hex)?;
     fs::rename(&part_path, final_path).map_err(|err| XdevError::io(final_path, &err))?;
     Ok(())
 }
@@ -810,7 +879,7 @@ fn fetch_expected_digest(agent: &ureq::Agent, url: &str) -> Result<ExpectedDiges
     }
     Err(XdevError::new(
         ErrorCode::InvalidManifest,
-        format!("upstream artifact lacks both .sha256 and .sha1 checksums: {url}"),
+        "upstream artifact lacks both .sha256 and .sha1 checksums",
     ))
 }
 
@@ -819,12 +888,10 @@ fn try_fetch_digest_sidecar(
     digest_url: &str,
     expected_hex_len: usize,
 ) -> Result<Option<String>, XdevError> {
-    let response = agent.get(digest_url).call().map_err(|err| {
-        XdevError::new(
-            ErrorCode::IoError,
-            format!("checksum fetch failed for {digest_url}: {err}"),
-        )
-    })?;
+    let response = agent
+        .get(digest_url)
+        .call()
+        .map_err(|_| XdevError::new(ErrorCode::IoError, "artifact checksum fetch failed"))?;
     let status = response.status().as_u16();
     if status == 404 {
         return Ok(None);
@@ -832,7 +899,7 @@ fn try_fetch_digest_sidecar(
     if status != 200 {
         return Err(XdevError::new(
             ErrorCode::IoError,
-            format!("checksum fetch HTTP {status} for {digest_url}"),
+            format!("checksum fetch HTTP {status}"),
         ));
     }
     let mut raw = Vec::new();
@@ -844,6 +911,12 @@ fn try_fetch_digest_sidecar(
         .map_err(|err| {
             XdevError::new(ErrorCode::IoError, format!("checksum read failed: {err}"))
         })?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > DIGEST_RESPONSE_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "oversized checksum response",
+        ));
+    }
     let text = String::from_utf8_lossy(&raw);
     let token = text
         .split_whitespace()
@@ -855,7 +928,7 @@ fn try_fetch_digest_sidecar(
     }
     Err(XdevError::new(
         ErrorCode::InvalidManifest,
-        format!("malformed digest body from {digest_url}"),
+        "malformed artifact digest body",
     ))
 }
 
@@ -904,7 +977,7 @@ fn download_with_resume_loop(
                 let _ = fs::remove_file(part_path).ok();
                 return Err(XdevError::new(
                     ErrorCode::IoError,
-                    format!("HTTP 416 persisted after clearing partial download for {url}"),
+                    "HTTP 416 persisted after clearing partial download",
                 ));
             }
             DownloadOutcome::Fatal(err) => return Err(err),
@@ -920,7 +993,7 @@ fn download_with_resume_loop(
 
     Err(XdevError::new(
         ErrorCode::IoError,
-        format!("download failed after {DOWNLOAD_RETRIES_MAX} attempts for {url}: {last_error}"),
+        format!("download failed after {DOWNLOAD_RETRIES_MAX} attempts: {last_error}"),
     ))
 }
 
@@ -934,14 +1007,11 @@ fn download_once(
     if existing_bytes > 0 {
         req = req.header("Range", &format!("bytes={existing_bytes}-"));
     }
-    let response = match req.call() {
-        Ok(resp) => resp,
-        Err(err) => {
-            return DownloadOutcome::Retryable(XdevError::new(
-                ErrorCode::IoError,
-                format!("HTTP request failed: {err}"),
-            ));
-        }
+    let Ok(response) = req.call() else {
+        return DownloadOutcome::Retryable(XdevError::new(
+            ErrorCode::IoError,
+            "artifact HTTP request failed",
+        ));
     };
     let status = response.status().as_u16();
     if status == 416 && existing_bytes > 0 {
@@ -950,19 +1020,19 @@ fn download_once(
     if matches!(status, 401 | 403 | 404) {
         return DownloadOutcome::Fatal(XdevError::new(
             ErrorCode::IoError,
-            format!("HTTP {status} for {url}"),
+            format!("HTTP {status}"),
         ));
     }
     if status == 429 || (500..=599).contains(&status) {
         return DownloadOutcome::Retryable(XdevError::new(
             ErrorCode::IoError,
-            format!("transient HTTP {status} for {url}"),
+            format!("transient HTTP {status}"),
         ));
     }
     if status != 200 && status != 206 {
         return DownloadOutcome::Fatal(XdevError::new(
             ErrorCode::IoError,
-            format!("unexpected HTTP {status} for {url}"),
+            format!("unexpected HTTP {status}"),
         ));
     }
 
@@ -977,8 +1047,7 @@ fn download_once(
         .and_then(|v| v.to_str().ok());
     let resuming = status == 206 && existing_bytes > 0;
     let expected_len =
-        match resolve_download_expected_len(status, existing_bytes, header_len, content_range, url)
-        {
+        match resolve_download_expected_len(status, existing_bytes, header_len, content_range) {
             Ok(len) => len,
             Err(outcome) => return outcome,
         };
@@ -994,7 +1063,6 @@ fn resolve_download_expected_len(
     existing_bytes: u64,
     header_len: Option<u64>,
     content_range: Option<&str>,
-    url: &str,
 ) -> Result<Option<u64>, DownloadOutcome> {
     if status != 206 {
         return Ok(header_len);
@@ -1002,17 +1070,17 @@ fn resolve_download_expected_len(
     let Some((start, end, total)) = content_range.and_then(parse_content_range) else {
         return Err(DownloadOutcome::Fatal(XdevError::new(
             ErrorCode::InvalidManifest,
-            format!("server HTTP 206 returned invalid Content-Range for {url}"),
+            "server HTTP 206 returned invalid Content-Range",
         )));
     };
     let range_len = end.saturating_sub(start).saturating_add(1);
     let range_ok = start == existing_bytes
-        && (existing_bytes > 0 || end.saturating_add(1) == total)
+        && end.saturating_add(1) == total
         && header_len.is_none_or(|cl| cl == range_len);
     if !range_ok {
         return Err(DownloadOutcome::Fatal(XdevError::new(
             ErrorCode::InvalidManifest,
-            format!("server HTTP 206 returned mismatched Content-Range for {url}"),
+            "server HTTP 206 returned mismatched Content-Range",
         )));
     }
     Ok(Some(range_len))
@@ -1046,20 +1114,17 @@ fn stream_response_body(
         ));
     }
 
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .append(resuming)
-        .truncate(!resuming)
-        .open(part_path)
-        .map_err(|err| XdevError::io(part_path, &err))?;
+    let mut file = open_cache_file(part_path, OFlags::CREATE | OFlags::WRONLY | OFlags::APPEND)?;
+    if !resuming {
+        file.set_len(0)
+            .map_err(|err| XdevError::io(part_path, &err))?;
+    }
 
     let mut received: u64 = 0;
     let mut reader = response.into_body().into_reader();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
     loop {
-        let read = reader
-            .read(&mut buf)
+        let read = retry_interrupted(|| reader.read(&mut buf))
             .map_err(|err| XdevError::new(ErrorCode::IoError, format!("HTTP read error: {err}")))?;
         if read == 0 {
             break;
@@ -1086,8 +1151,7 @@ fn stream_response_body(
             format!("truncated HTTP body: expected {want_len} bytes, got {received}"),
         ));
     }
-    file.sync_all()
-        .map_err(|err| XdevError::io(part_path, &err))
+    retry_interrupted(|| file.sync_all()).map_err(|err| XdevError::io(part_path, &err))
 }
 
 fn sha1_file_streaming(path: &Path) -> Result<String, XdevError> {
@@ -1105,8 +1169,7 @@ fn sha1_file_streaming(path: &Path) -> Result<String, XdevError> {
     let mut io_buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
 
     loop {
-        let read = file
-            .read(&mut io_buf)
+        let read = retry_interrupted(|| file.read(&mut io_buf))
             .map_err(|err| XdevError::io(path, &err))?;
         if read == 0 {
             break;
@@ -1253,6 +1316,18 @@ fn validate_symlink_target(
             ),
         )
     })?;
+    // A normal component can be a forward reference to another symlink. A
+    // subsequent parent step could then climb out despite the lexical depth.
+    let mut saw_name = false;
+    for component in link_target.components() {
+        if component == Component::ParentDir && saw_name {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "unsafe parent step after archive symlink component",
+            ));
+        }
+        saw_name |= matches!(component, Component::Normal(_));
+    }
     let joined = parent_rel.join(link_target);
     let mut depth: i32 = 0;
     for comp in joined.components() {
@@ -1321,6 +1396,57 @@ mod tests {
             builder.append_data(&mut header, *name, *data).unwrap();
         }
         builder.finish().unwrap();
+    }
+
+    #[test]
+    fn cache_writes_never_follow_symlinks_or_overwrite_hardlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let target = dir.path().join("untouched");
+        fs::write(&target, b"original").unwrap();
+        let part = dir.path().join("archive.part");
+        symlink(&target, &part).unwrap();
+        assert!(open_cache_file(&part, OFlags::CREATE | OFlags::WRONLY).is_err());
+        let lock = dir.path().join("archive.lock");
+        fs::hard_link(&target, &lock).unwrap();
+        assert!(open_cache_file(&lock, OFlags::CREATE | OFlags::WRONLY).is_err());
+        let digest = dir.path().join("archive.sha256");
+        symlink(&target, &digest).unwrap();
+        write_digest(&digest, "abc").unwrap();
+        assert_eq!(fs::read(digest).unwrap(), b"abc\n");
+        assert_eq!(fs::read(target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn rejects_oversize_sidecars_and_ambiguous_symlink_targets() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("checksum");
+        fs::write(&path, vec![b'a'; 4097]).unwrap();
+        assert_eq!(
+            read_small_file(&path).unwrap_err().code(),
+            ErrorCode::ManifestTooLarge
+        );
+        let result = validate_symlink_target(
+            dir.path(),
+            dir.path(),
+            Path::new("escape"),
+            Path::new("sub/alias/../../outside"),
+        );
+        assert_eq!(result.unwrap_err().code(), ErrorCode::InvalidManifest);
+        assert!(resolve_download_expected_len(206, 2, Some(2), Some("bytes 2-3/8")).is_err());
+    }
+
+    #[test]
+    fn mirror_credentials_do_not_escape_to_json_or_http_diagnostics() {
+        let (base, server) = spawn_mock_http_server(|_| (403, vec![], Vec::new()), 1);
+        let url = format!("{base}/archive?token=hidden");
+        let mut spec = maven_artifact_urls("0.88.1", "1", BuildConfiguration::Debug).react_core;
+        spec.url.clone_from(&url);
+        assert!(!serde_json::to_string(&spec).unwrap().contains("hidden"));
+        let err = try_fetch_digest_sidecar(&build_http_agent(), &url, 64).unwrap_err();
+        assert!(err.message().contains("403"));
+        assert!(!err.message().contains("hidden"));
+        server.join().unwrap();
     }
 
     #[test]

@@ -6,9 +6,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, ErrorKind, Read};
+use std::io::{ErrorKind, Read};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +28,9 @@ use xdev_core::simctl::{
 };
 
 use crate::build_common::resolve_build_root;
+use crate::metro::ManagedChild;
 use crate::toolchain::EnvSnapshot;
+use crate::usbmux::retry_interrupted;
 
 /// Maximum bounded attempts for transient `simctl launch` errors.
 pub const SIMCTL_LAUNCH_RETRIES_MAX: u32 = 3;
@@ -45,6 +49,9 @@ const SIMCTL_STDERR_BYTES_MAX: usize = 1_048_576;
 
 /// Maximum normal `simctl` stdout capture size (`16 MiB`).
 const SIMCTL_STDOUT_BYTES_MAX: usize = SIMCTL_JSON_BYTES_MAX;
+
+/// Includes long `XCTest` suites. Log streaming uses the caller's shorter deadline.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// Maximum directory depth scanned when auto-discovering `.xctest` / runner `.app` bundles.
 const BUNDLE_SCAN_DEPTH_MAX: usize = 4;
@@ -141,7 +148,7 @@ pub struct SimLaunchReport {
     pub pid: Option<u32>,
     /// Number of launch attempts performed (`1..=SIMCTL_LAUNCH_RETRIES_MAX`).
     pub attempts: u32,
-    /// Raw stdout emitted by `simctl launch`.
+    /// Redacted stdout emitted by `simctl launch`.
     pub stdout: String,
 }
 
@@ -169,7 +176,7 @@ pub struct XctestReport {
     pub xctest_bundle: PathBuf,
     /// Parsed `XCTest` / `XCUITest` summary and individual test case results.
     pub summary: XctestRunSummary,
-    /// Raw test runner `stdout` + `stderr` log.
+    /// Redacted test runner `stdout` + `stderr` log.
     pub raw_output: String,
     /// Collected `.profraw` profile files when coverage was enabled.
     pub profraw_files: Vec<PathBuf>,
@@ -206,6 +213,9 @@ impl SimctlBackend {
                         explicit.display()
                     ),
                 ));
+            }
+            if explicit.file_name() == Some(OsStr::new("xcrun")) {
+                return Ok(Self::for_macos_xcrun(explicit.clone()));
             }
             if explicit
                 .file_name()
@@ -315,20 +325,22 @@ impl SimctlBackend {
     ///
     /// Returns [`XdevError`] if booting or `bootstatus -b` fails.
     pub fn boot_if_needed(&self, device: &str) -> Result<SimBootReport, XdevError> {
-        let boot_out = self.run_captured(
+        let boot_out = self.run_with_state_retry(
             &args_boot(device),
             &BTreeMap::new(),
             SIMCTL_STDOUT_BYTES_MAX,
         )?;
         let already_booted = if boot_out.exit_code == 0 {
             false
-        } else if boot_out.exit_class.is_already_booted(&boot_out.stderr) {
+        } else if boot_out.exit_class.is_already_booted(boot_out.diagnostic())
+            && !transient_state(&boot_out)
+        {
             true
         } else {
             return Err(simctl_cmd_error("boot", device, &boot_out));
         };
 
-        let status_out = self.run_captured(
+        let status_out = self.run_with_state_retry(
             &args_bootstatus(device, true),
             &BTreeMap::new(),
             SIMCTL_STDOUT_BYTES_MAX,
@@ -340,7 +352,7 @@ impl SimctlBackend {
         Ok(SimBootReport {
             device: device.to_owned(),
             already_booted,
-            bootstatus_output: status_out.stdout.trim().to_owned(),
+            bootstatus_output: redact_output(status_out.stdout.trim()),
         })
     }
 
@@ -361,7 +373,7 @@ impl SimctlBackend {
                 already_shutdown: false,
             });
         }
-        if out.exit_class.is_already_shutdown(&out.stderr) {
+        if out.exit_class.is_already_shutdown(out.diagnostic()) && !transient_state(&out) {
             return Ok(SimShutdownReport {
                 device: device.to_owned(),
                 already_shutdown: true,
@@ -390,7 +402,7 @@ impl SimctlBackend {
         if out.exit_code != 0 {
             return Err(simctl_cmd_error("clone", device, &out));
         }
-        let cloned_udid = out.stdout.trim().to_owned();
+        let cloned_udid = redact_output(out.stdout.trim());
         if cloned_udid.is_empty() {
             return Err(XdevError::new(
                 ErrorCode::InvalidManifest,
@@ -422,7 +434,7 @@ impl SimctlBackend {
         if out.exit_code != 0 {
             return Err(simctl_cmd_error("pair", watch_device, &out));
         }
-        let pair_udid = out.stdout.trim().to_owned();
+        let pair_udid = redact_output(out.stdout.trim());
         if pair_udid.is_empty() {
             return Err(XdevError::new(
                 ErrorCode::InvalidManifest,
@@ -480,7 +492,7 @@ impl SimctlBackend {
                 ),
             ));
         }
-        let out = self.run_captured(
+        let out = self.run_with_state_retry(
             &args_install(device, app_path),
             &BTreeMap::new(),
             SIMCTL_STDOUT_BYTES_MAX,
@@ -516,13 +528,14 @@ impl SimctlBackend {
                     bundle_id: bundle_id.to_owned(),
                     pid,
                     attempts: attempt,
-                    stdout: out.stdout.trim().to_owned(),
+                    stdout: redact_output(out.stdout.trim()),
                 });
             }
 
             let err = simctl_cmd_error("launch", device, &out);
             if attempt < SIMCTL_LAUNCH_RETRIES_MAX
-                && is_transient_launch_error(out.exit_code, &out.stderr)
+                && (is_transient_launch_error(out.exit_code, out.diagnostic())
+                    || transient_state(&out))
             {
                 last_err = Some(err);
                 thread::sleep(Duration::from_millis(
@@ -561,14 +574,13 @@ impl SimctlBackend {
         };
         let line_cap = max_lines.clamp(1, SIMCTL_LOG_LINES_MAX);
         let full_args = self.plan_log_stream_args(device, predicate, style, Some(bounded_timeout));
-        let outer_wait = if self.driver == SimctlDriverFlavor::Xcrun {
-            Duration::from_secs(bounded_timeout)
-        } else {
-            Duration::from_secs(bounded_timeout.saturating_add(2))
-        };
-
-        let mut child = self.spawn_piped(&full_args, &BTreeMap::new())?;
-        collect_streamed_logs(&mut child, device, line_cap, outer_wait)
+        let child = self.spawn_piped(&full_args, &BTreeMap::new())?;
+        collect_streamed_logs(
+            child,
+            device,
+            line_cap,
+            Duration::from_secs(bounded_timeout),
+        )
     }
 
     /// Executes an `XCTest` / `XCUITest` bundle on a resolved simulator with optional coverage
@@ -631,7 +643,7 @@ impl SimctlBackend {
             simulator,
             bundle_path,
             out.exit_code,
-            combined,
+            &combined,
             cov_ctx,
             spawn_spec.coverage_binary.as_deref(),
             options,
@@ -643,12 +655,9 @@ impl SimctlBackend {
         &self,
         full_args: &[String],
         child_env: &BTreeMap<String, String>,
-    ) -> Result<Child, XdevError> {
+    ) -> Result<ManagedChild, XdevError> {
         let mut cmd = Command::new(&self.program);
-        cmd.args(full_args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        cmd.args(full_args);
         for (k, v) in &self.env_overrides {
             cmd.env(k, v);
         }
@@ -660,30 +669,38 @@ impl SimctlBackend {
             };
             cmd.env(env_key, v);
         }
-        for attempt in 1..=SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX {
-            match cmd.spawn() {
-                Ok(child) => return Ok(child),
-                Err(err)
-                    if err.kind() == ErrorKind::ExecutableFileBusy
-                        && attempt < SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => {
-                    return Err(XdevError::new(
-                        ErrorCode::IoError,
-                        format!("failed spawning `{}`: {err}", self.program.display()),
-                    ));
-                }
+        spawn_tool(&mut cmd)
+    }
+
+    fn run_with_state_retry(
+        &self,
+        args: &[String],
+        child_env: &BTreeMap<String, String>,
+        limit: usize,
+    ) -> Result<SimctlCommandOutput, XdevError> {
+        let mut out = self.run_captured(args, child_env, limit)?;
+        for attempt in 1..SIMCTL_LAUNCH_RETRIES_MAX {
+            if !transient_state(&out) {
+                break;
             }
+            thread::sleep(Duration::from_millis(100 * u64::from(attempt)));
+            out = self.run_captured(args, child_env, limit)?;
         }
-        Err(XdevError::new(
-            ErrorCode::IoError,
-            format!(
-                "failed spawning `{}` after {SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX} ETXTBSY retries",
-                self.program.display()
-            ),
-        ))
+        Ok(out)
+    }
+
+    pub(crate) fn rpc_command(&self, args: &[&str]) -> Result<String, XdevError> {
+        let arguments: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let op = args.first().copied().unwrap_or_default();
+        let out = if op == "boot" && !args.contains(&"--fresh") {
+            self.run_with_state_retry(&arguments, &BTreeMap::new(), SIMCTL_STDOUT_BYTES_MAX)?
+        } else {
+            self.run_captured(&arguments, &BTreeMap::new(), SIMCTL_STDOUT_BYTES_MAX)?
+        };
+        if out.exit_code != 0 {
+            return Err(simctl_cmd_error(op, "RPC", &out));
+        }
+        Ok(out.stdout)
     }
 
     fn run_captured(
@@ -692,185 +709,259 @@ impl SimctlBackend {
         child_env: &BTreeMap<String, String>,
         max_stdout_bytes: usize,
     ) -> Result<SimctlCommandOutput, XdevError> {
-        let full_args = self.plan_args(simctl_args);
-        let mut child = self.spawn_piped(&full_args, child_env)?;
-        let Some(stdout_pipe) = child.stdout.take() else {
-            return Err(XdevError::new(
-                ErrorCode::IoError,
-                "failed capturing simctl stdout pipe",
-            ));
-        };
-        let Some(stderr_pipe) = child.stderr.take() else {
-            return Err(XdevError::new(
-                ErrorCode::IoError,
-                "failed capturing simctl stderr pipe",
-            ));
-        };
-
-        let (stdout_res, stderr_res) = thread::scope(|scope| {
-            let h_out = scope.spawn(|| read_bounded_stream(stdout_pipe, max_stdout_bytes));
-            let h_err = scope.spawn(|| read_bounded_stream(stderr_pipe, SIMCTL_STDERR_BYTES_MAX));
-            let out = h_out.join().unwrap_or_else(|_| {
-                Err(XdevError::new(ErrorCode::IoError, "stdout reader panicked"))
-            });
-            let err = h_err.join().unwrap_or_else(|_| {
-                Err(XdevError::new(ErrorCode::IoError, "stderr reader panicked"))
-            });
-            (out, err)
-        });
-
-        let status = child.wait().map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed waiting on `{}`: {err}", self.program.display()),
-            )
-        })?;
-        let (stdout_bytes, stdout_exceeded) = stdout_res?;
-        let (stderr_bytes, _stderr_exceeded) = stderr_res?;
-
-        if stdout_exceeded {
-            return Err(XdevError::new(
-                ErrorCode::ManifestTooLarge,
-                format!(
-                    "`{}` stdout exceeded {max_stdout_bytes} byte limit",
-                    self.program.display()
-                ),
-            ));
-        }
-
-        let exit_code = status.code().unwrap_or(1);
+        let child = self.spawn_piped(&self.plan_args(simctl_args), child_env)?;
+        let capture = capture_tool(child, max_stdout_bytes, &self.program)?;
+        let exit_code = capture.status.and_then(|status| status.code()).unwrap_or(1);
         Ok(SimctlCommandOutput {
             exit_code,
             exit_class: SimctlExitClass::from_code(exit_code),
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stdout: String::from_utf8_lossy(&capture.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&capture.stderr).into_owned(),
         })
     }
 }
 
-fn read_bounded_stream<R: Read>(mut reader: R, limit: usize) -> Result<(Vec<u8>, bool), XdevError> {
-    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let mut buf = Vec::new();
-    reader
-        .by_ref()
-        .take(cap)
-        .read_to_end(&mut buf)
-        .map_err(|err| XdevError::new(ErrorCode::IoError, format!("stream read failed: {err}")))?;
-    let exceeded = buf.len() > limit;
-    if exceeded {
-        buf.truncate(limit);
+impl SimctlCommandOutput {
+    fn diagnostic(&self) -> &str {
+        if self.stderr.trim().is_empty() {
+            self.stdout.trim()
+        } else {
+            self.stderr.trim()
+        }
     }
-    Ok((buf, exceeded))
+}
+
+fn transient_state(out: &SimctlCommandOutput) -> bool {
+    if !matches!(
+        out.exit_class,
+        SimctlExitClass::InvalidState | SimctlExitClass::Other(_)
+    ) {
+        return false;
+    }
+    let text = out.diagnostic().to_ascii_lowercase();
+    [
+        "state: booting",
+        "state: creating",
+        "state: shutting down",
+        "device is booting",
+        "device is not yet booted",
+        "device is not ready",
+        "connection was invalidated",
+        "service is temporarily unavailable",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+pub(crate) fn redact_output(text: &str) -> String {
+    use xdev_core::debug::{REDACTED_PLACEHOLDER, redact_sensitive_text};
+    let mut in_key = false;
+    let mut output = String::new();
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        let lower = line.to_ascii_lowercase();
+        in_key |= lower.contains("-----begin");
+        if in_key
+            || [
+                "authorization",
+                "bearer ",
+                "token",
+                "cookie",
+                "2fa",
+                "verification code",
+                "private key",
+                "private-key",
+                "apple id",
+                "appleid",
+                "passcode",
+                "provisioning_profile",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+        {
+            output.push_str(REDACTED_PLACEHOLDER);
+        } else {
+            output.push_str(&redact_sensitive_text(line));
+        }
+        if lower.contains("-----end") {
+            in_key = false;
+        }
+    }
+    output
+}
+
+fn spawn_tool(cmd: &mut Command) -> Result<ManagedChild, XdevError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    spawn_with_retry(|| ManagedChild::spawn(cmd)).map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!(
+                "failed spawning {}: {err}",
+                Path::new(cmd.get_program()).display()
+            ),
+        )
+    })
+}
+
+fn spawn_with_retry<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 1..SIMCTL_SPAWN_ETXTBSY_RETRIES_MAX {
+        match spawn() {
+            Ok(child) => return Ok(child),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::ExecutableFileBusy | ErrorKind::Interrupted
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    spawn()
+}
+
+#[derive(Default)]
+struct Capture {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    status: Option<ExitStatus>,
+    truncated: bool,
+    timed_out: bool,
+}
+
+fn capture_tool(child: ManagedChild, limit: usize, program: &Path) -> Result<Capture, XdevError> {
+    let capture = capture_pipes(child, limit, None, TOOL_TIMEOUT)?;
+    if capture.timed_out {
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            format!("{} timed out", program.display()),
+        ));
+    }
+    if capture.truncated {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("{} stdout exceeded {limit} byte limit", program.display()),
+        ));
+    }
+    Ok(capture)
+}
+
+fn nonblocking_pipe<R: Read + AsFd>(pipe: Option<R>) -> std::io::Result<R> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let pipe = pipe.ok_or(ErrorKind::BrokenPipe)?;
+    let flags = retry_interrupted(|| fcntl_getfl(&pipe).map_err(Into::into))?;
+    retry_interrupted(|| fcntl_setfl(&pipe, flags | OFlags::NONBLOCK).map_err(Into::into))?;
+    Ok(pipe)
+}
+
+fn read_chunk(pipe: &mut impl Read, bytes: &mut Vec<u8>, cap: usize) -> std::io::Result<bool> {
+    let mut buf = [0_u8; 16384];
+    match retry_interrupted(|| pipe.read(&mut buf)) {
+        Ok(n) => {
+            let copy = n.min(cap.saturating_sub(bytes.len()));
+            bytes.extend_from_slice(buf.get(..copy).ok_or(ErrorKind::InvalidData)?);
+            Ok(n != 0)
+        }
+        Err(err) if err.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+// Poll both pipes fairly. Waiting for EOF or joining blocking readers would let
+// a grandchild holding either descriptor defeat the deadline.
+fn capture_pipes(
+    mut process: ManagedChild,
+    limit: usize,
+    max_lines: Option<usize>,
+    timeout: Duration,
+) -> Result<Capture, XdevError> {
+    let io_error = |err| XdevError::new(ErrorCode::IoError, format!("tool capture failed: {err}"));
+    let mut stdout = nonblocking_pipe(process.child.stdout.take()).map_err(io_error)?;
+    let mut stderr = nonblocking_pipe(process.child.stderr.take()).map_err(io_error)?;
+    let mut capture = Capture::default();
+    let mut lines_left = max_lines;
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        let before = capture.stdout.len();
+        let read_out = read_chunk(&mut stdout, &mut capture.stdout, limit.saturating_add(1))
+            .map_err(io_error)?;
+        let read_err = read_chunk(&mut stderr, &mut capture.stderr, SIMCTL_STDERR_BYTES_MAX)
+            .map_err(io_error)?;
+        if let Some(left) = &mut lines_left {
+            for (offset, byte) in capture
+                .stdout
+                .get(before..)
+                .unwrap_or_default()
+                .iter()
+                .enumerate()
+            {
+                if *left == 0 {
+                    capture.stdout.truncate(before.saturating_add(offset));
+                    capture.truncated = true;
+                    return Ok(capture);
+                }
+                if *byte == b'\n' {
+                    *left = left.saturating_sub(1);
+                }
+            }
+        }
+        if capture.stdout.len() > limit {
+            capture.stdout.truncate(limit);
+            capture.truncated = true;
+            return Ok(capture);
+        }
+        if capture.status.is_some() && !read_out && !read_err {
+            return Ok(capture);
+        }
+        if capture.status.is_none() {
+            capture.status = retry_interrupted(|| process.child.try_wait()).map_err(io_error)?;
+            if capture.status.is_some() {
+                // Stop inherited writers before draining the final buffered bytes.
+                process.close_group();
+            }
+        }
+        if !read_out && !read_err && capture.status.is_none() {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    capture.timed_out = true;
+    Ok(capture)
 }
 
 fn collect_streamed_logs(
-    child: &mut Child,
+    child: ManagedChild,
     device: &str,
     max_lines: usize,
     timeout: Duration,
 ) -> Result<SimLogReport, XdevError> {
-    let Some(stdout_pipe) = child.stdout.take() else {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            "failed capturing simctl log stdout pipe",
-        ));
-    };
-    let Some(stderr_pipe) = child.stderr.take() else {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            "failed capturing simctl log stderr pipe",
-        ));
-    };
-
-    let deadline = Instant::now() + timeout;
-    let (lines_res, stderr_res, exit_status, timed_out) = thread::scope(|scope| {
-        let h_out = scope.spawn(|| read_bounded_lines(stdout_pipe, max_lines));
-        let h_err = scope.spawn(|| read_bounded_stream(stderr_pipe, SIMCTL_STDERR_BYTES_MAX));
-        let (status_opt, did_timeout) = wait_child_until(child, deadline);
-        let lines = h_out.join().unwrap_or_else(|_| {
-            Err(XdevError::new(
-                ErrorCode::IoError,
-                "log stream reader panicked",
-            ))
-        });
-        let err = h_err.join().unwrap_or_else(|_| {
-            Err(XdevError::new(
-                ErrorCode::IoError,
-                "log stderr reader panicked",
-            ))
-        });
-        (lines, err, status_opt, did_timeout)
-    });
-
-    let (lines, truncated) = lines_res?;
-    let (stderr_bytes, _) = stderr_res?;
-    if !timed_out
-        && let Some(code) = exit_status
-        && code != 0
+    let capture = capture_pipes(child, SIMCTL_LOG_BYTES_MAX, Some(max_lines), timeout)?;
+    if let Some(status) = capture.status
+        && !status.success()
     {
+        let code = status.code().unwrap_or(1);
         let out = SimctlCommandOutput {
             exit_code: code,
             exit_class: SimctlExitClass::from_code(code),
             stdout: String::new(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&capture.stderr).into_owned(),
         };
         return Err(simctl_cmd_error("log stream", device, &out));
     }
-
+    let raw = String::from_utf8_lossy(&capture.stdout);
+    let lines = redact_output(&raw)
+        .split('\n')
+        .take(raw.lines().count())
+        .map(str::to_owned)
+        .collect();
     Ok(SimLogReport {
         device: device.to_owned(),
         lines,
-        truncated,
-        timed_out,
+        truncated: capture.truncated,
+        timed_out: capture.timed_out,
     })
-}
-
-fn wait_child_until(child: &mut Child, deadline: Instant) -> (Option<i32>, bool) {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return (status.code(), false),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    drop(child.kill());
-                    drop(child.wait());
-                    return (None, true);
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) => return (None, false),
-        }
-    }
-}
-
-fn read_bounded_lines<R: Read>(
-    reader: R,
-    max_lines: usize,
-) -> Result<(Vec<String>, bool), XdevError> {
-    let mut buf_reader = BufReader::new(reader);
-    let mut lines = Vec::new();
-    let mut bytes_total = 0_usize;
-    let mut truncated = false;
-    let mut raw = Vec::new();
-
-    loop {
-        raw.clear();
-        let read_n = buf_reader.read_until(b'\n', &mut raw).map_err(|err| {
-            XdevError::new(ErrorCode::IoError, format!("log stream read failed: {err}"))
-        })?;
-        if read_n == 0 {
-            break;
-        }
-        if lines.len() >= max_lines || bytes_total.saturating_add(read_n) > SIMCTL_LOG_BYTES_MAX {
-            truncated = true;
-            break;
-        }
-        bytes_total = bytes_total.saturating_add(read_n);
-        let text = String::from_utf8_lossy(&raw);
-        let line = text.trim_end_matches(['\r', '\n']).to_owned();
-        lines.push(line);
-    }
-
-    Ok((lines, truncated))
 }
 
 struct XctestSpawnSpec {
@@ -1088,9 +1179,12 @@ fn prepare_coverage_dir(
     env: &EnvSnapshot,
 ) -> Result<(SafeOutputRoot, SafeOutputRoot, String), XdevError> {
     let build_root = resolve_build_root(project_dir, env);
-    let cov_root = SafeOutputRoot::open_or_create(&build_root.join("test-coverage"))?;
+    let root = SafeOutputRoot::open_or_create(&build_root)?;
+    let coverage = root.open_subdir(Path::new("test-coverage"))?;
+    let run_dir = unique_path(coverage.path(), "run");
+    fs::create_dir(&run_dir).map_err(|err| XdevError::io(&run_dir, &err))?;
+    let cov_root = coverage.open_subdir(&run_dir)?;
     let profraw_root = cov_root.open_subdir(Path::new("profraw"))?;
-    clear_existing_profraw(profraw_root.path())?;
     let pattern = profraw_root
         .path()
         .join("xdev-%p.profraw")
@@ -1099,20 +1193,10 @@ fn prepare_coverage_dir(
     Ok((cov_root, profraw_root, pattern))
 }
 
-fn clear_existing_profraw(dir: &Path) -> Result<(), XdevError> {
-    let entries = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .and_then(OsStr::to_str)
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("profraw"))
-        {
-            fs::remove_file(&path).map_err(|err| XdevError::io(&path, &err))?;
-        }
-    }
-    Ok(())
+fn unique_path(parent: &Path, name: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{name}.{}.{seq}", std::process::id()))
 }
 
 #[expect(
@@ -1123,18 +1207,22 @@ fn build_xctest_report(
     simulator: ResolvedSimDevice,
     xctest_bundle: PathBuf,
     exit_code: i32,
-    raw_output: String,
+    raw_output: &str,
     cov_ctx: Option<(SafeOutputRoot, SafeOutputRoot, String)>,
     coverage_binary: Option<&Path>,
     options: &TestOptions,
     env: &EnvSnapshot,
 ) -> Result<XctestReport, XdevError> {
-    let summary = parse_xctest_output(&raw_output);
+    let mut summary = parse_xctest_output(raw_output);
+    for case in &mut summary.cases {
+        case.name = redact_output(&case.name);
+    }
     let passed = exit_code == 0
         && summary.failed == 0
         && (summary.suite_passed
             || (summary.total == 0 && !raw_output.to_ascii_lowercase().contains("failed")));
 
+    let raw_output = redact_output(raw_output);
     let mut warnings = Vec::new();
     let coverage = match cov_ctx {
         Some((cov_root, profraw_dir, _)) => finalize_coverage_artifacts(
@@ -1209,11 +1297,6 @@ fn finalize_coverage_artifacts(
         .profdata_out
         .clone()
         .unwrap_or_else(|| cov_root.path().join("coverage.profdata"));
-    if let Some(parent) = profdata_target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-    }
     run_llvm_profdata_merge(&llvm_profdata, &profraw_files, &profdata_target)?;
 
     let mut lcov_written = None;
@@ -1245,7 +1328,7 @@ fn collect_profraw_files(dir: &Path) -> Result<Vec<PathBuf>, XdevError> {
     let entries = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
+        if entry.file_type().is_ok_and(|kind| kind.is_file())
             && path
                 .extension()
                 .and_then(OsStr::to_str)
@@ -1267,88 +1350,32 @@ fn run_llvm_profdata_merge(
     for raw in profraws {
         cmd.arg(raw);
     }
-    cmd.arg("-o").arg(output).stdin(Stdio::null());
-    let out = cmd.output().map_err(|err| {
-        XdevError::new(
-            ErrorCode::IoError,
-            format!("failed running `{}`: {err}", bin.display()),
-        )
-    })?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("`llvm-profdata merge` failed: {}", stderr.trim()),
-        ));
-    }
-    Ok(())
+    publish_report(output, |tmp, _file| {
+        cmd.arg("-o").arg(tmp);
+        run_llvm(&mut cmd, "llvm-profdata merge").map(drop)
+    })
 }
 
 fn run_llvm_cov_lcov(bin: &Path, profdata: &Path, binary: &Path) -> Result<Vec<u8>, XdevError> {
-    let mut child = Command::new(bin)
-        .arg("export")
+    let mut cmd = Command::new(bin);
+    cmd.arg("export")
         .arg("-format=lcov")
         .arg(format!("-instr-profile={}", profdata.display()))
-        .arg(binary)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed spawning `{}`: {err}", bin.display()),
-            )
-        })?;
-    let Some(stdout_pipe) = child.stdout.take() else {
+        .arg(binary);
+    run_llvm(&mut cmd, "llvm-cov export")
+}
+
+fn run_llvm(cmd: &mut Command, operation: &str) -> Result<Vec<u8>, XdevError> {
+    let child = spawn_tool(cmd)?;
+    let output = capture_tool(child, LCOV_BYTES_MAX, Path::new(cmd.get_program()))?;
+    if !output.status.is_some_and(|status| status.success()) {
+        let detail = redact_output(&String::from_utf8_lossy(&output.stderr));
         return Err(XdevError::new(
             ErrorCode::IoError,
-            "missing llvm-cov stdout",
-        ));
-    };
-    let Some(stderr_pipe) = child.stderr.take() else {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            "missing llvm-cov stderr",
-        ));
-    };
-    let (out_res, err_res) = thread::scope(|scope| {
-        let h_out = scope.spawn(|| read_bounded_stream(stdout_pipe, LCOV_BYTES_MAX));
-        let h_err = scope.spawn(|| read_bounded_stream(stderr_pipe, SIMCTL_STDERR_BYTES_MAX));
-        (
-            h_out.join().unwrap_or_else(|_| {
-                Err(XdevError::new(
-                    ErrorCode::IoError,
-                    "llvm-cov stdout panicked",
-                ))
-            }),
-            h_err.join().unwrap_or_else(|_| {
-                Err(XdevError::new(
-                    ErrorCode::IoError,
-                    "llvm-cov stderr panicked",
-                ))
-            }),
-        )
-    });
-    let status = child.wait().map_err(|err| XdevError::io(bin, &err))?;
-    let (stdout_bytes, exceeded) = out_res?;
-    let (stderr_bytes, _) = err_res?;
-    if exceeded {
-        return Err(XdevError::new(
-            ErrorCode::ManifestTooLarge,
-            format!("`llvm-cov` LCOV output exceeded {LCOV_BYTES_MAX} bytes"),
+            format!("`{operation}` failed: {}", detail.trim()),
         ));
     }
-    if !status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!(
-                "`llvm-cov export` failed: {}",
-                String::from_utf8_lossy(&stderr_bytes).trim()
-            ),
-        ));
-    }
-    Ok(stdout_bytes)
+    Ok(output.stdout)
 }
 
 fn write_optional_junit(
@@ -1369,21 +1396,33 @@ fn write_optional_junit(
 }
 
 fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<(), XdevError> {
+    publish_report(dest, |path, file| {
+        use std::io::Write as _;
+        file.write_all(bytes)
+            .map_err(|err| XdevError::io(path, &err))
+    })
+}
+
+fn publish_report(
+    dest: &Path,
+    write: impl FnOnce(&Path, &mut File) -> Result<(), XdevError>,
+) -> Result<(), XdevError> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-    let file_name = dest.file_name().and_then(OsStr::to_str).unwrap_or("output");
-    let tmp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    File::create(&tmp)
-        .and_then(|mut file| {
-            use std::io::Write as _;
-            file.write_all(bytes)?;
-            file.sync_all()
+    let tmp = unique_path(parent, "report");
+    let mut file = File::create_new(&tmp).map_err(|err| XdevError::io(&tmp, &err))?;
+    write(&tmp, &mut file)
+        .and_then(|()| {
+            retry_interrupted(|| file.sync_all())
+                .and_then(|()| fs::rename(&tmp, dest))
+                .map_err(|err| XdevError::io(dest, &err))
         })
-        .map_err(|err| XdevError::io(&tmp, &err))?;
-    fs::rename(&tmp, dest).map_err(|err| XdevError::io(dest, &err))
+        .inspect_err(|_| {
+            drop(fs::remove_file(&tmp));
+        })
 }
 
 fn combine_runner_output(stdout: &str, stderr: &str) -> String {
@@ -1404,6 +1443,8 @@ fn simctl_cmd_error(op: &str, target: &str, out: &SimctlCommandOutput) -> XdevEr
     } else {
         "no diagnostic output"
     };
+    let detail = redact_output(detail);
+    let target = redact_output(target);
     let err_code = match out.exit_class {
         SimctlExitClass::Usage => ErrorCode::InvalidArgument,
         SimctlExitClass::InvalidDevice => ErrorCode::ProjectNotFound,
@@ -1441,9 +1482,13 @@ fn search_dirs_with_swift(env: &EnvSnapshot) -> Vec<PathBuf> {
 }
 
 fn find_executable_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
     for dir in dirs {
         let candidate = dir.join(name);
-        if candidate.is_file() {
+        if candidate
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        {
             return Some(candidate);
         }
     }
@@ -1478,6 +1523,66 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn tool_spawn_retries_busy_executables_and_interrupts_only() {
+        let mut events = [
+            ErrorKind::ExecutableFileBusy,
+            ErrorKind::Interrupted,
+            ErrorKind::PermissionDenied,
+        ]
+        .into_iter();
+        let err =
+            spawn_with_retry(|| events.next().map_or(Ok(()), |kind| Err(kind.into()))).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(events.next(), None);
+    }
+
+    #[test]
+    fn coverage_runs_keep_separate_profiles_and_failed_reports_preserve_previous_data() {
+        let dir = TempDir::new().unwrap();
+        let env = EnvSnapshot::default();
+        let (_, first, _) = prepare_coverage_dir(dir.path(), &env).unwrap();
+        let marker = first.path().join("run.profraw");
+        fs::write(&marker, b"first").unwrap();
+        let (_, second, _) = prepare_coverage_dir(dir.path(), &env).unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(
+            collect_profraw_files(second.path()).unwrap(),
+            [] as [PathBuf; 0]
+        );
+        assert_eq!(fs::read(&marker).unwrap(), b"first");
+        let report = dir.path().join("out.profdata");
+        fs::write(&report, b"previous").unwrap();
+        let result = publish_report(&report, |_, _| {
+            Err(XdevError::new(ErrorCode::IoError, "failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(report).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn log_capture_bounds_unterminated_lines_and_reaps_on_timeout() {
+        let dir = TempDir::new().unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", "printf 'line\\n'; /bin/sleep 10 & wait"]);
+        let child = spawn_tool(&mut cmd).unwrap();
+        let start = Instant::now();
+        let report = collect_streamed_logs(child, "test", 5, Duration::from_millis(300)).unwrap();
+        assert!(report.timed_out);
+        assert!(start.elapsed() < Duration::from_secs(4));
+        assert_eq!(report.lines, ["line"]);
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", "printf 'unterminated'; /bin/sleep 10"]);
+        let child = spawn_tool(&mut cmd).unwrap();
+        let capture = capture_pipes(child, 4, Some(1), Duration::from_secs(2)).unwrap();
+        assert!(capture.truncated);
+        assert!(!capture.timed_out);
+        assert_eq!(capture.stdout, b"unte");
+    }
 
     #[test]
     fn plans_macos_xcrun_and_xtoolbox_simctl_arguments() {

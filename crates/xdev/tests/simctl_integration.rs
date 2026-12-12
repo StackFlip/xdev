@@ -407,6 +407,99 @@ fn sim_clone_pair_and_unpair_lifecycle() {
 
 #[cfg(unix)]
 #[test]
+fn sim_retries_boot_and_install_races_without_retrying_permanent_errors() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let app = create_dummy_app(dir.path(), "Demo", "dev.demo").unwrap();
+    let script = mock_simctl_script_body(&state, &state.join("calls")).replace(
+        "case \"$sub\" in",
+        r#"case "$sub" in
+  boot|bootstatus|install)
+    if [ ! -f "$STATE/$sub" ]; then
+      : > "$STATE/$sub"
+      echo "Unable to complete operation in current state: Booting" >&2
+      exit 149
+    fi ;;
+esac
+case "$sub" in"#,
+    );
+    write_executable(&simctl, &script).unwrap();
+    let boot = run_xdev_isolated(
+        &["sim", "boot", IPHONE_26_UDID, "--json"],
+        Some(&simctl),
+        &bin,
+        &home,
+    )
+    .unwrap();
+    assert!(boot.status.success());
+    let install = run_xdev_isolated(
+        &[
+            "sim",
+            "install",
+            IPHONE_26_UDID,
+            app.to_str().unwrap(),
+            "--json",
+        ],
+        Some(&simctl),
+        &bin,
+        &home,
+    )
+    .unwrap();
+    assert!(install.status.success());
+    let failure = run_xdev_isolated(
+        &["sim", "unpair", "bad-usage", "--json"],
+        Some(&simctl),
+        &bin,
+        &home,
+    )
+    .unwrap();
+    assert!(!failure.status.success());
+    let calls = fs::read_to_string(state.join("calls")).unwrap();
+    for operation in ["boot ", "bootstatus ", "install "] {
+        assert_eq!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with(operation))
+                .count(),
+            2
+        );
+    }
+    assert_eq!(calls.matches("unpair bad-usage").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn sim_redacts_credentials_in_successful_logs_launch_and_error_json() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let script = mock_simctl_script_body(&state, &state.join("calls"))
+        .replace("  log)", "  log)\n    printf '%s\\n' 'Authorization: Bearer hidden' '-----BEGIN PRIVATE KEY-----' 'hidden' '-----END PRIVATE KEY-----'")
+        .replace("  launch)", "  launch)\n    echo 'session_token=hidden'")
+        .replace("  unpair)", "  unpair)\n    echo 'Set-Cookie: sid=hidden' >&2");
+    write_executable(&simctl, &script).unwrap();
+    for (args, success) in [
+        (
+            vec!["sim", "logs", IPHONE_26_UDID, "--timeout", "1", "--json"],
+            true,
+        ),
+        (
+            vec!["sim", "launch", IPHONE_26_UDID, "dev.demo", "--json"],
+            true,
+        ),
+        (vec!["sim", "unpair", "bad-usage", "--json"], false),
+    ] {
+        let out = run_xdev_isolated(&args, Some(&simctl), &bin, &home).unwrap();
+        assert_eq!(out.status.success(), success);
+        assert_eq!(out.stderr, [] as [u8; 0]);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let text = json.to_string();
+        assert!(text.contains("[REDACTED]"));
+        assert!(!text.contains("hidden"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn sim_install_launch_transient_retry_and_logs() {
     let dir = TempDir::new().unwrap();
     let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(dir.path()).unwrap();

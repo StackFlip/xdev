@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -16,8 +17,8 @@ use xdev_core::model::{
 };
 
 use crate::dev_client::{DevClientIpaInfo, install_dev_client_ipa_for_device};
-use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_js_runtime};
-use crate::usbmux::detect_lan_ipv4;
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
+use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
 
 /// Default maximum wait time for Metro `/status` readiness before failing launch.
 pub const DEFAULT_METRO_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,10 +40,54 @@ pub enum MetroStatusProbe {
     ListeningOther(String),
 }
 
+/// Keeps the process group alive until the owner closes its private pipe.
+/// The group leader also sees EOF if Ctrl-C terminates xdev without running Drop.
+/// The fixed shell script never interpolates program names or user arguments.
+#[derive(Debug)]
+pub(crate) struct ManagedChild {
+    pub(crate) child: Child,
+    leader: Child,
+}
+
+impl ManagedChild {
+    pub(crate) fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        let mut leader = Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "read -r unused; kill -KILL 0"])
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let group = i32::try_from(leader.id())
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        match group.and_then(|id| cmd.process_group(id).stdin(Stdio::null()).spawn()) {
+            Ok(child) => Ok(Self { child, leader }),
+            Err(err) => {
+                // Child::wait closes the leader's stdin before blocking.
+                drop(retry_interrupted(|| leader.wait()));
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn close_group(&mut self) {
+        drop(retry_interrupted(|| self.leader.wait()));
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.close_group();
+        drop(retry_interrupted(|| self.child.kill()));
+        drop(retry_interrupted(|| self.child.wait()));
+    }
+}
+
 /// Running background dev server managed across simulator/device launch and log tailing.
 #[derive(Debug)]
 pub struct ManagedDevServer {
-    child: Option<Child>,
+    child: Option<ManagedChild>,
     program: PathBuf,
     port: u16,
 }
@@ -55,7 +100,7 @@ impl ManagedDevServer {
     /// Returns [`XdevError`] if spawning the child process fails.
     pub fn spawn_background(plan: &DevServerPlan, json_mode: bool) -> Result<Self, XdevError> {
         let mut cmd = build_dev_server_command(plan, json_mode);
-        let child = cmd.spawn().map_err(|err| {
+        let child = ManagedChild::spawn(&mut cmd).map_err(|err| {
             XdevError::new(
                 ErrorCode::IoError,
                 format!(
@@ -88,14 +133,15 @@ impl ManagedDevServer {
             .unwrap_or_else(Instant::now);
         for _ in 0..READY_POLL_ITERATIONS_MAX {
             self.check_child_alive()?;
-            let probe = probe_metro_status(self.port, Duration::from_millis(250));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let probe = probe_metro_status(self.port, remaining.min(Duration::from_millis(250)));
             let is_ready = match probe {
                 MetroStatusProbe::Ready => true,
                 MetroStatusProbe::ListeningOther(_) => kind == ProjectKind::NitroUi,
                 MetroStatusProbe::NotListening => false,
             };
             if is_ready {
-                return Ok(());
+                return self.check_child_alive();
             }
             let now = Instant::now();
             if now >= deadline {
@@ -108,7 +154,7 @@ impl ManagedDevServer {
                         self.port
                     ),
                 )
-                .with_hint("check Metro logs above or run `xdev start --clear` directly"));
+                .with_hint("run `xdev start --clear` directly"));
             }
             let step = poll_interval.max(Duration::from_millis(1));
             thread::sleep(step.min(deadline.saturating_duration_since(now)));
@@ -132,7 +178,7 @@ impl ManagedDevServer {
         let Some(mut child) = self.child.take() else {
             return Ok(0);
         };
-        let status = child.wait().map_err(|err| {
+        let status = retry_interrupted(|| child.child.wait()).map_err(|err| {
             XdevError::new(
                 ErrorCode::IoError,
                 format!(
@@ -149,10 +195,15 @@ impl ManagedDevServer {
 
     /// Terminates and reaps the child dev server if still running.
     pub fn terminate(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().ok();
-            let _ = child.wait().ok();
-        }
+        self.child = None;
+    }
+
+    pub(crate) fn id(&self) -> Option<u32> {
+        self.child.as_ref().map(|process| process.child.id())
+    }
+
+    pub(crate) fn is_running(&mut self) -> bool {
+        self.check_child_alive().is_ok()
     }
 
     fn check_child_alive(&mut self) -> Result<(), XdevError> {
@@ -162,7 +213,7 @@ impl ManagedDevServer {
                 "dev server child process already terminated",
             ));
         };
-        match child.try_wait() {
+        match retry_interrupted(|| child.child.try_wait()) {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
                 self.child = None;
@@ -174,7 +225,7 @@ impl ManagedDevServer {
                         self.port
                     ),
                 )
-                .with_hint("inspect dev server output above or pass `--no-bundler` to launch offline"))
+                .with_hint("run `xdev start` directly or pass `--no-bundler` to launch offline"))
             }
             Err(err) => {
                 self.terminate();
@@ -200,42 +251,66 @@ impl Drop for ManagedDevServer {
 #[must_use]
 pub fn probe_metro_status(port: u16, timeout: Duration) -> MetroStatusProbe {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) else {
+    let start = Instant::now();
+    let Ok(mut stream) = retry_interrupted(|| {
+        TcpStream::connect_timeout(&addr, timeout.saturating_sub(start.elapsed()))
+    }) else {
         return MetroStatusProbe::NotListening;
     };
-    let _ = stream.set_read_timeout(Some(timeout)).ok();
-    let _ = stream.set_write_timeout(Some(timeout)).ok();
     let req =
         format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
+    if stream
+        .set_write_timeout(Some(timeout.saturating_sub(start.elapsed())))
+        .is_err()
+        || stream.write_all(req.as_bytes()).is_err()
+    {
         return MetroStatusProbe::ListeningOther(String::new());
     }
 
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 512];
-    while buf.len() < STATUS_RESPONSE_BYTES_MAX {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if let Some(slice) = chunk.get(..n) {
-                    buf.extend_from_slice(slice);
-                }
-                if String::from_utf8_lossy(&buf).contains("packager-status:running") {
-                    break;
-                }
+    let mut buf = [0u8; STATUS_RESPONSE_BYTES_MAX];
+    let mut used = 0;
+    while let Some(tail) = buf.get_mut(used..).filter(|tail| !tail.is_empty()) {
+        let result = retry_interrupted(|| {
+            stream.set_read_timeout(Some(timeout.saturating_sub(start.elapsed())))?;
+            stream.read(tail)
+        });
+        let Ok(n) = result else { break };
+        if n == 0 {
+            break;
+        }
+        used = used.saturating_add(n);
+        let response = String::from_utf8_lossy(buf.get(..used).unwrap_or_default());
+        if let Some((headers, body)) = response.split_once("\r\n\r\n") {
+            let mut status = headers.split_ascii_whitespace();
+            if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1"))
+                || status.next() != Some("200")
+            {
+                break;
+            }
+            if body
+                .lines()
+                .any(|line| line.trim() == "packager-status:running")
+            {
+                return MetroStatusProbe::Ready;
             }
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    let first_line = text.lines().next().unwrap_or("").trim();
-    if first_line.starts_with("HTTP/1.")
-        && first_line.contains(" 200")
-        && text.contains("packager-status:running")
-    {
-        MetroStatusProbe::Ready
-    } else {
-        MetroStatusProbe::ListeningOther(first_line.to_owned())
-    }
+    // The port can be owned by any process. Never log arbitrary response text.
+    let response = String::from_utf8_lossy(buf.get(..used).unwrap_or_default());
+    let mut status = response
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    let description = match (status.next(), status.next()) {
+        (Some(version @ ("HTTP/1.0" | "HTTP/1.1")), Some(code))
+            if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            format!("{version} {code}")
+        }
+        _ => "unrecognized response".to_owned(),
+    };
+    MetroStatusProbe::ListeningOther(description)
 }
 
 /// Concrete dev server subprocess plan generated for Linux `xdev start` / Dev Client runs.
@@ -298,6 +373,10 @@ pub fn plan_linux_dev_server(
 pub fn resolve_advertise_host(host_mode: MetroHostMode, env: &EnvSnapshot) -> String {
     if let Some(explicit) = &env.packager_hostname
         && !explicit.trim().is_empty()
+        && explicit
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_:[]".contains(&b))
     {
         return explicit.trim().to_owned();
     }
@@ -484,11 +563,15 @@ fn build_dev_server_command(plan: &DevServerPlan, json_mode: bool) -> Command {
             Stdio::inherit()
         })
         .stdout(if json_mode {
-            child_stderr_stdio()
+            Stdio::null()
         } else {
             Stdio::inherit()
         })
-        .stderr(Stdio::inherit());
+        .stderr(if json_mode {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        });
     for (k, v) in &plan.env_overrides {
         cmd.env(k, v);
     }
@@ -496,6 +579,9 @@ fn build_dev_server_command(plan: &DevServerPlan, json_mode: bool) -> Command {
 }
 
 fn spawn_dev_server(plan: &DevServerPlan, json_mode: bool) -> Result<u8, XdevError> {
+    if json_mode {
+        return ManagedDevServer::spawn_background(plan, true)?.wait_until_exit();
+    }
     let status = build_dev_server_command(plan, json_mode)
         .status()
         .map_err(|err| {
@@ -753,6 +839,60 @@ mod tests {
     }
 
     #[test]
+    fn probe_requires_the_marker_in_the_body_and_never_echoes_untrusted_text() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0; 256];
+            let bytes = socket.read(&mut request).unwrap();
+            assert!(bytes > 0);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 token=hidden\r\nX-Test: packager-status:running\r\n\r\nwarming",
+                )
+                .unwrap();
+        });
+        let result = probe_metro_status(port, Duration::from_secs(2));
+        assert_eq!(
+            result,
+            MetroStatusProbe::ListeningOther("HTTP/1.1 200".to_owned())
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn owner_pipe_eof_stops_the_group_without_running_the_rust_destructor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.current_dir(dir.path()).arg("10");
+        let mut child = ManagedChild::spawn(&mut cmd).unwrap();
+        drop(child.leader.stdin.take());
+        let start = Instant::now();
+        let status = child.child.wait().unwrap();
+        assert!(!status.success());
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn dropping_the_group_closes_inherited_pipes_even_after_the_launcher_exits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.current_dir(dir.path())
+            .args(["-c", "/bin/sleep 15 & echo ready"])
+            .stdout(Stdio::piped());
+        let mut child = ManagedChild::spawn(&mut cmd).unwrap();
+        let mut pipe = child.child.stdout.take().unwrap();
+        assert!(child.child.wait().unwrap().success());
+        drop(child);
+        let mut text = String::new();
+        let start = Instant::now();
+        pipe.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "ready\n");
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn probe_metro_status_detects_ready_other_and_not_listening() {
         use std::net::TcpListener;
 
@@ -790,7 +930,7 @@ mod tests {
         });
         assert_eq!(
             probe_metro_status(other_port, Duration::from_millis(400)),
-            MetroStatusProbe::ListeningOther("HTTP/1.1 503 Service Unavailable".to_owned())
+            MetroStatusProbe::ListeningOther("HTTP/1.1 503".to_owned())
         );
         h2.join().unwrap();
 
