@@ -833,11 +833,7 @@ fn stage_nitro_wrapper_package(
         .is_file()
         .then_some(dev_pkg.as_path());
 
-    let linker_flags = if target.is_simulator() {
-        vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
-    } else {
-        Vec::new()
-    };
+    let linker_flags = nitro_wrapper_linker_flags(target);
     let pkg_swift = render_nitro_ui_wrapper_package_with_linker_flags(
         app_name,
         deployment_target,
@@ -869,6 +865,15 @@ fn stage_nitro_wrapper_package(
     let yml = render_xtool_yml(bundle_id, info_path, None, resources);
     build_root.write_if_changed(&build_root.path().join("xtool.yml"), yml.as_bytes())?;
     Ok(())
+}
+
+fn nitro_wrapper_linker_flags(target: LinuxBuildTarget) -> Vec<String> {
+    let mut flags = vec!["-Xlinker".to_owned(), "-ObjC".to_owned()];
+    if target.is_simulator() {
+        flags.push("-Xlinker".to_owned());
+        flags.push("-adhoc_codesign".to_owned());
+    }
+    flags
 }
 
 fn shell_single_quote(raw: &str) -> String {
@@ -1244,6 +1249,19 @@ mod tests {
         assert_eq!(swift_module_name("NitroUIExample"), "NitroUIExample");
         assert_eq!(swift_module_name("123App"), "_123App");
         assert_eq!(swift_module_name(""), "App");
+        assert_eq!(
+            nitro_wrapper_linker_flags(LinuxBuildTarget::DeviceArm64),
+            vec!["-Xlinker".to_owned(), "-ObjC".to_owned()]
+        );
+        assert_eq!(
+            nitro_wrapper_linker_flags(LinuxBuildTarget::SimulatorX86_64),
+            vec![
+                "-Xlinker".to_owned(),
+                "-ObjC".to_owned(),
+                "-Xlinker".to_owned(),
+                "-adhoc_codesign".to_owned()
+            ]
+        );
 
         let dir = TempDir::new().unwrap();
         let proj = dir.path().join("proj");
@@ -1290,6 +1308,8 @@ mod tests {
         assert!(!staged_src.join("Stale.swift").exists());
         let plist = fs::read_to_string(wrapper.path().join("Info.plist")).unwrap();
         assert!(plist.contains("NitroUI_Example.SceneDelegate"));
+        let pkg = fs::read_to_string(wrapper.path().join("Package.swift")).unwrap();
+        assert!(pkg.contains("linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])]"));
     }
 
     #[cfg(unix)]

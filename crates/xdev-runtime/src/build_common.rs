@@ -946,6 +946,28 @@ pub fn run_xtool_install(
     run_checked_cmd(xtool_bin, &args, cwd, &[("PATH", swift_path)])
 }
 
+fn build_xtool_launch_args(
+    bundle_identifier: &str,
+    device: &DeviceSelector,
+    extra_args: &[&str],
+) -> Option<Vec<String>> {
+    let mut args = vec!["launch".to_owned()];
+    match device {
+        DeviceSelector::Named(udid) => {
+            args.push("--udid".to_owned());
+            args.push(udid.clone());
+        }
+        DeviceSelector::Auto => {}
+        DeviceSelector::GenericBuildOnly => return None,
+    }
+    if !extra_args.is_empty() {
+        args.push("--".to_owned());
+    }
+    args.push(bundle_identifier.to_owned());
+    args.extend(extra_args.iter().map(|arg| (*arg).to_owned()));
+    Some(args)
+}
+
 /// Launches `bundle_identifier` on the selected device via `xtool launch`.
 ///
 /// # Errors
@@ -958,30 +980,41 @@ pub fn run_xtool_launch(
     swift_path: &str,
     extra_args: &[&str],
 ) -> Result<(), XdevError> {
-    let mut args = vec!["launch"];
-    let udid_buf;
-    match device {
-        DeviceSelector::Named(udid) => {
-            udid_buf = udid.clone();
-            args.push("--udid");
-            args.push(&udid_buf);
-        }
-        DeviceSelector::Auto => {}
-        DeviceSelector::GenericBuildOnly => return Ok(()),
-    }
-    if !extra_args.is_empty() {
-        args.push("--");
-    }
-    args.push(bundle_identifier);
-    args.extend(extra_args.iter().copied());
-    run_checked_cmd(xtool_bin, &args, Path::new("."), &[("PATH", swift_path)])
+    let Some(args) = build_xtool_launch_args(bundle_identifier, device, extra_args) else {
+        return Ok(());
+    };
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    run_checked_cmd(
+        xtool_bin,
+        &arg_refs,
+        Path::new("."),
+        &[("PATH", swift_path)],
+    )
+}
+
+fn try_xtool_launch_quiet(
+    xtool_bin: &Path,
+    bundle_identifier: &str,
+    device: &DeviceSelector,
+    swift_path: &str,
+    extra_args: &[&str],
+) -> bool {
+    let Some(args) = build_xtool_launch_args(bundle_identifier, device, extra_args) else {
+        return true;
+    };
+    Command::new(xtool_bin)
+        .args(&args)
+        .env("PATH", swift_path)
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 /// Installs an `.app` or `.ipa` (with bounded retry) and attempts to launch `bundle_identifier`.
 ///
 /// If `xtool launch` fails after a successful install (for example on iOS versions where legacy
-/// `debugserver` over lockdown is unavailable), a warning is written to stderr and `Ok(())` is
-/// returned so the build cache and dev server stay alive.
+/// `debugserver` over lockdown is unavailable or free-team signing rewrote the bundle ID), a clean
+/// note is written to stderr and `Ok(())` is returned so the build cache and dev server stay alive.
 ///
 /// # Errors
 ///
@@ -1017,8 +1050,8 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
 /// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and attempts to launch
 /// `bundle_identifier`.
 ///
-/// If `xtool launch` fails after a successful install, a warning is written to stderr and `Ok(())`
-/// is returned so the build cache and live dev server remain active.
+/// If `xtool launch` fails after a successful install, a clean note is written to stderr and
+/// `Ok(())` is returned so the build cache and live dev server remain active.
 ///
 /// # Errors
 ///
@@ -1044,7 +1077,7 @@ pub fn install_and_launch_app_with_hook(
                 }
                 let launch_bundle_id =
                     resolve_launch_bundle_identifier(artifact_path, bundle_identifier);
-                if let Err(err) = run_xtool_launch(
+                if !try_xtool_launch_quiet(
                     xtool_bin,
                     &launch_bundle_id,
                     device,
@@ -1053,7 +1086,7 @@ pub fn install_and_launch_app_with_hook(
                 ) {
                     let _ = writeln!(
                         std::io::stderr(),
-                        "warning: installed on device, but automatic launch failed ({err}); open the app on your device"
+                        "note: installed on device; open the app on your device (automatic USB launch unavailable)"
                     )
                     .ok();
                 }
@@ -1986,7 +2019,7 @@ mod tests {
         let mock_xtool = dir.path().join("xtool");
         let log_path = dir.path().join("xtool.log");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"launch\" ]; then exit 1; fi\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"launch\" ]; then\n  echo \"Error: Could not find an installed app with bundle ID '$3'\" >&2\n  exit 1\nfi\n",
             log_path.to_string_lossy().replace('\'', "'\\''")
         );
         fs::write(&mock_xtool, script).unwrap();

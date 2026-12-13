@@ -17,7 +17,7 @@ use xdev_core::model::{
 };
 
 use crate::dev_client::{DevClientIpaInfo, install_dev_client_ipa_for_device};
-use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
 
 /// Default maximum wait time for Metro `/status` readiness before failing launch.
@@ -88,6 +88,7 @@ impl Drop for ManagedChild {
 #[derive(Debug)]
 pub struct ManagedDevServer {
     child: Option<ManagedChild>,
+    bonjour: Option<ManagedChild>,
     program: PathBuf,
     port: u16,
 }
@@ -111,9 +112,14 @@ impl ManagedDevServer {
         })?;
         Ok(Self {
             child: Some(child),
+            bonjour: None,
             program: plan.program.clone(),
             port: plan.port,
         })
+    }
+
+    pub(crate) fn attach_bonjour(&mut self, bonjour: Option<ManagedChild>) {
+        self.bonjour = bonjour;
     }
 
     /// Polls `http://127.0.0.1:<port>/status` until Metro reports `packager-status:running`,
@@ -193,8 +199,9 @@ impl ManagedDevServer {
             .unwrap_or(1))
     }
 
-    /// Terminates and reaps the child dev server if still running.
+    /// Terminates and reaps the child dev server and any Bonjour advertiser if still running.
     pub fn terminate(&mut self) {
+        self.bonjour = None;
         self.child = None;
     }
 
@@ -463,6 +470,12 @@ pub fn ensure_dev_server_ready_before_launch(
         DEFAULT_METRO_READY_TIMEOUT,
         DEFAULT_METRO_POLL_INTERVAL,
     )?;
+    server.attach_bonjour(spawn_nitro_bonjour_advertiser(
+        kind,
+        &options.project_dir,
+        plan.port,
+        env,
+    ));
     let _ = writeln!(
         stderr,
         "Metro ready at http://127.0.0.1:{}/status",
@@ -487,6 +500,7 @@ pub fn run_linux_start(
     stderr: &mut dyn Write,
 ) -> Result<u8, XdevError> {
     let plan = build_linux_start_plan(kind, options, probe, env, stderr)?;
+    let _bonjour = spawn_nitro_bonjour_advertiser(kind, &options.project_dir, plan.port, env);
     spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
 }
 
@@ -697,6 +711,44 @@ fn plan_bare_rn_dev_server(
         advertise_host: advertise_host.to_owned(),
         port: options.port,
     }
+}
+
+fn nitro_bonjour_service_name(project_dir: &Path) -> String {
+    let owned_name = project_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::fs::canonicalize(project_dir)
+                .ok()
+                .and_then(|abs| abs.file_name().and_then(|n| n.to_str()).map(str::to_owned))
+        });
+    let raw = owned_name.as_deref().map_or_default(str::trim);
+    if raw.is_empty() {
+        "NitroUI".to_owned()
+    } else if raw.starts_with('-') {
+        format!("NitroUI-{raw}")
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn spawn_nitro_bonjour_advertiser(
+    kind: ProjectKind,
+    project_dir: &Path,
+    port: u16,
+    env: &EnvSnapshot,
+) -> Option<ManagedChild> {
+    if kind != ProjectKind::NitroUi || !cfg!(target_os = "linux") {
+        return None;
+    }
+    let avahi = find_executable_in_env(env, "avahi-publish-service")?;
+    let service_name = nitro_bonjour_service_name(project_dir);
+    let mut cmd = Command::new(avahi);
+    cmd.args(["-f", &service_name, "_nitroui._tcp", &port.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    ManagedChild::spawn(&mut cmd).ok()
 }
 
 fn plan_nitro_ui_dev_server(
@@ -1039,5 +1091,74 @@ mod tests {
             .unwrap_err();
         assert_eq!(t_err.code(), ErrorCode::IoError);
         assert!(t_err.message().contains("timed out"));
+    }
+
+    #[test]
+    fn nitro_bonjour_service_name_handles_normal_leading_dash_and_root() {
+        assert_eq!(
+            nitro_bonjour_service_name(Path::new("/tmp/apps/example")),
+            "example"
+        );
+        assert_eq!(
+            nitro_bonjour_service_name(Path::new("/tmp/apps/-demo")),
+            "NitroUI--demo"
+        );
+        assert_eq!(nitro_bonjour_service_name(Path::new("/")), "NitroUI");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawns_nitro_bonjour_advertiser_only_for_nitro_ui_when_avahi_present() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("example");
+        let bin_dir = dir.path().join("bin");
+        let empty_bin = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+
+        let log_file = dir.path().join("avahi.args");
+        let avahi = bin_dir.join("avahi-publish-service");
+        let quoted_log = format!("'{}'", log_file.to_string_lossy().replace('\'', "'\\''"));
+        let script =
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {quoted_log}\nexec /bin/sleep 30\n");
+        std::fs::write(&avahi, script).unwrap();
+        std::fs::set_permissions(&avahi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_with_avahi = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+        let env_without_avahi = EnvSnapshot {
+            path: empty_bin.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+
+        assert!(
+            spawn_nitro_bonjour_advertiser(ProjectKind::Expo, &proj, 8081, &env_with_avahi)
+                .is_none()
+        );
+        assert!(
+            spawn_nitro_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, &env_without_avahi)
+                .is_none()
+        );
+
+        let guard =
+            spawn_nitro_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, &env_with_avahi)
+                .expect("avahi advertiser should spawn");
+        let mut logged = String::new();
+        for _ in 0..50 {
+            if let Ok(content) = std::fs::read_to_string(&log_file)
+                && !content.is_empty()
+            {
+                logged = content;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(logged.trim(), "-f example _nitroui._tcp 8081");
+        drop(guard);
     }
 }

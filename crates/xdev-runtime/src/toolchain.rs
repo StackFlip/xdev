@@ -863,6 +863,11 @@ fn find_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn find_executable_in_env(env: &EnvSnapshot, name: &str) -> Option<PathBuf> {
+    let dirs = build_search_dirs(env);
+    find_in_dirs(&dirs, name)
+}
+
 fn find_swift_binary(search_dirs: &[PathBuf], home: Option<&Path>) -> Option<PathBuf> {
     if let Some(found) = find_in_dirs(search_dirs, "swift") {
         return Some(found);
