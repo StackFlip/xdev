@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -976,11 +977,15 @@ pub fn run_xtool_launch(
     run_checked_cmd(xtool_bin, &args, Path::new("."), &[("PATH", swift_path)])
 }
 
-/// Installs an `.app` or `.ipa` (with bounded retry) and launches `bundle_identifier`.
+/// Installs an `.app` or `.ipa` (with bounded retry) and attempts to launch `bundle_identifier`.
+///
+/// If `xtool launch` fails after a successful install (for example on iOS versions where legacy
+/// `debugserver` over lockdown is unavailable), a warning is written to stderr and `Ok(())` is
+/// returned so the build cache and dev server stay alive.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if installation or launch fails.
+/// Returns [`XdevError`] if installation fails.
 pub fn install_and_launch_app(
     xtool_bin: &Path,
     artifact_path: &Path,
@@ -1009,11 +1014,15 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-/// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and launches `bundle_identifier`.
+/// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and attempts to launch
+/// `bundle_identifier`.
+///
+/// If `xtool launch` fails after a successful install, a warning is written to stderr and `Ok(())`
+/// is returned so the build cache and live dev server remain active.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if installation, `before_launch`, or launch fails.
+/// Returns [`XdevError`] if installation or `before_launch` fails.
 pub fn install_and_launch_app_with_hook(
     xtool_bin: &Path,
     artifact_path: &Path,
@@ -1035,13 +1044,20 @@ pub fn install_and_launch_app_with_hook(
                 }
                 let launch_bundle_id =
                     resolve_launch_bundle_identifier(artifact_path, bundle_identifier);
-                return run_xtool_launch(
+                if let Err(err) = run_xtool_launch(
                     xtool_bin,
                     &launch_bundle_id,
                     device,
                     swift_path,
                     launch_args,
-                );
+                ) {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "warning: installed on device, but automatic launch failed ({err}); open the app on your device"
+                    )
+                    .ok();
+                }
+                return Ok(());
             }
             Err(err) => last_err = Some(err),
         }
@@ -1952,5 +1968,50 @@ mod tests {
                 "launch -- XTL-TEAM123.com.example.Demo -NitroUIDevServerURL http://127.0.0.1:8081"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_launch_warns_and_succeeds_when_usb_launch_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>",
+        )
+        .unwrap();
+
+        let mock_xtool = dir.path().join("xtool");
+        let log_path = dir.path().join("xtool.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"launch\" ]; then exit 1; fi\n",
+            log_path.to_string_lossy().replace('\'', "'\\''")
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut hook_ran = false;
+        let mut hook = || {
+            hook_ran = true;
+            Ok(())
+        };
+        install_and_launch_app_with_hook(
+            &mock_xtool,
+            &app_dir,
+            "com.example.Demo",
+            &DeviceSelector::Auto,
+            "",
+            &["-NitroUIDevServerURL", "http://127.0.0.1:8081"],
+            Some(&mut hook),
+        )
+        .unwrap();
+        assert!(hook_ran);
+        let logged = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("install "));
+        assert!(lines[1].starts_with("launch "));
     }
 }

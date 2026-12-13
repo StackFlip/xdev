@@ -26,7 +26,7 @@ use crate::build_common::{
     install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, prepend_swift_path, require_bundle, reset_generated,
     resolve_build_root, resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
-    run_xtool_build_for_triple, run_xtool_build_signed, run_xtool_dev_run, verify_rpath_for_target,
+    run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
@@ -623,7 +623,6 @@ fn install_nitro_artifact(
         );
     }
     if let Some(url) = dev_server_url {
-        run_xtool_build_signed(xtool_bin, wrapper_dir, swift_path, options.configuration)?;
         install_and_launch_app_with_hook(
             xtool_bin,
             built_app_path,
