@@ -1000,6 +1000,15 @@ pub fn install_and_launch_app(
     )
 }
 
+fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> String {
+    let resolved = resolve_install_artifact_path(artifact_path, None);
+    read_prebuilt_bundle_metadata(&resolved)
+        .ok()
+        .map(|(_, bundle_id)| bundle_id)
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 /// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and launches `bundle_identifier`.
 ///
 /// # Errors
@@ -1024,9 +1033,11 @@ pub fn install_and_launch_app_with_hook(
                 if let Some(hook) = before_launch {
                     hook()?;
                 }
+                let launch_bundle_id =
+                    resolve_launch_bundle_identifier(artifact_path, bundle_identifier);
                 return run_xtool_launch(
                     xtool_bin,
-                    bundle_identifier,
+                    &launch_bundle_id,
                     device,
                     swift_path,
                     launch_args,
@@ -1884,5 +1895,62 @@ mod tests {
         hit.fingerprint = "other".into();
         assert!(!cache_matches_target(&hit, &build, SimulatorArm64));
         assert!(cache_app_path(&build, "abc", "../Demo").is_err());
+    }
+
+    #[test]
+    fn install_and_launch_uses_signed_bundle_identifier_from_app_plist() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>XTL-TEAM123.com.example.Demo</string>
+  <key>CFBundleExecutable</key><string>Demo</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            resolve_launch_bundle_identifier(&app_dir, "com.example.Demo"),
+            "XTL-TEAM123.com.example.Demo"
+        );
+        assert_eq!(
+            resolve_launch_bundle_identifier(&dir.path().join("missing.app"), "com.example.Demo"),
+            "com.example.Demo"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mock_xtool = dir.path().join("xtool");
+            let log_path = dir.path().join("xtool.log");
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                log_path.to_string_lossy().replace('\'', "'\\''")
+            );
+            fs::write(&mock_xtool, script).unwrap();
+            fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+
+            install_and_launch_app_with_hook(
+                &mock_xtool,
+                &app_dir,
+                "com.example.Demo",
+                &DeviceSelector::Auto,
+                "",
+                &["-NitroUIDevServerURL", "http://127.0.0.1:8081"],
+                None,
+            )
+            .unwrap();
+            let logged = fs::read_to_string(&log_path).unwrap();
+            let lines: Vec<&str> = logged.lines().collect();
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].starts_with("install "));
+            assert_eq!(
+                lines[1],
+                "launch -- XTL-TEAM123.com.example.Demo -NitroUIDevServerURL http://127.0.0.1:8081"
+            );
+        }
     }
 }
