@@ -1,7 +1,7 @@
 //! Linux Metro and NitroUI dev server orchestration and `--dev-client <ipa>` fast-path (ADR-003).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{IsTerminal as _, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -84,24 +84,73 @@ impl Drop for ManagedChild {
     }
 }
 
+#[derive(Debug)]
+enum DevServerProcess {
+    Background(ManagedChild),
+    Interactive(Child),
+}
+
+impl DevServerProcess {
+    fn child_mut(&mut self) -> &mut Child {
+        match self {
+            Self::Background(managed) => &mut managed.child,
+            Self::Interactive(child) => child,
+        }
+    }
+
+    fn id(&self) -> u32 {
+        match self {
+            Self::Background(managed) => managed.child.id(),
+            Self::Interactive(child) => child.id(),
+        }
+    }
+}
+
+impl Drop for DevServerProcess {
+    fn drop(&mut self) {
+        if let Self::Interactive(child) = self {
+            drop(retry_interrupted(|| child.kill()));
+            drop(retry_interrupted(|| child.wait()));
+        }
+    }
+}
+
 /// Running background dev server managed across simulator/device launch and log tailing.
 #[derive(Debug)]
 pub struct ManagedDevServer {
-    child: Option<ManagedChild>,
+    child: Option<DevServerProcess>,
     bonjour: Option<ManagedChild>,
     program: PathBuf,
     port: u16,
 }
 
 impl ManagedDevServer {
-    /// Spawns a dev server subprocess in the background using [`DevServerPlan`].
+    /// Spawns a dev server subprocess in the background (or interactively when `stdin` is a TTY
+    /// and `json_mode` is `false`) using [`DevServerPlan`].
     ///
     /// # Errors
     ///
     /// Returns [`XdevError`] if spawning the child process fails.
     pub fn spawn_background(plan: &DevServerPlan, json_mode: bool) -> Result<Self, XdevError> {
+        Self::spawn_with_tty(
+            plan,
+            json_mode,
+            !json_mode && std::io::stdin().is_terminal(),
+        )
+    }
+
+    fn spawn_with_tty(
+        plan: &DevServerPlan,
+        json_mode: bool,
+        interactive_tty: bool,
+    ) -> Result<Self, XdevError> {
         let mut cmd = build_dev_server_command(plan, json_mode);
-        let child = ManagedChild::spawn(&mut cmd).map_err(|err| {
+        let child_res = if !json_mode && interactive_tty {
+            cmd.spawn().map(DevServerProcess::Interactive)
+        } else {
+            ManagedChild::spawn(&mut cmd).map(DevServerProcess::Background)
+        };
+        let child = child_res.map_err(|err| {
             XdevError::new(
                 ErrorCode::IoError,
                 format!(
@@ -184,7 +233,7 @@ impl ManagedDevServer {
         let Some(mut child) = self.child.take() else {
             return Ok(0);
         };
-        let status = retry_interrupted(|| child.child.wait()).map_err(|err| {
+        let status = retry_interrupted(|| child.child_mut().wait()).map_err(|err| {
             XdevError::new(
                 ErrorCode::IoError,
                 format!(
@@ -206,7 +255,7 @@ impl ManagedDevServer {
     }
 
     pub(crate) fn id(&self) -> Option<u32> {
-        self.child.as_ref().map(|process| process.child.id())
+        self.child.as_ref().map(DevServerProcess::id)
     }
 
     pub(crate) fn is_running(&mut self) -> bool {
@@ -220,7 +269,7 @@ impl ManagedDevServer {
                 "dev server child process already terminated",
             ));
         };
-        match retry_interrupted(|| child.child.try_wait()) {
+        match retry_interrupted(|| child.child_mut().try_wait()) {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
                 self.child = None;
@@ -1160,5 +1209,40 @@ mod tests {
         }
         assert_eq!(logged.trim(), "-f example _nitroui._tcp 8081");
         drop(guard);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_dev_server_selects_interactive_mode_only_for_human_tty() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let plan = DevServerPlan {
+            program: PathBuf::from("/bin/sh"),
+            args: args(&["-c", "sleep 30"]),
+            cwd: dir.path().to_path_buf(),
+            env_overrides: BTreeMap::new(),
+            advertise_host: "127.0.0.1".to_owned(),
+            port: 0,
+        };
+
+        let interactive = ManagedDevServer::spawn_with_tty(&plan, false, true).unwrap();
+        assert!(matches!(
+            interactive.child,
+            Some(DevServerProcess::Interactive(_))
+        ));
+        drop(interactive);
+
+        let json_mode = ManagedDevServer::spawn_with_tty(&plan, true, true).unwrap();
+        assert!(matches!(
+            json_mode.child,
+            Some(DevServerProcess::Background(_))
+        ));
+        drop(json_mode);
+
+        let non_tty = ManagedDevServer::spawn_with_tty(&plan, false, false).unwrap();
+        assert!(matches!(
+            non_tty.child,
+            Some(DevServerProcess::Background(_))
+        ));
+        drop(non_tty);
     }
 }
