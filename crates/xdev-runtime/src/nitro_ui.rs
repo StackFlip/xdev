@@ -342,7 +342,12 @@ fn prepare_nitro_build_session<'a>(
         target,
         sim_install,
         fingerprint,
-        swift_path: prepend_swift_path(swift_bin, &env.path),
+        swift_path: prepare_nitro_swift_path(
+            &root,
+            swift_bin,
+            probe.swift_cpp_include.as_deref(),
+            &env.path,
+        )?,
         should_install,
         dev_server_url: nitro_dev_server_url(options, packager_host.as_deref()),
     })
@@ -478,6 +483,7 @@ fn prepare_nitro_runtime_resources(
     bun_bin: &Path,
 ) -> Result<Vec<String>, XdevError> {
     reset_generated(wrapper_root, "Resources")?;
+    reset_generated(wrapper_root, "Assets")?;
     if options.configuration != BuildConfiguration::Release
         && options.bundler != BundlerPolicy::Skip
     {
@@ -486,6 +492,9 @@ fn prepare_nitro_runtime_resources(
     let res_root = wrapper_root.open_subdir(Path::new("Resources"))?;
     let bundle_out = res_root.assert_contained(Path::new("main.hbc"))?;
     let out_str = bundle_out.to_string_lossy().into_owned();
+    let assets_root = wrapper_root.open_subdir(Path::new("Assets"))?;
+    let asset_catalog = assets_root.assert_contained(Path::new("NitroUIImages.xcassets"))?;
+    let asset_catalog_str = asset_catalog.to_string_lossy().into_owned();
     let mut args = vec![
         "run",
         "nitro-ui",
@@ -494,6 +503,8 @@ fn prepare_nitro_runtime_resources(
         "ios",
         "--output",
         &out_str,
+        "--asset-catalog",
+        &asset_catalog_str,
     ];
     if options.configuration == BuildConfiguration::Release {
         args.push("--release");
@@ -861,6 +872,94 @@ fn stage_nitro_wrapper_package(
     Ok(())
 }
 
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn prepare_nitro_swift_path(
+    build_root: &SafeOutputRoot,
+    swift_bin: &Path,
+    swift_cpp_include: Option<&Path>,
+    existing_path: &str,
+) -> Result<String, XdevError> {
+    let base_path = prepend_swift_path(swift_bin, existing_path);
+    let Some(include_dir) = swift_cpp_include else {
+        return Ok(base_path);
+    };
+    let shims_parent = build_root.open_subdir(Path::new("shims"))?;
+    let shim_root = shims_parent.open_subdir(Path::new("nitro-ui"))?;
+    let quoted_swift = shell_single_quote(&swift_bin.to_string_lossy());
+    let quoted_base_path = shell_single_quote(&base_path);
+    let inc_flag = shell_single_quote(&format!("-I{}", include_dir.display()));
+    let injected = format!("-Xcc {inc_flag} -Xcxx {inc_flag} -Xswiftc -Xcc -Xswiftc {inc_flag}");
+    let swift_shim = format!(
+        "#!/bin/sh\nexport PATH={quoted_base_path}\nif [ \"${{1:-}}\" = \"build\" ]; then\n  shift\n  exec {quoted_swift} build {injected} \"$@\"\nfi\nexec {quoted_swift} \"$@\"\n"
+    );
+    let swift_build_shim = format!(
+        "#!/bin/sh\nexport PATH={quoted_base_path}\nexec {quoted_swift} build {injected} \"$@\"\n"
+    );
+    write_executable_shim(&shim_root, "swift", &swift_shim)?;
+    write_executable_shim(&shim_root, "swift-build", &swift_build_shim)?;
+    Ok(format!("{}:{base_path}", shim_root.path().display()))
+}
+
+fn write_executable_shim(
+    root: &SafeOutputRoot,
+    name: &str,
+    content: &str,
+) -> Result<PathBuf, XdevError> {
+    let path = root.write_if_changed(Path::new(name), content.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+            .map_err(|err| XdevError::io(&path, &err))?;
+    }
+    Ok(path)
+}
+
+fn swift_module_name(app_name: &str) -> String {
+    let sanitized: String = app_name
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    if sanitized.is_empty() {
+        return "App".to_owned();
+    }
+    if sanitized.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return format!("_{sanitized}");
+    }
+    sanitized
+}
+
+fn copy_nitro_swift_sources(
+    build_root: &SafeOutputRoot,
+    source_dir: &Path,
+    app_name: &str,
+) -> Result<(), XdevError> {
+    let entries = fs::read_dir(source_dir).map_err(|err| XdevError::io(source_dir, &err))?;
+    let mut files = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| XdevError::io(source_dir, &err))?;
+        let path = entry.path();
+        let is_regular = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+        let is_swift = path.extension().and_then(|ext| ext.to_str()) == Some("swift");
+        if is_regular && is_swift {
+            files.push(path);
+        }
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    for src in files {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let bytes = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
+        let dst = build_root.path().join("Sources").join(app_name).join(name);
+        build_root.write_if_changed(&dst, &bytes)?;
+    }
+    Ok(())
+}
+
 fn stage_nitro_app_delegate(
     build_root: &SafeOutputRoot,
     project_dir: &Path,
@@ -883,17 +982,24 @@ fn stage_nitro_app_delegate(
         candidates.insert(0, project_dir.join(parent).join("AppDelegate.swift"));
     }
 
-    let bytes = match candidates.into_iter().find(|p| p.is_file()) {
-        Some(path) => fs::read(&path).map_err(|err| XdevError::io(&path, &err))?,
-        None if has_dev_pkg => DEFAULT_NITRO_APP_DELEGATE_DEV.as_bytes().to_vec(),
-        None => DEFAULT_NITRO_APP_DELEGATE_PROD.as_bytes().to_vec(),
+    reset_generated(build_root, "Sources")?;
+    if let Some(app_delegate) = candidates.into_iter().find(|p| p.is_file())
+        && let Some(source_dir) = app_delegate.parent()
+    {
+        return copy_nitro_swift_sources(build_root, source_dir, app_name);
+    }
+
+    let bytes = if has_dev_pkg {
+        DEFAULT_NITRO_APP_DELEGATE_DEV.as_bytes()
+    } else {
+        DEFAULT_NITRO_APP_DELEGATE_PROD.as_bytes()
     };
     let dst = build_root
         .path()
         .join("Sources")
         .join(app_name)
         .join("AppDelegate.swift");
-    build_root.write_if_changed(&dst, &bytes)?;
+    build_root.write_if_changed(&dst, bytes)?;
     Ok(())
 }
 
@@ -916,7 +1022,10 @@ fn stage_nitro_info_plist(
     let vars = BTreeMap::from([
         ("DEVELOPMENT_LANGUAGE".to_owned(), "en".to_owned()),
         ("EXECUTABLE_NAME".to_owned(), app_name.to_owned()),
-        ("PRODUCT_MODULE_NAME".to_owned(), app_name.to_owned()),
+        (
+            "PRODUCT_MODULE_NAME".to_owned(),
+            swift_module_name(app_name),
+        ),
         ("PRODUCT_BUNDLE_IDENTIFIER".to_owned(), bundle_id.to_owned()),
         ("PRODUCT_NAME".to_owned(), app_name.to_owned()),
         ("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned()),
@@ -1065,5 +1174,174 @@ mod tests {
 
         strip_stale_nitro_hbc_in_app(&app_dir).unwrap();
         assert!(!app_dir.join("main.hbc").exists());
+    }
+
+    #[test]
+    fn prepares_nitro_swift_shim_injecting_bridging_include() {
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let bin_dir = dir.path().join("swift-bin");
+        let inc_dir = dir.path().join("swift include");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&inc_dir).unwrap();
+        let mock_swift = bin_dir.join("swift");
+        let log_file = dir.path().join("swift.args");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
+            shell_single_quote(&log_file.to_string_lossy())
+        );
+        fs::write(&mock_swift, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let no_inc = prepare_nitro_swift_path(&root, &mock_swift, None, "/usr/bin").unwrap();
+        assert_eq!(no_inc, format!("{}:/usr/bin", bin_dir.display()));
+        assert!(!root.path().join("shims/nitro-ui/swift").exists());
+
+        let with_inc =
+            prepare_nitro_swift_path(&root, &mock_swift, Some(&inc_dir), "/usr/bin").unwrap();
+        let shim_dir = root.path().join("shims/nitro-ui");
+        assert!(with_inc.starts_with(&format!("{}:", shim_dir.display())));
+        let shim = shim_dir.join("swift");
+        let build_shim = shim_dir.join("swift-build");
+        assert!(shim.is_file() && build_shim.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::process::Command;
+            assert!(
+                Command::new(&shim)
+                    .arg("--version")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let b = Command::new(&shim)
+                .args(["build", "-c", "debug"])
+                .status()
+                .unwrap();
+            assert!(b.success());
+            let sb = Command::new(&build_shim)
+                .args(["-c", "release"])
+                .status()
+                .unwrap();
+            assert!(sb.success());
+            let logged = fs::read_to_string(&log_file).unwrap();
+            let lines: Vec<&str> = logged.lines().collect();
+            let inc_str = format!("-I{}", inc_dir.display());
+            assert_eq!(lines[0], "--version");
+            assert!(lines[1].starts_with("build -Xcc ") && lines[1].contains(&inc_str));
+            assert!(lines[1].contains("-Xswiftc -Xcc -Xswiftc") && lines[1].ends_with("-c debug"));
+            assert!(lines[2].starts_with("build -Xcc ") && lines[2].ends_with("-c release"));
+        }
+    }
+
+    #[test]
+    fn stages_nitro_sibling_swift_files_and_sanitizes_module_name() {
+        assert_eq!(swift_module_name("NitroUI Example"), "NitroUI_Example");
+        assert_eq!(swift_module_name("NitroUIExample"), "NitroUIExample");
+        assert_eq!(swift_module_name("123App"), "_123App");
+        assert_eq!(swift_module_name(""), "App");
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let app_src = proj.join("NitroUI Example");
+        fs::create_dir_all(proj.join(".nitro/app")).unwrap();
+        fs::write(proj.join(".nitro/app/Package.swift"), "// stub").unwrap();
+        fs::create_dir_all(&app_src).unwrap();
+        fs::write(app_src.join("AppDelegate.swift"), "// app delegate").unwrap();
+        fs::write(app_src.join("SceneDelegate.swift"), "// scene delegate").unwrap();
+        fs::write(app_src.join("Helper.swift"), "// helper").unwrap();
+        fs::write(app_src.join("Notes.txt"), "skip me").unwrap();
+        fs::write(
+            app_src.join("Info.plist"),
+            "<plist version=\"1.0\"><dict><key>Del</key><string>$(PRODUCT_MODULE_NAME).SceneDelegate</string></dict></plist>",
+        )
+        .unwrap();
+
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        fs::create_dir_all(wrapper.path().join("Sources/NitroUI Example")).unwrap();
+        fs::write(
+            wrapper.path().join("Sources/NitroUI Example/Stale.swift"),
+            "x",
+        )
+        .unwrap();
+
+        stage_nitro_wrapper_package(
+            &wrapper,
+            &proj,
+            "NitroUI Example",
+            "com.example.NitroUI",
+            "16.0",
+            LinuxBuildTarget::DeviceArm64,
+            Some("NitroUI Example/Info.plist"),
+            8081,
+            &[],
+        )
+        .unwrap();
+
+        let staged_src = wrapper.path().join("Sources/NitroUI Example");
+        assert!(staged_src.join("AppDelegate.swift").is_file());
+        assert!(staged_src.join("SceneDelegate.swift").is_file());
+        assert!(staged_src.join("Helper.swift").is_file());
+        assert!(!staged_src.join("Notes.txt").exists());
+        assert!(!staged_src.join("Stale.swift").exists());
+        let plist = fs::read_to_string(wrapper.path().join("Info.plist")).unwrap();
+        assert!(plist.contains("NitroUI_Example.SceneDelegate"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_nitro_runtime_resources_passes_asset_catalog() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("wrapper")).unwrap();
+        let bun = dir.path().join("bun");
+        let args_log = dir.path().join("bun.args");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nout=''\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--output\" ]; then out=\"$2\"; shift 2; continue; fi\n  shift\ndone\nmkdir -p \"$(dirname \"$out\")\"\nprintf 'hbc' > \"$out\"\n",
+            shell_single_quote(&args_log.to_string_lossy())
+        );
+        fs::write(&bun, script).unwrap();
+        fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut opts = RunIosOptions {
+            project_dir: dir.path().to_path_buf(),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: 8081,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: xdev_core::model::BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Skip,
+            rebundle: xdev_core::model::RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: xdev_core::model::OutputFormat::Json,
+        };
+        assert_eq!(
+            prepare_nitro_runtime_resources(&opts, &wrapper, &bun).unwrap(),
+            vec!["Resources/main.hbc".to_owned()]
+        );
+        opts.configuration = BuildConfiguration::Release;
+        opts.bundler = BundlerPolicy::Start;
+        assert_eq!(
+            prepare_nitro_runtime_resources(&opts, &wrapper, &bun).unwrap(),
+            vec!["Resources/main.hbc".to_owned()]
+        );
+
+        let logged = fs::read_to_string(&args_log).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        let cat = wrapper.path().join("Assets/NitroUIImages.xcassets");
+        let cat_arg = format!("--asset-catalog {}", cat.display());
+        assert!(lines[0].contains(&cat_arg) && !lines[0].contains("--release"));
+        assert!(lines[1].contains(&cat_arg) && lines[1].contains("--release"));
     }
 }
