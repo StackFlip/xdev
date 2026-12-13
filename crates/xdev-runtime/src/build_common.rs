@@ -992,29 +992,83 @@ pub fn run_xtool_launch(
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum UsbLaunchOutcome {
+    Launched,
+    UnavailableExpected,
+    FailedUnexpected(String),
+}
+
+fn truncate_launch_detail(raw: &str) -> String {
+    raw.trim().chars().take(200).collect()
+}
+
+fn classify_xtool_launch_failure(
+    stderr: &[u8],
+    stdout: &[u8],
+    status_code: Option<i32>,
+) -> UsbLaunchOutcome {
+    let err_text = String::from_utf8_lossy(stderr);
+    let out_text = String::from_utf8_lossy(stdout);
+    let mut first_error = None;
+    let mut first_meaningful = None;
+
+    for raw_line in err_text.lines().chain(out_text.lines()) {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("could not find an installed app with bundle id")
+            || lower.contains("debugserver")
+            || lower.contains("lockdown")
+        {
+            return UsbLaunchOutcome::UnavailableExpected;
+        }
+        if line.starts_with("Error:") && first_error.is_none() {
+            first_error = Some(truncate_launch_detail(line));
+        } else if line != "Waiting for device to be connected..." && first_meaningful.is_none() {
+            first_meaningful = Some(truncate_launch_detail(line));
+        }
+    }
+
+    let detail = first_error.or(first_meaningful).unwrap_or_else(|| {
+        status_code.map_or_else(
+            || "terminated by signal".to_owned(),
+            |code| format!("exit code {code}"),
+        )
+    });
+    UsbLaunchOutcome::FailedUnexpected(detail)
+}
+
 fn try_xtool_launch_quiet(
     xtool_bin: &Path,
     bundle_identifier: &str,
     device: &DeviceSelector,
     swift_path: &str,
     extra_args: &[&str],
-) -> bool {
+) -> UsbLaunchOutcome {
     let Some(args) = build_xtool_launch_args(bundle_identifier, device, extra_args) else {
-        return true;
+        return UsbLaunchOutcome::Launched;
     };
-    Command::new(xtool_bin)
+    match Command::new(xtool_bin)
         .args(&args)
         .env("PATH", swift_path)
         .stdin(Stdio::null())
         .output()
-        .is_ok_and(|out| out.status.success())
+    {
+        Ok(out) if out.status.success() => UsbLaunchOutcome::Launched,
+        Ok(out) => classify_xtool_launch_failure(&out.stderr, &out.stdout, out.status.code()),
+        Err(err) => UsbLaunchOutcome::FailedUnexpected(truncate_launch_detail(&err.to_string())),
+    }
 }
 
 /// Installs an `.app` or `.ipa` (with bounded retry) and attempts to launch `bundle_identifier`.
 ///
-/// If `xtool launch` fails after a successful install (for example on iOS versions where legacy
-/// `debugserver` over lockdown is unavailable or free-team signing rewrote the bundle ID), a clean
-/// note is written to stderr and `Ok(())` is returned so the build cache and dev server stay alive.
+/// If `xtool launch` fails due to expected USB launch restrictions (for example missing bundle ID
+/// after free-team prefixing or unavailable lockdown `debugserver`), a clean note is written to
+/// stderr; unexpected `xtool launch` failures emit a warning. Returns `Ok(())` once installation
+/// succeeds so the build cache and dev server stay alive.
 ///
 /// # Errors
 ///
@@ -1050,8 +1104,9 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
 /// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and attempts to launch
 /// `bundle_identifier`.
 ///
-/// If `xtool launch` fails after a successful install, a clean note is written to stderr and
-/// `Ok(())` is returned so the build cache and live dev server remain active.
+/// Expected USB launch restrictions emit a clean note to stderr while unexpected `xtool launch`
+/// failures emit a warning; returns `Ok(())` once installation succeeds so the build cache and live
+/// dev server remain active.
 ///
 /// # Errors
 ///
@@ -1077,18 +1132,28 @@ pub fn install_and_launch_app_with_hook(
                 }
                 let launch_bundle_id =
                     resolve_launch_bundle_identifier(artifact_path, bundle_identifier);
-                if !try_xtool_launch_quiet(
+                match try_xtool_launch_quiet(
                     xtool_bin,
                     &launch_bundle_id,
                     device,
                     swift_path,
                     launch_args,
                 ) {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "note: installed on device; open the app on your device (automatic USB launch unavailable)"
-                    )
-                    .ok();
+                    UsbLaunchOutcome::Launched => {}
+                    UsbLaunchOutcome::UnavailableExpected => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "note: installed on device; open the app on your device (automatic USB launch unavailable)"
+                        )
+                        .ok();
+                    }
+                    UsbLaunchOutcome::FailedUnexpected(detail) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "warning: installed on device, but automatic USB launch failed ({detail}); open the app on your device"
+                        )
+                        .ok();
+                    }
                 }
                 return Ok(());
             }
@@ -2046,5 +2111,33 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("install "));
         assert!(lines[1].starts_with("launch "));
+    }
+
+    #[test]
+    fn classifies_expected_usb_launch_restrictions_vs_unexpected_failures() {
+        assert_eq!(
+            classify_xtool_launch_failure(
+                b"Waiting for device to be connected...\nError: Could not find an installed app with bundle ID 'com.example.Demo'\n",
+                b"",
+                Some(1),
+            ),
+            UsbLaunchOutcome::UnavailableExpected
+        );
+        assert_eq!(
+            classify_xtool_launch_failure(b"Error: lockdownd denied debugserver\n", b"", Some(1)),
+            UsbLaunchOutcome::UnavailableExpected
+        );
+        assert_eq!(
+            classify_xtool_launch_failure(
+                b"Waiting for device to be connected...\nError: invalid --udid value\n",
+                b"",
+                Some(1),
+            ),
+            UsbLaunchOutcome::FailedUnexpected("Error: invalid --udid value".to_owned())
+        );
+        assert_eq!(
+            classify_xtool_launch_failure(b"", b"", Some(2)),
+            UsbLaunchOutcome::FailedUnexpected("exit code 2".to_owned())
+        );
     }
 }

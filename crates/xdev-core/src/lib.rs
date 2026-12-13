@@ -27,3 +27,4 @@ pub mod podspec;
 pub mod release;
 pub mod simctl;
 pub mod spm_config;
+pub mod storyboard;

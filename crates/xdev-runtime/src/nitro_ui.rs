@@ -19,6 +19,7 @@ use xdev_core::model::{
 use xdev_core::overlay::{SafeOutputRoot, render_xtool_yml};
 use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::prepare_ios_info_plist;
+use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
@@ -795,6 +796,27 @@ fn resolve_nitro_xcode_metadata(
     Ok((app_name, bundle_id, deployment, info_plist))
 }
 
+fn resolve_nitro_deps(
+    project_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>, Option<PathBuf>), XdevError> {
+    let nitro_app_pkg = project_dir.join(".nitro/app");
+    if !nitro_app_pkg.join("Package.swift").is_file() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "missing generated NitroUI Swift package at {}",
+                nitro_app_pkg.display()
+            ),
+        )
+        .with_hint("run `bun run nitro-ui prepare` inside the NitroUI project first"));
+    }
+    let rt_pkg = project_dir.join(".nitro/native/nitro-ui-runtime");
+    let dev_pkg = project_dir.join(".nitro/native/nitro-ui-dev");
+    let rt_opt = rt_pkg.join("Package.swift").is_file().then_some(rt_pkg);
+    let dev_opt = dev_pkg.join("Package.swift").is_file().then_some(dev_pkg);
+    Ok((nitro_app_pkg, rt_opt, dev_opt))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "stages NitroUI Package.swift, AppDelegate.swift, Info.plist, and xtool.yml"
@@ -810,36 +832,14 @@ fn stage_nitro_wrapper_package(
     port: u16,
     resources: &[String],
 ) -> Result<(), XdevError> {
-    let nitro_app_pkg = project_dir.join(".nitro/app");
-    if !nitro_app_pkg.join("Package.swift").is_file() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!(
-                "missing generated NitroUI Swift package at {}",
-                nitro_app_pkg.display()
-            ),
-        )
-        .with_hint("run `bun run nitro-ui prepare` inside the NitroUI project first"));
-    }
-
-    let rt_pkg = project_dir.join(".nitro/native/nitro-ui-runtime");
-    let dev_pkg = project_dir.join(".nitro/native/nitro-ui-dev");
-    let rt_opt = rt_pkg
-        .join("Package.swift")
-        .is_file()
-        .then_some(rt_pkg.as_path());
-    let dev_opt = dev_pkg
-        .join("Package.swift")
-        .is_file()
-        .then_some(dev_pkg.as_path());
-
+    let (nitro_app_pkg, rt_opt, dev_opt) = resolve_nitro_deps(project_dir)?;
     let linker_flags = nitro_wrapper_linker_flags(target);
     let pkg_swift = render_nitro_ui_wrapper_package_with_linker_flags(
         app_name,
         deployment_target,
         &nitro_app_pkg,
-        rt_opt,
-        dev_opt,
+        rt_opt.as_deref(),
+        dev_opt.as_deref(),
         &linker_flags,
     );
     build_root.write_if_changed(
@@ -861,8 +861,15 @@ fn stage_nitro_wrapper_package(
         info_plist_rel,
         port,
     )?;
+    let mut all_resources = resources.to_vec();
+    all_resources.extend(stage_nitro_storyboards(
+        build_root,
+        project_dir,
+        app_name,
+        info_plist_rel,
+    )?);
 
-    let yml = render_xtool_yml(bundle_id, info_path, None, resources);
+    let yml = render_xtool_yml(bundle_id, info_path, None, &all_resources);
     build_root.write_if_changed(&build_root.path().join("xtool.yml"), yml.as_bytes())?;
     Ok(())
 }
@@ -964,13 +971,11 @@ fn copy_nitro_swift_sources(
     Ok(())
 }
 
-fn stage_nitro_app_delegate(
-    build_root: &SafeOutputRoot,
+fn find_nitro_ios_source_dir(
     project_dir: &Path,
     app_name: &str,
     info_plist_rel: Option<&str>,
-    has_dev_pkg: bool,
-) -> Result<(), XdevError> {
+) -> Option<PathBuf> {
     let mut candidates = vec![
         project_dir
             .join("ios")
@@ -985,12 +990,72 @@ fn stage_nitro_app_delegate(
     {
         candidates.insert(0, project_dir.join(parent).join("AppDelegate.swift"));
     }
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+}
 
+fn safe_storyboard_stem(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    let valid = !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    valid.then_some(stem)
+}
+
+fn stage_nitro_storyboards(
+    build_root: &SafeOutputRoot,
+    project_dir: &Path,
+    app_name: &str,
+    info_plist_rel: Option<&str>,
+) -> Result<Vec<String>, XdevError> {
+    let Some(source_dir) = find_nitro_ios_source_dir(project_dir, app_name, info_plist_rel) else {
+        return Ok(Vec::new());
+    };
+    let entries = fs::read_dir(&source_dir).map_err(|err| XdevError::io(&source_dir, &err))?;
+    let mut files = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| XdevError::io(&source_dir, &err))?;
+        let path = entry.path();
+        let is_regular = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+        let is_storyboard = path.extension().and_then(|ext| ext.to_str()) == Some("storyboard");
+        if is_regular && is_storyboard {
+            files.push(path);
+        }
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+    let mut staged = Vec::new();
+    for src in files {
+        let Some(stem) = safe_storyboard_stem(&src) else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("unsafe storyboard filename: {}", src.display()),
+            ));
+        };
+        let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
+        let xml = String::from_utf8_lossy(&raw);
+        let rel_dir = format!("Resources/{stem}.storyboardc");
+        compile_launch_storyboard_to_dir(&xml, build_root, Path::new(&rel_dir))?;
+        staged.push(rel_dir);
+    }
+    Ok(staged)
+}
+
+fn stage_nitro_app_delegate(
+    build_root: &SafeOutputRoot,
+    project_dir: &Path,
+    app_name: &str,
+    info_plist_rel: Option<&str>,
+    has_dev_pkg: bool,
+) -> Result<(), XdevError> {
     reset_generated(build_root, "Sources")?;
-    if let Some(app_delegate) = candidates.into_iter().find(|p| p.is_file())
-        && let Some(source_dir) = app_delegate.parent()
-    {
-        return copy_nitro_swift_sources(build_root, source_dir, app_name);
+    if let Some(source_dir) = find_nitro_ios_source_dir(project_dir, app_name, info_plist_rel) {
+        return copy_nitro_swift_sources(build_root, &source_dir, app_name);
     }
 
     let bytes = if has_dev_pkg {
@@ -1362,5 +1427,64 @@ mod tests {
         let cat_arg = format!("--asset-catalog {}", cat.display());
         assert!(lines[0].contains(&cat_arg) && !lines[0].contains("--release"));
         assert!(lines[1].contains(&cat_arg) && lines[1].contains("--release"));
+    }
+
+    #[test]
+    fn stages_and_compiles_nitro_launch_storyboard_into_resources() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let app_src = proj.join("NitroUI Example");
+        fs::create_dir_all(proj.join(".nitro/app")).unwrap();
+        fs::write(proj.join(".nitro/app/Package.swift"), "// stub").unwrap();
+        fs::create_dir_all(&app_src).unwrap();
+        fs::write(app_src.join("AppDelegate.swift"), "// app delegate").unwrap();
+        fs::write(
+            app_src.join("Info.plist"),
+            "<plist version=\"1.0\"><dict/></plist>",
+        )
+        .unwrap();
+        fs::write(
+            app_src.join("launch_screen.storyboard"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" initialViewController="splash-controller">
+  <scenes><scene><objects>
+    <viewController id="splash-controller">
+      <view key="view" id="splash-view"><rect key="frame" x="0.0" y="0.0" width="393" height="852"/></view>
+    </viewController>
+  </objects></scene></scenes>
+</document>"#,
+        )
+        .unwrap();
+
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        stage_nitro_wrapper_package(
+            &wrapper,
+            &proj,
+            "NitroUI Example",
+            "com.example.NitroUI",
+            "16.0",
+            LinuxBuildTarget::DeviceArm64,
+            Some("NitroUI Example/Info.plist"),
+            8081,
+            &["Resources/main.hbc".to_owned()],
+        )
+        .unwrap();
+
+        let compiled = wrapper.path().join("Resources/launch_screen.storyboardc");
+        assert!(compiled.join("Info.plist").is_file());
+        assert!(
+            compiled
+                .join("UIViewController-splash-controller.nib")
+                .is_file()
+        );
+        assert!(
+            compiled
+                .join("splash-controller-view-splash-view.nib")
+                .is_file()
+        );
+
+        let yml = fs::read_to_string(wrapper.path().join("xtool.yml")).unwrap();
+        assert!(yml.contains("\"Resources/main.hbc\""));
+        assert!(yml.contains("\"Resources/launch_screen.storyboardc\""));
     }
 }
