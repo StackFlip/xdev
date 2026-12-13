@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
@@ -29,7 +30,15 @@ use crate::build_common::{
     resolve_build_root, resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
     run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
 };
-use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
+
+const FALLBACK_TRANSPARENT_1X1_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+    0x89, 0x00, 0x00, 0x00, 0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00,
+    0x00, 0x05, 0x00, 0x01, 0x7a, 0x5e, 0xab, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44,
+    0xae, 0x42, 0x60, 0x82,
+];
 
 /// Parsed `app.json` subset matching `packages/nitro-ui-cli/src/appConfig.ts`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -392,17 +401,18 @@ pub fn run_linux_nitro_ui_build_with_hook(
         );
     }
 
-    build_fresh_nitro_ui(options, &mut session, before_launch)
+    build_fresh_nitro_ui(options, &mut session, env, before_launch)
 }
 
 fn build_fresh_nitro_ui(
     options: &RunIosOptions,
     session: &mut NitroBuildSession<'_>,
+    env: &EnvSnapshot,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<NitroUiBuildReport, XdevError> {
     let wrapper_root = SafeOutputRoot::open_or_create(&session.wrapper_dir)?;
     let resource_entries =
-        prepare_nitro_runtime_resources(options, &wrapper_root, &session.bun_bin)?;
+        prepare_nitro_runtime_resources(options, &wrapper_root, &session.bun_bin, env)?;
     stage_nitro_wrapper_package(
         &wrapper_root,
         &options.project_dir,
@@ -478,23 +488,221 @@ fn nitro_dev_server_url(options: &RunIosOptions, packager_host: Option<&str>) ->
     None
 }
 
-fn prepare_nitro_runtime_resources(
-    options: &RunIosOptions,
-    wrapper_root: &SafeOutputRoot,
-    bun_bin: &Path,
-) -> Result<Vec<String>, XdevError> {
-    reset_generated(wrapper_root, "Resources")?;
-    reset_generated(wrapper_root, "Assets")?;
-    if options.configuration != BuildConfiguration::Release
-        && options.bundler != BundlerPolicy::Skip
+enum SvgRasterizer {
+    ImageMagick(PathBuf),
+    RsvgConvert(PathBuf),
+    Inkscape(PathBuf),
+}
+
+fn find_svg_rasterizer(env: &EnvSnapshot) -> Option<SvgRasterizer> {
+    if let Some(bin) =
+        find_executable_in_env(env, "magick").or_else(|| find_executable_in_env(env, "convert"))
     {
+        return Some(SvgRasterizer::ImageMagick(bin));
+    }
+    if let Some(bin) = find_executable_in_env(env, "rsvg-convert") {
+        return Some(SvgRasterizer::RsvgConvert(bin));
+    }
+    find_executable_in_env(env, "inkscape").map(SvgRasterizer::Inkscape)
+}
+
+fn find_jpeg_converter(env: &EnvSnapshot) -> Option<PathBuf> {
+    find_executable_in_env(env, "magick").or_else(|| find_executable_in_env(env, "convert"))
+}
+
+fn rasterize_svg_to_png(tool: &SvgRasterizer, svg_path: &Path, dst_png: &Path, scale: u8) -> bool {
+    let dpi = match scale {
+        2 => "192",
+        3 => "288",
+        _ => "96",
+    };
+    let zoom = match scale {
+        2 => "2",
+        3 => "3",
+        _ => "1",
+    };
+    let status = match tool {
+        SvgRasterizer::ImageMagick(bin) => Command::new(bin)
+            .arg("-background")
+            .arg("none")
+            .arg("-density")
+            .arg(dpi)
+            .arg(svg_path)
+            .arg(dst_png)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+        SvgRasterizer::RsvgConvert(bin) => Command::new(bin)
+            .arg("-z")
+            .arg(zoom)
+            .arg("-o")
+            .arg(dst_png)
+            .arg(svg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+        SvgRasterizer::Inkscape(bin) => Command::new(bin)
+            .arg(svg_path)
+            .arg("--export-type=png")
+            .arg(format!("--export-dpi={dpi}"))
+            .arg(format!("--export-filename={}", dst_png.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    };
+    let ok = status.is_ok_and(|s| s.success())
+        && fs::symlink_metadata(dst_png).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+    if !ok {
+        drop(fs::remove_file(dst_png));
+    }
+    ok
+}
+
+fn convert_jpeg_to_png(tool: &Path, src: &Path, dst_png: &Path) -> bool {
+    let status = Command::new(tool)
+        .arg(src)
+        .arg(dst_png)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let ok = status.is_ok_and(|s| s.success())
+        && fs::symlink_metadata(dst_png).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+    if !ok {
+        drop(fs::remove_file(dst_png));
+    }
+    ok
+}
+
+fn stage_imageset_svg(
+    res_root: &SafeOutputRoot,
+    stem: &str,
+    svg_path: &Path,
+    rasterizer: Option<&SvgRasterizer>,
+) -> Result<Vec<String>, XdevError> {
+    let mut staged = Vec::new();
+    if let Some(tool) = rasterizer {
+        for (scale, dst_name) in [
+            (1u8, format!("{stem}.png")),
+            (2u8, format!("{stem}@2x.png")),
+            (3u8, format!("{stem}@3x.png")),
+        ] {
+            let dst_path = res_root.assert_contained(Path::new(&dst_name))?;
+            if rasterize_svg_to_png(tool, svg_path, &dst_path, scale) {
+                staged.push(format!("Resources/{dst_name}"));
+            }
+        }
+    }
+    if staged.is_empty() {
+        let fallback_name = format!("{stem}.png");
+        res_root.write_if_changed(Path::new(&fallback_name), FALLBACK_TRANSPARENT_1X1_PNG)?;
+        staged.push(format!("Resources/{fallback_name}"));
+    }
+    Ok(staged)
+}
+
+fn stage_imageset_bitmaps(
+    res_root: &SafeOutputRoot,
+    imageset_dir: &Path,
+    stem: &str,
+    jpeg_tool: Option<&Path>,
+) -> Result<Vec<String>, XdevError> {
+    let mut staged = Vec::new();
+    for (suffix, dst_name) in [
+        ("@1x", format!("{stem}.png")),
+        ("@2x", format!("{stem}@2x.png")),
+        ("@3x", format!("{stem}@3x.png")),
+    ] {
+        let png_src = imageset_dir.join(format!("image{suffix}.png"));
+        if fs::symlink_metadata(&png_src).is_ok_and(|meta| meta.is_file()) {
+            let bytes = fs::read(&png_src).map_err(|err| XdevError::io(&png_src, &err))?;
+            res_root.write_if_changed(Path::new(&dst_name), &bytes)?;
+            staged.push(format!("Resources/{dst_name}"));
+            continue;
+        }
+        let Some(tool) = jpeg_tool else {
+            continue;
+        };
+        let jpeg_src = ["jpg", "jpeg"]
+            .into_iter()
+            .map(|ext| imageset_dir.join(format!("image{suffix}.{ext}")))
+            .find(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()));
+        if let Some(src) = jpeg_src {
+            let dst_path = res_root.assert_contained(Path::new(&dst_name))?;
+            if convert_jpeg_to_png(tool, &src, &dst_path) {
+                staged.push(format!("Resources/{dst_name}"));
+            }
+        }
+    }
+    Ok(staged)
+}
+
+fn stage_nitro_asset_catalog_images(
+    asset_catalog: &Path,
+    wrapper_root: &SafeOutputRoot,
+    env: &EnvSnapshot,
+) -> Result<Vec<String>, XdevError> {
+    if !asset_catalog.is_dir() {
         return Ok(Vec::new());
     }
+    let entries = fs::read_dir(asset_catalog).map_err(|err| XdevError::io(asset_catalog, &err))?;
+    let mut sets = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| XdevError::io(asset_catalog, &err))?;
+        let path = entry.path();
+        let is_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir());
+        let is_imageset = path.extension().and_then(|ext| ext.to_str()) == Some("imageset");
+        if is_dir && is_imageset {
+            sets.push(path);
+        }
+    }
+    sets.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    if sets.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let res_root = wrapper_root.open_subdir(Path::new("Resources"))?;
-    let bundle_out = res_root.assert_contained(Path::new("main.hbc"))?;
+    let rasterizer = find_svg_rasterizer(env);
+    let jpeg_tool = find_jpeg_converter(env);
+    let mut staged = Vec::new();
+    for imageset_dir in sets {
+        let Some(stem) = safe_resource_stem(&imageset_dir) else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("unsafe imageset directory: {}", imageset_dir.display()),
+            ));
+        };
+        let svg_path = imageset_dir.join("image.svg");
+        if fs::symlink_metadata(&svg_path).is_ok_and(|meta| meta.is_file()) {
+            staged.extend(stage_imageset_svg(
+                &res_root,
+                stem,
+                &svg_path,
+                rasterizer.as_ref(),
+            )?);
+        } else {
+            staged.extend(stage_imageset_bitmaps(
+                &res_root,
+                &imageset_dir,
+                stem,
+                jpeg_tool.as_deref(),
+            )?);
+        }
+    }
+    Ok(staged)
+}
+
+fn run_nitro_bundle_for_assets(
+    bun_bin: &Path,
+    project_dir: &Path,
+    bundle_out: &Path,
+    asset_catalog: &Path,
+    release: bool,
+) -> Result<(), XdevError> {
     let out_str = bundle_out.to_string_lossy().into_owned();
-    let assets_root = wrapper_root.open_subdir(Path::new("Assets"))?;
-    let asset_catalog = assets_root.assert_contained(Path::new("NitroUIImages.xcassets"))?;
     let asset_catalog_str = asset_catalog.to_string_lossy().into_owned();
     let mut args = vec![
         "run",
@@ -507,12 +715,57 @@ fn prepare_nitro_runtime_resources(
         "--asset-catalog",
         &asset_catalog_str,
     ];
-    if options.configuration == BuildConfiguration::Release {
+    if release {
         args.push("--release");
     }
-    run_checked_cmd(bun_bin, &args, &options.project_dir, &[])?;
-    require_bundle(&bundle_out)?;
-    Ok(vec!["Resources/main.hbc".to_owned()])
+    run_checked_cmd(bun_bin, &args, project_dir, &[])
+}
+
+fn prepare_nitro_runtime_resources(
+    options: &RunIosOptions,
+    wrapper_root: &SafeOutputRoot,
+    bun_bin: &Path,
+    env: &EnvSnapshot,
+) -> Result<Vec<String>, XdevError> {
+    reset_generated(wrapper_root, "Resources")?;
+    reset_generated(wrapper_root, "Assets")?;
+    let embed_bundle = options.configuration == BuildConfiguration::Release
+        || options.bundler == BundlerPolicy::Skip;
+    let assets_root = wrapper_root.open_subdir(Path::new("Assets"))?;
+    let asset_catalog = assets_root.assert_contained(Path::new("NitroUIImages.xcassets"))?;
+
+    let mut staged = if embed_bundle {
+        let res_root = wrapper_root.open_subdir(Path::new("Resources"))?;
+        let bundle_out = res_root.assert_contained(Path::new("main.hbc"))?;
+        run_nitro_bundle_for_assets(
+            bun_bin,
+            &options.project_dir,
+            &bundle_out,
+            &asset_catalog,
+            options.configuration == BuildConfiguration::Release,
+        )?;
+        require_bundle(&bundle_out)?;
+        vec!["Resources/main.hbc".to_owned()]
+    } else {
+        if bun_bin.is_file() && options.project_dir.join("app.json").is_file() {
+            let bundle_out = assets_root.assert_contained(Path::new("debug-bundle.js"))?;
+            run_nitro_bundle_for_assets(
+                bun_bin,
+                &options.project_dir,
+                &bundle_out,
+                &asset_catalog,
+                false,
+            )?;
+        }
+        Vec::new()
+    };
+
+    staged.extend(stage_nitro_asset_catalog_images(
+        &asset_catalog,
+        wrapper_root,
+        env,
+    )?);
+    Ok(staged)
 }
 
 fn strip_stale_nitro_hbc_in_app(app_bundle_path: &Path) -> Result<(), XdevError> {
@@ -996,7 +1249,7 @@ fn find_nitro_ios_source_dir(
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-fn safe_storyboard_stem(path: &Path) -> Option<&str> {
+fn safe_resource_stem(path: &Path) -> Option<&str> {
     let stem = path.file_stem()?.to_str()?.trim();
     let valid = !stem.is_empty()
         && !stem.starts_with('.')
@@ -1031,7 +1284,7 @@ fn stage_nitro_storyboards(
 
     let mut staged = Vec::new();
     for src in files {
-        let Some(stem) = safe_storyboard_stem(&src) else {
+        let Some(stem) = safe_resource_stem(&src) else {
             return Err(XdevError::new(
                 ErrorCode::InvalidManifest,
                 format!("unsafe storyboard filename: {}", src.display()),
@@ -1235,9 +1488,13 @@ mod tests {
             sim_arch: None,
             output_format: xdev_core::model::OutputFormat::Json,
         };
-        let staged =
-            prepare_nitro_runtime_resources(&opts, &wrapper, Path::new("/nonexistent/bun"))
-                .unwrap();
+        let staged = prepare_nitro_runtime_resources(
+            &opts,
+            &wrapper,
+            Path::new("/nonexistent/bun"),
+            &EnvSnapshot::default(),
+        )
+        .unwrap();
         assert_eq!(staged, Vec::<String>::new());
         assert!(!wrapper.path().join("Resources/main.hbc").exists());
 
@@ -1411,13 +1668,15 @@ mod tests {
             output_format: xdev_core::model::OutputFormat::Json,
         };
         assert_eq!(
-            prepare_nitro_runtime_resources(&opts, &wrapper, &bun).unwrap(),
+            prepare_nitro_runtime_resources(&opts, &wrapper, &bun, &EnvSnapshot::default())
+                .unwrap(),
             vec!["Resources/main.hbc".to_owned()]
         );
         opts.configuration = BuildConfiguration::Release;
         opts.bundler = BundlerPolicy::Start;
         assert_eq!(
-            prepare_nitro_runtime_resources(&opts, &wrapper, &bun).unwrap(),
+            prepare_nitro_runtime_resources(&opts, &wrapper, &bun, &EnvSnapshot::default())
+                .unwrap(),
             vec!["Resources/main.hbc".to_owned()]
         );
 
@@ -1486,5 +1745,137 @@ mod tests {
         let yml = fs::read_to_string(wrapper.path().join("xtool.yml")).unwrap();
         assert!(yml.contains("\"Resources/main.hbc\""));
         assert!(yml.contains("\"Resources/launch_screen.storyboardc\""));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stages_nitro_asset_catalog_pngs_and_svg_rasterization() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("wrapper")).unwrap();
+        let xcassets = wrapper.path().join("Assets/NitroUIImages.xcassets");
+        let svg_set = xcassets.join("nitro_image_svg.imageset");
+        let png_set = xcassets.join("nitro_image_png.imageset");
+        fs::create_dir_all(&svg_set).unwrap();
+        fs::create_dir_all(&png_set).unwrap();
+        fs::write(svg_set.join("image.svg"), "<svg/>").unwrap();
+        fs::write(png_set.join("image@1x.png"), b"png1").unwrap();
+        fs::write(png_set.join("image@2x.png"), b"png2").unwrap();
+        fs::write(png_set.join("image@3x.png"), b"png3").unwrap();
+
+        let bin_dir = dir.path().join("bin");
+        let log_file = dir.path().join("convert.args");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let convert = bin_dir.join("convert");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nlast=''\nfor arg in \"$@\"; do last=\"$arg\"; done\nmkdir -p \"$(dirname \"$last\")\"\nprintf 'png-out' > \"$last\"\n",
+            shell_single_quote(&log_file.to_string_lossy())
+        );
+        fs::write(&convert, script).unwrap();
+        fs::set_permissions(&convert, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_with_convert = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+        let staged =
+            stage_nitro_asset_catalog_images(&xcassets, &wrapper, &env_with_convert).unwrap();
+        assert_eq!(
+            staged,
+            vec![
+                "Resources/nitro_image_png.png",
+                "Resources/nitro_image_png@2x.png",
+                "Resources/nitro_image_png@3x.png",
+                "Resources/nitro_image_svg.png",
+                "Resources/nitro_image_svg@2x.png",
+                "Resources/nitro_image_svg@3x.png",
+            ]
+        );
+        assert_eq!(
+            fs::read(wrapper.path().join("Resources/nitro_image_png@2x.png")).unwrap(),
+            b"png2"
+        );
+        let calls = fs::read_to_string(&log_file).unwrap();
+        assert!(calls.contains("-background none -density 96"));
+        assert!(calls.contains("-background none -density 192"));
+        assert!(calls.contains("-background none -density 288"));
+
+        let fallback_wrapper =
+            SafeOutputRoot::open_or_create(&dir.path().join("fallback")).unwrap();
+        let empty_env = EnvSnapshot::default();
+        let fallback_staged =
+            stage_nitro_asset_catalog_images(&xcassets, &fallback_wrapper, &empty_env).unwrap();
+        assert!(fallback_staged.contains(&"Resources/nitro_image_svg.png".to_owned()));
+        assert_eq!(
+            fs::read(
+                fallback_wrapper
+                    .path()
+                    .join("Resources/nitro_image_svg.png")
+            )
+            .unwrap(),
+            FALLBACK_TRANSPARENT_1X1_PNG
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_nitro_runtime_resources_stages_debug_asset_catalog_without_main_hbc() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("app.json"), r#"{"name":"Demo"}"#).unwrap();
+
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("wrapper")).unwrap();
+        let bun = dir.path().join("bun");
+        let script = r#"#!/bin/sh
+out=''
+cat_dir=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --output) out="$2"; shift 2 ;;
+    --asset-catalog) cat_dir="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$(dirname "$out")" "$cat_dir/nitro_image_demo.imageset"
+printf 'js' > "$out"
+printf '<svg/>' > "$cat_dir/nitro_image_demo.imageset/image.svg"
+"#;
+        fs::write(&bun, script).unwrap();
+        fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = RunIosOptions {
+            project_dir: proj,
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: 8081,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: xdev_core::model::BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Start,
+            rebundle: xdev_core::model::RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: xdev_core::model::OutputFormat::Json,
+        };
+        let staged =
+            prepare_nitro_runtime_resources(&opts, &wrapper, &bun, &EnvSnapshot::default())
+                .unwrap();
+        assert_eq!(staged, vec!["Resources/nitro_image_demo.png".to_owned()]);
+        assert!(!wrapper.path().join("Resources/main.hbc").exists());
+        assert!(wrapper.path().join("Assets/debug-bundle.js").is_file());
+        assert!(
+            wrapper
+                .path()
+                .join("Resources/nitro_image_demo.png")
+                .is_file()
+        );
     }
 }
