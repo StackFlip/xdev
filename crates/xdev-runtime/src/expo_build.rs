@@ -54,9 +54,10 @@ use crate::build_common::{
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
-    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, append_staged_pod_resource_bundles,
-    collect_header_dirs, prepare_codegen_targets, prepare_expo_bootstrap_targets,
-    prepare_expo_module_targets, prepare_rn_library_targets,
+    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, PodAliasDiscoveryContext,
+    append_staged_pod_resource_bundles, collect_header_dirs, discover_podspec_target_aliases,
+    prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
+    prepare_rn_library_targets,
 };
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
@@ -685,6 +686,7 @@ fn stage_all_expo_manifests(
         &staged.entries,
         staged.icon_path.as_deref(),
         target,
+        options.configuration,
     )
 }
 
@@ -722,23 +724,21 @@ fn build_merged_expo_targets(
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
     let installed_rn_packages: BTreeSet<String> =
         js_stage.rn_manifest.dependencies.keys().cloned().collect();
-    let mut installed_pod_names: BTreeSet<String> = js_stage
-        .rn_manifest
-        .dependencies
-        .values()
-        .filter_map(|dep| dep.platforms.ios.as_ref())
-        .filter_map(|ios| ios.podspec_path.file_stem())
-        .filter_map(|stem| stem.to_str())
-        .map(str::to_owned)
-        .collect();
-    installed_pod_names.extend(
-        js_stage
-            .expo_manifest
-            .modules
-            .iter()
-            .flat_map(|module| module.pods.iter())
-            .map(|pod| pod.pod_name.clone()),
-    );
+    let installed_pod_names = collect_installed_pod_names(js_stage);
+    let alias_ctx = PodAliasDiscoveryContext {
+        project_dir,
+        app_root: app_root.path(),
+        project_ios_dir: Some(project_ios),
+        ruby_bin: tc.ruby_bin,
+        autolinking_root,
+        configuration,
+        installed_rn_packages: &installed_rn_packages,
+    };
+    let pod_target_aliases = discover_podspec_target_aliases(
+        &alias_ctx,
+        &js_stage.expo_manifest,
+        &js_stage.rn_manifest,
+    )?;
     let ctx = BuildContext {
         project_dir,
         app_root,
@@ -756,6 +756,7 @@ fn build_merged_expo_targets(
         platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
         installed_pod_names: &installed_pod_names,
+        pod_target_aliases: &pod_target_aliases,
     };
 
     let mut merged = GeneratedTargetSet::default();
@@ -782,6 +783,28 @@ fn build_merged_expo_targets(
         ));
     }
     Ok(merged)
+}
+
+fn collect_installed_pod_names(js_stage: &PreparedJsAndCodegen) -> BTreeSet<String> {
+    let mut pods: BTreeSet<String> = js_stage
+        .rn_manifest
+        .dependencies
+        .values()
+        .filter_map(|dep| dep.platforms.ios.as_ref())
+        .filter_map(|ios| ios.podspec_path.file_stem())
+        .filter_map(|stem| stem.to_str())
+        .map(str::to_owned)
+        .collect();
+    pods.extend(
+        js_stage
+            .expo_manifest
+            .modules
+            .iter()
+            .flat_map(|module| module.pods.iter())
+            .map(|pod| pod.pod_name.clone()),
+    );
+    pods.insert("ReactAppDependencyProvider".to_owned());
+    pods
 }
 
 fn collect_app_binary_map(
@@ -833,6 +856,7 @@ fn write_app_manifests(
     resources: &[String],
     icon_path: Option<&str>,
     target: LinuxBuildTarget,
+    configuration: BuildConfiguration,
 ) -> Result<(), XdevError> {
     let binary_map =
         collect_app_binary_map(app_root.path(), core_frameworks, &merged.binary_targets);
@@ -857,6 +881,9 @@ fn write_app_manifests(
         "-Xcc".to_owned(),
         "-Wno-incomplete-umbrella".to_owned(),
     ];
+    if configuration == BuildConfiguration::Debug {
+        app_swift_flags.push("-DEXPO_CONFIGURATION_DEBUG".to_owned());
+    }
     app_swift_flags.extend(merged.app_swift_flags);
 
     let linker_flags: Vec<String> = if target.is_simulator() {

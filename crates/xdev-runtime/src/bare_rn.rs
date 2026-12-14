@@ -422,6 +422,7 @@ fn assemble_and_build_bare_rn(
         platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
         installed_pod_names: &installed_pod_names,
+        pod_target_aliases: &BTreeMap::new(),
     };
 
     let nitro_modules = stage_bare_rn_package(
