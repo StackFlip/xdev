@@ -1554,29 +1554,27 @@ fn emit_c_family_spm_target(
         )?;
     }
 
-    let mut header_dirs = BTreeSet::new();
-    for path in files {
-        let rel = relative_target_name(pkg_root, roots, target.paths.is_some(), path);
-        if has_ext(path, "h") || has_ext(path, "hpp") {
-            if let Some(parent) = path.parent() {
-                header_dirs.insert(parent.to_path_buf());
-            }
-            link_header_with_flat_alias(ctx.app_root, path, &source_target, &include_dir, &rel)?;
-        } else if is_c_family_source(path)
-            && matches_target_pattern(roots, path, target.pattern.as_deref())
-        {
-            let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
-            ctx.app_root
-                .write_if_changed(&source_target.join("native").join(&rel), &raw)?;
-        }
-    }
+    let (header_dirs, staged_headers) = stage_c_family_spm_files(
+        ctx.app_root,
+        pkg_root,
+        roots,
+        target,
+        files,
+        &source_target,
+        &include_dir,
+    )?;
     copy_extra_c_sources(
         ctx.app_root,
         pkg_root,
         &source_target,
         &target.extra_sources,
     )?;
-    write_c_family_modulemap(ctx.app_root, &include_dir, &target.name, &target.kind)?;
+    let requires_cplusplus = target.kind == "cpp"
+        && (staged_headers.is_empty()
+            || staged_headers
+                .iter()
+                .any(|hdr| header_requires_cplusplus(hdr)));
+    write_c_family_modulemap(ctx.app_root, &include_dir, &target.name, requires_cplusplus)?;
     if is_expo_module {
         #[cfg(unix)]
         ctx.app_root
@@ -1610,6 +1608,35 @@ fn emit_c_family_spm_target(
     Ok(())
 }
 
+fn stage_c_family_spm_files<'a>(
+    app_root: &SafeOutputRoot,
+    pkg_root: &Path,
+    roots: &[PathBuf],
+    target: &SpmTarget,
+    files: &'a [PathBuf],
+    source_target: &Path,
+    include_dir: &Path,
+) -> Result<(BTreeSet<PathBuf>, Vec<&'a Path>), XdevError> {
+    let mut header_dirs = BTreeSet::new();
+    let mut staged_headers = Vec::new();
+    for path in files {
+        let rel = relative_target_name(pkg_root, roots, target.paths.is_some(), path);
+        if has_ext(path, "h") || has_ext(path, "hpp") {
+            if let Some(parent) = path.parent() {
+                header_dirs.insert(parent.to_path_buf());
+            }
+            staged_headers.push(path.as_path());
+            link_header_with_flat_alias(app_root, path, source_target, include_dir, &rel)?;
+        } else if is_c_family_source(path)
+            && matches_target_pattern(roots, path, target.pattern.as_deref())
+        {
+            let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
+            app_root.write_if_changed(&source_target.join("native").join(&rel), &raw)?;
+        }
+    }
+    Ok((header_dirs, staged_headers))
+}
+
 fn copy_extra_c_sources(
     app_root: &SafeOutputRoot,
     pkg_root: &Path,
@@ -1627,11 +1654,40 @@ fn copy_extra_c_sources(
     Ok(())
 }
 
+const CXX_HEADER_MARKERS: [&str; 14] = [
+    "namespace ",
+    "std::",
+    "template<",
+    "template <",
+    "<react/",
+    "#include <string>",
+    "#include <vector>",
+    "#include <memory>",
+    "#include <functional>",
+    "#include <unordered_map>",
+    "#include <optional>",
+    "#include <cstdint>",
+    "#include <cstddef>",
+    "#include <folly/",
+];
+
+fn header_requires_cplusplus(path: &Path) -> bool {
+    if has_ext(path, "hpp") || has_ext(path, "hh") || has_ext(path, "hxx") {
+        return true;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    CXX_HEADER_MARKERS
+        .iter()
+        .any(|marker| text.contains(marker))
+}
+
 fn write_c_family_modulemap(
     app_root: &SafeOutputRoot,
     include_dir: &Path,
     target_name: &str,
-    kind: &str,
+    requires_cplusplus: bool,
 ) -> Result<(), XdevError> {
     let mod_name = sanitize_module_ident(target_name);
     let umbrella = if include_dir.join(format!("{target_name}.h")).exists() {
@@ -1639,7 +1695,7 @@ fn write_c_family_modulemap(
     } else {
         "umbrella \".\"".to_owned()
     };
-    let body = if kind == "cpp" {
+    let body = if requires_cplusplus {
         format!("module {mod_name} {{\n  requires cplusplus\n  {umbrella}\n  export *\n}}\n")
     } else {
         format!("module {mod_name} {{\n  {umbrella}\n  export *\n}}\n")
@@ -2937,7 +2993,7 @@ fn write_pod_cxx_modulemap(
             &cfg.target.headers,
         )?)
     {
-        write_c_family_modulemap(app_root, include_dir, &cfg.target.name, "objc")?;
+        write_c_family_modulemap(app_root, include_dir, &cfg.target.name, false)?;
     }
     let alias_dst = cfg.headers_dir.join(header_alias);
     if !alias_dst.exists() || (!cfg.target.headers.is_empty() && alias_dst.is_symlink()) {
@@ -4838,5 +4894,96 @@ mod tests {
             files,
             vec![ios.join("Module.swift"), ios.join("Shared.swift")]
         );
+    }
+
+    fn setup_sqlite_and_cxx_spm_demos(project_dir: &Path) -> (PathBuf, PathBuf) {
+        let sqlite_pkg = project_dir.join("node_modules/expo-sqlite");
+        fs::create_dir_all(sqlite_pkg.join("vendor/sqlite3")).unwrap();
+        fs::create_dir_all(sqlite_pkg.join("ios")).unwrap();
+        fs::write(
+            sqlite_pkg.join("package.json"),
+            r#"{"name":"expo-sqlite","version":"58.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            sqlite_pkg.join("vendor/sqlite3/sqlite3.h"),
+            "#ifdef __cplusplus\nextern \"C\" {\n#endif\n#include <stdarg.h>\nint exsqlite3_open(void);\n#ifdef __cplusplus\n}\n#endif\n",
+        )
+        .unwrap();
+        fs::write(
+            sqlite_pkg.join("vendor/sqlite3/sqlite3.c"),
+            "int exsqlite3_open(void) { return 0; }\n",
+        )
+        .unwrap();
+        fs::write(
+            sqlite_pkg.join("ios/SQLiteModule.swift"),
+            "import ExpoSQLite_c\n",
+        )
+        .unwrap();
+        fs::write(
+            sqlite_pkg.join("spm.config.json"),
+            r#"{"products":[{"name":"ExpoSQLite","targets":[{"type":"cpp","name":"ExpoSQLite_c","path":"vendor/sqlite3","pattern":"**/*.{cpp,c}","headerPattern":"**/*.h"},{"type":"swift","name":"ExpoSQLite","path":"ios","pattern":"**/*.swift","dependencies":["ExpoSQLite_c"]}]}]}"#,
+        )
+        .unwrap();
+
+        let cxx_pkg = project_dir.join("node_modules/reanimated-demo");
+        fs::create_dir_all(cxx_pkg.join("cpp")).unwrap();
+        fs::write(
+            cxx_pkg.join("cpp/Node.h"),
+            "#pragma once\nnamespace facebook::react { struct Node {}; }\n",
+        )
+        .unwrap();
+        fs::write(cxx_pkg.join("cpp/Node.cpp"), "int node = 1;\n").unwrap();
+        fs::write(
+            cxx_pkg.join("spm.config.json"),
+            r#"{"products":[{"name":"ReanimatedDemo","targets":[{"type":"cpp","name":"ReanimatedDemo_cpp","path":"cpp","pattern":"**/*.cpp","headerPattern":"**/*.h"}]}]}"#,
+        )
+        .unwrap();
+        (sqlite_pkg, cxx_pkg)
+    }
+
+    #[test]
+    fn spm_cpp_target_omits_requires_cplusplus_for_pure_c_headers_and_keeps_it_for_cxx() {
+        let h = PodFallbackHarness::new(&["expo-sqlite"], &["ExpoSQLite"]);
+        let (sqlite_pkg, cxx_pkg) = setup_sqlite_and_cxx_spm_demos(&h.project_dir);
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        let sqlite_cfg = read_spm_config(&sqlite_pkg.join("spm.config.json")).unwrap();
+        emit_spm_product_targets(
+            &ctx,
+            &sqlite_pkg,
+            "58.0.0",
+            &sqlite_cfg.products[0],
+            true,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let cxx_cfg = read_spm_config(&cxx_pkg.join("spm.config.json")).unwrap();
+        emit_spm_product_targets(
+            &ctx,
+            &cxx_pkg,
+            "1.0.0",
+            &cxx_cfg.products[0],
+            false,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        let sqlite_mm = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Sources/ExpoSQLite_c/include/module.modulemap"),
+        )
+        .unwrap();
+        assert!(!sqlite_mm.contains("requires cplusplus"));
+        let cxx_mm = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Sources/ReanimatedDemo_cpp/include/module.modulemap"),
+        )
+        .unwrap();
+        assert!(cxx_mm.contains("requires cplusplus"));
     }
 }
