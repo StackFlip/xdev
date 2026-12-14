@@ -1729,7 +1729,8 @@ fn emit_podspec_fallback_targets(
     };
     let spec = resolve_podspec(podspec_path, &resolve_ctx)?;
     let spec_base = podspec_path.parent().unwrap_or(pkg_root);
-    let mut app_deps = attach_vendored_frameworks(spec_base, &spec, out);
+    let vendored_deps = attach_vendored_frameworks(spec_base, &spec, out);
+    let mut app_deps = vendored_deps.clone();
     let abs_files = walk_package_files(spec_base)?;
     let rel_files: Vec<String> = abs_files
         .iter()
@@ -1746,40 +1747,47 @@ fn emit_podspec_fallback_targets(
     let headers_dir = ctx.app_root.path().join("Headers");
     let shared_dirs = collect_shared_pod_header_dirs(pkg_root)?;
     let xcconfig_flags = extract_xcconfig_c_flags(&spec);
-    if (has_nitrogen_generated_ios(pkg_root) || spec_enables_cxx_interop(&spec))
+    let emit_ctx = PodspecEmitContext {
+        spec_base,
+        spec: &spec,
+        headers_dir: &headers_dir,
+        shared_dirs: &shared_dirs,
+        xcconfig_flags: &xcconfig_flags,
+        vendored_deps: &vendored_deps,
+        is_expo_module,
+    };
+    let emitted = emit_planned_podspec_targets(ctx, pkg_root, &emit_ctx, &mut planned, out)?;
+    append_unique_deps(&mut app_deps, &emitted);
+    Ok(app_deps)
+}
+
+fn emit_planned_podspec_targets(
+    ctx: &BuildContext<'_>,
+    pkg_root: &Path,
+    emit: &PodspecEmitContext<'_>,
+    planned: &mut [DerivedPodTarget],
+    out: &mut GeneratedTargetSet,
+) -> Result<Vec<String>, XdevError> {
+    if (has_nitrogen_generated_ios(pkg_root) || spec_enables_cxx_interop(emit.spec))
         && planned.len() >= 2
     {
-        let nitro_deps = emit_nitro_three_stage_podspec_targets(
-            ctx,
-            spec_base,
-            &spec,
-            &planned,
-            &headers_dir,
-            &shared_dirs,
-            &xcconfig_flags,
-            is_expo_module,
-            out,
-        )?;
-        app_deps.extend(nitro_deps);
-        return Ok(app_deps);
+        return emit_nitro_three_stage_podspec_targets(ctx, emit, planned, out);
     }
+    if emit.is_expo_module {
+        reorient_expo_mixed_targets(emit.spec_base, &emit.spec.name, planned);
+    }
+    emit_standard_podspec_targets(ctx, emit, planned, out)?;
+    Ok(vec![emit.spec.name.clone()])
+}
 
-    if is_expo_module {
-        reorient_expo_mixed_targets(spec_base, &spec.name, &mut planned);
-    }
-    emit_standard_podspec_targets(
-        ctx,
-        spec_base,
-        &spec,
-        &planned,
-        &headers_dir,
-        &shared_dirs,
-        &xcconfig_flags,
-        is_expo_module,
-        out,
-    )?;
-    app_deps.push(spec.name);
-    Ok(app_deps)
+struct PodspecEmitContext<'a> {
+    spec_base: &'a Path,
+    spec: &'a PodSpec,
+    headers_dir: &'a Path,
+    shared_dirs: &'a [PathBuf],
+    xcconfig_flags: &'a [String],
+    vendored_deps: &'a [String],
+    is_expo_module: bool,
 }
 
 fn spec_enables_cxx_interop(spec: &PodSpec) -> bool {
@@ -1794,7 +1802,11 @@ fn attach_vendored_frameworks(
     out: &mut GeneratedTargetSet,
 ) -> Vec<String> {
     let mut added = Vec::new();
-    for fw_rel in &spec.vendored_frameworks {
+    for fw_rel in spec
+        .vendored_frameworks
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.vendored_frameworks.iter()))
+    {
         let candidate = spec_base.join(fw_rel);
         if candidate.is_dir() && candidate.join("Info.plist").is_file() {
             let name = candidate
@@ -1803,33 +1815,100 @@ fn attach_vendored_frameworks(
                 .unwrap_or(spec.name.as_str())
                 .to_owned();
             out.binary_targets.insert(name.clone(), candidate);
-            added.push(name);
+            push_unique_dep(&mut added, &name);
         }
     }
     added
 }
 
+fn iter_xcconfig_values<'a>(spec: &'a PodSpec, key: &'a str) -> impl Iterator<Item = &'a str> {
+    spec.pod_target_xcconfig
+        .get(key)
+        .map(String::as_str)
+        .into_iter()
+        .chain(
+            active_subspecs(spec)
+                .filter_map(move |sub| sub.pod_target_xcconfig.get(key).map(String::as_str)),
+        )
+}
+
 fn extract_xcconfig_c_flags(spec: &PodSpec) -> Vec<String> {
     let mut flags = Vec::new();
-    if let Some(defs) = spec.pod_target_xcconfig.get("GCC_PREPROCESSOR_DEFINITIONS") {
-        for tok in defs.split_whitespace() {
+    for defs in iter_xcconfig_values(spec, "GCC_PREPROCESSOR_DEFINITIONS") {
+        for tok in split_quoted_tokens(defs) {
             if !tok.contains("$(") && !tok.contains("${") {
-                flags.push(format!("-D{tok}"));
+                let flag = format!("-D{tok}");
+                if !flags.contains(&flag) {
+                    flags.push(flag);
+                }
             }
         }
     }
     flags
 }
 
+fn extract_xcconfig_header_search_dirs(spec_base: &Path, spec: &PodSpec) -> Vec<PathBuf> {
+    let base_str = spec_base.to_string_lossy();
+    let mut seen = BTreeSet::new();
+    let mut dirs = Vec::new();
+    for raw in iter_xcconfig_values(spec, "HEADER_SEARCH_PATHS") {
+        for tok in split_quoted_tokens(raw) {
+            let expanded = tok
+                .replace("$(PODS_TARGET_SRCROOT)", &base_str)
+                .replace("${PODS_TARGET_SRCROOT}", &base_str);
+            if expanded.is_empty() || expanded.contains("$(") || expanded.contains("${") {
+                continue;
+            }
+            let raw_path = Path::new(&expanded);
+            let candidate = if raw_path.is_absolute() {
+                raw_path.to_path_buf()
+            } else {
+                spec_base.join(raw_path)
+            };
+            if candidate.is_dir() && seen.insert(candidate.clone()) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+fn extract_xcconfig_c_standard(spec: &PodSpec) -> Option<&'static str> {
+    for raw in iter_xcconfig_values(spec, "GCC_C_LANGUAGE_STANDARD") {
+        let mapped = match raw.trim().to_ascii_lowercase().as_str() {
+            "c89" | "ansi" => Some("c89"),
+            "gnu89" => Some("gnu89"),
+            "c99" => Some("c99"),
+            "gnu99" => Some("gnu99"),
+            "c11" => Some("c11"),
+            "gnu11" => Some("gnu11"),
+            "c17" | "c18" => Some("c17"),
+            "gnu17" | "gnu18" => Some("gnu17"),
+            "c23" => Some("c23"),
+            "gnu23" => Some("gnu23"),
+            _ => None,
+        };
+        if mapped.is_some() {
+            return mapped;
+        }
+    }
+    None
+}
+
 fn tokenize_compiler_flags(raw_flags: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     for entry in raw_flags {
-        split_flag_tokens(entry, &mut out);
+        for tok in split_quoted_tokens(entry) {
+            if !tok.contains("$(") && !tok.contains("${") {
+                out.push(tok);
+            }
+        }
     }
     out
 }
 
-fn split_flag_tokens(entry: &str, out: &mut Vec<String>) {
+fn split_quoted_tokens(entry: &str) -> Vec<String> {
+    let mut out = Vec::new();
     let mut quote: Option<char> = None;
     let mut cur = String::new();
     for ch in entry.chars() {
@@ -1844,19 +1923,18 @@ fn split_flag_tokens(entry: &str, out: &mut Vec<String>) {
         if ch == '\'' || ch == '"' {
             quote = Some(ch);
         } else if ch.is_ascii_whitespace() {
-            push_flag_token(&mut cur, out);
+            let tok = std::mem::take(&mut cur);
+            if !tok.is_empty() {
+                out.push(tok);
+            }
         } else {
             cur.push(ch);
         }
     }
-    push_flag_token(&mut cur, out);
-}
-
-fn push_flag_token(cur: &mut String, out: &mut Vec<String>) {
-    let tok = std::mem::take(cur);
-    if !tok.is_empty() && !tok.contains("$(") && !tok.contains("${") {
-        out.push(tok);
+    if !cur.is_empty() {
+        out.push(cur);
     }
+    out
 }
 
 fn sanitize_module_ident(name: &str) -> String {
@@ -1876,11 +1954,15 @@ fn sanitize_module_ident(name: &str) -> String {
     out
 }
 
+fn push_unique_dep(deps: &mut Vec<String>, dep: &str) {
+    if !deps.iter().any(|existing| existing == dep) {
+        deps.push(dep.to_owned());
+    }
+}
+
 fn append_unique_deps(deps: &mut Vec<String>, extra: &[String]) {
     for dep in extra {
-        if !deps.contains(dep) {
-            deps.push(dep.clone());
-        }
+        push_unique_dep(deps, dep);
     }
 }
 
@@ -1956,78 +2038,92 @@ fn reorient_expo_mixed_targets(spec_base: &Path, pod_name: &str, planned: &mut [
     });
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "renders standard non-Nitrogen podspec targets cleanly under 70 lines"
-)]
 fn emit_standard_podspec_targets(
     ctx: &BuildContext<'_>,
-    spec_base: &Path,
-    spec: &PodSpec,
+    emit: &PodspecEmitContext<'_>,
     planned: &[DerivedPodTarget],
-    headers_dir: &Path,
-    shared_dirs: &[PathBuf],
-    xcconfig_flags: &[String],
-    is_expo_module: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
-    let remote_clauses = collect_podspec_remote_deps(spec_base, spec, out)?;
-    let local_pod_deps = collect_podspec_local_pod_deps(ctx, spec);
-    let mut merged_c_flags = tokenize_compiler_flags(&spec.compiler_flags);
-    merged_c_flags.extend(xcconfig_flags.iter().cloned());
+    let remote_clauses = collect_podspec_remote_deps(emit.spec_base, emit.spec, out)?;
+    let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
+    let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
+    merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
     for derived_target in planned {
-        let mut deps = normalize_base_deps(ctx.core_frameworks, is_expo_module);
+        let mut deps = normalize_base_deps(ctx.core_frameworks, emit.is_expo_module);
         append_unique_deps(&mut deps, &local_pod_deps);
-        deps.extend(derived_target.internal_dependencies.iter().cloned());
+        append_unique_deps(&mut deps, emit.vendored_deps);
+        append_unique_deps(&mut deps, &derived_target.internal_dependencies);
         match derived_target.kind {
             DerivedTargetKind::Swift => emit_podspec_swift_target(
                 ctx,
-                spec_base,
-                spec,
+                emit.spec_base,
+                emit.spec,
                 derived_target,
                 &deps,
                 &remote_clauses,
-                headers_dir,
-                is_expo_module,
+                emit.headers_dir,
+                emit.is_expo_module,
                 false,
                 out,
             )?,
             DerivedTargetKind::ObjcCxx => {
-                write_objc_swift_interop_if_mixed(ctx, headers_dir, &spec.name, derived_target)?;
+                write_objc_swift_interop_if_mixed(
+                    ctx,
+                    emit.headers_dir,
+                    &emit.spec.name,
+                    derived_target,
+                )?;
                 let cfg = PodCxxTarget {
-                    spec_base,
-                    spec,
+                    spec_base: emit.spec_base,
+                    spec: emit.spec,
                     extra_flags: &merged_c_flags,
                     target: derived_target,
                     deps: &deps,
                     remote_clauses: &remote_clauses,
-                    headers_dir,
-                    shared_dirs,
+                    headers_dir: emit.headers_dir,
+                    shared_dirs: emit.shared_dirs,
                     cxx_public_headers: None,
                 };
                 write_objc_podspec_target(ctx, &cfg, out)?;
             }
             DerivedTargetKind::Assembly => {
-                emit_podspec_asm_target(ctx.app_root, spec_base, derived_target, out)?;
+                emit_podspec_asm_target(ctx.app_root, emit.spec_base, derived_target, out)?;
             }
         }
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "splits Nitrogen/Cxx podspec into Cxx -> Swift -> Registration cleanly under 70 lines"
-)]
+fn prepare_nitro_base_deps(
+    ctx: &BuildContext<'_>,
+    emit: &PodspecEmitContext<'_>,
+) -> Result<Vec<String>, XdevError> {
+    let mut base_deps = normalize_base_deps(ctx.core_frameworks, emit.is_expo_module);
+    let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
+    append_unique_deps(&mut base_deps, &local_pod_deps);
+    append_unique_deps(&mut base_deps, emit.vendored_deps);
+    if emit.spec.name == "NitroModules" {
+        let nitro_spec_dir = ctx
+            .app_root
+            .path()
+            .join("Sources/ReactCodegen/NitroModulesSpec");
+        if nitro_spec_dir.is_dir() && !emit.headers_dir.join("NitroModulesSpec").exists() {
+            ctx.app_root
+                .link_readonly(&nitro_spec_dir, &emit.headers_dir.join("NitroModulesSpec"))?;
+        }
+    } else if ctx
+        .installed_rn_packages
+        .contains("react-native-nitro-modules")
+    {
+        push_unique_dep(&mut base_deps, "NitroModules_Cxx");
+    }
+    Ok(base_deps)
+}
+
 fn emit_nitro_three_stage_podspec_targets(
     ctx: &BuildContext<'_>,
-    spec_base: &Path,
-    spec: &PodSpec,
+    emit: &PodspecEmitContext<'_>,
     planned: &[DerivedPodTarget],
-    headers_dir: &Path,
-    shared_dirs: &[PathBuf],
-    xcconfig_flags: &[String],
-    is_expo_module: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<Vec<String>, XdevError> {
     let swift_orig = planned.iter().find(|t| t.kind == DerivedTargetKind::Swift);
@@ -2035,18 +2131,8 @@ fn emit_nitro_three_stage_podspec_targets(
         .iter()
         .find(|t| t.kind == DerivedTargetKind::ObjcCxx);
     let (Some(swift_t), Some(objc_t)) = (swift_orig, objc_orig) else {
-        emit_standard_podspec_targets(
-            ctx,
-            spec_base,
-            spec,
-            planned,
-            headers_dir,
-            shared_dirs,
-            xcconfig_flags,
-            is_expo_module,
-            out,
-        )?;
-        return Ok(vec![spec.name.clone()]);
+        emit_standard_podspec_targets(ctx, emit, planned, out)?;
+        return Ok(vec![emit.spec.name.clone()]);
     };
 
     let (reg_sources, cxx_sources): (Vec<String>, Vec<String>) = objc_t
@@ -2055,35 +2141,18 @@ fn emit_nitro_three_stage_podspec_targets(
         .cloned()
         .partition(|rel| is_nitrogen_registration_source(rel));
 
-    let cxx_name = format!("{}_Cxx", spec.name);
-    let swift_name = spec.name.clone();
-    let reg_name = format!("{}Registration", spec.name);
-    let mut base_deps = normalize_base_deps(ctx.core_frameworks, is_expo_module);
-    let local_pod_deps = collect_podspec_local_pod_deps(ctx, spec);
-    append_unique_deps(&mut base_deps, &local_pod_deps);
-    if spec.name == "NitroModules" {
-        let nitro_spec_dir = ctx
-            .app_root
-            .path()
-            .join("Sources/ReactCodegen/NitroModulesSpec");
-        if nitro_spec_dir.is_dir() && !headers_dir.join("NitroModulesSpec").exists() {
-            ctx.app_root
-                .link_readonly(&nitro_spec_dir, &headers_dir.join("NitroModulesSpec"))?;
-        }
-    } else if ctx
-        .installed_rn_packages
-        .contains("react-native-nitro-modules")
-    {
-        base_deps.push("NitroModules_Cxx".to_owned());
-    }
-    let remote_clauses = collect_podspec_remote_deps(spec_base, spec, out)?;
-    let pub_headers = resolve_cxx_interop_public_headers(spec, &objc_t.headers);
-    let mut merged_c_flags = tokenize_compiler_flags(&spec.compiler_flags);
-    merged_c_flags.extend(xcconfig_flags.iter().cloned());
+    let cxx_name = format!("{}_Cxx", emit.spec.name);
+    let swift_name = emit.spec.name.clone();
+    let reg_name = format!("{}Registration", emit.spec.name);
+    let base_deps = prepare_nitro_base_deps(ctx, emit)?;
+    let remote_clauses = collect_podspec_remote_deps(emit.spec_base, emit.spec, out)?;
+    let pub_headers = resolve_cxx_interop_public_headers(emit.spec, &objc_t.headers);
+    let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
+    merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
 
     let stage_cfg = NitroStageConfig {
-        spec_base,
-        spec,
+        spec_base: emit.spec_base,
+        spec: emit.spec,
         swift_t,
         objc_t,
         base_deps: &base_deps,
@@ -2092,9 +2161,9 @@ fn emit_nitro_three_stage_podspec_targets(
         merged_c_flags: &merged_c_flags,
         cxx_name: &cxx_name,
         swift_name: &swift_name,
-        headers_dir,
-        shared_dirs,
-        is_expo_module,
+        headers_dir: emit.headers_dir,
+        shared_dirs: emit.shared_dirs,
+        is_expo_module: emit.is_expo_module,
     };
     emit_nitro_cxx_and_swift_stages(ctx, &stage_cfg, cxx_sources, out)?;
     if reg_sources.is_empty() {
@@ -2224,15 +2293,15 @@ fn emit_nitro_cxx_and_swift_stages(
     write_objc_podspec_target(ctx, &cxx_cfg, out)?;
 
     let mut swift_deps = stage.base_deps.to_vec();
-    swift_deps.push(stage.cxx_name.to_owned());
+    push_unique_dep(&mut swift_deps, stage.cxx_name);
     let mut swift_imports = vec![stage.cxx_name.to_owned()];
     if stage.spec.name != "NitroModules"
         && ctx
             .installed_rn_packages
             .contains("react-native-nitro-modules")
     {
-        swift_deps.push("NitroModules".to_owned());
-        swift_imports.push("NitroModules".to_owned());
+        push_unique_dep(&mut swift_deps, "NitroModules");
+        push_unique_dep(&mut swift_imports, "NitroModules");
     }
     let swift_target = DerivedPodTarget {
         name: stage.swift_name.to_owned(),
@@ -2273,14 +2342,14 @@ fn emit_nitro_registration_stage(
     out: &mut GeneratedTargetSet,
 ) -> Result<Vec<String>, XdevError> {
     let mut reg_deps = stage.base_deps.to_vec();
-    reg_deps.push(stage.swift_name.to_owned());
-    reg_deps.push(stage.cxx_name.to_owned());
+    push_unique_dep(&mut reg_deps, stage.swift_name);
+    push_unique_dep(&mut reg_deps, stage.cxx_name);
     if stage.spec.name != "NitroModules"
         && ctx
             .installed_rn_packages
             .contains("react-native-nitro-modules")
     {
-        reg_deps.push("NitroModules".to_owned());
+        push_unique_dep(&mut reg_deps, "NitroModules");
     }
     let reg_target = DerivedPodTarget {
         name: reg_name.to_owned(),
@@ -2326,31 +2395,21 @@ fn emit_podspec_swift_target(
         swift_flags.extend(ctx.macro_plugin_flags.iter().cloned());
     }
     if cxx_interop {
-        append_cxx_swift_cc_flags(ctx, headers_dir, spec_base, &mut swift_flags)?;
+        append_cxx_swift_cc_flags(ctx, headers_dir, spec_base, spec, &mut swift_flags)?;
     }
     let bridge_name = write_swift_bridge_if_needed(
         ctx.app_root,
         spec_base,
+        spec,
         &target.name,
         &target.headers,
         &mut swift_flags,
     )?;
-    let mut imports = vec![
-        "import Foundation".to_owned(),
-        "import UIKit".to_owned(),
-        if is_expo_module {
-            "import ExpoModulesCore".to_owned()
-        } else {
-            "import React".to_owned()
-        },
-    ];
-    for local in &target.internal_dependencies {
-        imports.push(format!("import {}", sanitize_module_ident(local)));
-    }
-    if let Some(bridge) = bridge_name {
-        imports.push(format!("import {bridge}"));
-    }
-    let import_header = format!("{}\n", imports.join("\n"));
+    let import_header = build_swift_import_header(
+        is_expo_module,
+        &target.internal_dependencies,
+        bridge_name.as_deref(),
+    );
     for rel in &target.sources {
         let src = spec_base.join(rel);
         let raw = fs::read_to_string(&src).map_err(|err| XdevError::io(&src, &err))?;
@@ -2374,10 +2433,34 @@ fn emit_podspec_swift_target(
     Ok(())
 }
 
+fn build_swift_import_header(
+    is_expo_module: bool,
+    internal_deps: &[String],
+    bridge_name: Option<&str>,
+) -> String {
+    let mut imports = vec![
+        "import Foundation".to_owned(),
+        "import UIKit".to_owned(),
+        if is_expo_module {
+            "import ExpoModulesCore".to_owned()
+        } else {
+            "import React".to_owned()
+        },
+    ];
+    for local in internal_deps {
+        imports.push(format!("import {}", sanitize_module_ident(local)));
+    }
+    if let Some(bridge) = bridge_name {
+        imports.push(format!("import {bridge}"));
+    }
+    format!("{}\n", imports.join("\n"))
+}
+
 fn append_cxx_swift_cc_flags(
     ctx: &BuildContext<'_>,
     headers_dir: &Path,
     spec_base: &Path,
+    spec: &PodSpec,
     swift_flags: &mut Vec<String>,
 ) -> Result<(), XdevError> {
     let codegen_dir = ctx.app_root.path().join("Sources/ReactCodegen");
@@ -2397,18 +2480,29 @@ fn append_cxx_swift_cc_flags(
     }
     swift_flags.push("-Xcc".to_owned());
     swift_flags.push("-std=c++20".to_owned());
-    swift_flags.push("-Xcc".to_owned());
-    swift_flags.push(format!("-I{}", ctx.swift_cpp_include.display()));
-    swift_flags.push("-Xcc".to_owned());
-    swift_flags.push(format!("-I{}", spec_base.display()));
+    let mut seen_inc = BTreeSet::new();
+    let mut ordered_inc = Vec::new();
+    let mut push_inc = |dir: PathBuf| {
+        if seen_inc.insert(dir.clone()) {
+            ordered_inc.push(dir);
+        }
+    };
+    push_inc(ctx.swift_cpp_include.to_path_buf());
+    push_inc(spec_base.to_path_buf());
     for sub in ["cpp", "ios", "nitrogen"] {
         let dir = spec_base.join(sub);
         if dir.is_dir() {
             for inc in collect_header_dirs(&dir)? {
-                swift_flags.push("-Xcc".to_owned());
-                swift_flags.push(format!("-I{}", inc.display()));
+                push_inc(inc);
             }
         }
+    }
+    for dir in extract_xcconfig_header_search_dirs(spec_base, spec) {
+        push_inc(dir);
+    }
+    for dir in ordered_inc {
+        swift_flags.push("-Xcc".to_owned());
+        swift_flags.push(format!("-I{}", dir.display()));
     }
     Ok(())
 }
@@ -2512,12 +2606,33 @@ fn write_objc_podspec_target(
         .unwrap_or(&cfg.spec.name);
     write_pod_cxx_modulemap(ctx.app_root, cfg, &include_dir, header_alias)?;
 
+    let (c_flags, cxx_flags) = assemble_objc_podspec_flags(ctx, cfg, header_dirs);
+    let deps_clause = render_dependency_list(cfg.deps, cfg.remote_clauses);
+
+    out.targets.push(format!(
+        ".target(name: {:?}, dependencies: {deps_clause}, sources: [\"native\"], publicHeadersPath: \"include\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: {})",
+        cfg.target.name,
+        json_array(&c_flags),
+        json_array(&cxx_flags),
+        render_linker_settings(&cfg.spec.frameworks, &cfg.spec.libraries, true),
+    ));
+    Ok(())
+}
+
+fn assemble_objc_podspec_flags(
+    ctx: &BuildContext<'_>,
+    cfg: &PodCxxTarget<'_>,
+    mut header_dirs: BTreeSet<PathBuf>,
+) -> (Vec<String>, Vec<String>) {
+    for dir in extract_xcconfig_header_search_dirs(cfg.spec_base, cfg.spec) {
+        header_dirs.insert(dir);
+    }
     let codegen_dir = ctx.app_root.path().join("Sources/ReactCodegen");
     let mut c_flags = base_native_c_flags(ctx, cfg.headers_dir, &codegen_dir);
     for dir in cfg.shared_dirs {
         c_flags.push(format!("-I{}", dir.display()));
     }
-    for dir in &header_dirs {
+    for dir in header_dirs {
         c_flags.push(format!("-I{}", dir.display()));
     }
     c_flags.push("-include".to_owned());
@@ -2530,17 +2645,11 @@ fn write_objc_podspec_target(
     );
     c_flags.extend(cfg.extra_flags.iter().cloned());
     let mut cxx_flags = c_flags.clone();
+    if let Some(c_std) = extract_xcconfig_c_standard(cfg.spec) {
+        c_flags.push(format!("-std={c_std}"));
+    }
     cxx_flags.push("-std=c++20".to_owned());
-    let deps_clause = render_dependency_list(cfg.deps, cfg.remote_clauses);
-
-    out.targets.push(format!(
-        ".target(name: {:?}, dependencies: {deps_clause}, sources: [\"native\"], publicHeadersPath: \"include\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: {})",
-        cfg.target.name,
-        json_array(&c_flags),
-        json_array(&cxx_flags),
-        render_linker_settings(&cfg.spec.frameworks, &cfg.spec.libraries, true),
-    ));
-    Ok(())
+    (c_flags, cxx_flags)
 }
 
 fn write_objc_umbrella_modulemap(
@@ -2626,17 +2735,49 @@ fn write_pod_cxx_modulemap(
     Ok(())
 }
 
+fn is_swift_bridge_header_visible(spec: &PodSpec, rel: &str) -> bool {
+    let is_h = Path::new(rel)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("h"));
+    if !is_h {
+        return false;
+    }
+    let is_private = spec
+        .private_header_files
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.private_header_files.iter()))
+        .any(|pat| matches_glob(rel, pat));
+    if is_private {
+        return false;
+    }
+    let public_globs: Vec<&String> = spec
+        .public_header_files
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.public_header_files.iter()))
+        .collect();
+    if public_globs.is_empty() {
+        return true;
+    }
+    public_globs.iter().any(|pat| matches_glob(rel, pat))
+}
+
 fn write_swift_bridge_if_needed(
     app_root: &SafeOutputRoot,
     spec_base: &Path,
+    spec: &PodSpec,
     target_name: &str,
     headers: &[String],
     swift_flags: &mut Vec<String>,
 ) -> Result<Option<String>, XdevError> {
     let mut importable = Vec::new();
     for rel in headers {
+        if !is_swift_bridge_header_visible(spec, rel) {
+            continue;
+        }
         let abs = spec_base.join(rel);
         if let Ok(text) = fs::read_to_string(&abs)
+            && !text.contains("-Swift.h")
             && is_swift_importable_objc_header(&text)
         {
             importable.push(abs);
@@ -2644,6 +2785,24 @@ fn write_swift_bridge_if_needed(
     }
     if importable.is_empty() {
         return Ok(None);
+    }
+    let mut include_dirs = BTreeSet::new();
+    include_dirs.insert(spec_base.to_path_buf());
+    for rel in headers {
+        if let Some(parent) = spec_base.join(rel).parent() {
+            include_dirs.insert(parent.to_path_buf());
+        }
+    }
+    for dir in extract_xcconfig_header_search_dirs(spec_base, spec) {
+        include_dirs.insert(dir);
+    }
+    for dir in include_dirs {
+        swift_flags.push("-Xcc".to_owned());
+        swift_flags.push(format!("-I{}", dir.display()));
+    }
+    for flag in extract_xcconfig_c_flags(spec) {
+        swift_flags.push("-Xcc".to_owned());
+        swift_flags.push(flag);
     }
     let bridge = format!("{}_Bridge", sanitize_module_ident(target_name));
     let map_path = app_root
@@ -4042,5 +4201,301 @@ mod tests {
         .unwrap();
         assert_eq!(deps, vec!["ExpoAppMetrics"]);
         assert_expo_app_metrics_reoriented(app_root.path(), &out);
+    }
+
+    struct PodFallbackHarness {
+        dir: TempDir,
+        project_dir: PathBuf,
+        _build_root: SafeOutputRoot,
+        codegen_ios_dir: PathBuf,
+        app_root: SafeOutputRoot,
+        header_bridge: ReactHeaderBridge,
+        react_subdirs: Vec<PathBuf>,
+        core_fw: CoreFrameworkPaths,
+        swift_cpp: PathBuf,
+        installed: BTreeSet<String>,
+        pods: BTreeSet<String>,
+    }
+
+    impl PodFallbackHarness {
+        fn new(installed: &[&str], pods: &[&str]) -> Self {
+            let dir = TempDir::new().unwrap();
+            let project_dir = dir.path().join("proj");
+            fs::create_dir_all(&project_dir).unwrap();
+            let (react_xcfw, deps_xcfw, hermes_xcfw) = setup_fake_frameworks(dir.path());
+            let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+            let codegen_ios_dir = build_root.path().join("codegen");
+            let header_bridge = prepare_react_header_bridge(&build_root, &react_xcfw).unwrap();
+            let app_root = build_root.open_subdir(Path::new("app")).unwrap();
+            let swift_cpp = dir.path().join("swift_inc");
+            fs::create_dir_all(&swift_cpp).unwrap();
+            let core_fw = CoreFrameworkPaths {
+                react: react_xcfw,
+                react_dependencies: deps_xcfw,
+                hermes: hermes_xcfw,
+                expo_jsi: Some(dir.path().join("ExpoModulesJSI.xcframework")),
+                expo_core: Some(dir.path().join("ExpoModulesCore.xcframework")),
+                expo_worklets: None,
+            };
+            let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+            Self {
+                dir,
+                project_dir,
+                _build_root: build_root,
+                codegen_ios_dir,
+                app_root,
+                header_bridge,
+                react_subdirs,
+                core_fw,
+                swift_cpp,
+                installed: installed.iter().map(|s| (*s).to_owned()).collect(),
+                pods: pods.iter().map(|s| (*s).to_owned()).collect(),
+            }
+        }
+
+        fn ctx(&self) -> BuildContext<'_> {
+            BuildContext {
+                project_dir: &self.project_dir,
+                app_root: &self.app_root,
+                frameworks_root: self.dir.path(),
+                codegen_ios_dir: &self.codegen_ios_dir,
+                header_bridge: &self.header_bridge,
+                react_header_subdirs: &self.react_subdirs,
+                core_frameworks: &self.core_fw,
+                swift_cpp_include: &self.swift_cpp,
+                macro_plugin_flags: &[],
+                rn_minor: "88",
+                configuration: BuildConfiguration::Debug,
+                project_ios_dir: None,
+                ruby_bin: None,
+                platform_dir_suffix: "iphoneos",
+                installed_rn_packages: &self.installed,
+                installed_pod_names: &self.pods,
+            }
+        }
+    }
+
+    #[test]
+    fn private_headers_skip_swift_bridge_and_wire_vendored_framework() {
+        let h = PodFallbackHarness::new(&["enrm-demo"], &["EnrmDemo"]);
+        let pkg_root = h.project_dir.join("node_modules/enrm-demo");
+        fs::create_dir_all(pkg_root.join("cpp/vendor")).unwrap();
+        fs::create_dir_all(pkg_root.join("ios/utils")).unwrap();
+        fs::create_dir_all(pkg_root.join("ios/vendor/RaTeX.xcframework")).unwrap();
+        fs::write(pkg_root.join("ios/vendor/RaTeX.xcframework/Info.plist"), "").unwrap();
+        fs::write(
+            pkg_root.join("EnrmDemo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'EnrmDemo'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("EnrmDemo.podspec.json"),
+            r#"{"name":"EnrmDemo","version":"1.0.0","private_header_files":"ios/**/*.h","vendored_frameworks":"ios/vendor/RaTeX.xcframework","pod_target_xcconfig":{"HEADER_SEARCH_PATHS":"\"$(PODS_TARGET_SRCROOT)/cpp/vendor\""},"source_files":"ios/**/*.{h,mm,swift}"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/utils/PrivateHelper.h"),
+            "#import <Foundation/Foundation.h>\n@interface PrivateHelper : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(pkg_root.join("ios/Impl.mm"), "int enrm_impl = 1;\n").unwrap();
+        fs::write(
+            pkg_root.join("ios/Bridge.swift"),
+            "public class EnrmBridge {}\n",
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        let deps = emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("EnrmDemo.podspec"),
+            false,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(deps, vec!["RaTeX", "EnrmDemo"]);
+        assert!(!h.app_root.path().join("Bridges").exists());
+
+        let swift_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"EnrmDemoSwift\""))
+            .unwrap();
+        let objc_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"EnrmDemo\""))
+            .unwrap();
+        assert!(swift_t.contains("\"RaTeX\""));
+        assert!(objc_t.contains("\"RaTeX\""));
+        let expected_inc = format!("-I{}", pkg_root.join("cpp/vendor").display());
+        let (c_part, cxx_part) = objc_t.split_once("cxxSettings:").unwrap();
+        assert!(c_part.contains(&expected_inc));
+        assert!(cxx_part.contains(&expected_inc));
+    }
+
+    fn setup_bridge_demo(project_dir: &Path) -> PathBuf {
+        let pkg_root = project_dir.join("node_modules/bridge-demo");
+        for sub in ["ios/a", "ios/b", "ios/c"] {
+            fs::create_dir_all(pkg_root.join(sub)).unwrap();
+        }
+        fs::write(
+            pkg_root.join("BridgeDemo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'BridgeDemo'\n  s.version = '1.0.0'\n  s.source_files = 'ios/**/*.{h,mm,swift}'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/a/PubA.h"),
+            "#import <Foundation/Foundation.h>\n@interface PubA : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/b/PubB.h"),
+            "#import \"PubA.h\"\n@interface PubB : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/c/CycleHeader.h"),
+            "#import \"BridgeDemo-Swift.h\"\n@interface CycleHelper : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(pkg_root.join("ios/Demo.mm"), "int demo = 1;\n").unwrap();
+        fs::write(
+            pkg_root.join("ios/Demo.swift"),
+            "public final class Demo {}\n",
+        )
+        .unwrap();
+        pkg_root
+    }
+
+    #[test]
+    fn swift_bridge_adds_header_search_paths_and_skips_swift_header_cycle() {
+        let h = PodFallbackHarness::new(&["bridge-demo"], &["BridgeDemo"]);
+        let pkg_root = setup_bridge_demo(&h.project_dir);
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("BridgeDemo.podspec"),
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        let modmap = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Bridges/BridgeDemoSwift_Bridge.modulemap"),
+        )
+        .unwrap();
+        assert!(modmap.contains("PubA.h"));
+        assert!(modmap.contains("PubB.h"));
+        assert!(!modmap.contains("CycleHeader.h"));
+
+        let swift_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"BridgeDemoSwift\""))
+            .unwrap();
+        assert!(swift_t.contains(&format!(
+            "\"-Xcc\",\"-I{}\"",
+            pkg_root.join("ios/a").display()
+        )));
+        assert!(swift_t.contains(&format!(
+            "\"-Xcc\",\"-I{}\"",
+            pkg_root.join("ios/b").display()
+        )));
+    }
+
+    fn setup_t3_highlights_demo(project_dir: &Path) -> PathBuf {
+        let pkg_root = project_dir.join("node_modules/t3-highlights");
+        fs::create_dir_all(pkg_root.join("Vendor")).unwrap();
+        fs::create_dir_all(pkg_root.join("nitrogen/generated/ios")).unwrap();
+        fs::write(
+            pkg_root.join("T3HighlightsNative.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'T3HighlightsNative'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("T3HighlightsNative.podspec.json"),
+            r#"{"name":"T3HighlightsNative","version":"1.0.0","dependencies":{"NitroModules":[]},"pod_target_xcconfig":{"SWIFT_OBJC_INTEROP_MODE":"objcxx","GCC_C_LANGUAGE_STANDARD":"gnu99","HEADER_SEARCH_PATHS":"$(inherited) \"${PODS_TARGET_SRCROOT}/Vendor\""},"source_files":["Vendor/*.{c,h}","nitrogen/generated/ios/**/*.{swift,mm,hpp}"]}"#,
+        )
+        .unwrap();
+        fs::write(pkg_root.join("Vendor/highlights.h"), "int hi(void);\n").unwrap();
+        fs::write(
+            pkg_root.join("Vendor/highlights.c"),
+            "int hi(void) { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("nitrogen/generated/ios/T3HighlightsNative-Swift-Cxx-Umbrella.hpp"),
+            "#pragma once\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("nitrogen/generated/ios/HybridHighlighter.swift"),
+            "public final class HybridHighlighter {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("nitrogen/generated/ios/T3HighlightsNativeAutolinking.mm"),
+            "int reg = 1;\n",
+        )
+        .unwrap();
+        pkg_root
+    }
+
+    #[test]
+    fn nitro_three_stage_dedups_nitro_modules_and_applies_c_standard() {
+        let h = PodFallbackHarness::new(
+            &["react-native-nitro-modules", "t3-highlights"],
+            &["NitroModules", "T3HighlightsNative"],
+        );
+        let pkg_root = setup_t3_highlights_demo(&h.project_dir);
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        let deps = emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("T3HighlightsNative.podspec"),
+            false,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            deps,
+            vec!["T3HighlightsNative", "T3HighlightsNativeRegistration"]
+        );
+
+        let swift_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"T3HighlightsNative\""))
+            .unwrap();
+        let (swift_deps, _) = swift_t.split_once(", swiftSettings:").unwrap();
+        assert_eq!(swift_deps.matches("\"NitroModules\"").count(), 1);
+
+        let reg_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"T3HighlightsNativeRegistration\""))
+            .unwrap();
+        let (reg_deps, _) = reg_t.split_once(", sources:").unwrap();
+        assert_eq!(reg_deps.matches("\"NitroModules\"").count(), 1);
+
+        let cxx_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"T3HighlightsNative_Cxx\""))
+            .unwrap();
+        let (c_part, cxx_part) = cxx_t.split_once("cxxSettings:").unwrap();
+        let vendor_inc = format!("-I{}", pkg_root.join("Vendor").display());
+        assert!(c_part.contains("\"-std=gnu99\""));
+        assert!(c_part.contains(&vendor_inc));
+        assert!(!cxx_part.contains("\"-std=gnu99\""));
+        assert!(cxx_part.contains("\"-std=c++20\""));
     }
 }
