@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::process::Command;
+use std::io::{Read as _, Write as _};
+use std::process::{Command, Stdio};
 
 use tempfile::TempDir;
 
@@ -1020,4 +1021,97 @@ fn darwin_tool_cli_ibtool_directory_and_link() {
             .join("Base.lproj/Main.storyboardc/Info.plist")
             .is_file()
     );
+}
+
+#[cfg(unix)]
+fn write_mock_plugin_server(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mock_server = root.join("mock_plugin_server.py");
+    fs::write(
+        &mock_server,
+        r#"#!/usr/bin/python3
+import json, struct, sys
+stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
+while True:
+    hdr = stdin.read(8)
+    if len(hdr) < 8:
+        break
+    n = struct.unpack("<Q", hdr)[0]
+    req = json.loads(stdin.read(n))
+    if "getCapability" in req:
+        resp = {"getCapabilityResult": {"capability": {"protocolVersion": 8}}}
+    else:
+        src = req["expandAttachedMacro"]["declSyntax"]["source"]
+        if "= nil" in src:
+            resp = {"expandMacroResult": {"diagnostics": [], "expandedSource": "static var defaultValue: ClerkHostBackAction? = nil"}}
+        else:
+            resp = {"expandMacroResult": {"diagnostics": [{"message": "Property missing a default value", "severity": "error"}], "expandedSource": ""}}
+    out = json.dumps(resp).encode()
+    stdout.write(struct.pack("<Q", len(out)) + out)
+    stdout.flush()
+"#,
+    )?;
+    fs::set_permissions(&mock_server, fs::Permissions::from_mode(0o755))?;
+    Ok(mock_server)
+}
+
+#[cfg(unix)]
+fn decode_plugin_frames(bytes: &[u8]) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut cur = std::io::Cursor::new(bytes);
+    let mut frames = Vec::new();
+    let mut hdr = [0u8; 8];
+    while cur.read_exact(&mut hdr).is_ok() {
+        let len = usize::try_from(u64::from_le_bytes(hdr))?;
+        let mut body = vec![0u8; len];
+        cur.read_exact(&mut body)?;
+        frames.push(String::from_utf8(body)?);
+    }
+    Ok(frames)
+}
+
+#[cfg(unix)]
+#[test]
+fn darwin_tool_cli_swift_plugin_server_proxies_optional_entry_default() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let mock_server = write_mock_plugin_server(root).unwrap();
+
+    let mut child = isolated(root)
+        .args([
+            "__darwin-tool",
+            "swift-plugin-server",
+            mock_server.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    for msg in [
+        r#"{"getCapability":{"capability":{"protocolVersion":8}}}"#,
+        r#"{"expandAttachedMacro":{"macro":{"moduleName":"SwiftUIMacros","name":"Entry ","typeName":"EntryMacro"},"macroRole":"peer","declSyntax":{"kind":"declaration","source":"\n  @Entry public var clerkHostBackAction: ClerkHostBackAction?"}}}"#,
+    ] {
+        let len = u64::try_from(msg.len()).unwrap();
+        stdin.write_all(&len.to_le_bytes()).unwrap();
+        stdin.write_all(msg.as_bytes()).unwrap();
+    }
+    drop(stdin);
+
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stderr, [] as [u8; 0]);
+
+    let frames = decode_plugin_frames(&out.stdout).unwrap();
+    assert_eq!(frames.len(), 2);
+    assert!(frames[0].contains("getCapabilityResult"));
+    assert!(frames[1].contains("= nil"));
+    assert!(!frames[1].contains("Property missing a default value"));
 }

@@ -29,7 +29,7 @@ use xdev_runtime::bare_rn::run_linux_bare_rn_build_with_hook;
 use xdev_runtime::build_common::{
     BeforeLaunchHook, default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
 };
-use xdev_runtime::darwin_tools::run_darwin_tool;
+use xdev_runtime::darwin_tools::run_darwin_tool_with_stdin;
 use xdev_runtime::debug::DebugEnvConfig;
 use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
 use xdev_runtime::metro::{
@@ -194,10 +194,12 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_ERROR);
         };
         let tool_args = inputs.args.get(2..).unwrap_or_default();
-        return ExitCode::from(run_darwin_tool(
+        let mut stdin = io::stdin().lock();
+        return ExitCode::from(run_darwin_tool_with_stdin(
             tool,
             tool_args,
             &inputs.env,
+            &mut stdin,
             &mut stdout,
             &mut stderr,
         ));

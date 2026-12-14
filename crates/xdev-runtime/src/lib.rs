@@ -19,6 +19,7 @@ pub mod nitro_shim;
 pub mod nitro_ui;
 pub mod passthrough;
 pub mod plan;
+pub mod plugin_proxy;
 pub mod pod_quirks;
 pub mod release;
 pub mod simctl;

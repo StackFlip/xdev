@@ -6,7 +6,7 @@
 //! `swift` / `swift-build` wrappers when needed without touching `node_modules/`.
 
 use std::fs::{self, File};
-use std::io::{Read as _, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -146,7 +146,7 @@ fn write_patched_platform_info_plist(
         ));
     }
     let raw = fs::read(src_plist).map_err(|err| XdevError::io(src_plist, &err))?;
-    let Ok(mut doc) = plist::Value::from_reader(std::io::Cursor::new(&raw)) else {
+    let Ok(mut doc) = plist::Value::from_reader(io::Cursor::new(&raw)) else {
         plat_root.write_if_changed(Path::new("Info.plist"), &raw)?;
         return Ok(());
     };
@@ -190,6 +190,7 @@ fn link_platform_usr_bin(
     plat_bin: &SafeOutputRoot,
     src_plat_bin: &Path,
     tools_shims_dir: &Path,
+    xdev_exe: Option<&Path>,
 ) -> Result<(), XdevError> {
     if src_plat_bin.is_dir() {
         for (name, src_path) in read_sorted_dir_entries(src_plat_bin, MAX_SDK_DIR_ENTRIES)? {
@@ -199,7 +200,19 @@ fn link_platform_usr_bin(
             let Ok(canonical) = fs::canonicalize(&src_path) else {
                 continue;
             };
-            plat_bin.link_readonly(&canonical, Path::new(&name))?;
+            if name == "swift-plugin-server"
+                && is_linux_runnable_tool(&canonical)
+                && let Some(exe) = xdev_exe
+            {
+                let quoted_exe = shell_single_quote(&exe.to_string_lossy());
+                let quoted_server = shell_single_quote(&canonical.to_string_lossy());
+                let script = format!(
+                    "#!/bin/sh\nexec {quoted_exe} __darwin-tool swift-plugin-server {quoted_server} \"$@\"\n"
+                );
+                write_executable_shim(plat_bin, "swift-plugin-server", &script)?;
+            } else {
+                plat_bin.link_readonly(&canonical, Path::new(&name))?;
+            }
         }
     }
     for tool in DARWIN_BUILD_TOOLS {
@@ -216,6 +229,7 @@ fn materialize_platform_overlay(
     src_plat: &Path,
     plat_name: &str,
     tools_shims_dir: &Path,
+    xdev_exe: Option<&Path>,
 ) -> Result<(), XdevError> {
     let plat_root = platforms_root.open_subdir(Path::new(plat_name))?;
     let info_plist = src_plat.join("Info.plist");
@@ -238,14 +252,19 @@ fn materialize_platform_overlay(
     }
 
     let plat_bin = plat_usr.open_subdir(Path::new("bin"))?;
-    link_platform_usr_bin(&plat_bin, &src_plat_usr.join("bin"), tools_shims_dir)
+    link_platform_usr_bin(
+        &plat_bin,
+        &src_plat_usr.join("bin"),
+        tools_shims_dir,
+        xdev_exe,
+    )
 }
 
 /// Materializes a read-only overlay of `darwin_sdk_root/Developer/Platforms` strictly inside
 /// `<build_root>/shims/darwin-overlay/Developer/Platforms`, injecting Linux `actool`, `ibtool`,
-/// and `xcstringstool` shims into each platform's `Developer/usr/bin` and patching
-/// `STRINGS_FILE_INPUT_ENCODING` / `STRINGS_FILE_OUTPUT_ENCODING` in each platform's `Info.plist`
-/// without mutating the source SDK bundle.
+/// and `xcstringstool` shims plus the `swift-plugin-server` proxy into each platform's
+/// `Developer/usr/bin` and patching `STRINGS_FILE_INPUT_ENCODING` / `STRINGS_FILE_OUTPUT_ENCODING`
+/// in each platform's `Info.plist` without mutating the source SDK bundle.
 ///
 /// # Errors
 ///
@@ -255,6 +274,7 @@ pub fn prepare_darwin_platform_overlay(
     build_root: &SafeOutputRoot,
     darwin_sdk_root: &Path,
     tools_shims_dir: &Path,
+    xdev_exe: Option<&Path>,
 ) -> Result<Option<PathBuf>, XdevError> {
     let src_dev = darwin_sdk_root.join("Developer");
     let src_platforms = src_dev.join("Platforms");
@@ -268,7 +288,13 @@ pub fn prepare_darwin_platform_overlay(
     let platforms_root = dev_root.open_subdir(Path::new("Platforms"))?;
     for (name, src_plat) in read_sorted_dir_entries(&src_platforms, MAX_PLATFORMS)? {
         if name.ends_with(".platform") && src_plat.is_dir() {
-            materialize_platform_overlay(&platforms_root, &src_plat, &name, tools_shims_dir)?;
+            materialize_platform_overlay(
+                &platforms_root,
+                &src_plat,
+                &name,
+                tools_shims_dir,
+                xdev_exe,
+            )?;
         }
     }
     Ok(Some(platforms_root.path().to_path_buf()))
@@ -284,6 +310,7 @@ pub fn prepare_darwin_platform_overlay(
     _build_root: &SafeOutputRoot,
     _darwin_sdk_root: &Path,
     _tools_shims_dir: &Path,
+    _xdev_exe: Option<&Path>,
 ) -> Result<Option<PathBuf>, XdevError> {
     Ok(None)
 }
@@ -303,7 +330,7 @@ pub fn prepare_darwin_platform_overlay_for_build(
         return Ok(None);
     };
     let tools_dir = prepare_darwin_build_tool_shims(build_root, exe)?;
-    prepare_darwin_platform_overlay(build_root, darwin_sdk_root, &tools_dir)
+    prepare_darwin_platform_overlay(build_root, darwin_sdk_root, &tools_dir, Some(exe))
 }
 
 fn write_swift_wrapper_shims(
@@ -383,7 +410,8 @@ pub fn build_swift_tool_path_with_options(
             base_path = format!("{base_path}:{}", tools_dir.display());
         }
         if let Some(sdk_root) = opts.darwin_sdk_root {
-            overlay_platforms = prepare_darwin_platform_overlay(build_root, sdk_root, &tools_dir)?;
+            overlay_platforms =
+                prepare_darwin_platform_overlay(build_root, sdk_root, &tools_dir, Some(exe))?;
         }
     }
     if overlay_platforms.is_none() && opts.swift_cpp_include.is_none() {
@@ -501,11 +529,12 @@ fn rasterize_vector_asset(
     }
 }
 
-/// Dispatches `xdev __darwin-tool <tool> [args...]` to the matching pure-Rust implementation.
-pub fn run_darwin_tool(
+/// Dispatches `xdev __darwin-tool <tool> [args...]` with explicit `stdin`/`stdout`/`stderr`.
+pub fn run_darwin_tool_with_stdin(
     tool: &str,
     args: &[String],
     env: &EnvSnapshot,
+    stdin: &mut dyn Read,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
@@ -520,11 +549,26 @@ pub fn run_darwin_tool(
             };
             run_actool(args, Some(&raster), stdout, stderr)
         }
+        "swift-plugin-server" => {
+            crate::plugin_proxy::run_swift_plugin_server_proxy(args, stdin, stdout, stderr)
+        }
         unknown => {
             drop(writeln!(stderr, "unknown darwin build tool: {unknown}"));
             1
         }
     }
+}
+
+/// Dispatches `xdev __darwin-tool <tool> [args...]` to the matching pure-Rust implementation.
+pub fn run_darwin_tool(
+    tool: &str,
+    args: &[String],
+    env: &EnvSnapshot,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let mut empty_stdin = io::empty();
+    run_darwin_tool_with_stdin(tool, args, env, &mut empty_stdin, stdout, stderr)
 }
 
 #[cfg(test)]
@@ -731,6 +775,15 @@ mod tests {
         let (ios_plist_xml, mac_plist_xml) = create_fake_darwin_sdk_fixture(&sdk_root);
         let ios_plat = sdk_root.join("Developer/Platforms/iPhoneOS.platform");
         let mac_plat = sdk_root.join("Developer/Platforms/MacOSX.platform");
+        let stale_ios_bin = build_root
+            .path()
+            .join("shims/darwin-overlay/Developer/Platforms/iPhoneOS.platform/Developer/usr/bin");
+        fs::create_dir_all(&stale_ios_bin).unwrap();
+        std::os::unix::fs::symlink(
+            sdk_root.join("OpenAppleMacrosServer"),
+            stale_ios_bin.join("swift-plugin-server"),
+        )
+        .unwrap();
 
         let swift_path = build_swift_tool_path(
             &build_root,
@@ -782,9 +835,22 @@ mod tests {
         overlay_platforms: &Path,
     ) {
         let overlay_ios_bin = overlay_platforms.join("iPhoneOS.platform/Developer/usr/bin");
+        let plugin_server = overlay_ios_bin.join("swift-plugin-server");
+        let plugin_meta = fs::symlink_metadata(&plugin_server).unwrap();
+        assert!(plugin_meta.is_file() && !plugin_meta.file_type().is_symlink());
+        let plugin_script = fs::read_to_string(&plugin_server).unwrap();
+        assert!(plugin_script.contains("__darwin-tool swift-plugin-server"));
+        assert!(
+            plugin_script.contains(
+                &fs::canonicalize(sdk_root.join("OpenAppleMacrosServer"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
         assert_eq!(
-            fs::canonicalize(overlay_ios_bin.join("swift-plugin-server")).unwrap(),
-            fs::canonicalize(sdk_root.join("OpenAppleMacrosServer")).unwrap()
+            fs::read(sdk_root.join("OpenAppleMacrosServer")).unwrap(),
+            b"#!/bin/sh\nexit 0\n"
         );
         let tools_dir = build_dir.join("shims/darwin-tools");
         for tool in DARWIN_BUILD_TOOLS {
