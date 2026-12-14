@@ -18,6 +18,7 @@ use xdev_core::overlay::{
     ReactHeaderBridge, SafeOutputRoot, is_swift_importable_objc_header, relative_path,
     write_swift_interop_headers,
 };
+use xdev_core::plist_util::build_bundle_info_plist;
 use xdev_core::podspec::{
     DerivedPodTarget, DerivedTargetKind, PodSpec, PodspecResolveContext, PodspecSpmDependency,
     PodspecSpmRequirement, plan_targets_from_podspec, resolve_podspec,
@@ -97,6 +98,15 @@ pub struct CoreFrameworkPaths {
     pub expo_worklets: Option<PathBuf>,
 }
 
+/// CocoaPods `s.resource_bundles` entry discovered during target generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodResourceBundle {
+    /// Bundle name without `.bundle` suffix (for example `"T3NativeControlIcons"`).
+    pub bundle_name: String,
+    /// Absolute source file paths matched inside the pod package.
+    pub files: Vec<PathBuf>,
+}
+
 /// Accumulated SwiftPM graph fragments produced by target generators.
 #[derive(Debug, Clone, Default)]
 pub struct GeneratedTargetSet {
@@ -112,6 +122,8 @@ pub struct GeneratedTargetSet {
     pub app_swift_flags: Vec<String>,
     /// Packages skipped or lacking native iOS targets.
     pub pending_packages: Vec<String>,
+    /// CocoaPods `s.resource_bundles` staged into `<App>/Resources/<Bundle>.bundle`.
+    pub pod_resource_bundles: Vec<PodResourceBundle>,
 }
 
 /// Shared paths and flags passed into target generators.
@@ -1739,6 +1751,8 @@ fn emit_podspec_fallback_targets(
         .filter(|rel| !rel.contains("build/generated/ios/ReactCodegen/"))
         .collect();
 
+    let (pod_bundles, pod_resource_files) = collect_podspec_resources(spec_base, &spec, &rel_files);
+    out.pod_resource_bundles.extend(pod_bundles);
     let mut planned = plan_targets_from_podspec(&spec, &rel_files);
     if planned.is_empty() {
         return Ok(app_deps);
@@ -1754,11 +1768,168 @@ fn emit_podspec_fallback_targets(
         shared_dirs: &shared_dirs,
         xcconfig_flags: &xcconfig_flags,
         vendored_deps: &vendored_deps,
+        pod_resource_files: &pod_resource_files,
         is_expo_module,
     };
     let emitted = emit_planned_podspec_targets(ctx, pkg_root, &emit_ctx, &mut planned, out)?;
     append_unique_deps(&mut app_deps, &emitted);
     Ok(app_deps)
+}
+
+fn is_safe_bundle_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.chars().any(char::is_control)
+}
+
+fn match_glob_files(spec_base: &Path, rel_files: &[String], globs: &[String]) -> Vec<PathBuf> {
+    if globs.is_empty() {
+        return Vec::new();
+    }
+    let mut matched = BTreeSet::new();
+    for rel in rel_files {
+        if globs.iter().any(|pat| matches_glob(rel, pat)) {
+            let abs = spec_base.join(rel);
+            if abs.is_file() {
+                matched.insert(abs);
+            }
+        }
+    }
+    matched.into_iter().collect()
+}
+
+fn collect_podspec_resources(
+    spec_base: &Path,
+    spec: &PodSpec,
+    rel_files: &[String],
+) -> (Vec<PodResourceBundle>, Vec<PathBuf>) {
+    let mut bundles = Vec::new();
+    let mut seen_all = BTreeSet::new();
+    for (bundle_name, globs) in spec
+        .resource_bundles
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.resource_bundles.iter()))
+    {
+        if !is_safe_bundle_name(bundle_name) {
+            continue;
+        }
+        let files = match_glob_files(spec_base, rel_files, globs);
+        if files.is_empty() {
+            continue;
+        }
+        seen_all.extend(files.iter().cloned());
+        bundles.push(PodResourceBundle {
+            bundle_name: bundle_name.clone(),
+            files,
+        });
+    }
+    let loose_globs: Vec<String> = spec
+        .resources
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.resources.iter()))
+        .cloned()
+        .collect();
+    seen_all.extend(match_glob_files(spec_base, rel_files, &loose_globs));
+    (bundles, seen_all.into_iter().collect())
+}
+
+/// Stages pod `resource_bundles` directories into `<app_root>/Resources/<Name>.bundle`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if reading source resource files, generating `Info.plist`, or writing
+/// inside `app_root` fails.
+pub fn stage_pod_resource_bundles(
+    app_root: &SafeOutputRoot,
+    res_dir: &Path,
+    bundles: &[PodResourceBundle],
+) -> Result<Vec<String>, XdevError> {
+    let mut staged_entries = Vec::new();
+    for bundle in bundles {
+        if bundle.files.is_empty() || !is_safe_bundle_name(&bundle.bundle_name) {
+            continue;
+        }
+        let bundle_dir_name = format!("{}.bundle", bundle.bundle_name);
+        let bundle_dir = res_dir.join(&bundle_dir_name);
+        if bundle_dir.exists() {
+            continue;
+        }
+        if stage_single_pod_bundle(app_root, &bundle_dir, &bundle.bundle_name, &bundle.files)? {
+            staged_entries.push(format!("Resources/{bundle_dir_name}"));
+        }
+    }
+    Ok(staged_entries)
+}
+
+pub(crate) fn append_staged_pod_resource_bundles(
+    app_root: &SafeOutputRoot,
+    entries: &mut Vec<String>,
+    bundles: &[PodResourceBundle],
+) -> Result<(), XdevError> {
+    let extra = stage_pod_resource_bundles(app_root, &app_root.path().join("Resources"), bundles)?;
+    if extra.is_empty() {
+        return Ok(());
+    }
+    for entry in extra {
+        if !entries.contains(&entry) {
+            entries.push(entry);
+        }
+    }
+    entries.sort();
+    Ok(())
+}
+
+fn stage_single_pod_bundle(
+    app_root: &SafeOutputRoot,
+    bundle_dir: &Path,
+    bundle_name: &str,
+    files: &[PathBuf],
+) -> Result<bool, XdevError> {
+    let mut seen_names = BTreeSet::new();
+    let mut has_info_plist = false;
+    for src in files {
+        if !src.is_file() {
+            continue;
+        }
+        let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.is_empty() || !seen_names.insert(file_name.to_owned()) {
+            continue;
+        }
+        if file_name == "Info.plist" {
+            has_info_plist = true;
+        }
+        let bytes = fs::read(src).map_err(|err| XdevError::io(src, &err))?;
+        app_root.write_if_changed(&bundle_dir.join(file_name), &bytes)?;
+    }
+    if seen_names.is_empty() {
+        return Ok(false);
+    }
+    if !has_info_plist {
+        let id_seg: String = bundle_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let info = build_bundle_info_plist(
+            &format!("org.cocoapods.{id_seg}"),
+            bundle_name,
+            "BNDL",
+            None,
+            None,
+        )?;
+        app_root.write_if_changed(&bundle_dir.join("Info.plist"), &info)?;
+    }
+    Ok(true)
 }
 
 fn emit_planned_podspec_targets(
@@ -1787,6 +1958,7 @@ struct PodspecEmitContext<'a> {
     shared_dirs: &'a [PathBuf],
     xcconfig_flags: &'a [String],
     vendored_deps: &'a [String],
+    pod_resource_files: &'a [PathBuf],
     is_expo_module: bool,
 }
 
@@ -2062,6 +2234,7 @@ fn emit_standard_podspec_targets(
                 &deps,
                 &remote_clauses,
                 emit.headers_dir,
+                emit.pod_resource_files,
                 emit.is_expo_module,
                 false,
                 out,
@@ -2163,6 +2336,7 @@ fn emit_nitro_three_stage_podspec_targets(
         swift_name: &swift_name,
         headers_dir: emit.headers_dir,
         shared_dirs: emit.shared_dirs,
+        pod_resource_files: emit.pod_resource_files,
         is_expo_module: emit.is_expo_module,
     };
     emit_nitro_cxx_and_swift_stages(ctx, &stage_cfg, cxx_sources, out)?;
@@ -2185,6 +2359,7 @@ struct NitroStageConfig<'a> {
     swift_name: &'a str,
     headers_dir: &'a Path,
     shared_dirs: &'a [PathBuf],
+    pod_resource_files: &'a [PathBuf],
     is_expo_module: bool,
 }
 
@@ -2318,6 +2493,7 @@ fn emit_nitro_cxx_and_swift_stages(
         &swift_deps,
         stage.remote_clauses,
         stage.headers_dir,
+        stage.pod_resource_files,
         stage.is_expo_module,
         true,
         out,
@@ -2385,6 +2561,7 @@ fn emit_podspec_swift_target(
     deps: &[String],
     remote_clauses: &[String],
     headers_dir: &Path,
+    resource_files: &[PathBuf],
     is_expo_module: bool,
     cxx_interop: bool,
     out: &mut GeneratedTargetSet,
@@ -2418,19 +2595,53 @@ fn emit_podspec_swift_target(
             format!("{import_header}{raw}").as_bytes(),
         )?;
     }
+    let resources_clause =
+        stage_swift_target_resources(ctx.app_root, &source_target, resource_files)?;
     let interop = if cxx_interop {
         ".interoperabilityMode(.Cxx), "
     } else {
         ""
     };
     out.targets.push(format!(
-        ".target(name: {:?}, dependencies: {}, swiftSettings: [{interop}.swiftLanguageMode(.v5), .unsafeFlags({})], linkerSettings: {})",
+        ".target(name: {:?}, dependencies: {}, {resources_clause}swiftSettings: [{interop}.swiftLanguageMode(.v5), .unsafeFlags({})], linkerSettings: {})",
         target.name,
         render_dependency_list(deps, remote_clauses),
         json_array(&swift_flags),
         render_linker_settings(&spec.frameworks, &spec.libraries, false),
     ));
     Ok(())
+}
+
+fn stage_swift_target_resources(
+    app_root: &SafeOutputRoot,
+    source_target: &Path,
+    resource_files: &[PathBuf],
+) -> Result<String, XdevError> {
+    if resource_files.is_empty() {
+        return Ok(String::new());
+    }
+    let res_dir = source_target.join("_XdevResources");
+    let mut seen_names = BTreeSet::new();
+    let mut clauses = Vec::new();
+    for src in resource_files {
+        if !src.is_file() {
+            continue;
+        }
+        let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if file_name.is_empty() || !seen_names.insert(file_name.to_owned()) {
+            continue;
+        }
+        let bytes = fs::read(src).map_err(|err| XdevError::io(src, &err))?;
+        app_root.write_if_changed(&res_dir.join(file_name), &bytes)?;
+        let copy_rel = format!("_XdevResources/{file_name}");
+        clauses.push(format!(".copy({copy_rel:?})"));
+    }
+    if clauses.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("resources: [{}], ", clauses.join(", ")))
 }
 
 fn build_swift_import_header(
@@ -4497,5 +4708,112 @@ mod tests {
         assert!(c_part.contains(&vendor_inc));
         assert!(!cxx_part.contains("\"-std=gnu99\""));
         assert!(cxx_part.contains("\"-std=c++20\""));
+    }
+
+    #[test]
+    fn podspec_resource_bundles_stage_swift_spm_resources_and_skip_objc_target() {
+        let h = PodFallbackHarness::new(&["ratex-pod"], &["RatexPod"]);
+        let pkg_root = h.project_dir.join("node_modules/ratex-pod");
+        fs::create_dir_all(pkg_root.join("ios/vendor/Fonts")).unwrap();
+        fs::write(
+            pkg_root.join("ios/vendor/Fonts/KaTeX_Main-Regular.ttf"),
+            b"fake-ttf",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("RatexPod.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'RatexPod'\n  s.version = '1.0.0'\n  s.resource_bundles = { 'RaTeXCoreFonts' => ['ios/vendor/Fonts/*.ttf'] }\n  s.source_files = 'ios/**/*.{m,swift}'\nend\n",
+        )
+        .unwrap();
+        fs::write(pkg_root.join("ios/Impl.m"), "int r = 1;\n").unwrap();
+        fs::write(
+            pkg_root.join("ios/Loader.swift"),
+            "public struct Loader {}\n",
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("RatexPod.podspec"),
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(out.pod_resource_bundles.len(), 1);
+        assert_eq!(out.pod_resource_bundles[0].bundle_name, "RaTeXCoreFonts");
+        assert_eq!(
+            out.pod_resource_bundles[0].files,
+            vec![pkg_root.join("ios/vendor/Fonts/KaTeX_Main-Regular.ttf")]
+        );
+        assert!(
+            h.app_root
+                .path()
+                .join("Sources/RatexPodSwift/_XdevResources/KaTeX_Main-Regular.ttf")
+                .is_file()
+        );
+
+        let swift_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"RatexPodSwift\""))
+            .unwrap();
+        let copy_idx = swift_t
+            .find("resources: [.copy(\"_XdevResources/KaTeX_Main-Regular.ttf\")], ")
+            .unwrap();
+        let settings_idx = swift_t.find("swiftSettings:").unwrap();
+        assert!(copy_idx < settings_idx);
+
+        let objc_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"RatexPod\""))
+            .unwrap();
+        assert!(!objc_t.contains("resources:"));
+    }
+
+    #[test]
+    fn stage_pod_resource_bundles_creates_info_plist_preserves_existing_and_skips_unsafe() {
+        let dir = TempDir::new().unwrap();
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let res_root = app_root.open_subdir(Path::new("Resources")).unwrap();
+        let existing_dir = res_root.path().join("EXConstants.bundle");
+        fs::create_dir_all(&existing_dir).unwrap();
+        fs::write(existing_dir.join("marker.txt"), b"keep").unwrap();
+
+        let src_dir = dir.path().join("icons");
+        fs::create_dir_all(&src_dir).unwrap();
+        let icon = src_dir.join("issue@2x.png");
+        fs::write(&icon, b"pngdata").unwrap();
+
+        let bundles = vec![
+            PodResourceBundle {
+                bundle_name: "EXConstants".to_owned(),
+                files: vec![icon.clone()],
+            },
+            PodResourceBundle {
+                bundle_name: "../escape".to_owned(),
+                files: vec![icon.clone()],
+            },
+            PodResourceBundle {
+                bundle_name: "T3NativeControlIcons".to_owned(),
+                files: vec![icon],
+            },
+        ];
+        let entries = stage_pod_resource_bundles(&app_root, res_root.path(), &bundles).unwrap();
+        assert_eq!(entries, vec!["Resources/T3NativeControlIcons.bundle"]);
+        assert_eq!(fs::read(existing_dir.join("marker.txt")).unwrap(), b"keep");
+        assert!(!existing_dir.join("issue@2x.png").exists());
+        assert!(!dir.path().join("escape.bundle").exists());
+
+        let staged_dir = res_root.path().join("T3NativeControlIcons.bundle");
+        assert_eq!(
+            fs::read(staged_dir.join("issue@2x.png")).unwrap(),
+            b"pngdata"
+        );
+        assert!(staged_dir.join("Info.plist").is_file());
     }
 }

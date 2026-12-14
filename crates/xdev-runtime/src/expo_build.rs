@@ -54,9 +54,9 @@ use crate::build_common::{
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
-    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
-    prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
-    prepare_rn_library_targets,
+    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, append_staged_pod_resource_bundles,
+    collect_header_dirs, prepare_codegen_targets, prepare_expo_bootstrap_targets,
+    prepare_expo_module_targets, prepare_rn_library_targets,
 };
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
@@ -649,7 +649,7 @@ fn stage_all_expo_manifests(
     )?;
     let expo_updates_root =
         resolve_node_package_root(node_bin, expo_root, "expo-updates/package.json").ok();
-    let staged = stage_expo_app_resources(
+    let mut staged = stage_expo_app_resources(
         app_root,
         &ResourceStageRequest {
             project_dir: &options.project_dir,
@@ -668,6 +668,11 @@ fn stage_all_expo_manifests(
             is_simulator: target.is_simulator(),
             embed_js_bundle: should_embed_js_bundle(options, target),
         },
+    )?;
+    append_staged_pod_resource_bundles(
+        app_root,
+        &mut staged.entries,
+        &merged.pod_resource_bundles,
     )?;
     write_app_manifests(
         app_root,
@@ -2162,6 +2167,7 @@ fn merge_targets(dest: &mut GeneratedTargetSet, part: GeneratedTargetSet) {
     dest.remote_packages.extend(part.remote_packages);
     dest.app_swift_flags.extend(part.app_swift_flags);
     dest.pending_packages.extend(part.pending_packages);
+    dest.pod_resource_bundles.extend(part.pod_resource_bundles);
 }
 
 fn insert_rel_binary(map: &mut BTreeMap<String, String>, base: &Path, name: &str, path: &Path) {

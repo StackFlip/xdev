@@ -43,8 +43,8 @@ use crate::build_common::{
 };
 use crate::darwin_tools::build_swift_tool_path;
 use crate::expo_targets::{
-    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
-    prepare_codegen_targets, prepare_rn_library_targets,
+    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, append_staged_pod_resource_bundles,
+    collect_header_dirs, prepare_codegen_targets, prepare_rn_library_targets,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
@@ -487,7 +487,7 @@ fn stage_bare_rn_package(
         ctx.core_frameworks,
         &mut merged,
     )?;
-    let resources = stage_bare_rn_resources(
+    let mut resources = stage_bare_rn_resources(
         ctx.app_root,
         app_ios_src,
         app_name,
@@ -498,6 +498,7 @@ fn stage_bare_rn_package(
         metro_port,
         packager_host,
     )?;
+    append_staged_pod_resource_bundles(ctx.app_root, &mut resources, &merged.pod_resource_bundles)?;
     write_bare_rn_manifests(
         ctx.app_root,
         app_name,
@@ -524,6 +525,9 @@ fn merge_bare_rn_targets(
     merged.remote_packages.extend(rn_targets.remote_packages);
     merged.app_swift_flags.extend(rn_targets.app_swift_flags);
     merged.pending_packages.extend(rn_targets.pending_packages);
+    merged
+        .pod_resource_bundles
+        .extend(rn_targets.pod_resource_bundles);
     Ok(merged)
 }
 
