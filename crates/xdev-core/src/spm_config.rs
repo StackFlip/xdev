@@ -226,6 +226,17 @@ pub struct SpmSwiftHeader {
     pub names: Vec<String>,
 }
 
+/// Resource entry declared on an `spm.config.json` target.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmResource {
+    /// File path or glob relative to the npm package root.
+    pub path: String,
+    /// SwiftPM resource rule (`copy` or `process`); defaults to `copy`.
+    #[serde(default, alias = "type")]
+    pub rule: Option<String>,
+}
+
 /// Target entry inside an `spm.config.json` product.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -280,6 +291,9 @@ pub struct SpmTarget {
     /// Optional additional source files relative to package root (for example `vendor/bspatch/bspatch.c`).
     #[serde(default)]
     pub extra_sources: Vec<String>,
+    /// Optional resource files or globs copied/processed into the SwiftPM target bundle.
+    #[serde(default)]
+    pub resources: Vec<SpmResource>,
 }
 
 /// Reads and parses an `spm.config.json` file with a strict [`SPM_CONFIG_BYTES_MAX`] cap.
@@ -525,5 +539,40 @@ mod tests {
         );
         let err = result.unwrap_err();
         assert!(!err.to_string().contains("opaque"));
+    }
+
+    #[test]
+    fn parses_target_resources_with_rule_or_type_alias() {
+        let cfg: SpmConfig = serde_json::from_str(
+            r#"{
+                "products": [{
+                    "name": "Demo",
+                    "targets": [
+                        {
+                            "type": "objc",
+                            "name": "RNSVG",
+                            "resources": [
+                                { "path": "apple/Filters/MetalCI/*.iphoneos.metallib", "rule": "copy" },
+                                { "path": "apple/Filters/MetalCI/Shader.metal", "type": "process" }
+                            ]
+                        },
+                        {
+                            "type": "swift",
+                            "name": "NoResources"
+                        }
+                    ]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let targets = &cfg.products[0].targets;
+        assert_eq!(targets[0].resources.len(), 2);
+        assert_eq!(
+            targets[0].resources[0].path,
+            "apple/Filters/MetalCI/*.iphoneos.metallib"
+        );
+        assert_eq!(targets[0].resources[0].rule.as_deref(), Some("copy"));
+        assert_eq!(targets[0].resources[1].rule.as_deref(), Some("process"));
+        assert_eq!(targets[1].resources.len(), 0);
     }
 }

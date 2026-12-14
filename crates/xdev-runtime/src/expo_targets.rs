@@ -24,7 +24,8 @@ use xdev_core::podspec::{
     PodspecSpmRequirement, plan_targets_from_podspec, resolve_podspec,
 };
 use xdev_core::spm_config::{
-    SpmFileMapping, SpmPackageDep, SpmProduct, SpmTarget, read_spm_config, resolve_compiler_flags,
+    SpmFileMapping, SpmPackageDep, SpmProduct, SpmResource, SpmTarget, read_spm_config,
+    resolve_compiler_flags,
 };
 
 use crate::artifacts::extract_tar_gz_safely;
@@ -1445,10 +1446,12 @@ fn emit_swift_spm_target(
         )?;
     }
 
+    let resources_clause =
+        stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, &target.resources)?;
     let mode = if swift_v6 { ".v6" } else { ".v5" };
     let deps_clause = render_dependency_list(deps, remote_clauses);
     out.targets.push(format!(
-        ".target(name: {:?}, dependencies: {deps_clause}, swiftSettings: [.swiftLanguageMode({mode}), .unsafeFlags({})], linkerSettings: {})",
+        ".target(name: {:?}, dependencies: {deps_clause}, {resources_clause}swiftSettings: [.swiftLanguageMode({mode}), .unsafeFlags({})], linkerSettings: {})",
         target.name,
         json_array(&swift_flags),
         render_linker_settings(&target.linked_frameworks, &target.linked_libraries, false),
@@ -1617,11 +1620,9 @@ fn emit_c_family_spm_target(
         &source_target,
         &target.extra_sources,
     )?;
-    let requires_cplusplus = target.kind == "cpp"
-        && (staged_headers.is_empty()
-            || staged_headers
-                .iter()
-                .any(|hdr| header_requires_cplusplus(hdr)));
+    let resources_clause =
+        stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, &target.resources)?;
+    let requires_cplusplus = c_target_requires_cplusplus(&target.kind, &staged_headers);
     write_c_family_modulemap(ctx.app_root, &include_dir, &target.name, requires_cplusplus)?;
     if is_expo_module {
         #[cfg(unix)]
@@ -1646,7 +1647,7 @@ fn emit_c_family_spm_target(
     cxx_flags.extend(flags.cxx.iter().cloned());
 
     out.targets.push(format!(
-        ".target(name: {:?}, dependencies: {}, sources: [\"native\"], publicHeadersPath: \"include\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: {})",
+        ".target(name: {:?}, dependencies: {}, sources: [\"native\"], {resources_clause}publicHeadersPath: \"include\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: {})",
         target.name,
         json_array(deps),
         json_array(&c_flags),
@@ -1654,6 +1655,14 @@ fn emit_c_family_spm_target(
         render_linker_settings(&target.linked_frameworks, &target.linked_libraries, true),
     ));
     Ok(())
+}
+
+fn c_target_requires_cplusplus(kind: &str, staged_headers: &[&Path]) -> bool {
+    kind == "cpp"
+        && (staged_headers.is_empty()
+            || staged_headers
+                .iter()
+                .any(|hdr| header_requires_cplusplus(hdr)))
 }
 
 fn stage_c_family_spm_files<'a>(
@@ -2721,13 +2730,127 @@ fn stage_swift_target_resources(
     source_target: &Path,
     resource_files: &[PathBuf],
 ) -> Result<String, XdevError> {
-    if resource_files.is_empty() {
+    let entries: Vec<(PathBuf, &'static str)> = resource_files
+        .iter()
+        .map(|src| (src.clone(), "copy"))
+        .collect();
+    stage_target_resource_entries(app_root, source_target, &entries)
+}
+
+fn stage_spm_target_resources(
+    app_root: &SafeOutputRoot,
+    pkg_root: &Path,
+    source_target: &Path,
+    resources: &[SpmResource],
+) -> Result<String, XdevError> {
+    let entries = collect_spm_target_resource_entries(pkg_root, resources)?;
+    stage_target_resource_entries(app_root, source_target, &entries)
+}
+
+fn is_safe_relative_resource_pattern(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('/')
+        && !raw.starts_with('\\')
+        && !raw.chars().any(char::is_control)
+        && !raw.replace('\\', "/").split('/').any(|seg| seg == "..")
+}
+
+fn normalize_resource_pattern(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !is_safe_relative_resource_pattern(trimmed) {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let mut clean = normalized.as_str();
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest;
+    }
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_owned())
+    }
+}
+
+fn has_glob_meta(pattern: &str) -> bool {
+    pattern.chars().any(|c| matches!(c, '*' | '?' | '{' | '['))
+}
+
+fn static_glob_prefix(pattern: &str) -> PathBuf {
+    let mut prefix = PathBuf::new();
+    for seg in pattern.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if has_glob_meta(seg) {
+            break;
+        }
+        prefix.push(seg);
+    }
+    prefix
+}
+
+fn collect_spm_target_resource_entries(
+    pkg_root: &Path,
+    resources: &[SpmResource],
+) -> Result<Vec<(PathBuf, &'static str)>, XdevError> {
+    let mut entries = Vec::new();
+    for res in resources {
+        let Some(pattern) = normalize_resource_pattern(&res.path) else {
+            continue;
+        };
+        let rule_fn = if res
+            .rule
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("process"))
+        {
+            "process"
+        } else {
+            "copy"
+        };
+        if !has_glob_meta(&pattern) {
+            let abs = pkg_root.join(&pattern);
+            if abs.is_file() {
+                entries.push((abs, rule_fn));
+            }
+            continue;
+        }
+        let walk_dir = pkg_root.join(static_glob_prefix(&pattern));
+        if !walk_dir.is_dir() {
+            continue;
+        }
+        let mut matched = BTreeSet::new();
+        for abs in walk_package_files(&walk_dir)? {
+            let Some(rel) = abs
+                .strip_prefix(pkg_root)
+                .ok()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+            else {
+                continue;
+            };
+            if matches_glob(&rel, &pattern) {
+                matched.insert(abs);
+            }
+        }
+        for abs in matched {
+            entries.push((abs, rule_fn));
+        }
+    }
+    Ok(entries)
+}
+
+fn stage_target_resource_entries(
+    app_root: &SafeOutputRoot,
+    source_target: &Path,
+    entries: &[(PathBuf, &'static str)],
+) -> Result<String, XdevError> {
+    if entries.is_empty() {
         return Ok(String::new());
     }
     let res_dir = source_target.join("_XdevResources");
     let mut seen_names = BTreeSet::new();
     let mut clauses = Vec::new();
-    for src in resource_files {
+    for (src, rule_fn) in entries {
         if !src.is_file() {
             continue;
         }
@@ -2739,8 +2862,8 @@ fn stage_swift_target_resources(
         }
         let bytes = fs::read(src).map_err(|err| XdevError::io(src, &err))?;
         app_root.write_if_changed(&res_dir.join(file_name), &bytes)?;
-        let copy_rel = format!("_XdevResources/{file_name}");
-        clauses.push(format!(".copy({copy_rel:?})"));
+        let res_rel = format!("_XdevResources/{file_name}");
+        clauses.push(format!(".{rule_fn}({res_rel:?})"));
     }
     if clauses.is_empty() {
         return Ok(String::new());
@@ -5081,5 +5204,133 @@ mod tests {
         assert!(swift_settings.contains(r#""-Xcc","-DWITH_SQLITE_VEC","-DWITH_SQLITE_VEC""#));
         assert!(swift_settings.contains(r#""-Xcc","-UOLD_MACRO""#));
         assert!(!swift_settings.contains(r#""-Xcc","-Xcc""#));
+    }
+
+    #[test]
+    fn spm_objc_target_stages_glob_resources_between_sources_and_public_headers() {
+        let h = PodFallbackHarness::new(&["react-native-svg"], &["RNSVG"]);
+        let pkg_root = h.project_dir.join("node_modules/react-native-svg");
+        let metal_dir = pkg_root.join("apple/Filters/MetalCI");
+        fs::create_dir_all(&metal_dir).unwrap();
+        fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"react-native-svg","version":"15.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            metal_dir.join("RNSVGCustomFilter.h"),
+            "#import <Foundation/Foundation.h>\n",
+        )
+        .unwrap();
+        fs::write(metal_dir.join("RNSVGCustomFilter.mm"), "// stub\n").unwrap();
+        fs::write(
+            metal_dir.join("RNSVGArithmeticFilter.iphoneos.metallib"),
+            b"metallib1",
+        )
+        .unwrap();
+        fs::write(
+            metal_dir.join("RNSVGCompositeXor.iphoneos.metallib"),
+            b"metallib2",
+        )
+        .unwrap();
+        fs::write(metal_dir.join("RNSVGIgnored.macos.metallib"), b"macos").unwrap();
+        fs::write(
+            pkg_root.join("spm.config.json"),
+            r#"{"products":[{"name":"RNSVG","targets":[{"type":"objc","name":"RNSVG","path":"apple","pattern":"**/*.mm","resources":[{"path":"apple/Filters/MetalCI/*.iphoneos.metallib","rule":"copy"}]}]}]}"#,
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        let cfg = read_spm_config(&pkg_root.join("spm.config.json")).unwrap();
+        emit_spm_product_targets(
+            &ctx,
+            &pkg_root,
+            "15.0.0",
+            &cfg.products[0],
+            false,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        let target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"RNSVG\""))
+            .unwrap();
+        let expected_clause = r#"sources: ["native"], resources: [.copy("_XdevResources/RNSVGArithmeticFilter.iphoneos.metallib"), .copy("_XdevResources/RNSVGCompositeXor.iphoneos.metallib")], publicHeadersPath: "include""#;
+        assert!(
+            target.contains(expected_clause),
+            "unexpected target clause: {target}"
+        );
+
+        let staged_dir = h.app_root.path().join("Sources/RNSVG/_XdevResources");
+        assert!(
+            staged_dir
+                .join("RNSVGArithmeticFilter.iphoneos.metallib")
+                .is_file()
+        );
+        assert!(
+            staged_dir
+                .join("RNSVGCompositeXor.iphoneos.metallib")
+                .is_file()
+        );
+        assert!(!staged_dir.join("RNSVGIgnored.macos.metallib").exists());
+    }
+
+    #[test]
+    fn spm_swift_target_stages_safe_resources_and_skips_parent_traversal() {
+        let h = PodFallbackHarness::new(&["expo-application"], &["ExpoApplication"]);
+        let pkg_root = h.project_dir.join("node_modules/expo-application");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"expo-application","version":"58.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/ApplicationModule.swift"),
+            "public struct ApplicationModule {}\n",
+        )
+        .unwrap();
+        fs::write(pkg_root.join("ios/PrivacyInfo.xcprivacy"), "<plist/>\n").unwrap();
+        fs::write(pkg_root.join("ios/Extra.txt"), "extra\n").unwrap();
+        fs::write(h.project_dir.join("node_modules/secret.txt"), "escape\n").unwrap();
+        fs::write(
+            pkg_root.join("spm.config.json"),
+            r#"{"products":[{"name":"ExpoApplication","targets":[{"type":"swift","name":"ExpoApplication","path":"ios","pattern":"**/*.swift","resources":[{"path":"ios/PrivacyInfo.xcprivacy","rule":"copy"},{"path":"ios/Extra.txt","rule":"process"},{"path":"../secret.txt","rule":"copy"}]}]}]}"#,
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        let cfg = read_spm_config(&pkg_root.join("spm.config.json")).unwrap();
+        emit_spm_product_targets(
+            &ctx,
+            &pkg_root,
+            "58.0.0",
+            &cfg.products[0],
+            true,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        let target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ExpoApplication\""))
+            .unwrap();
+        assert!(target.contains(
+            r#"resources: [.copy("_XdevResources/PrivacyInfo.xcprivacy"), .process("_XdevResources/Extra.txt")], swiftSettings:"#
+        ));
+        let staged_dir = h
+            .app_root
+            .path()
+            .join("Sources/ExpoApplication/_XdevResources");
+        assert!(staged_dir.join("PrivacyInfo.xcprivacy").is_file());
+        assert!(staged_dir.join("Extra.txt").is_file());
+        assert!(!staged_dir.join("secret.txt").exists());
     }
 }

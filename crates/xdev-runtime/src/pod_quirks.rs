@@ -388,6 +388,7 @@ fn empty_target() -> SpmTarget {
         swift_header: None,
         products: Vec::new(),
         extra_sources: Vec::new(),
+        resources: Vec::new(),
     }
 }
 
