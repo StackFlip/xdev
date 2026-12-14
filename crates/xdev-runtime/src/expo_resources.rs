@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use xdev_core::actool::run_actool;
 use xdev_core::autolinking::RnAutolinkingManifest;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::overlay::SafeOutputRoot;
@@ -103,12 +104,13 @@ pub fn stage_expo_app_resources(
         .as_deref()
         .and_then(|name| compiled_stems.iter().find(|stem| stem.as_str() == name))
         .map(String::as_str);
-    let prepared_plist = prepare_ios_info_plist_with_launch_storyboard(
+    let mut prepared_plist = prepare_ios_info_plist_with_launch_storyboard(
         &raw_plist,
         &vars,
         &device_family,
         matched_storyboard,
     )?;
+    stage_expo_asset_catalogs(app_root, &res_dir, req, &device_family, &mut prepared_plist)?;
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared_plist)?;
 
     stage_core_bundle_files(app_root, &res_dir, req)?;
@@ -192,6 +194,206 @@ fn stage_expo_launch_storyboards(
     }
     staged_stems.sort();
     Ok(staged_stems)
+}
+
+fn discover_expo_xcassets(app_ios_src: &Path) -> Result<Vec<PathBuf>, XdevError> {
+    if !app_ios_src.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(app_ios_src).map_err(|err| XdevError::io(app_ios_src, &err))?;
+    let mut catalogs = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| XdevError::io(app_ios_src, &err))?;
+        let path = entry.path();
+        let is_real_dir =
+            fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        let is_xcassets = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xcassets"));
+        if is_real_dir && is_xcassets {
+            catalogs.push(path);
+        }
+    }
+    catalogs.sort();
+    Ok(catalogs)
+}
+
+fn detect_catalog_app_icon(catalogs: &[PathBuf]) -> Option<String> {
+    for cat in catalogs {
+        if cat.join("AppIcon.appiconset").is_dir() {
+            return Some("AppIcon".to_owned());
+        }
+    }
+    for cat in catalogs {
+        let Ok(entries) = fs::read_dir(cat) else {
+            continue;
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("appiconset"))
+                && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+            {
+                names.push(stem.to_owned());
+            }
+        }
+        names.sort();
+        if let Some(first) = names.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+fn stage_expo_asset_catalogs(
+    app_root: &SafeOutputRoot,
+    res_dir: &Path,
+    req: &ResourceStageRequest<'_>,
+    device_family: &[i64],
+    prepared_plist: &mut Vec<u8>,
+) -> Result<(), XdevError> {
+    let catalogs = discover_expo_xcassets(req.app_ios_src)?;
+    if catalogs.is_empty() {
+        return Ok(());
+    }
+    crate::build_common::reset_generated(app_root, ".actool-stage")?;
+    let stage = app_root.open_subdir(Path::new(".actool-stage"))?;
+    let stage_dir = stage.path().to_path_buf();
+    let res = compile_and_copy_catalogs(
+        app_root,
+        res_dir,
+        &stage_dir,
+        &catalogs,
+        req.is_simulator,
+        device_family,
+        prepared_plist,
+    );
+    drop(fs::remove_dir_all(&stage_dir));
+    res
+}
+
+fn compile_and_copy_catalogs(
+    app_root: &SafeOutputRoot,
+    res_dir: &Path,
+    stage_dir: &Path,
+    catalogs: &[PathBuf],
+    is_simulator: bool,
+    device_family: &[i64],
+    prepared_plist: &mut Vec<u8>,
+) -> Result<(), XdevError> {
+    let compile_dir = stage_dir.join("compiled");
+    let partial_path = stage_dir.join("partial.plist");
+    let app_icon = detect_catalog_app_icon(catalogs);
+    let has_accent = catalogs
+        .iter()
+        .any(|c| c.join("AccentColor.colorset").is_dir());
+
+    let mut args = vec![
+        "--compile".to_owned(),
+        compile_dir.to_string_lossy().into_owned(),
+        "--output-partial-info-plist".to_owned(),
+        partial_path.to_string_lossy().into_owned(),
+        "--platform".to_owned(),
+        if is_simulator {
+            "iphonesimulator"
+        } else {
+            "iphoneos"
+        }
+        .to_owned(),
+        "--minimum-deployment-target".to_owned(),
+        "17.0".to_owned(),
+        "--target-device".to_owned(),
+        "iphone".to_owned(),
+    ];
+    if device_family.contains(&2) {
+        args.push("--target-device".to_owned());
+        args.push("ipad".to_owned());
+    }
+    if let Some(icon) = &app_icon {
+        args.push("--app-icon".to_owned());
+        args.push(icon.clone());
+    }
+    if has_accent {
+        args.push("--accent-color".to_owned());
+        args.push("AccentColor".to_owned());
+    }
+    for cat in catalogs {
+        args.push(cat.to_string_lossy().into_owned());
+    }
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let rc = run_actool(&args, None, &mut out, &mut err);
+    if rc != 0 {
+        let msg = String::from_utf8_lossy(&err).trim().to_owned();
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("actool failed compiling Expo asset catalogs: {msg}"),
+        ));
+    }
+
+    let car_src = compile_dir.join("Assets.car");
+    if car_src.is_file() {
+        let bytes = fs::read(&car_src).map_err(|e| XdevError::io(&car_src, &e))?;
+        app_root.write_if_changed(&res_dir.join("Assets.car"), &bytes)?;
+    }
+    if let Some(icon) = &app_icon {
+        for suffix in ["60x60@2x.png", "76x76@2x~ipad.png"] {
+            let file_name = format!("{icon}{suffix}");
+            let loose_src = compile_dir.join(&file_name);
+            if loose_src.is_file() {
+                let bytes = fs::read(&loose_src).map_err(|e| XdevError::io(&loose_src, &e))?;
+                app_root.write_if_changed(&res_dir.join(&file_name), &bytes)?;
+            }
+        }
+    }
+    merge_partial_info_plist(&partial_path, prepared_plist)
+}
+
+fn merge_partial_info_plist(
+    partial_path: &Path,
+    prepared_plist: &mut Vec<u8>,
+) -> Result<(), XdevError> {
+    if !partial_path.is_file() {
+        return Ok(());
+    }
+    let partial_raw = fs::read(partial_path).map_err(|e| XdevError::io(partial_path, &e))?;
+    let Ok(partial_val) = plist::from_bytes::<plist::Value>(&partial_raw) else {
+        return Ok(());
+    };
+    let Some(partial_dict) = partial_val.into_dictionary() else {
+        return Ok(());
+    };
+    if partial_dict.is_empty() {
+        return Ok(());
+    }
+    let mut main_val = plist::from_bytes::<plist::Value>(prepared_plist).map_err(|e| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("failed reparsing staged Info.plist: {e}"),
+        )
+    })?;
+    if let Some(main_dict) = main_val.as_dictionary_mut() {
+        for (k, v) in partial_dict {
+            if !main_dict.contains_key(&k) {
+                main_dict.insert(k, v);
+            }
+        }
+    }
+    let mut encoded = Vec::new();
+    main_val.to_writer_xml(&mut encoded).map_err(|e| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("failed serializing merged Info.plist: {e}"),
+        )
+    })?;
+    encoded.push(b'\n');
+    *prepared_plist = encoded;
+    Ok(())
 }
 
 fn stage_core_bundle_files(
@@ -635,5 +837,81 @@ mod tests {
         assert!(staged_plist.contains("<key>UILaunchStoryboardName</key>"));
         assert!(staged_plist.contains("<string>SplashScreen</string>"));
         assert!(!staged_plist.contains("<key>UILaunchScreen</key>"));
+    }
+
+    #[test]
+    fn stages_expo_xcassets_into_assets_car_and_info_plist_icons() {
+        let dir = TempDir::new().unwrap();
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+        let cat = app_ios.join("Images.xcassets");
+        fs::create_dir_all(cat.join("AppIcon.appiconset")).unwrap();
+        fs::create_dir_all(cat.join("SplashScreenLogo.imageset")).unwrap();
+        fs::create_dir_all(cat.join("AccentColor.colorset")).unwrap();
+
+        let png = xdev_core::png_codec::encode_png(&xdev_core::png_codec::RgbaImage {
+            width: 32,
+            height: 32,
+            rgba: [15u8, 120, 240, 255].repeat(32 * 32),
+            color_space: xdev_core::png_codec::ColorSpaceHint::Srgb,
+        })
+        .unwrap();
+        fs::write(cat.join("AppIcon.appiconset/icon.png"), &png).unwrap();
+        fs::write(
+            cat.join("AppIcon.appiconset/Contents.json"),
+            br#"{"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"icon.png"}]}"#,
+        )
+        .unwrap();
+        fs::write(cat.join("SplashScreenLogo.imageset/logo@2x.png"), &png).unwrap();
+        fs::write(
+            cat.join("SplashScreenLogo.imageset/Contents.json"),
+            br#"{"images":[{"idiom":"universal","filename":"logo@2x.png","scale":"2x"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            cat.join("AccentColor.colorset/Contents.json"),
+            br#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.1","green":"0.5","blue":"0.9","alpha":"1.0"}}}]}"#,
+        )
+        .unwrap();
+
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let req = ResourceStageRequest {
+            project_dir: &proj,
+            app_ios_src: &app_ios,
+            app_name: "DemoApp",
+            bundle_id: "dev.stackflip.demo",
+            js_bundle_path: &js_bundle,
+            bundle_assets_dir: &dir.path().join("bundle-assets"),
+            js_entry_path: None,
+            expo_updates_root: None,
+            expo_public_config: None,
+            rn_manifest: &rn_manifest,
+            node_bin: Path::new("node"),
+            metro_port: 8081,
+            packager_host: None,
+            is_simulator: true,
+            embed_js_bundle: false,
+        };
+        let staged = stage_expo_app_resources(&out_root, &req).unwrap();
+        assert!(staged.entries.contains(&"Resources/Assets.car".to_owned()));
+        assert!(!out_root.path().join(".actool-stage").exists());
+
+        let car_bytes = fs::read(out_root.path().join("Resources/Assets.car")).unwrap();
+        assert!(xdev_core::car::validate_car_bytes(&car_bytes).is_ok());
+        assert!(
+            out_root
+                .path()
+                .join("Resources/AppIcon60x60@2x.png")
+                .is_file()
+        );
+        assert!(
+            out_root
+                .path()
+                .join("Resources/AppIcon76x76@2x~ipad.png")
+                .is_file()
+        );
+
+        let staged_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
+        assert!(staged_plist.contains("<key>CFBundleIcons</key>"));
+        assert!(staged_plist.contains("<key>NSAccentColorName</key>"));
     }
 }

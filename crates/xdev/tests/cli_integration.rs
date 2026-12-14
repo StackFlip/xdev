@@ -827,6 +827,50 @@ fn darwin_tool_cli_actool_version_and_compile() {
 }
 
 #[test]
+fn darwin_tool_cli_actool_compiles_valid_assets_car() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let real_cat = root.join("RealAssets.xcassets");
+    fs::create_dir_all(real_cat.join("Tile.imageset")).unwrap();
+    fs::create_dir_all(real_cat.join("Tint.colorset")).unwrap();
+    let real_png = xdev_core::png_codec::encode_png(&xdev_core::png_codec::RgbaImage {
+        width: 8,
+        height: 8,
+        rgba: [10u8, 80, 200, 255].repeat(64),
+        color_space: xdev_core::png_codec::ColorSpaceHint::Srgb,
+    })
+    .unwrap();
+    fs::write(real_cat.join("Tile.imageset/tile@2x.png"), real_png).unwrap();
+    fs::write(
+        real_cat.join("Tile.imageset/Contents.json"),
+        r#"{"images":[{"idiom":"universal","filename":"tile@2x.png","scale":"2x"}]}"#,
+    )
+    .unwrap();
+    fs::write(
+        real_cat.join("Tint.colorset/Contents.json"),
+        r#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.2","green":"0.4","blue":"0.8","alpha":"1.0"}}}]}"#,
+    )
+    .unwrap();
+    let real_out_dir = root.join("real-out");
+    let real_res = isolated(root)
+        .args([
+            "__darwin-tool",
+            "actool",
+            "--compile",
+            real_out_dir.to_str().unwrap(),
+            real_cat.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(real_res.status.success());
+    let car_bytes = fs::read(real_out_dir.join("Assets.car")).unwrap();
+    assert!(car_bytes.starts_with(b"BOMStore"));
+    let summary = xdev_core::car::validate_car_bytes(&car_bytes).unwrap();
+    assert_eq!(summary.renditions, 2);
+}
+
+#[test]
 fn darwin_tool_cli_xcstringstool_dry_run_and_compile() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();

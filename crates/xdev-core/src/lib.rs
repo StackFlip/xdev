@@ -5,6 +5,7 @@
 pub mod actool;
 pub mod autolinking;
 pub mod automation;
+pub mod car;
 pub mod cli;
 mod cli_debug;
 pub mod cli_ecosystem;
@@ -25,6 +26,7 @@ pub mod model;
 pub mod overlay;
 pub mod pbxproj;
 pub mod plist_util;
+pub mod png_codec;
 pub mod podspec;
 pub mod release;
 pub mod simctl;

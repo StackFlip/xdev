@@ -12,6 +12,12 @@ use std::path::{Component, Path, PathBuf};
 use plist::{Dictionary, Value as PlistValue};
 use serde_json::Value as JsonValue;
 
+use crate::car::{
+    CarAppIconEntry, CarAppearance, CarAsset, CarBitmapRendition, CarColorRendition, CarColorSpace,
+    CarCompileOptions, CarIdiom, compile_car,
+};
+use crate::png_codec::{decode_png, downsample_rgba, encode_png};
+
 /// Emulated `actool` bundle version reported via `--version`.
 pub const ACTOOL_BUNDLE_VERSION: &str = "25098";
 
@@ -136,16 +142,27 @@ impl ActoolArgs {
             .map(String::as_str)
     }
 
+    fn all(&self, flag: &str) -> &[String] {
+        self.options.get(flag).map_or(&[], Vec::as_slice)
+    }
+
     fn has(&self, flag: &str) -> bool {
         self.options.contains_key(flag)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetKind {
+    Color,
+    Image,
+    AppIcon,
 }
 
 #[derive(Debug, Clone)]
 struct CatalogAsset {
     name: String,
     relative_path: String,
-    is_color: bool,
+    kind: AssetKind,
     has_defined_colors: bool,
     catalog_path: PathBuf,
     dir: PathBuf,
@@ -386,7 +403,7 @@ fn scan_catalog_directory(
             Some("colorset") => found.push(CatalogAsset {
                 name: format!("{}{base}", item.ns_prefix),
                 relative_path: rel,
-                is_color: true,
+                kind: AssetKind::Color,
                 has_defined_colors: colorset_has_defined_colors(&child),
                 catalog_path: item.catalog_path.clone(),
                 dir: child,
@@ -394,7 +411,15 @@ fn scan_catalog_directory(
             Some("imageset") => found.push(CatalogAsset {
                 name: format!("{}{base}", item.ns_prefix),
                 relative_path: rel,
-                is_color: false,
+                kind: AssetKind::Image,
+                has_defined_colors: false,
+                catalog_path: item.catalog_path.clone(),
+                dir: child,
+            }),
+            Some("appiconset") => found.push(CatalogAsset {
+                name: format!("{}{base}", item.ns_prefix),
+                relative_path: rel,
+                kind: AssetKind::AppIcon,
                 has_defined_colors: false,
                 catalog_path: item.catalog_path.clone(),
                 dir: child,
@@ -549,17 +574,17 @@ fn render_swift_symbol_extension(assets: &[CatalogAsset]) -> String {
         String::new(),
     ];
 
-    for (is_color, kind, mark, what) in [
-        (true, "ColorResource", "Color", "color"),
-        (false, "ImageResource", "Image", "image"),
+    for (want_kind, class_name, mark, what) in [
+        (AssetKind::Color, "ColorResource", "Color", "color"),
+        (AssetKind::Image, "ImageResource", "Image", "image"),
     ] {
-        let group: Vec<&CatalogAsset> = assets.iter().filter(|a| a.is_color == is_color).collect();
+        let group: Vec<&CatalogAsset> = assets.iter().filter(|a| a.kind == want_kind).collect();
         if group.is_empty() {
             continue;
         }
         lines.push(format!("// MARK: - {mark} Symbols -\n"));
         lines.push("@available(iOS 17.0, macOS 14.0, tvOS 17.0, watchOS 10.0, *)".to_owned());
-        lines.push(format!("extension DeveloperToolsSupport.{kind} {{\n"));
+        lines.push(format!("extension DeveloperToolsSupport.{class_name} {{\n"));
         let mut seen = BTreeSet::new();
         for asset in group {
             let sym = swift_asset_identifier(&asset.name, true);
@@ -571,7 +596,7 @@ fn render_swift_symbol_extension(assets: &[CatalogAsset]) -> String {
                 asset.name
             ));
             lines.push(format!(
-                "    static let {sym} = DeveloperToolsSupport.{kind}(name: \"{}\", bundle: resourceBundle)\n",
+                "    static let {sym} = DeveloperToolsSupport.{class_name}(name: \"{}\", bundle: resourceBundle)\n",
                 asset.name
             ));
         }
@@ -597,10 +622,10 @@ fn render_objc_symbol_header(assets: &[CatalogAsset], bundle_id: &str) -> String
     let mut seen = BTreeSet::new();
     for asset in assets
         .iter()
-        .filter(|a| a.is_color)
-        .chain(assets.iter().filter(|a| !a.is_color))
+        .filter(|a| a.kind == AssetKind::Color)
+        .chain(assets.iter().filter(|a| a.kind == AssetKind::Image))
     {
-        let (what, prefix) = if asset.is_color {
+        let (what, prefix) = if asset.kind == AssetKind::Color {
             ("color", "ACColorName")
         } else {
             ("image", "ACImageName")
@@ -624,12 +649,12 @@ fn render_objc_symbol_header(assets: &[CatalogAsset], bundle_id: &str) -> String
 }
 
 fn build_symbol_index_plist(assets: &[CatalogAsset]) -> Result<Vec<u8>, String> {
-    let entries = |want_color: bool| -> Vec<PlistValue> {
+    let entries = |want_kind: AssetKind| -> Vec<PlistValue> {
         assets
             .iter()
-            .filter(|a| a.is_color == want_color)
+            .filter(|a| a.kind == want_kind)
             .map(|asset| {
-                let prefix = if want_color {
+                let prefix = if want_kind == AssetKind::Color {
                     "ACColorName"
                 } else {
                     "ACImageName"
@@ -656,8 +681,14 @@ fn build_symbol_index_plist(assets: &[CatalogAsset]) -> Result<Vec<u8>, String> 
             .collect()
     };
     let mut root = Dictionary::new();
-    root.insert("colors".to_owned(), PlistValue::Array(entries(true)));
-    root.insert("images".to_owned(), PlistValue::Array(entries(false)));
+    root.insert(
+        "colors".to_owned(),
+        PlistValue::Array(entries(AssetKind::Color)),
+    );
+    root.insert(
+        "images".to_owned(),
+        PlistValue::Array(entries(AssetKind::Image)),
+    );
     root.insert("symbols".to_owned(), PlistValue::Array(Vec::new()));
     let mut bytes = Vec::new();
     PlistValue::Dictionary(root)
@@ -758,82 +789,496 @@ fn scale_suffix(scale: u8) -> &'static str {
     }
 }
 
-fn stage_imageset_entry(
+fn parse_scale(item: &JsonValue) -> Option<u8> {
+    item.get("scale")
+        .and_then(JsonValue::as_str)
+        .map(|s| match s {
+            "2x" => 2u8,
+            "3x" => 3u8,
+            _ => 1u8,
+        })
+}
+
+fn parse_car_appearance(item: &JsonValue) -> CarAppearance {
+    let Some(apps) = item.get("appearances").and_then(JsonValue::as_array) else {
+        return CarAppearance::Any;
+    };
+    for entry in apps {
+        if entry.get("appearance").and_then(JsonValue::as_str) == Some("luminosity") {
+            match entry.get("value").and_then(JsonValue::as_str) {
+                Some("dark") => return CarAppearance::Dark,
+                Some("light") => return CarAppearance::Light,
+                Some("tinted") => return CarAppearance::Tinted,
+                _ => {}
+            }
+        }
+    }
+    CarAppearance::Any
+}
+
+fn parse_car_idiom(raw: Option<&str>) -> CarIdiom {
+    match raw.unwrap_or("universal").to_ascii_lowercase().as_str() {
+        "iphone" => CarIdiom::Phone,
+        "ipad" => CarIdiom::Pad,
+        "tv" => CarIdiom::Tv,
+        "car" => CarIdiom::Car,
+        "watch" => CarIdiom::Watch,
+        "ios-marketing" | "marketing" => CarIdiom::Marketing,
+        "mac" => CarIdiom::Mac,
+        "vision" => CarIdiom::Vision,
+        _ => CarIdiom::Universal,
+    }
+}
+
+fn parse_car_color_space(raw: Option<&str>) -> CarColorSpace {
+    match raw.unwrap_or("srgb") {
+        "display-p3" => CarColorSpace::DisplayP3,
+        "extended-srgb" => CarColorSpace::ExtendedSrgb,
+        "extended-linear-srgb" => CarColorSpace::ExtendedLinearSrgb,
+        "gray-gamma-22" => CarColorSpace::GrayGamma22,
+        "extended-gray" => CarColorSpace::ExtendedGray,
+        _ => CarColorSpace::Srgb,
+    }
+}
+
+fn parse_color_component(val: &JsonValue) -> Option<f64> {
+    if let Some(n) = val.as_f64() {
+        if n > 1.0 && n <= 255.0 {
+            return Some(n / 255.0);
+        }
+        return Some(n);
+    }
+    let s = val.as_str()?.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        let byte = u8::from_str_radix(hex, 16).ok()?;
+        return Some(f64::from(byte) / 255.0);
+    }
+    if !s.contains('.')
+        && !s.contains('e')
+        && !s.contains('E')
+        && let Ok(int_val) = s.parse::<u16>()
+        && int_val > 1
+        && int_val <= 255
+    {
+        return Some(f64::from(int_val) / 255.0);
+    }
+    s.parse::<f64>().ok()
+}
+
+fn collect_colorset_car_asset(asset: &CatalogAsset) -> Option<CarAsset> {
+    let contents = read_json_bounded(&asset.dir.join("Contents.json"))?;
+    let colors = contents.get("colors").and_then(JsonValue::as_array)?;
+    let mut renditions = Vec::new();
+    for entry in colors {
+        let Some(color_obj) = entry.get("color").and_then(JsonValue::as_object) else {
+            continue;
+        };
+        let appearance = parse_car_appearance(entry);
+        let idiom = parse_car_idiom(entry.get("idiom").and_then(JsonValue::as_str));
+        let mut color_space =
+            parse_car_color_space(color_obj.get("color-space").and_then(JsonValue::as_str));
+        let system_reference = color_obj
+            .get("reference")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let comps = color_obj.get("components").and_then(JsonValue::as_object);
+        let components = if let Some(map) = comps {
+            if let Some(white) = map.get("white").and_then(parse_color_component) {
+                if matches!(color_space, CarColorSpace::Srgb) {
+                    color_space = CarColorSpace::GrayGamma22;
+                }
+                let alpha = map
+                    .get("alpha")
+                    .and_then(parse_color_component)
+                    .unwrap_or(1.0);
+                vec![white, alpha]
+            } else {
+                let r = map
+                    .get("red")
+                    .and_then(parse_color_component)
+                    .unwrap_or(0.0);
+                let g = map
+                    .get("green")
+                    .and_then(parse_color_component)
+                    .unwrap_or(0.0);
+                let b = map
+                    .get("blue")
+                    .and_then(parse_color_component)
+                    .unwrap_or(0.0);
+                let a = map
+                    .get("alpha")
+                    .and_then(parse_color_component)
+                    .unwrap_or(1.0);
+                vec![r, g, b, a]
+            }
+        } else if system_reference.is_some() {
+            let val = if appearance == CarAppearance::Dark {
+                1.0
+            } else {
+                0.0
+            };
+            vec![val, 1.0]
+        } else {
+            vec![0.0, 0.0, 0.0, 1.0]
+        };
+        renditions.push(CarColorRendition {
+            appearance,
+            idiom,
+            color_space,
+            components,
+            system_reference,
+        });
+    }
+    (!renditions.is_empty()).then(|| CarAsset::Color {
+        name: asset.name.clone(),
+        renditions,
+    })
+}
+
+struct ImageStageCtx<'a> {
+    asset: &'a CatalogAsset,
+    is_template: bool,
+    output_dir: &'a Path,
+    rasterize: Option<VectorRasterizer<'a>>,
+    staged: &'a mut BTreeSet<String>,
+    outputs: &'a mut Vec<PathBuf>,
+    car_renditions: &'a mut Vec<CarBitmapRendition>,
+}
+
+fn collect_imageset_and_stage(
     asset: &CatalogAsset,
-    item: &JsonValue,
     output_dir: &Path,
     rasterize: Option<VectorRasterizer<'_>>,
     staged: &mut BTreeSet<String>,
     outputs: &mut Vec<PathBuf>,
-) -> Result<(), String> {
+) -> Result<Option<CarAsset>, String> {
+    let Some(contents) = read_json_bounded(&asset.dir.join("Contents.json")) else {
+        return Ok(None);
+    };
+    let Some(images) = contents.get("images").and_then(JsonValue::as_array) else {
+        return Ok(None);
+    };
+    let is_template = contents
+        .get("properties")
+        .and_then(|p| p.get("template-rendering-intent"))
+        .and_then(JsonValue::as_str)
+        == Some("template");
+    let mut car_renditions = Vec::new();
+    let mut ctx = ImageStageCtx {
+        asset,
+        is_template,
+        output_dir,
+        rasterize,
+        staged,
+        outputs,
+        car_renditions: &mut car_renditions,
+    };
+    for item in images {
+        stage_imageset_entry(&mut ctx, item)?;
+    }
+    Ok((!car_renditions.is_empty()).then(|| CarAsset::Image {
+        name: asset.name.clone(),
+        renditions: car_renditions,
+    }))
+}
+
+fn stage_imageset_entry(ctx: &mut ImageStageCtx<'_>, item: &JsonValue) -> Result<(), String> {
     let Some(filename) = item.get("filename").and_then(JsonValue::as_str) else {
         return Ok(());
     };
     let Some(safe_name) = safe_single_filename(filename) else {
         return Ok(());
     };
-    let src_path = asset.dir.join(safe_name);
+    let src_path = ctx.asset.dir.join(safe_name);
     if !src_path.is_file() {
         return Ok(());
     }
-    let rel_base = sanitize_asset_rel_path(&asset.name)?;
+    let rel_base = sanitize_asset_rel_path(&ctx.asset.name)?;
     let ext_lower = Path::new(safe_name)
         .extension()
         .and_then(|e| e.to_str())
         .map_or_default(str::to_ascii_lowercase);
-    let explicit_scale = item
-        .get("scale")
-        .and_then(JsonValue::as_str)
-        .map(|s| match s {
-            "2x" => 2u8,
-            "3x" => 3u8,
-            _ => 1u8,
-        });
-
     match ext_lower.as_str() {
         "png" | "jpg" | "jpeg" => {
-            let suffix = scale_suffix(explicit_scale.unwrap_or(1));
-            let rel_str = format!("{}{suffix}.{ext_lower}", rel_base.display());
-            if staged.insert(rel_str.clone()) {
-                let dst = output_dir.join(&rel_str);
-                let bytes = read_bounded_asset_bytes(&src_path)?;
-                write_safe_bytes(&dst, &bytes)?;
-                outputs.push(dst);
-            }
+            stage_bitmap_entry(ctx, item, safe_name, &src_path, &rel_base, &ext_lower)
         }
-        "svg" | "pdf" => {
-            let Some(raster) = rasterize else {
-                return Ok(());
-            };
-            let scales: Vec<u8> = explicit_scale.map_or_else(|| vec![1, 2, 3], |s| vec![s]);
-            for scale in scales {
-                let suffix = scale_suffix(scale);
-                let rel_str = format!("{}{suffix}.png", rel_base.display());
-                if !staged.insert(rel_str.clone()) {
-                    continue;
-                }
-                let dst = output_dir.join(&rel_str);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)
-                        .map_err(|err| format!("failed creating {}: {err}", parent.display()))?;
-                }
-                if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return Err(format!("refusing symlink output path {}", dst.display()));
-                }
-                if raster(&src_path, &dst, scale)
-                    && fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file() && m.len() > 0)
-                {
-                    outputs.push(dst);
-                }
-            }
-        }
-        _ => {}
+        "svg" | "pdf" => stage_vector_entry(ctx, item, &src_path, &rel_base),
+        _ => Ok(()),
+    }
+}
+
+fn stage_bitmap_entry(
+    ctx: &mut ImageStageCtx<'_>,
+    item: &JsonValue,
+    safe_name: &str,
+    src_path: &Path,
+    rel_base: &Path,
+    ext_lower: &str,
+) -> Result<(), String> {
+    let scale = parse_scale(item).unwrap_or(1);
+    let bytes = read_bounded_asset_bytes(src_path)?;
+    let suffix = scale_suffix(scale);
+    let rel_str = format!("{}{suffix}.{ext_lower}", rel_base.display());
+    if ctx.staged.insert(rel_str.clone()) {
+        let dst = ctx.output_dir.join(&rel_str);
+        write_safe_bytes(&dst, &bytes)?;
+        ctx.outputs.push(dst);
+    }
+    if ext_lower == "png"
+        && let Ok(image) = decode_png(&bytes)
+    {
+        ctx.car_renditions.push(CarBitmapRendition {
+            rendition_name: safe_name.to_owned(),
+            appearance: parse_car_appearance(item),
+            idiom: parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str)),
+            scale: u16::from(scale),
+            is_template: ctx.is_template,
+            image,
+        });
     }
     Ok(())
 }
 
-fn build_partial_info_plist(parsed: &ActoolArgs, assets: &[CatalogAsset]) -> Dictionary {
+fn stage_vector_entry(
+    ctx: &mut ImageStageCtx<'_>,
+    item: &JsonValue,
+    src_path: &Path,
+    rel_base: &Path,
+) -> Result<(), String> {
+    let Some(raster) = ctx.rasterize else {
+        return Ok(());
+    };
+    let appearance = parse_car_appearance(item);
+    let idiom = parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str));
+    let scales: Vec<u8> = parse_scale(item).map_or_else(|| vec![1, 2, 3], |s| vec![s]);
+    for scale in scales {
+        let suffix = scale_suffix(scale);
+        let rel_str = format!("{}{suffix}.png", rel_base.display());
+        let dst = ctx.output_dir.join(&rel_str);
+        if ctx.staged.insert(rel_str) {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("failed creating {}: {err}", parent.display()))?;
+            }
+            if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(format!("refusing symlink output path {}", dst.display()));
+            }
+            if raster(src_path, &dst, scale)
+                && fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file() && m.len() > 0)
+            {
+                ctx.outputs.push(dst.clone());
+            }
+        }
+        if dst.is_file()
+            && let Ok(bytes) = read_bounded_asset_bytes(&dst)
+            && let Ok(image) = decode_png(&bytes)
+        {
+            ctx.car_renditions.push(CarBitmapRendition {
+                rendition_name: format!("{}{suffix}.png", ctx.asset.name),
+                appearance,
+                idiom,
+                scale: u16::from(scale),
+                is_template: ctx.is_template,
+                image,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct AppIconState {
+    primary_name: Option<String>,
+    alternate_names: BTreeSet<String>,
+    target_devices: Vec<String>,
+}
+
+fn parse_point_size(raw: Option<&str>) -> Option<(u32, u32)> {
+    let (w_str, h_str) = raw?.split_once('x')?;
+    let w = w_str.trim().parse::<f64>().ok()?;
+    let h = h_str.trim().parse::<f64>().ok()?;
+    if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    let to_u32 = |v: f64| -> Option<u32> {
+        let rounded = format!("{v:.0}");
+        rounded.parse::<u32>().ok().filter(|&n| n > 0)
+    };
+    Some((to_u32(w)?, to_u32(h)?))
+}
+
+fn is_single_size_appicon(images: &[JsonValue]) -> bool {
+    !images.is_empty()
+        && images.iter().all(|item| {
+            item.get("idiom").and_then(JsonValue::as_str) == Some("universal")
+                && item.get("scale").is_none()
+                && item.get("size").and_then(JsonValue::as_str) == Some("1024x1024")
+        })
+        && images
+            .iter()
+            .any(|item| item.get("filename").and_then(JsonValue::as_str).is_some())
+}
+
+fn emit_loose_single_size_icons(
+    icon_name: &str,
+    base_image: &crate::png_codec::RgbaImage,
+    output_dir: &Path,
+    outputs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let rel_base = sanitize_asset_rel_path(icon_name)?;
+    for (side, suffix) in [(120u32, "60x60@2x.png"), (152u32, "76x76@2x~ipad.png")] {
+        let down = downsample_rgba(base_image, side, side)?;
+        let png_bytes = encode_png(&down)?;
+        let dst = output_dir.join(format!("{}{suffix}", rel_base.display()));
+        write_safe_bytes(&dst, &png_bytes)?;
+        outputs.push(dst);
+    }
+    Ok(())
+}
+
+fn collect_appicon_asset(
+    asset: &CatalogAsset,
+    parsed: &ActoolArgs,
+    target_devices: &[String],
+    output_dir: &Path,
+    outputs: &mut Vec<PathBuf>,
+    state: &mut AppIconState,
+) -> Result<Option<CarAsset>, String> {
+    let primary = parsed.last("--app-icon");
+    let alternates: BTreeSet<&str> = parsed
+        .all("--alternate-app-icon")
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let include_all = parsed.has("--include-all-app-icons");
+    let is_primary = primary == Some(asset.name.as_str());
+    let is_selected = is_primary || include_all || alternates.contains(asset.name.as_str());
+    if !is_selected {
+        return Ok(None);
+    }
+    let Some(contents) = read_json_bounded(&asset.dir.join("Contents.json")) else {
+        return Ok(None);
+    };
+    let Some(images) = contents.get("images").and_then(JsonValue::as_array) else {
+        return Ok(None);
+    };
+    let entries = if is_single_size_appicon(images) {
+        collect_single_size_entries(
+            asset,
+            images,
+            target_devices,
+            is_primary && parsed.last("--standalone-icon-behavior") != Some("none"),
+            output_dir,
+            outputs,
+        )?
+    } else {
+        collect_classic_appicon_entries(asset, images)
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    if is_primary {
+        state.primary_name = Some(asset.name.clone());
+    } else {
+        state.alternate_names.insert(asset.name.clone());
+    }
+    Ok(Some(CarAsset::AppIcon {
+        name: asset.name.clone(),
+        entries,
+    }))
+}
+
+fn collect_single_size_entries(
+    asset: &CatalogAsset,
+    images: &[JsonValue],
+    target_devices: &[String],
+    emit_loose: bool,
+    output_dir: &Path,
+    outputs: &mut Vec<PathBuf>,
+) -> Result<Vec<CarAppIconEntry>, String> {
+    let mut entries = Vec::new();
+    let mut loose_written = false;
+    for item in images {
+        let Some(filename) = item.get("filename").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let Some(safe_name) = safe_single_filename(filename) else {
+            continue;
+        };
+        let src_path = asset.dir.join(safe_name);
+        let Ok(bytes) = read_bounded_asset_bytes(&src_path) else {
+            continue;
+        };
+        let Ok(image) = decode_png(&bytes) else {
+            continue;
+        };
+        let appearance = parse_car_appearance(item);
+        if emit_loose && !loose_written && appearance == CarAppearance::Any {
+            emit_loose_single_size_icons(&asset.name, &image, output_dir, outputs)?;
+            loose_written = true;
+        }
+        for dev in target_devices {
+            entries.push(CarAppIconEntry {
+                rendition_name: safe_name.to_owned(),
+                appearance,
+                idiom: parse_car_idiom(Some(dev.as_str())),
+                scale: 1,
+                point_width: 1024,
+                point_height: 1024,
+                image: image.clone(),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+fn collect_classic_appicon_entries(
+    asset: &CatalogAsset,
+    images: &[JsonValue],
+) -> Vec<CarAppIconEntry> {
+    let mut entries = Vec::new();
+    for item in images {
+        let Some(filename) = item.get("filename").and_then(JsonValue::as_str) else {
+            continue;
+        };
+        let Some(safe_name) = safe_single_filename(filename) else {
+            continue;
+        };
+        let Some((point_width, point_height)) =
+            parse_point_size(item.get("size").and_then(JsonValue::as_str))
+        else {
+            continue;
+        };
+        let src_path = asset.dir.join(safe_name);
+        let Ok(bytes) = read_bounded_asset_bytes(&src_path) else {
+            continue;
+        };
+        let Ok(image) = decode_png(&bytes) else {
+            continue;
+        };
+        entries.push(CarAppIconEntry {
+            rendition_name: safe_name.to_owned(),
+            appearance: parse_car_appearance(item),
+            idiom: parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str)),
+            scale: u16::from(parse_scale(item).unwrap_or(1)),
+            point_width,
+            point_height,
+            image,
+        });
+    }
+    entries
+}
+
+fn build_partial_info_plist(
+    parsed: &ActoolArgs,
+    assets: &[CatalogAsset],
+    icon_state: &AppIconState,
+) -> Dictionary {
     let mut dict = Dictionary::new();
+    if let Some(primary) = &icon_state.primary_name {
+        insert_bundle_icons(&mut dict, primary, icon_state);
+    }
     for (flag, key) in [
         ("--accent-color", "NSAccentColorName"),
         ("--widget-background-color", "NSWidgetBackgroundColorName"),
@@ -841,12 +1286,67 @@ fn build_partial_info_plist(parsed: &ActoolArgs, assets: &[CatalogAsset]) -> Dic
         if let Some(name) = parsed.last(flag)
             && assets
                 .iter()
-                .any(|a| a.is_color && a.has_defined_colors && a.name == name)
+                .any(|a| a.kind == AssetKind::Color && a.has_defined_colors && a.name == name)
         {
             dict.insert(key.to_owned(), PlistValue::String(name.to_owned()));
         }
     }
     dict
+}
+
+fn insert_bundle_icons(dict: &mut Dictionary, primary: &str, state: &AppIconState) {
+    let mut iphone_primary = Dictionary::new();
+    iphone_primary.insert(
+        "CFBundleIconFiles".to_owned(),
+        PlistValue::Array(vec![PlistValue::String(format!("{primary}60x60"))]),
+    );
+    iphone_primary.insert(
+        "CFBundleIconName".to_owned(),
+        PlistValue::String(primary.to_owned()),
+    );
+
+    let mut ipad_primary = Dictionary::new();
+    ipad_primary.insert(
+        "CFBundleIconFiles".to_owned(),
+        PlistValue::Array(vec![
+            PlistValue::String(format!("{primary}60x60")),
+            PlistValue::String(format!("{primary}76x76")),
+        ]),
+    );
+    if state.target_devices.iter().any(|d| d == "ipad") {
+        ipad_primary.insert(
+            "CFBundleIconName".to_owned(),
+            PlistValue::String(primary.to_owned()),
+        );
+    }
+
+    let alternates = (!state.alternate_names.is_empty()).then(|| {
+        let mut alt_map = Dictionary::new();
+        for name in &state.alternate_names {
+            let mut entry = Dictionary::new();
+            entry.insert(
+                "CFBundleIconName".to_owned(),
+                PlistValue::String(name.clone()),
+            );
+            alt_map.insert(name.clone(), PlistValue::Dictionary(entry));
+        }
+        PlistValue::Dictionary(alt_map)
+    });
+
+    for (root_key, primary_dict) in [
+        ("CFBundleIcons", iphone_primary),
+        ("CFBundleIcons~ipad", ipad_primary),
+    ] {
+        let mut bundle_dict = Dictionary::new();
+        bundle_dict.insert(
+            "CFBundlePrimaryIcon".to_owned(),
+            PlistValue::Dictionary(primary_dict),
+        );
+        if let Some(alt_val) = &alternates {
+            bundle_dict.insert("CFBundleAlternateIcons".to_owned(), alt_val.clone());
+        }
+        dict.insert(root_key.to_owned(), PlistValue::Dictionary(bundle_dict));
+    }
 }
 
 fn encode_ld64_depinfo(catalogs: &[PathBuf], outputs: &[PathBuf]) -> Vec<u8> {
@@ -874,30 +1374,80 @@ fn compile_catalogs(
     output_dir: &Path,
     rasterize: Option<VectorRasterizer<'_>>,
 ) -> Result<Vec<PathBuf>, String> {
+    let target_devices: Vec<String> = if parsed.all("--target-device").is_empty() {
+        vec!["iphone".to_owned(), "ipad".to_owned()]
+    } else {
+        parsed.all("--target-device").to_vec()
+    };
     let mut outputs = Vec::new();
     let mut staged = BTreeSet::new();
-    for asset in assets.iter().filter(|a| !a.is_color) {
-        let Some(contents) = read_json_bounded(&asset.dir.join("Contents.json")) else {
-            continue;
-        };
-        let Some(images) = contents.get("images").and_then(JsonValue::as_array) else {
-            continue;
-        };
-        for item in images {
-            stage_imageset_entry(
-                asset,
-                item,
-                output_dir,
-                rasterize,
-                &mut staged,
-                &mut outputs,
-            )?;
+    let mut car_assets = Vec::new();
+    let mut icon_state = AppIconState {
+        target_devices: target_devices.clone(),
+        ..AppIconState::default()
+    };
+
+    for asset in assets {
+        match asset.kind {
+            AssetKind::Color => {
+                if let Some(car_color) = collect_colorset_car_asset(asset) {
+                    car_assets.push(car_color);
+                }
+            }
+            AssetKind::Image => {
+                if let Some(car_img) = collect_imageset_and_stage(
+                    asset,
+                    output_dir,
+                    rasterize,
+                    &mut staged,
+                    &mut outputs,
+                )? {
+                    car_assets.push(car_img);
+                }
+            }
+            AssetKind::AppIcon => {
+                if let Some(car_icon) = collect_appicon_asset(
+                    asset,
+                    parsed,
+                    &target_devices,
+                    output_dir,
+                    &mut outputs,
+                    &mut icon_state,
+                )? {
+                    car_assets.push(car_icon);
+                }
+            }
         }
     }
 
+    let car_opts = CarCompileOptions {
+        platform: parsed.last("--platform").unwrap_or("iphoneos").to_owned(),
+        deployment_target: parsed
+            .last("--minimum-deployment-target")
+            .unwrap_or("17.0")
+            .to_owned(),
+    };
+    let compiled = compile_car(&car_assets, &car_opts)?;
+    if compiled.rendition_count > 0 {
+        let car_path = output_dir.join("Assets.car");
+        write_safe_bytes(&car_path, &compiled.bytes)?;
+        outputs.insert(0, car_path);
+    }
+
+    write_partial_plist_and_depinfo(parsed, resolved_catalogs, assets, &icon_state, &mut outputs)?;
+    Ok(outputs)
+}
+
+fn write_partial_plist_and_depinfo(
+    parsed: &ActoolArgs,
+    resolved_catalogs: &[PathBuf],
+    assets: &[CatalogAsset],
+    icon_state: &AppIconState,
+    outputs: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     if let Some(raw_plist_path) = parsed.last("--output-partial-info-plist") {
         let plist_path = PathBuf::from(raw_plist_path);
-        let partial = build_partial_info_plist(parsed, assets);
+        let partial = build_partial_info_plist(parsed, assets, icon_state);
         let mut bytes = Vec::new();
         PlistValue::Dictionary(partial)
             .to_writer_xml(&mut bytes)
@@ -909,11 +1459,11 @@ fn compile_catalogs(
 
     if let Some(raw_dep_path) = parsed.last("--export-dependency-info") {
         let dep_path = PathBuf::from(raw_dep_path);
-        let deps = encode_ld64_depinfo(resolved_catalogs, &outputs);
+        let deps = encode_ld64_depinfo(resolved_catalogs, outputs);
         write_safe_bytes(&dep_path, &deps)?;
     }
 
-    Ok(outputs)
+    Ok(())
 }
 
 fn emit_compilation_results(outputs: &[PathBuf], stdout: &mut dyn Write) -> Result<(), String> {
@@ -1022,7 +1572,7 @@ mod tests {
             &mut stderr,
         );
         assert_eq!(code, 0);
-        let out_txt = String::from_utf8(stdout).unwrap();
+        let out_txt = String::from_utf8(stdout.clone()).unwrap();
         assert!(out_txt.contains("/* com.apple.actool.compilation-results */"));
         assert!(out_txt.contains("GeneratedAssetSymbols.swift"));
 
@@ -1141,5 +1691,137 @@ mod tests {
         );
         let stdout_txt = String::from_utf8(stdout).unwrap();
         assert!(stdout_txt.contains("/* com.apple.actool.compilation-results */"));
+        let car_bytes = fs::read(out_dir.join("Assets.car")).unwrap();
+        assert!(crate::car::validate_car_bytes(&car_bytes).is_ok());
+    }
+
+    fn make_png(w: u32, h: u32, rgba_pixel: [u8; 4]) -> Vec<u8> {
+        let img = crate::png_codec::RgbaImage {
+            width: w,
+            height: h,
+            rgba: rgba_pixel.repeat((w * h) as usize),
+            color_space: crate::png_codec::ColorSpaceHint::Srgb,
+        };
+        encode_png(&img).unwrap()
+    }
+
+    fn write_rich_car_fixture(xcassets: &Path) {
+        let img_1x = make_png(16, 16, [255, 20, 40, 255]);
+        let img_2x_dark = make_png(32, 32, [20, 200, 255, 255]);
+        let icon_1024 = make_png(256, 256, [10, 90, 220, 255]);
+        let alt_1024 = make_png(256, 256, [220, 90, 10, 255]);
+        let unselected_1024 = make_png(64, 64, [0, 0, 0, 255]);
+
+        let files: [(&str, Vec<u8>); 12] = [
+            ("Brand.colorset/Contents.json", br#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0x10","green":"0x80","blue":"0xFF","alpha":"1.0"}}},{"idiom":"universal","appearances":[{"appearance":"luminosity","value":"dark"}],"color":{"color-space":"display-p3","components":{"red":"0.2","green":"0.9","blue":"0.4","alpha":"1.0"}}}]}"#.to_vec()),
+            ("LabelRef.colorset/Contents.json", br#"{"colors":[{"idiom":"universal","color":{"reference":"labelColor"}}]}"#.to_vec()),
+            ("Badge.imageset/badge.png", img_1x),
+            ("Badge.imageset/badge-dark@2x.png", img_2x_dark),
+            ("Badge.imageset/Contents.json", br#"{"images":[{"idiom":"universal","filename":"badge.png","scale":"1x"},{"idiom":"universal","appearances":[{"appearance":"luminosity","value":"dark"}],"filename":"badge-dark@2x.png","scale":"2x"}],"properties":{"template-rendering-intent":"template"}}"#.to_vec()),
+            ("AppIcon.appiconset/icon.png", icon_1024.clone()),
+            ("AppIcon.appiconset/icon-dark.png", icon_1024),
+            ("AppIcon.appiconset/Contents.json", br#"{"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"icon.png"},{"idiom":"universal","platform":"ios","size":"1024x1024","appearances":[{"appearance":"luminosity","value":"dark"}],"filename":"icon-dark.png"}]}"#.to_vec()),
+            ("AltIcon.appiconset/alt.png", alt_1024),
+            ("AltIcon.appiconset/Contents.json", br#"{"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"alt.png"}]}"#.to_vec()),
+            ("UnusedIcon.appiconset/unused.png", unselected_1024),
+            ("UnusedIcon.appiconset/Contents.json", br#"{"images":[{"idiom":"universal","platform":"ios","size":"1024x1024","filename":"unused.png"}]}"#.to_vec()),
+        ];
+        for (rel, body) in files {
+            let p = xcassets.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+    }
+
+    #[test]
+    fn compiles_colors_images_and_single_size_appicon_into_assets_car() {
+        let dir = TempDir::new().unwrap();
+        let xcassets = dir.path().join("Assets.xcassets");
+        write_rich_car_fixture(&xcassets);
+        let out_dir = dir.path().join("out");
+        let partial_path = dir.path().join("partial.plist");
+        let dep_path = dir.path().join("actool.d");
+        let args: Vec<String> = [
+            "--compile",
+            out_dir.to_str().unwrap(),
+            "--app-icon",
+            "AppIcon",
+            "--alternate-app-icon",
+            "AltIcon",
+            "--target-device",
+            "iphone",
+            "--target-device",
+            "ipad",
+            "--accent-color",
+            "Brand",
+            "--output-partial-info-plist",
+            partial_path.to_str().unwrap(),
+            "--export-dependency-info",
+            dep_path.to_str().unwrap(),
+            xcassets.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run_actool(&args, None, &mut stdout, &mut stderr), 0);
+
+        let car_bytes = fs::read(out_dir.join("Assets.car")).unwrap();
+        let summary = crate::car::validate_car_bytes(&car_bytes).unwrap();
+        // Brand(2) + LabelRef(1) + Badge(2) + AppIcon(2 MSIS + 4 bitmaps) + AltIcon(2 MSIS + 2 bitmaps) = 15
+        assert_eq!(summary.renditions, 15);
+        assert_eq!(summary.facets, 5);
+
+        let loose_iphone =
+            decode_png(&fs::read(out_dir.join("AppIcon60x60@2x.png")).unwrap()).unwrap();
+        assert_eq!((loose_iphone.width, loose_iphone.height), (120, 120));
+        let loose_ipad =
+            decode_png(&fs::read(out_dir.join("AppIcon76x76@2x~ipad.png")).unwrap()).unwrap();
+        assert_eq!((loose_ipad.width, loose_ipad.height), (152, 152));
+
+        let partial = PlistValue::from_file(&partial_path).unwrap();
+        let root = partial.as_dictionary().unwrap();
+        assert_eq!(root["NSAccentColorName"].as_string(), Some("Brand"));
+        let icons = root["CFBundleIcons"].as_dictionary().unwrap();
+        assert_eq!(
+            icons["CFBundlePrimaryIcon"].as_dictionary().unwrap()["CFBundleIconName"].as_string(),
+            Some("AppIcon")
+        );
+        assert!(
+            icons["CFBundleAlternateIcons"]
+                .as_dictionary()
+                .unwrap()
+                .contains_key("AltIcon")
+        );
+        assert!(root.contains_key("CFBundleIcons~ipad"));
+        let out_txt = String::from_utf8(stdout).unwrap();
+        assert!(out_txt.contains("Assets.car"));
+    }
+
+    #[test]
+    fn empty_catalog_omits_assets_car() {
+        let dir = TempDir::new().unwrap();
+        let empty_cat = dir.path().join("Empty.xcassets");
+        fs::create_dir_all(empty_cat.join("Placeholder.colorset")).unwrap();
+        fs::write(
+            empty_cat.join("Placeholder.colorset/Contents.json"),
+            br#"{"colors":[{"idiom":"universal"}]}"#,
+        )
+        .unwrap();
+        let empty_out = dir.path().join("empty_out");
+        let empty_args: Vec<String> = [
+            "--compile",
+            empty_out.to_str().unwrap(),
+            empty_cat.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(run_actool(&empty_args, None, &mut stdout, &mut stderr), 0);
+        assert!(!empty_out.join("Assets.car").exists());
     }
 }
