@@ -118,9 +118,12 @@ installed cleanly on Linux. Repeating `xdev run:ios` after JS edits took under 5
   and `xdev run:ios --simulator/--os/--arch` routing across all `ProjectKind`s with zero coupling
   to `xsim` internals (ADR-001). Live E2E `xsim` execution is verified on Expo (`music-app` and
   `MedMate`, including Metro-before-launch sequencing and Debug `main.jsbundle` stripping for live
-  HMR); `xsim` Phase G (`d995cb6`) live-verified hosted XCTest, XCUITest bridge, and Swift Testing
-  on Podman and Docker, and `xdev` is now contract-aligned and offline-verified (live E2E
-  `xdev` -> `xsim` integration runs await Phase H completion).
+  HMR); `xdev sim list`, `xdev run:ios --simulator` (`SwiftPackage` `HelloSwift` with live
+  `simctl a11y wait` matching `"Hello from SwiftUI on Linux"` in `1.52 s`, `1170x2532` PNG
+  screenshot, and `0/0/0` `xsim compat audit --strict` across `26` logs), and `xdev debug
+  lldb`/`inspector` wire calls are also live-verified against booted `xsim` (`3c072db`) on
+  Podman iOS 26.5, while `xdev test` live `xsim` runs and interactive debugging sessions remain
+  pending).
 
 **Exit gate (4.2):** Expo (`music-app`, `MedMate`) compiles, installs, boots, and connects to
 Metro live in `xsim`; `xdev sim`, `xdev test` (`simctl xctest run`), unencrypted `.ipa` install,
@@ -142,11 +145,18 @@ All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (wit
   (`PublishAot` `NativeAOT` gating), CocoaPods (`xdev pods`), Carthage (`xdev carthage`), and
   Fastlane (`xdev fastlane`), plus truthful Bazel `rules_apple` refusal diagnostics and transparent
   macOS passthrough.
-  - **Live on Linux.** `NitroUI Example` (`C25`) ran on a USB-connected iPad.
+  - **Live on Linux.** `NitroUI Example` (`C25`) ran on a USB-connected iPad. Minimal standalone
+    `SwiftPackage` (`HelloSwift`, `Package.swift` + `xtool.yml`) built, passed `@rpath`, installed,
+    and launched onto live `xsim` (`3c072db`) iOS 26.5 `iPhone 17e` (`xdev run:ios --simulator`,
+    matching `"Hello from SwiftUI on Linux"` via live `a11y` in `1.52 s` with a `1170x2532` PNG
+    and `0/0/0` `compat audit --strict`). Minimal `RustIos` compiled (`arm64-apple-ios`,
+    `x86_64-apple-ios-simulator`, `LC_BUILD_VERSION` `minos 16.0`) and packaged a validated App Store
+    `.ipa`.
   - **Verified offline with hermetic fixtures.** NitroUI simulator targets and bare React
-    Native device and simulator targets still need live canary boots. The non-JS builders
-    (`SwiftBuild`, `Flutter`, KMP, `RustIos`, `DotnetIos`) also await live canary boots with
-    `swbuild`, `flutter`, JDK/`gradle`, `rustup` iOS targets, and .NET NativeAOT, respectively.
+    Native device and simulator targets still need live canary boots. `RustIos` live app boots and
+    the remaining non-JS corpus canaries (`SwiftBuild`, `Flutter`, KMP, `DotnetIos`, `C29`, `C30`,
+    `C49`, `C58`, `C63`, `C67`) await live boots with `swbuild`, `flutter`, JDK/`gradle`, `rustup`
+    iOS targets, and .NET NativeAOT, respectively.
 - **5.2 Linux Swift/LLDB Debugging, Profiling, Web Inspector, Tailnet & Experimental `no-xcode` Stub Mode (Contract-Aligned & Offline-Verified; `MIT` reference: `joshuaswarren/omarchy-apple-dev`):**
   Added `xdev debug` subcommands (`lldb`, `tailnet`, `symbolicate`, `inspector`, `profile`,
   `network`, `no-xcode`) for managed Linux Swift/LLDB debugging with isolated private
@@ -156,10 +166,13 @@ All formerly Post-v1 tracks are implemented in Stage 5 of the v1.0 baseline (wit
   (`simctl web_inspector <device> targets|eval|dom|navigate|console`, folded-stack XML-escaped SVG
   flamegraph CPU profiler, zero-proxy network fault/mock rule validation), and experimental
   `SafeOutputRoot`-contained `no-xcode` (`sdk-free`) TBD v4 link-stub staging (never hosting,
-  redistributing, or modifying Apple files). `xsim` Phase G (`d995cb6`) live-verified hosted LLDB
-  attach and WebKit Remote Inspector on Podman and Docker; `xdev` is now contract-aligned and
-  offline-verified against those `simctl` schemas (live end-to-end `xdev` -> `xsim` integration
-  runs await Phase H completion).
+  redistributing, or modifying Apple files). `xdev debug lldb` (`--action probe` attaching to
+  `dev.stackflip.helloswift` with `attach_supported: true`, `gdb-rsp-v1`, `swift_demangle: true`,
+  and `37` live guest threads, plus `--action lldb-config` emitting `remote-ios` commands) and
+  `xdev debug inspector` (`--action targets` returning `exit 0` JSON) passed live wire checks
+  against booted `xsim` (`3c072db`) on Podman, while interactive LLDB breakpoint and WebView DOM
+  sessions remain offline/mock-verified alongside `tailnet`, `symbolicate`, `profile`, `network`,
+  and `no-xcode`.
 - **5.3 Release IPA Pipeline, Test Sharding, Shared Remote Cache, CI Workflows & GPUI Controls (Offline / Loopback-Verified; Live ASC & Hosted CI Pending):**
   Added `xdev build --release` pure-Rust `.ipa` packaging + offline App Store manifest/entitlement/`@rpath`
   validation delegating upload to `xtoolbox upload` (Stage 2.2 spike-ready; Stage 2.3 live
@@ -190,22 +203,28 @@ Qualified `xdev` against the curated **72-app** open-source iOS corpus ([docs/in
 15/15 hermetic Gates 2-3 checks. Gate 1 recorded zero failures.
 
 **Current verification.** After simulator parity work, reliability fixes, `xsim`
-Phase G (`d995cb6`) contract alignment, NitroUI USB fixes, Linux `RustIos`
-`LC_BUILD_VERSION` / `Info.plist` / Tauri feature-gating fixes, and Linux
-`SwiftPackage` (`Package.swift` + `xtool.yml`) integration, `just check` passes
-**343 offline tests** with zero failures or warnings. This includes 119
-`xdev-core` and 119 `xdev-runtime` tests plus 105 integration tests (15
-`cli_integration`, 22 `debug_integration`, 32 `ecosystem_integration`, 13
-`release_automation_integration`, and 23 `simctl_integration`). Separately,
-`just corpus-rehearsal` passes **15/15 hermetic Gates 2-3 checks**. CI checks
-shell syntax and validates the Gate 0 manifest on Linux and macOS and runs the
-Gates 2-3 rehearsal on Linux. Separate Linux runs also live-verified `C25`
-(`NitroUI Example`) on a USB-connected iPad and live-compiled and packaged
-minimal standalone `SwiftPackage` and `RustIos` apps (`arm64-apple-ios`,
-`x86_64-apple-ios-simulator`, and `xdev build --release --profile` `.ipa`).
+Phase G (`d995cb6`) contract alignment, NitroUI USB and interactive `i`/`shift+i`
+shim support, Linux `RustIos` `LC_BUILD_VERSION` / `Info.plist` / Tauri
+feature-gating fixes, Linux `SwiftPackage` (`Package.swift` + `xtool.yml`)
+integration, and joint Wave F live Podman iOS 26.5 verification (`3c072db`),
+`just check` passes **356 offline tests** with zero failures or warnings. This
+includes `119` `xdev-core` and `131` `xdev-runtime` tests plus `106` integration
+tests (`16` `cli_integration`, `22` `debug_integration`, `32`
+`ecosystem_integration`, `13` `release_automation_integration`, and `23`
+`simctl_integration`). Separately, `just corpus-rehearsal` passes **15/15
+hermetic Gates 2-3 checks**. CI checks shell syntax and validates the Gate 0
+manifest on Linux and macOS and runs the Gates 2-3 rehearsal on Linux. Live
+Linux runs also verified `C25` (`NitroUI Example`) on a USB-connected iPad,
+cross-compiled and packaged minimal standalone `RustIos` apps
+(`arm64-apple-ios`, `x86_64-apple-ios-simulator`, and `xdev build --release
+--profile` `.ipa`), booted standalone `SwiftPackage` (`HelloSwift`) into live
+`xsim` iOS 26.5 (`a11y` text match in `1.52 s`, `1170x2532` PNG, `0/0/0` strict
+audit across `26` logs), and verified `xdev sim list`, `xdev debug lldb`
+(`probe` / `lldb-config`), and `xdev debug inspector` (`targets`) live over
+`xtoolbox simctl`.
 
 **Pending live verification** includes full Stage 5.1 corpus canary boots
-(`C63`, `C29`, `C49`, `C58`, `C67`), NitroUI simulator boots, Bare React
-Native boots, live app boots for `SwiftPackage`/`RustIos`, end-to-end `xdev`
-integration with `xsim` Phase G (awaiting Phase H completion), live App Store
-Connect uploads, macOS passthrough, and hosted CI runs.
+(`C29`, `C30`, `C49`, `C58`, `C63`, `C67`), NitroUI simulator boots (including
+interactive `i`/`shift+i` workflows), Bare React Native boots, `RustIos` live
+app boots, `xdev test` live `xsim` runs, interactive LLDB/WebView DOM sessions,
+live App Store Connect uploads, macOS passthrough, and hosted CI runs.
