@@ -559,6 +559,76 @@ fn write_react_forwarding_headers(
     Ok(())
 }
 
+fn directive_keyword(trimmed: &str) -> Option<&str> {
+    trimmed.strip_prefix('#').map(str::trim_start)
+}
+
+fn is_cplusplus_ifdef_line(trimmed: &str) -> bool {
+    let Some(dir) = directive_keyword(trimmed) else {
+        return false;
+    };
+    if let Some(after) = dir.strip_prefix("ifdef")
+        && after.starts_with(char::is_whitespace)
+        && let Some(tail) = after.trim_start().strip_prefix("__cplusplus")
+    {
+        let clean = tail.trim_start();
+        return clean.is_empty() || clean.starts_with("//") || clean.starts_with("/*");
+    }
+    if let Some(after) = dir.strip_prefix("if")
+        && (after.starts_with(char::is_whitespace) || after.starts_with('('))
+        && let Some(after_def) = after.trim_start().strip_prefix("defined")
+        && let Some((cond, trailing)) = after_def
+            .trim_start()
+            .strip_prefix('(')
+            .and_then(|s| s.split_once(')'))
+    {
+        let clean = trailing.trim_start();
+        return cond.trim() == "__cplusplus"
+            && (clean.is_empty() || clean.starts_with("//") || clean.starts_with("/*"));
+    }
+    false
+}
+
+fn strip_cplusplus_guarded_blocks(contents: &str) -> Option<String> {
+    let mut out = String::with_capacity(contents.len());
+    let mut cpp_guard_depth: usize = 0;
+    let mut in_else_branch = false;
+    for raw_line in contents.lines() {
+        let trimmed = raw_line.trim();
+        let dir = directive_keyword(trimmed);
+        if cpp_guard_depth == 0 {
+            if is_cplusplus_ifdef_line(trimmed) {
+                cpp_guard_depth = 1;
+                in_else_branch = false;
+            } else {
+                out.push_str(raw_line);
+                out.push('\n');
+            }
+            continue;
+        }
+        let is_if_open = dir.is_some_and(|d| {
+            d.starts_with("ifdef")
+                || d.starts_with("ifndef")
+                || d.strip_prefix("if")
+                    .is_some_and(|r| r.starts_with(char::is_whitespace) || r.starts_with('('))
+        });
+        if is_if_open {
+            cpp_guard_depth = cpp_guard_depth.saturating_add(1);
+        } else if dir.is_some_and(|d| d.starts_with("endif")) {
+            cpp_guard_depth -= 1;
+            if cpp_guard_depth == 0 {
+                in_else_branch = false;
+            }
+        } else if cpp_guard_depth == 1 && dir.is_some_and(|d| d.starts_with("else")) {
+            in_else_branch = true;
+        } else if in_else_branch {
+            out.push_str(raw_line);
+            out.push('\n');
+        }
+    }
+    (cpp_guard_depth == 0).then_some(out)
+}
+
 /// Returns `true` if an Objective-C header contains no C++-only constructs and can be safely
 /// exposed through a Swift bridging modulemap.
 #[must_use]
@@ -571,7 +641,10 @@ pub fn is_swift_importable_objc_header(contents: &str) -> bool {
         "__cplusplus",
         "RCTViewComponentView",
     ];
-    !CXX_MARKERS.iter().any(|marker| contents.contains(marker))
+    let Some(stripped) = strip_cplusplus_guarded_blocks(contents) else {
+        return false;
+    };
+    !CXX_MARKERS.iter().any(|marker| stripped.contains(marker))
 }
 
 /// Writes `SwiftInterop/<alias>` headers pointing to a Swift target's generated `-Swift.h`.
@@ -843,8 +916,17 @@ mod tests {
         assert!(is_swift_importable_objc_header(
             "#import <UIKit/UIKit.h>\n@interface Foo : NSObject\n@end\n"
         ));
+        assert!(is_swift_importable_objc_header(
+            "#ifdef __cplusplus\n#import <cxxreact/ReactMarker.h>\nusing namespace facebook::react::ReactMarker;\n#endif\n@interface EXAppMetricsReactMarker : NSObject\n@end\n"
+        ));
+        assert!(is_swift_importable_objc_header(
+            "#if defined(__cplusplus)\n#include <memory>\n#else\n@import Foundation;\n#endif\n@interface Bar : NSObject\n@end\n"
+        ));
         assert!(!is_swift_importable_objc_header(
             "#include <vector>\nnamespace rn {}\n"
+        ));
+        assert!(!is_swift_importable_objc_header(
+            "#ifdef __cplusplus\n@interface Unclosed : NSObject\n@end\n"
         ));
 
         let cleaned = clean_swiftinterface(

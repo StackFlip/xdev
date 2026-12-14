@@ -1485,7 +1485,7 @@ fn write_spm_swift_bridge(
     if headers.is_empty() {
         return Ok(None);
     }
-    let bridge = format!("{}_Bridge", target.name);
+    let bridge = format!("{}_Bridge", sanitize_module_ident(&target.name));
     let map_path = app_root
         .path()
         .join("Bridges")
@@ -1621,7 +1621,7 @@ fn write_c_family_modulemap(
     target_name: &str,
     kind: &str,
 ) -> Result<(), XdevError> {
-    let mod_name = target_name.replace('-', "_");
+    let mod_name = sanitize_module_ident(target_name);
     let umbrella = if include_dir.join(format!("{target_name}.h")).exists() {
         format!("header \"{target_name}.h\"")
     } else {
@@ -1738,7 +1738,7 @@ fn emit_podspec_fallback_targets(
         .filter(|rel| !rel.contains("build/generated/ios/ReactCodegen/"))
         .collect();
 
-    let planned = plan_targets_from_podspec(&spec, &rel_files);
+    let mut planned = plan_targets_from_podspec(&spec, &rel_files);
     if planned.is_empty() {
         return Ok(app_deps);
     }
@@ -1764,6 +1764,9 @@ fn emit_podspec_fallback_targets(
         return Ok(app_deps);
     }
 
+    if is_expo_module {
+        reorient_expo_mixed_targets(spec_base, &spec.name, &mut planned);
+    }
     emit_standard_podspec_targets(
         ctx,
         spec_base,
@@ -1856,6 +1859,103 @@ fn push_flag_token(cur: &mut String, out: &mut Vec<String>) {
     }
 }
 
+fn sanitize_module_ident(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn append_unique_deps(deps: &mut Vec<String>, extra: &[String]) {
+    for dep in extra {
+        if !deps.contains(dep) {
+            deps.push(dep.clone());
+        }
+    }
+}
+
+fn collect_podspec_local_pod_deps(ctx: &BuildContext<'_>, spec: &PodSpec) -> Vec<String> {
+    let mut local_deps = Vec::new();
+    for dep_name in spec
+        .dependencies
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.dependencies.iter()))
+    {
+        let pod = dep_name.split('/').next().unwrap_or(dep_name).trim();
+        if pod.is_empty() || pod == spec.name || lookup_remote_spm_product(dep_name).is_some() {
+            continue;
+        }
+        if pod == "RNWorklets" && !ctx.installed_rn_packages.contains("react-native-worklets") {
+            continue;
+        }
+        if ctx.installed_pod_names.contains(pod)
+            && !local_deps.iter().any(|existing| existing == pod)
+        {
+            local_deps.push(pod.to_owned());
+        }
+    }
+    local_deps
+}
+
+fn objc_target_imports_swift_header(spec_base: &Path, objc_target: &DerivedPodTarget) -> bool {
+    objc_target
+        .sources
+        .iter()
+        .chain(objc_target.headers.iter())
+        .any(|rel| {
+            fs::read_to_string(spec_base.join(rel))
+                .is_ok_and(|contents| contents.contains("-Swift.h"))
+        })
+}
+
+fn reorient_expo_mixed_targets(spec_base: &Path, pod_name: &str, planned: &mut [DerivedPodTarget]) {
+    let mut swift_idx = None;
+    let mut objc_idx = None;
+    for (idx, target) in planned.iter().enumerate() {
+        match target.kind {
+            DerivedTargetKind::Swift if swift_idx.is_none() => swift_idx = Some(idx),
+            DerivedTargetKind::ObjcCxx if objc_idx.is_none() => objc_idx = Some(idx),
+            DerivedTargetKind::Assembly => {}
+            DerivedTargetKind::Swift | DerivedTargetKind::ObjcCxx => return,
+        }
+    }
+    let (Some(s_idx), Some(o_idx)) = (swift_idx, objc_idx) else {
+        return;
+    };
+    if planned
+        .get(o_idx)
+        .is_some_and(|objc| objc_target_imports_swift_header(spec_base, objc))
+    {
+        return;
+    }
+    let old_swift_name = format!("{pod_name}Swift");
+    let new_objc_name = format!("{pod_name}_ObjC");
+    if let Some(objc) = planned.get_mut(o_idx) {
+        objc.name.clone_from(&new_objc_name);
+        objc.internal_dependencies.retain(|d| d != &old_swift_name);
+    }
+    if let Some(swift) = planned.get_mut(s_idx) {
+        pod_name.clone_into(&mut swift.name);
+        swift.internal_dependencies = vec![new_objc_name];
+        swift.headers.clear();
+    }
+    planned.sort_by_key(|t| match t.kind {
+        DerivedTargetKind::Assembly => 0,
+        DerivedTargetKind::ObjcCxx => 1,
+        DerivedTargetKind::Swift => 2,
+    });
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "renders standard non-Nitrogen podspec targets cleanly under 70 lines"
@@ -1872,10 +1972,12 @@ fn emit_standard_podspec_targets(
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
     let remote_clauses = collect_podspec_remote_deps(spec_base, spec, out)?;
+    let local_pod_deps = collect_podspec_local_pod_deps(ctx, spec);
     let mut merged_c_flags = tokenize_compiler_flags(&spec.compiler_flags);
     merged_c_flags.extend(xcconfig_flags.iter().cloned());
     for derived_target in planned {
         let mut deps = normalize_base_deps(ctx.core_frameworks, is_expo_module);
+        append_unique_deps(&mut deps, &local_pod_deps);
         deps.extend(derived_target.internal_dependencies.iter().cloned());
         match derived_target.kind {
             DerivedTargetKind::Swift => emit_podspec_swift_target(
@@ -1957,6 +2059,8 @@ fn emit_nitro_three_stage_podspec_targets(
     let swift_name = spec.name.clone();
     let reg_name = format!("{}Registration", spec.name);
     let mut base_deps = normalize_base_deps(ctx.core_frameworks, is_expo_module);
+    let local_pod_deps = collect_podspec_local_pod_deps(ctx, spec);
+    append_unique_deps(&mut base_deps, &local_pod_deps);
     if spec.name == "NitroModules" {
         let nitro_spec_dir = ctx
             .app_root
@@ -2241,7 +2345,7 @@ fn emit_podspec_swift_target(
         },
     ];
     for local in &target.internal_dependencies {
-        imports.push(format!("import {local}"));
+        imports.push(format!("import {}", sanitize_module_ident(local)));
     }
     if let Some(bridge) = bridge_name {
         imports.push(format!("import {bridge}"));
@@ -2406,14 +2510,7 @@ fn write_objc_podspec_target(
             !h.is_empty() && !h.contains('/') && !h.contains('\\') && *h != "." && *h != ".."
         })
         .unwrap_or(&cfg.spec.name);
-    write_pod_cxx_modulemap(
-        ctx.app_root,
-        &include_dir,
-        cfg.headers_dir,
-        &cfg.target.name,
-        header_alias,
-        cfg.cxx_public_headers,
-    )?;
+    write_pod_cxx_modulemap(ctx.app_root, cfg, &include_dir, header_alias)?;
 
     let codegen_dir = ctx.app_root.path().join("Sources/ReactCodegen");
     let mut c_flags = base_native_c_flags(ctx, cfg.headers_dir, &codegen_dir);
@@ -2446,16 +2543,52 @@ fn write_objc_podspec_target(
     Ok(())
 }
 
+fn write_objc_umbrella_modulemap(
+    app_root: &SafeOutputRoot,
+    spec_base: &Path,
+    include_dir: &Path,
+    mod_name: &str,
+    headers: &[String],
+) -> Result<bool, XdevError> {
+    let mut importable_rels = BTreeSet::new();
+    for rel in headers {
+        let is_c_header = Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("h"));
+        if is_c_header
+            && let Ok(text) = fs::read_to_string(spec_base.join(rel))
+            && is_swift_importable_objc_header(&text)
+        {
+            importable_rels.insert(rel.as_str());
+        }
+    }
+    if importable_rels.is_empty() {
+        return Ok(false);
+    }
+    let umbrella_name = format!("{mod_name}_Umbrella.h");
+    let mut header_body = "#pragma once\n#import <Foundation/Foundation.h>\n".to_owned();
+    for rel in &importable_rels {
+        let quoted = serde_json::to_string(rel).unwrap_or_else(|_| format!("{rel:?}"));
+        header_body.push_str("#import ");
+        header_body.push_str(&quoted);
+        header_body.push('\n');
+    }
+    app_root.write_if_changed(&include_dir.join(&umbrella_name), header_body.as_bytes())?;
+    let modmap =
+        format!("module {mod_name} {{\n  umbrella header {umbrella_name:?}\n  export *\n}}\n");
+    app_root.write_if_changed(&include_dir.join("module.modulemap"), modmap.as_bytes())?;
+    Ok(true)
+}
+
 fn write_pod_cxx_modulemap(
     app_root: &SafeOutputRoot,
+    cfg: &PodCxxTarget<'_>,
     include_dir: &Path,
-    headers_dir: &Path,
-    target_name: &str,
     header_alias: &str,
-    cxx_public_headers: Option<&[String]>,
 ) -> Result<(), XdevError> {
-    if let Some(pub_headers) = cxx_public_headers {
-        let mod_name = target_name.replace('-', "_");
+    let mod_name = sanitize_module_ident(&cfg.target.name);
+    if let Some(pub_headers) = cfg.cxx_public_headers {
         let mut header_names = BTreeSet::new();
         for rel in pub_headers {
             if let Some(base) = Path::new(rel).file_name().and_then(|s| s.to_str()) {
@@ -2474,11 +2607,20 @@ fn write_pod_cxx_modulemap(
         }
         body.push_str("  export *\n}\n");
         app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?;
-    } else {
-        write_c_family_modulemap(app_root, include_dir, target_name, "objc")?;
+    } else if !(cfg.target.name.ends_with("_ObjC")
+        && !cfg.target.headers.is_empty()
+        && write_objc_umbrella_modulemap(
+            app_root,
+            cfg.spec_base,
+            include_dir,
+            &mod_name,
+            &cfg.target.headers,
+        )?)
+    {
+        write_c_family_modulemap(app_root, include_dir, &cfg.target.name, "objc")?;
     }
-    let alias_dst = headers_dir.join(header_alias);
-    if !alias_dst.exists() {
+    let alias_dst = cfg.headers_dir.join(header_alias);
+    if !alias_dst.exists() || (!cfg.target.headers.is_empty() && alias_dst.is_symlink()) {
         app_root.link_readonly(include_dir, &alias_dst)?;
     }
     Ok(())
@@ -2503,7 +2645,7 @@ fn write_swift_bridge_if_needed(
     if importable.is_empty() {
         return Ok(None);
     }
-    let bridge = format!("{target_name}_Bridge");
+    let bridge = format!("{}_Bridge", sanitize_module_ident(target_name));
     let map_path = app_root
         .path()
         .join("Bridges")
@@ -3692,5 +3834,213 @@ mod tests {
         let out_without = prepare_expo_module_targets(&ctx_without, &manifest).unwrap();
         assert_eq!(out_without.app_dependencies, Vec::<String>::new());
         assert_eq!(out_without.targets, Vec::<String>::new());
+    }
+
+    fn setup_hyphenated_rn_menu_fixture(root: &Path) -> (PathBuf, PathBuf) {
+        let project_dir = root.join("proj");
+        let pkg_root = project_dir.join("node_modules/@react-native-menu/menu");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::write(
+            pkg_root.join("react-native-menu.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'react-native-menu'\n  s.version = '2.0.0'\n  s.source_files = 'ios/*.{h,m,mm,swift}'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/MenuBridge.h"),
+            "#import <Foundation/Foundation.h>\n@interface MenuHelper : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/MenuView.mm"),
+            "#import \"react_native_menu-Swift.h\"\nint menu_view = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/MenuImpl.swift"),
+            "public class MenuImpl {}\n",
+        )
+        .unwrap();
+        (project_dir, pkg_root)
+    }
+
+    #[test]
+    fn sanitizes_hyphenated_bridge_modulemap_for_mixed_rn_pod() {
+        let dir = TempDir::new().unwrap();
+        let (project_dir, pkg_root) = setup_hyphenated_rn_menu_fixture(dir.path());
+        let (react_xcfw, deps_xcfw, hermes_xcfw) = setup_fake_frameworks(dir.path());
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&build_root, &react_xcfw).unwrap();
+        let app_root = build_root.open_subdir(Path::new("app")).unwrap();
+        let swift_cpp = dir.path().join("swift_inc");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_fw = CoreFrameworkPaths {
+            react: react_xcfw,
+            react_dependencies: deps_xcfw,
+            hermes: hermes_xcfw,
+            expo_jsi: None,
+            expo_core: None,
+            expo_worklets: None,
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let installed = BTreeSet::new();
+        let ctx = BuildContext {
+            project_dir: &project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_fw,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "88",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: None,
+            ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
+            installed_rn_packages: &installed,
+            installed_pod_names: &installed,
+        };
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("react-native-menu.podspec"),
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let modmap = fs::read_to_string(
+            app_root
+                .path()
+                .join("Bridges/react_native_menuSwift_Bridge.modulemap"),
+        )
+        .unwrap();
+        assert!(modmap.contains("module react_native_menuSwift_Bridge {"));
+        let swift_src = fs::read_to_string(
+            app_root
+                .path()
+                .join("Sources/react-native-menuSwift/ios/MenuImpl.swift"),
+        )
+        .unwrap();
+        assert!(swift_src.contains("import react_native_menuSwift_Bridge"));
+    }
+
+    fn setup_expo_app_metrics_fixture(root: &Path) -> (PathBuf, PathBuf) {
+        let project_dir = root.join("proj");
+        let pkg_root = project_dir.join("node_modules/expo-app-metrics");
+        let ios_dir = pkg_root.join("ios");
+        fs::create_dir_all(ios_dir.join("AppStartup")).unwrap();
+        fs::write(
+            ios_dir.join("ExpoAppMetrics.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'ExpoAppMetrics'\n  s.version = '58.0.15'\n  s.dependency 'ExpoModulesCore'\n  s.dependency 'EASClient'\n  s.dependency 'EXUpdatesInterface'\n  s.source_files = '**/*.{h,m,mm,swift}'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            ios_dir.join("EXReactMarker.h"),
+            "#ifdef __cplusplus\n#import <cxxreact/ReactMarker.h>\nusing namespace facebook::react::ReactMarker;\n#endif\n@interface EXAppMetricsReactMarker : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            ios_dir.join("EXReactMarker.mm"),
+            "#import <ExpoAppMetrics/EXReactMarker.h>\nint marker = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            ios_dir.join("AppStartup/AppLoadTimeProvider.h"),
+            "#import <Foundation/Foundation.h>\n@interface EXAppLoadTimeProvider : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            ios_dir.join("AppStartup/AppLoadTimeProvider.m"),
+            "#import <ExpoAppMetrics/AppLoadTimeProvider.h>\nint provider = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            ios_dir.join("Metrics.swift"),
+            "import EXUpdatesInterface\npublic struct Metrics {}\n",
+        )
+        .unwrap();
+        (project_dir, pkg_root)
+    }
+
+    fn assert_expo_app_metrics_reoriented(app_root: &Path, out: &GeneratedTargetSet) {
+        let objc_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ExpoAppMetrics_ObjC\""))
+            .unwrap();
+        assert!(!objc_t.contains("ExpoAppMetricsSwift"));
+        let swift_t = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ExpoAppMetrics\""))
+            .unwrap();
+        assert!(swift_t.contains("\"ExpoAppMetrics_ObjC\""));
+        assert!(swift_t.contains("\"EASClient\""));
+        assert!(swift_t.contains("\"EXUpdatesInterface\""));
+        let umbrella = fs::read_to_string(
+            app_root.join("Sources/ExpoAppMetrics_ObjC/include/ExpoAppMetrics_ObjC_Umbrella.h"),
+        )
+        .unwrap();
+        assert!(umbrella.contains("#import <Foundation/Foundation.h>"));
+        assert!(umbrella.contains("#import \"AppStartup/AppLoadTimeProvider.h\""));
+        assert!(umbrella.contains("#import \"EXReactMarker.h\""));
+        let swift_src =
+            fs::read_to_string(app_root.join("Sources/ExpoAppMetrics/Metrics.swift")).unwrap();
+        assert!(swift_src.contains("import ExpoAppMetrics_ObjC"));
+        assert!(!app_root.join("Bridges").exists());
+    }
+
+    #[test]
+    fn reorients_expo_mixed_pod_generates_umbrella_and_propagates_pod_deps() {
+        let dir = TempDir::new().unwrap();
+        let (project_dir, pkg_root) = setup_expo_app_metrics_fixture(dir.path());
+        let (react_xcfw, deps_xcfw, hermes_xcfw) = setup_fake_frameworks(dir.path());
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&build_root, &react_xcfw).unwrap();
+        let app_root = build_root.open_subdir(Path::new("app")).unwrap();
+        let swift_cpp = dir.path().join("swift_inc");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_fw = CoreFrameworkPaths {
+            react: react_xcfw,
+            react_dependencies: deps_xcfw,
+            hermes: hermes_xcfw,
+            expo_jsi: Some(dir.path().join("ExpoModulesJSI.xcframework")),
+            expo_core: Some(dir.path().join("ExpoModulesCore.xcframework")),
+            expo_worklets: None,
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let installed = BTreeSet::new();
+        let pods = BTreeSet::from(["EASClient".to_owned(), "EXUpdatesInterface".to_owned()]);
+        let ctx = BuildContext {
+            project_dir: &project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_fw,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "88",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: None,
+            ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
+            installed_rn_packages: &installed,
+            installed_pod_names: &pods,
+        };
+        let mut out = GeneratedTargetSet::default();
+        let deps = emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("ios/ExpoAppMetrics.podspec"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(deps, vec!["ExpoAppMetrics"]);
+        assert_expo_app_metrics_reoriented(app_root.path(), &out);
     }
 }

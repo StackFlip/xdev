@@ -1028,34 +1028,62 @@ fn copy_app_sources_and_objc_helper(
         &swift_dir,
     )?);
     if objc_count > 0 {
-        app_root.write_if_changed(
-            &objc_inc.join("module.modulemap"),
-            format!("module {objc_name} {{\n  umbrella \".\"\n  export *\n}}\n").as_bytes(),
+        emit_app_objc_helper_target(
+            app_root,
+            &swift_dir,
+            swift_count,
+            &objc_name,
+            &objc_inc,
+            header_bridge,
+            core_fw,
+            merged,
         )?;
-        let c_flags = vec![
-            "-ivfsoverlay".to_owned(),
-            header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
-            format!("-I{}", header_bridge.react_headers_dir.display()),
-            format!("-I{}", core_fw.react_dependencies.join("Headers").display()),
-            format!("-I{}", header_bridge.react_forwarding_dir.display()),
-            format!("-I{}", objc_inc.display()),
-            "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
-        ];
-        let mut cxx_flags = c_flags.clone();
-        cxx_flags.push("-std=c++20".to_owned());
-        let deps_json = serde_json::to_string(&merged.app_dependencies).unwrap_or_default();
-        let c_json = serde_json::to_string(&c_flags).unwrap_or_default();
-        let cxx_json = serde_json::to_string(&cxx_flags).unwrap_or_default();
-        merged.targets.push(format!(
-            ".target(name: {objc_name:?}, dependencies: {deps_json}, sources: [\"native\"], publicHeadersPath: \"include\", cSettings: [.unsafeFlags({c_json})], cxxSettings: [.unsafeFlags({cxx_json})], linkerSettings: [.linkedFramework(\"Foundation\"), .linkedFramework(\"UIKit\"), .linkedLibrary(\"c++\"), .unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
-        ));
-        merged.app_dependencies.push(objc_name.clone());
-        if swift_count == 0 {
-            app_root.write_if_changed(
-                &swift_dir.join("EntryStub.swift"),
-                format!("@_exported import {objc_name}\n").as_bytes(),
-            )?;
-        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits AppObjC helper target under 70 lines"
+)]
+fn emit_app_objc_helper_target(
+    app_root: &SafeOutputRoot,
+    swift_dir: &Path,
+    swift_count: usize,
+    objc_name: &str,
+    objc_inc: &Path,
+    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
+    core_fw: &CoreFrameworkPaths,
+    merged: &mut GeneratedTargetSet,
+) -> Result<(), XdevError> {
+    let mod_name = objc_name.replace('-', "_");
+    app_root.write_if_changed(
+        &objc_inc.join("module.modulemap"),
+        format!("module {mod_name} {{\n  umbrella \".\"\n  export *\n}}\n").as_bytes(),
+    )?;
+    let c_flags = vec![
+        "-ivfsoverlay".to_owned(),
+        header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
+        format!("-I{}", header_bridge.react_headers_dir.display()),
+        format!("-I{}", core_fw.react_dependencies.join("Headers").display()),
+        format!("-I{}", header_bridge.react_forwarding_dir.display()),
+        format!("-I{}", objc_inc.display()),
+        "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
+    ];
+    let mut cxx_flags = c_flags.clone();
+    cxx_flags.push("-std=c++20".to_owned());
+    let deps_json = serde_json::to_string(&merged.app_dependencies).unwrap_or_default();
+    let c_json = serde_json::to_string(&c_flags).unwrap_or_default();
+    let cxx_json = serde_json::to_string(&cxx_flags).unwrap_or_default();
+    merged.targets.push(format!(
+        ".target(name: {objc_name:?}, dependencies: {deps_json}, sources: [\"native\"], publicHeadersPath: \"include\", cSettings: [.unsafeFlags({c_json})], cxxSettings: [.unsafeFlags({cxx_json})], linkerSettings: [.linkedFramework(\"Foundation\"), .linkedFramework(\"UIKit\"), .linkedLibrary(\"c++\"), .unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
+    ));
+    merged.app_dependencies.push(objc_name.to_owned());
+    if swift_count == 0 {
+        app_root.write_if_changed(
+            &swift_dir.join("EntryStub.swift"),
+            format!("@_exported import {mod_name}\n").as_bytes(),
+        )?;
     }
     Ok(())
 }
