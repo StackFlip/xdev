@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod actool;
 pub mod autolinking;
 pub mod automation;
 pub mod cli;
@@ -28,3 +29,4 @@ pub mod release;
 pub mod simctl;
 pub mod spm_config;
 pub mod storyboard;
+pub mod xcstrings;

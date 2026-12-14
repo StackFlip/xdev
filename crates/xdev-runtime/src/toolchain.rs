@@ -79,6 +79,8 @@ pub struct EnvSnapshot {
     pub xdev_build_dir: Option<PathBuf>,
     /// Optional `XDEV_CACHE_DIR` override for shared Maven / framework downloads.
     pub xdev_cache_dir: Option<PathBuf>,
+    /// Path to the running `xdev` binary (used to materialize Linux Darwin tool shims).
+    pub xdev_exe: Option<PathBuf>,
 }
 
 /// Target execution environment selected for native builds.

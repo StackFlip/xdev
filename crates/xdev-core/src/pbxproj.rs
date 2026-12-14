@@ -17,6 +17,9 @@ pub const PBXPROJ_BYTES_MAX: u64 = 16 * 1024 * 1024;
 /// Maximum top-level object records scanned inside `objects = { ... }`.
 const PBX_OBJECTS_MAX: usize = 65_536;
 
+/// Maximum scalar build settings captured per `XCBuildConfiguration`.
+const PBX_SETTINGS_MAX: usize = 512;
+
 /// Extracted build settings for a single Xcode build configuration (for example `Debug`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PbxBuildConfig {
@@ -38,6 +41,9 @@ pub struct PbxBuildConfig {
     pub product_name: Option<String>,
     /// `SDKROOT` override when declared (for example `iphoneos` or `watchos`).
     pub sdkroot: Option<String>,
+    /// All scalar build settings declared inside `buildSettings = { ... }`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub build_settings: BTreeMap<String, String>,
 }
 
 /// Extracted iOS application target from `project.pbxproj`.
@@ -75,9 +81,48 @@ pub struct PbxProjectMetadata {
     pub app_targets: Vec<PbxAppTarget>,
     /// Project-level default deployment target if set on the `PBXProject` config list.
     pub project_deployment_target: Option<String>,
+    /// Project-level build configurations (`Debug`, `Release`, etc.).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_configurations: BTreeMap<String, PbxBuildConfig>,
 }
 
 impl PbxProjectMetadata {
+    /// Merges project-level and target-level scalar build settings for `configuration`
+    /// (target settings override project settings).
+    #[must_use]
+    pub fn merged_build_settings(
+        &self,
+        target: &PbxAppTarget,
+        configuration: crate::model::BuildConfiguration,
+    ) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        let name = match configuration {
+            crate::model::BuildConfiguration::Debug => "Debug",
+            crate::model::BuildConfiguration::Release => "Release",
+        };
+        if let Some(proj_cfg) = self
+            .project_configurations
+            .get(name)
+            .or_else(|| self.project_configurations.values().next())
+        {
+            merged.extend(
+                proj_cfg
+                    .build_settings
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+        if let Some(target_cfg) = target.settings(configuration) {
+            merged.extend(
+                target_cfg
+                    .build_settings
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+        }
+        merged
+    }
+
     /// Selects the primary `iOS` application target, ignoring non-`iOS` companion targets
     /// (such as `watchOS`, `tvOS`, `visionOS`, or `macOS`) unless `requested_scheme` matches them.
     #[must_use]
@@ -212,23 +257,22 @@ pub fn parse_pbxproj(input: &str) -> Result<PbxProjectMetadata, XdevError> {
     }
 
     let project_deployment_target = project_config_list_id
-        .and_then(|list_id| config_lists.get(&list_id))
+        .as_deref()
+        .and_then(|list_id| config_lists.get(list_id))
         .and_then(|ids| {
             ids.iter()
                 .filter_map(|cid| build_configs.get(cid))
                 .find_map(|cfg| cfg.deployment_target.clone())
         });
+    let project_configurations = project_config_list_id
+        .as_deref()
+        .map_or_else(BTreeMap::new, |list_id| {
+            collect_configs_for_list(list_id, &config_lists, &build_configs)
+        });
 
     let mut app_targets = Vec::new();
     for (name, product_name, list_id) in raw_targets {
-        let mut configurations = BTreeMap::new();
-        if let Some(cfg_ids) = config_lists.get(&list_id) {
-            for cid in cfg_ids {
-                if let Some(cfg) = build_configs.get(cid) {
-                    configurations.insert(cfg.name.clone(), cfg.clone());
-                }
-            }
-        }
+        let configurations = collect_configs_for_list(&list_id, &config_lists, &build_configs);
         app_targets.push(PbxAppTarget {
             name,
             product_name,
@@ -239,7 +283,24 @@ pub fn parse_pbxproj(input: &str) -> Result<PbxProjectMetadata, XdevError> {
     Ok(PbxProjectMetadata {
         app_targets,
         project_deployment_target,
+        project_configurations,
     })
+}
+
+fn collect_configs_for_list(
+    list_id: &str,
+    config_lists: &BTreeMap<String, Vec<String>>,
+    build_configs: &BTreeMap<String, PbxBuildConfig>,
+) -> BTreeMap<String, PbxBuildConfig> {
+    let mut out = BTreeMap::new();
+    if let Some(cfg_ids) = config_lists.get(list_id) {
+        for cid in cfg_ids {
+            if let Some(cfg) = build_configs.get(cid) {
+                out.insert(cfg.name.clone(), cfg.clone());
+            }
+        }
+    }
+    out
 }
 
 fn parse_build_config(body: &str) -> Option<PbxBuildConfig> {
@@ -255,7 +316,33 @@ fn parse_build_config(body: &str) -> Option<PbxBuildConfig> {
         entitlements_file: extract_scalar_field(settings, "CODE_SIGN_ENTITLEMENTS"),
         product_name: extract_scalar_field(settings, "PRODUCT_NAME"),
         sdkroot: extract_scalar_field(settings, "SDKROOT"),
+        build_settings: extract_all_scalar_fields(settings),
     })
+}
+
+fn extract_all_scalar_fields(text: &str) -> BTreeMap<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = BTreeMap::new();
+    let mut idx: usize = 0;
+    while idx < bytes.len() && out.len() < PBX_SETTINGS_MAX {
+        idx = skip_ws_and_comments(bytes, idx);
+        if idx >= bytes.len() {
+            break;
+        }
+        if let Some((token, after_tok)) = read_atom(text, idx) {
+            let eq = skip_ws_and_comments(bytes, after_tok);
+            if bytes.get(eq).copied() == Some(b'=') {
+                let val_start = skip_ws_and_comments(bytes, eq + 1);
+                if let Some((val, _)) = read_atom(text, val_start) {
+                    out.insert(token, val);
+                }
+            }
+            idx = advance_past_statement(bytes, eq);
+        } else {
+            idx += 1;
+        }
+    }
+    out
 }
 
 fn split_object_records(block: &str) -> Vec<(String, String)> {
@@ -687,5 +774,56 @@ mod tests {
         );
         let explicit = meta.primary_ios_app_target(Some("DemoWatch")).unwrap();
         assert_eq!(explicit.name, "DemoWatch");
+    }
+
+    const SETTINGS_PBX: &str = r#"// !$*UTF8*$!
+{
+  objects = {
+    APP = { isa = PBXNativeTarget; buildConfigurationList = ALIST; name = ReactNitro; productType = "com.apple.product-type.application"; };
+    ALIST = { isa = XCConfigurationList; buildConfigurations = (ADBG, AREL); };
+    PLIST = { isa = XCConfigurationList; buildConfigurations = (PDBG, PREL); };
+    PROJ = { isa = PBXProject; buildConfigurationList = PLIST; };
+    PDBG = { isa = XCBuildConfiguration; buildSettings = { SHARED_FLAG = from_project; APP_DISPLAY_NAME = "Project Fallback"; }; name = Debug; };
+    PREL = { isa = XCBuildConfiguration; buildSettings = { SHARED_FLAG = release_project; }; name = Release; };
+    ADBG = { isa = XCBuildConfiguration; buildSettings = { APP_DISPLAY_NAME = "T3Nitro Dev"; APP_URL_SCHEME = "t3nitro-dev"; LD_RUNPATH_SEARCH_PATHS = ("@executable_path/Frameworks"); }; name = Debug; };
+    AREL = { isa = XCBuildConfiguration; buildSettings = { APP_DISPLAY_NAME = T3Nitro; APP_URL_SCHEME = t3nitro; }; name = Release; };
+  };
+}"#;
+
+    #[test]
+    fn captures_and_merges_custom_scalar_build_settings() {
+        let meta = parse_pbxproj(SETTINGS_PBX).unwrap();
+        let target = meta.primary_ios_app_target(Some("ReactNitro")).unwrap();
+
+        let debug_merged =
+            meta.merged_build_settings(target, crate::model::BuildConfiguration::Debug);
+        assert_eq!(
+            debug_merged.get("SHARED_FLAG").map(String::as_str),
+            Some("from_project")
+        );
+        assert_eq!(
+            debug_merged.get("APP_DISPLAY_NAME").map(String::as_str),
+            Some("T3Nitro Dev")
+        );
+        assert_eq!(
+            debug_merged.get("APP_URL_SCHEME").map(String::as_str),
+            Some("t3nitro-dev")
+        );
+        assert!(!debug_merged.contains_key("LD_RUNPATH_SEARCH_PATHS"));
+
+        let release_merged =
+            meta.merged_build_settings(target, crate::model::BuildConfiguration::Release);
+        assert_eq!(
+            release_merged.get("SHARED_FLAG").map(String::as_str),
+            Some("release_project")
+        );
+        assert_eq!(
+            release_merged.get("APP_DISPLAY_NAME").map(String::as_str),
+            Some("T3Nitro")
+        );
+        assert_eq!(
+            release_merged.get("APP_URL_SCHEME").map(String::as_str),
+            Some("t3nitro")
+        );
     }
 }

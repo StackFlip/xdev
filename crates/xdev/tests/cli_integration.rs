@@ -766,3 +766,110 @@ fn nitro_shim_cli_handles_plutil_xcode_select_open_and_simctl_list() {
         "SIM-CLI-1"
     );
 }
+
+#[test]
+fn darwin_tool_cli_actool_version_and_compile() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).unwrap();
+
+    let ver_out = isolated(root)
+        .args([
+            "__darwin-tool",
+            "actool",
+            "--version",
+            "--output-format",
+            "xml1",
+        ])
+        .output()
+        .unwrap();
+    assert!(ver_out.status.success());
+    let ver_txt = String::from_utf8(ver_out.stdout).unwrap();
+    assert!(ver_txt.contains("com.apple.actool.version"));
+    assert!(ver_txt.contains("25098"));
+
+    let xcassets = root.join("Assets.xcassets");
+    fs::create_dir_all(xcassets.join("Logo.imageset")).unwrap();
+    fs::write(xcassets.join("Logo.imageset/logo@2x.png"), b"PNG2X").unwrap();
+    fs::write(
+        xcassets.join("Logo.imageset/Contents.json"),
+        r#"{"images":[{"idiom":"universal","filename":"logo@2x.png","scale":"2x"}]}"#,
+    )
+    .unwrap();
+    let compile_dir = root.join("out");
+    let partial_plist = root.join("partial.plist");
+    let dep_info = root.join("actool.d");
+
+    let compile_out = isolated(root)
+        .args([
+            "__darwin-tool",
+            "actool",
+            "--compile",
+            compile_dir.to_str().unwrap(),
+            "--output-partial-info-plist",
+            partial_plist.to_str().unwrap(),
+            "--export-dependency-info",
+            dep_info.to_str().unwrap(),
+            xcassets.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(compile_out.status.success());
+    let stdout_txt = String::from_utf8(compile_out.stdout).unwrap();
+    assert!(stdout_txt.contains("/* com.apple.actool.compilation-results */"));
+    assert_eq!(fs::read(compile_dir.join("Logo@2x.png")).unwrap(), b"PNG2X");
+    assert!(partial_plist.is_file());
+    assert!(
+        fs::read(&dep_info)
+            .unwrap()
+            .starts_with(b"\x00actool-25098\x00")
+    );
+}
+
+#[test]
+fn darwin_tool_cli_xcstringstool_dry_run_and_compile() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let input = root.join("Localizable.xcstrings");
+    fs::write(
+        &input,
+        r#"{"sourceLanguage":"en","strings":{"Hi":{"localizations":{"fr":{"stringUnit":{"state":"translated","value":"Salut"}}}}}}"#,
+    )
+    .unwrap();
+    let out_dir = root.join("strings-out");
+
+    let dry_out = isolated(root)
+        .args([
+            "__darwin-tool",
+            "xcstringstool",
+            "compile",
+            "--dry-run",
+            "--output-directory",
+            out_dir.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_out.status.success());
+    assert!(String::from_utf8_lossy(&dry_out.stdout).contains("fr.lproj/Localizable.strings"));
+    assert!(!out_dir.exists());
+
+    let compile_out = isolated(root)
+        .args([
+            "__darwin-tool",
+            "xcstringstool",
+            "compile",
+            "--serialization-format",
+            "text",
+            "--output-directory",
+            out_dir.to_str().unwrap(),
+            input.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(compile_out.status.success());
+    let fr_strings = fs::read_to_string(out_dir.join("fr.lproj/Localizable.strings")).unwrap();
+    assert!(fr_strings.contains("<key>Hi</key>"));
+    assert!(fr_strings.contains("<string>Salut</string>"));
+}

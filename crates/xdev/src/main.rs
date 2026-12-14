@@ -29,6 +29,7 @@ use xdev_runtime::bare_rn::run_linux_bare_rn_build_with_hook;
 use xdev_runtime::build_common::{
     BeforeLaunchHook, default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
 };
+use xdev_runtime::darwin_tools::run_darwin_tool;
 use xdev_runtime::debug::DebugEnvConfig;
 use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
 use xdev_runtime::metro::{
@@ -69,8 +70,8 @@ fn collect_process_inputs() -> ProcessInputs {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let xdev_exe = std::env::current_exe().ok();
     let env = collect_env_snapshot();
+    let xdev_exe = env.xdev_exe.clone();
     let debug_env = DebugEnvConfig {
         lldb: std::env::var_os("XDEV_LLDB").map(PathBuf::from),
         llvm_symbolizer: std::env::var_os("XDEV_LLVM_SYMBOLIZER").map(PathBuf::from),
@@ -143,6 +144,7 @@ fn collect_env_snapshot() -> EnvSnapshot {
         exclude_expo: std::env::var("XDEV_EXCLUDE_EXPO").ok(),
         xdev_build_dir: std::env::var_os("XDEV_BUILD_DIR").map(PathBuf::from),
         xdev_cache_dir: std::env::var_os("XDEV_CACHE_DIR").map(PathBuf::from),
+        xdev_exe: std::env::current_exe().ok(),
     }
 }
 
@@ -182,6 +184,20 @@ fn main() -> ExitCode {
             tool,
             shim_args,
             &shim_ctx,
+            &mut stdout,
+            &mut stderr,
+        ));
+    }
+    if inputs.args.first().map(String::as_str) == Some("__darwin-tool") {
+        let Some(tool) = inputs.args.get(1) else {
+            drop(writeln!(stderr, "xdev __darwin-tool: missing tool name"));
+            return ExitCode::from(EXIT_ERROR);
+        };
+        let tool_args = inputs.args.get(2..).unwrap_or_default();
+        return ExitCode::from(run_darwin_tool(
+            tool,
+            tool_args,
+            &inputs.env,
             &mut stdout,
             &mut stderr,
         ));

@@ -33,6 +33,7 @@ use crate::build_common::{
     prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root,
     resolve_linux_build_target, run_xtool_build_for_triple, validate_app_name,
 };
+use crate::darwin_tools::build_swift_tool_path;
 use crate::passthrough::PassthroughInvocation;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, executable, remedy};
 
@@ -789,7 +790,12 @@ pub fn run_linux_swift_package_build(
     if let Some(hit) = cache_state.hit_report {
         return Ok(hit);
     }
-    let (xtool, swift_path) = xtool_build_tools(probe, env)?;
+    let (xtool, base_swift_path) = xtool_build_tools(probe, env)?;
+    let swift_path = if let Some(swift_bin) = probe.swift_bin.as_deref() {
+        build_swift_tool_path(&root, swift_bin, &env.path, env.xdev_exe.as_deref())?
+    } else {
+        base_swift_path
+    };
     run_xtool_build_for_triple(
         xtool,
         project,

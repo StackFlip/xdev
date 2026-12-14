@@ -4,9 +4,9 @@
 //! `nitro-ui prepare` already runs natively on Linux (`process.platform !== 'win32'`) and emits
 //! `.nitro/native/*` + `.nitro/app/Package.swift` (Swift 6.4, C++20, zero CocoaPods).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use xdev_core::error::{ErrorCode, XdevError};
@@ -26,8 +26,8 @@ use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
     cache_matches_target, can_reuse_native_build_cache, configured_subdir, copy_app_bundle_to,
     install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
-    prepare_simulator_app_bundle, prepend_swift_path, require_bundle, reset_generated,
-    resolve_build_root, resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
+    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
+    resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
     run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
@@ -197,6 +197,41 @@ pub fn render_nitro_ui_wrapper_package(
     )
 }
 
+/// Local SwiftPM product referenced by `.nitro/app/Package.swift` for direct wrapper linking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NitroLocalProduct {
+    /// Swift module / library product name (for example `"T3Platform"`).
+    pub product_name: String,
+    /// SwiftPM package identity / directory basename (for example `"app-t3platform"`).
+    pub package_name: String,
+    /// Filesystem path to the local SwiftPM package directory containing `Package.swift`.
+    pub package_path: PathBuf,
+}
+
+const MAX_NITRO_APP_DEPS: usize = 256;
+
+fn local_products_from_legacy_paths(
+    nitro_runtime_pkg_path: Option<&Path>,
+    nitro_dev_pkg_path: Option<&Path>,
+) -> Vec<NitroLocalProduct> {
+    let mut products = Vec::new();
+    if let Some(rt_path) = nitro_runtime_pkg_path {
+        products.push(NitroLocalProduct {
+            product_name: "NitroUIRuntime".to_owned(),
+            package_name: "nitro-ui-runtime".to_owned(),
+            package_path: rt_path.to_path_buf(),
+        });
+    }
+    if let Some(dev_path) = nitro_dev_pkg_path {
+        products.push(NitroLocalProduct {
+            product_name: "NitroUIDev".to_owned(),
+            package_name: "nitro-ui-dev".to_owned(),
+            package_path: dev_path.to_path_buf(),
+        });
+    }
+    products
+}
+
 /// Renders the thin SwiftPM wrapper `Package.swift` linking `.nitro/app` (`NitroUIApp`) cleanly
 /// with optional target `linkerSettings` `.unsafeFlags(...)` (for example `-Xlinker -adhoc_codesign`).
 #[must_use]
@@ -208,31 +243,51 @@ pub fn render_nitro_ui_wrapper_package_with_linker_flags(
     nitro_dev_pkg_path: Option<&Path>,
     linker_flags: &[String],
 ) -> String {
+    let products = local_products_from_legacy_paths(nitro_runtime_pkg_path, nitro_dev_pkg_path);
+    render_nitro_ui_wrapper_package_with_products(
+        app_name,
+        deployment_target,
+        nitro_app_pkg_path,
+        &products,
+        linker_flags,
+    )
+}
+
+/// Renders the thin SwiftPM wrapper `Package.swift` linking `.nitro/app` (`NitroUIApp`) and
+/// forwarding all resolved local `.nitro/native/*` products for app target imports.
+#[must_use]
+pub fn render_nitro_ui_wrapper_package_with_products(
+    app_name: &str,
+    deployment_target: &str,
+    nitro_app_pkg_path: &Path,
+    local_products: &[NitroLocalProduct],
+    linker_flags: &[String],
+) -> String {
+    let mut seen_pkg_paths = BTreeSet::new();
+    seen_pkg_paths.insert(nitro_app_pkg_path.to_path_buf());
     let mut pkg_deps = vec![format!(
         "        .package(path: {:?}),",
         nitro_app_pkg_path.to_string_lossy()
     )];
+
+    let mut seen_products = BTreeSet::new();
+    seen_products.insert(("NitroUIApp".to_owned(), "app".to_owned()));
     let mut target_deps =
         vec!["                .product(name: \"NitroUIApp\", package: \"app\"),".to_owned()];
 
-    if let Some(rt_path) = nitro_runtime_pkg_path {
-        pkg_deps.push(format!(
-            "        .package(path: {:?}),",
-            rt_path.to_string_lossy()
-        ));
-        target_deps.push(
-            "                .product(name: \"NitroUIRuntime\", package: \"nitro-ui-runtime\"),"
-                .to_owned(),
-        );
-    }
-    if let Some(dev_path) = nitro_dev_pkg_path {
-        pkg_deps.push(format!(
-            "        .package(path: {:?}),",
-            dev_path.to_string_lossy()
-        ));
-        target_deps.push(
-            "                .product(name: \"NitroUIDev\", package: \"nitro-ui-dev\"),".to_owned(),
-        );
+    for prod in local_products {
+        if seen_pkg_paths.insert(prod.package_path.clone()) {
+            pkg_deps.push(format!(
+                "        .package(path: {:?}),",
+                prod.package_path.to_string_lossy()
+            ));
+        }
+        if seen_products.insert((prod.product_name.clone(), prod.package_name.clone())) {
+            target_deps.push(format!(
+                "                .product(name: {:?}, package: {:?}),",
+                prod.product_name, prod.package_name
+            ));
+        }
     }
 
     let linker_clause = if linker_flags.is_empty() {
@@ -289,12 +344,9 @@ pub fn run_linux_nitro_ui_build(
 struct NitroBuildSession<'a> {
     bun_bin: PathBuf,
     xtool_bin: &'a Path,
-    app_name: String,
     ios_scheme: String,
     entry: String,
-    bundle_id: String,
-    deployment_target: String,
-    info_plist_rel: Option<String>,
+    xcode: NitroXcodeMetadata,
     wrapper_dir: PathBuf,
     build_dir: PathBuf,
     cache_path: PathBuf,
@@ -324,8 +376,7 @@ fn prepare_nitro_build_session<'a>(
     let app_cfg = read_nitro_ui_app_config(&options.project_dir)?;
     run_nitro_prepare(&bun_bin, &options.project_dir)?;
     let xcodeproj_path = options.project_dir.join(&app_cfg.ios.project);
-    let (app_name, bundle_id, deployment_target, info_plist_rel) =
-        resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg, options.configuration)?;
+    let xcode = resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg, options.configuration)?;
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
     let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
@@ -343,12 +394,9 @@ fn prepare_nitro_build_session<'a>(
     Ok(NitroBuildSession {
         bun_bin,
         xtool_bin,
-        app_name,
         ios_scheme: app_cfg.ios.scheme,
         entry: app_cfg.entry,
-        bundle_id,
-        deployment_target,
-        info_plist_rel,
+        xcode,
         wrapper_dir,
         build_dir,
         cache_path,
@@ -361,6 +409,7 @@ fn prepare_nitro_build_session<'a>(
             swift_bin,
             probe.swift_cpp_include.as_deref(),
             &env.path,
+            env.xdev_exe.as_deref(),
         )?,
         should_install,
         dev_server_url: nitro_dev_server_url(options, packager_host.as_deref()),
@@ -422,11 +471,7 @@ pub fn run_linux_nitro_ui_build_with_hook(
 
 fn resolve_nitro_derived_base(project_dir: &Path, entry: &str) -> PathBuf {
     let rel = Path::new(entry);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-    {
+    if rel.is_absolute() || rel.components().any(|part| part == Component::ParentDir) {
         return project_dir.to_path_buf();
     }
     let resolved = project_dir.join(rel);
@@ -482,11 +527,8 @@ fn build_fresh_nitro_ui(
     stage_nitro_wrapper_package(
         &wrapper_root,
         &options.project_dir,
-        &session.app_name,
-        &session.bundle_id,
-        &session.deployment_target,
+        &session.xcode,
         session.target,
-        session.info_plist_rel.as_deref(),
         options.port,
         &resource_entries,
     )?;
@@ -495,8 +537,8 @@ fn build_fresh_nitro_ui(
         options,
         &session.build_dir,
         &wrapper_root,
-        &session.app_name,
-        &session.bundle_id,
+        &session.xcode.app_name,
+        &session.xcode.bundle_id,
         session.target,
         session.sim_install.as_ref(),
         &session.fingerprint,
@@ -510,15 +552,15 @@ fn build_fresh_nitro_ui(
         &mut session.cache,
         &session.cache_path,
         &session.fingerprint,
-        &session.app_name,
-        &session.bundle_id,
+        &session.xcode.app_name,
+        &session.xcode.bundle_id,
         &app_bundle_path,
         session.should_install || session.target.is_simulator(),
     )?;
 
     Ok(NitroUiBuildReport {
-        app_name: session.app_name.clone(),
-        bundle_identifier: session.bundle_id.clone(),
+        app_name: session.xcode.app_name.clone(),
+        bundle_identifier: session.xcode.bundle_id.clone(),
         app_bundle_path,
         fingerprint: session.fingerprint.clone(),
         cache_hit: false,
@@ -554,13 +596,13 @@ fn nitro_dev_server_url(options: &RunIosOptions, packager_host: Option<&str>) ->
     None
 }
 
-enum SvgRasterizer {
+pub(crate) enum SvgRasterizer {
     ImageMagick(PathBuf),
     RsvgConvert(PathBuf),
     Inkscape(PathBuf),
 }
 
-fn find_svg_rasterizer(env: &EnvSnapshot) -> Option<SvgRasterizer> {
+pub(crate) fn find_svg_rasterizer(env: &EnvSnapshot) -> Option<SvgRasterizer> {
     if let Some(bin) =
         find_executable_in_env(env, "magick").or_else(|| find_executable_in_env(env, "convert"))
     {
@@ -576,7 +618,12 @@ fn find_jpeg_converter(env: &EnvSnapshot) -> Option<PathBuf> {
     find_executable_in_env(env, "magick").or_else(|| find_executable_in_env(env, "convert"))
 }
 
-fn rasterize_svg_to_png(tool: &SvgRasterizer, svg_path: &Path, dst_png: &Path, scale: u8) -> bool {
+pub(crate) fn rasterize_svg_to_png(
+    tool: &SvgRasterizer,
+    svg_path: &Path,
+    dst_png: &Path,
+    scale: u8,
+) -> bool {
     let dpi = match scale {
         2 => "192",
         3 => "288",
@@ -1091,11 +1138,21 @@ fn run_nitro_prepare(bun_bin: &Path, project_dir: &Path) -> Result<(), XdevError
     run_checked_cmd(bun_bin, &["run", "nitro-ui", "prepare"], project_dir, &[])
 }
 
+#[derive(Debug, Clone)]
+struct NitroXcodeMetadata {
+    app_name: String,
+    bundle_id: String,
+    deployment_target: String,
+    info_plist_rel: Option<String>,
+    xcodeproj_dir: PathBuf,
+    build_settings: BTreeMap<String, String>,
+}
+
 fn resolve_nitro_xcode_metadata(
     xcodeproj_path: &Path,
     cfg: &NitroUiAppConfig,
     configuration: BuildConfiguration,
-) -> Result<(String, String, String, Option<String>), XdevError> {
+) -> Result<NitroXcodeMetadata, XdevError> {
     let pbx_path = xcodeproj_path.join("project.pbxproj");
     let meta = read_pbxproj(&pbx_path)?;
     let chosen = meta
@@ -1107,19 +1164,190 @@ fn resolve_nitro_xcode_metadata(
     let bundle_id = settings
         .and_then(|c| c.bundle_identifier.clone())
         .unwrap_or_else(|| format!("dev.stackflip.{}", cfg.name.to_ascii_lowercase()));
-    let deployment = settings
+    let deployment_target = settings
         .and_then(|c| c.deployment_target.clone())
         .or_else(|| meta.project_deployment_target.clone())
         .unwrap_or_else(|| "16.0".to_owned());
-    let info_plist = settings.and_then(|c| c.info_plist_file.clone());
-    Ok((app_name, bundle_id, deployment, info_plist))
+    let info_plist_rel = settings.and_then(|c| c.info_plist_file.clone());
+    let xcodeproj_dir = xcodeproj_path
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    let build_settings =
+        chosen.map_or_default(|target| meta.merged_build_settings(target, configuration));
+    Ok(NitroXcodeMetadata {
+        app_name,
+        bundle_id,
+        deployment_target,
+        info_plist_rel,
+        xcodeproj_dir,
+        build_settings,
+    })
 }
 
-fn resolve_nitro_deps(
-    project_dir: &Path,
-) -> Result<(PathBuf, Option<PathBuf>, Option<PathBuf>), XdevError> {
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn read_swift_quoted_literal(text: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    let mut idx = start;
+    while bytes.get(idx).is_some_and(u8::is_ascii_whitespace) {
+        idx += 1;
+    }
+    if bytes.get(idx).copied() != Some(b'"') {
+        return None;
+    }
+    idx += 1;
+    let mut out = String::new();
+    while let Some(b) = bytes.get(idx).copied() {
+        if b == b'\\' {
+            let next = bytes.get(idx + 1).copied()?;
+            out.push(char::from(next));
+            idx += 2;
+        } else if b == b'"' {
+            return Some((out, idx + 1));
+        } else {
+            let ch = text.get(idx..)?.chars().next()?;
+            out.push(ch);
+            idx += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn find_call_close_paren(text: &str, open_paren: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let limit = bytes.len().min(open_paren.saturating_add(512));
+    let mut idx = open_paren + 1;
+    let mut depth = 1u32;
+    while idx < limit {
+        let b = bytes.get(idx).copied()?;
+        if b == b'"' {
+            idx += 1;
+            while idx < limit {
+                match bytes.get(idx).copied() {
+                    Some(b'\\') => idx += 2,
+                    Some(b'"') => {
+                        idx += 1;
+                        break;
+                    }
+                    Some(_) => idx += 1,
+                    None => return None,
+                }
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth = depth.saturating_add(1);
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn extract_swift_call_arg(body: &str, label_colon: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(rel) = body.get(search_from..).and_then(|s| s.find(label_colon)) {
+        let pos = search_from + rel;
+        let boundary_ok = pos == 0
+            || body
+                .as_bytes()
+                .get(pos - 1)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b',');
+        if boundary_ok
+            && let Some((val, _)) = read_swift_quoted_literal(body, pos + label_colon.len())
+        {
+            return Some(val);
+        }
+        search_from = pos + label_colon.len();
+    }
+    None
+}
+
+fn collect_manifest_calls<'a>(text: &'a str, marker: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while out.len() < MAX_NITRO_APP_DEPS
+        && let Some(rel) = text.get(from..).and_then(|s| s.find(marker))
+    {
+        let open_paren = from + rel + marker.len() - 1;
+        let Some(close_paren) = find_call_close_paren(text, open_paren) else {
+            from = open_paren + 1;
+            continue;
+        };
+        if let Some(inner) = text.get(open_paren + 1..close_paren) {
+            out.push(inner);
+        }
+        from = close_paren + 1;
+    }
+    out
+}
+
+/// Parses `.package(path: ...)` and `.product(name: ..., package: ...)` entries from
+/// `.nitro/app/Package.swift` so wrapper targets can import generated NitroUI modules directly.
+#[must_use]
+pub fn parse_nitro_app_local_products(
+    manifest_text: &str,
+    nitro_app_dir: &Path,
+) -> Vec<NitroLocalProduct> {
+    let mut packages: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for call_body in collect_manifest_calls(manifest_text, ".package(") {
+        let Some(rel) = extract_swift_call_arg(call_body, "path:") else {
+            continue;
+        };
+        let joined = nitro_app_dir.join(&rel);
+        let abs = std::path::absolute(&joined).unwrap_or(joined);
+        let resolved = fs::canonicalize(&abs).unwrap_or_else(|_| normalize_lexical(&abs));
+        if resolved.join("Package.swift").is_file()
+            && let Some(pkg_name) = resolved.file_name().and_then(|s| s.to_str())
+        {
+            packages.insert(pkg_name.to_owned(), resolved);
+        }
+    }
+
+    let mut products = Vec::new();
+    let mut seen = BTreeSet::new();
+    for call_body in collect_manifest_calls(manifest_text, ".product(") {
+        let Some(product_name) = extract_swift_call_arg(call_body, "name:") else {
+            continue;
+        };
+        let Some(package_name) = extract_swift_call_arg(call_body, "package:") else {
+            continue;
+        };
+        if let Some(pkg_path) = packages.get(&package_name)
+            && seen.insert((product_name.clone(), package_name.clone()))
+        {
+            products.push(NitroLocalProduct {
+                product_name,
+                package_name,
+                package_path: pkg_path.clone(),
+            });
+        }
+    }
+    products
+}
+
+fn resolve_nitro_deps(project_dir: &Path) -> Result<(PathBuf, Vec<NitroLocalProduct>), XdevError> {
     let nitro_app_pkg = project_dir.join(".nitro/app");
-    if !nitro_app_pkg.join("Package.swift").is_file() {
+    let manifest_path = nitro_app_pkg.join("Package.swift");
+    if !manifest_path.is_file() {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
             format!(
@@ -1129,36 +1357,50 @@ fn resolve_nitro_deps(
         )
         .with_hint("run `bun run nitro-ui prepare` inside the NitroUI project first"));
     }
-    let rt_pkg = project_dir.join(".nitro/native/nitro-ui-runtime");
-    let dev_pkg = project_dir.join(".nitro/native/nitro-ui-dev");
-    let rt_opt = rt_pkg.join("Package.swift").is_file().then_some(rt_pkg);
-    let dev_opt = dev_pkg.join("Package.swift").is_file().then_some(dev_pkg);
-    Ok((nitro_app_pkg, rt_opt, dev_opt))
+    let manifest_text =
+        fs::read_to_string(&manifest_path).map_err(|err| XdevError::io(&manifest_path, &err))?;
+    let mut products = parse_nitro_app_local_products(&manifest_text, &nitro_app_pkg);
+    let mut seen: BTreeSet<(String, String)> = products
+        .iter()
+        .map(|p| (p.product_name.clone(), p.package_name.clone()))
+        .collect();
+
+    for (product_name, pkg_dir) in [
+        ("NitroUIRuntime", "nitro-ui-runtime"),
+        ("NitroUIDev", "nitro-ui-dev"),
+    ] {
+        let pkg_path = project_dir.join(".nitro/native").join(pkg_dir);
+        if pkg_path.join("Package.swift").is_file()
+            && seen.insert((product_name.to_owned(), pkg_dir.to_owned()))
+        {
+            products.push(NitroLocalProduct {
+                product_name: product_name.to_owned(),
+                package_name: pkg_dir.to_owned(),
+                package_path: pkg_path,
+            });
+        }
+    }
+    Ok((nitro_app_pkg, products))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "stages NitroUI Package.swift, AppDelegate.swift, Info.plist, and xtool.yml"
-)]
 fn stage_nitro_wrapper_package(
     build_root: &SafeOutputRoot,
     project_dir: &Path,
-    app_name: &str,
-    bundle_id: &str,
-    deployment_target: &str,
+    xcode: &NitroXcodeMetadata,
     target: LinuxBuildTarget,
-    info_plist_rel: Option<&str>,
     port: u16,
     resources: &[String],
 ) -> Result<(), XdevError> {
-    let (nitro_app_pkg, rt_opt, dev_opt) = resolve_nitro_deps(project_dir)?;
+    let (nitro_app_pkg, local_products) = resolve_nitro_deps(project_dir)?;
+    let has_dev_pkg = local_products
+        .iter()
+        .any(|p| p.package_name == "nitro-ui-dev" || p.product_name == "NitroUIDev");
     let linker_flags = nitro_wrapper_linker_flags(target);
-    let pkg_swift = render_nitro_ui_wrapper_package_with_linker_flags(
-        app_name,
-        deployment_target,
+    let pkg_swift = render_nitro_ui_wrapper_package_with_products(
+        &xcode.app_name,
+        &xcode.deployment_target,
         &nitro_app_pkg,
-        rt_opt.as_deref(),
-        dev_opt.as_deref(),
+        &local_products,
         &linker_flags,
     );
     build_root.write_if_changed(
@@ -1168,27 +1410,22 @@ fn stage_nitro_wrapper_package(
     stage_nitro_app_delegate(
         build_root,
         project_dir,
-        app_name,
-        info_plist_rel,
-        dev_opt.is_some(),
+        Some(&xcode.xcodeproj_dir),
+        &xcode.app_name,
+        xcode.info_plist_rel.as_deref(),
+        has_dev_pkg,
     )?;
-    let info_path = stage_nitro_info_plist(
-        build_root,
-        project_dir,
-        app_name,
-        bundle_id,
-        info_plist_rel,
-        port,
-    )?;
+    let info_path = stage_nitro_info_plist(build_root, project_dir, xcode, port)?;
     let mut all_resources = resources.to_vec();
     all_resources.extend(stage_nitro_storyboards(
         build_root,
         project_dir,
-        app_name,
-        info_plist_rel,
+        Some(&xcode.xcodeproj_dir),
+        &xcode.app_name,
+        xcode.info_plist_rel.as_deref(),
     )?);
 
-    let yml = render_xtool_yml(bundle_id, info_path, None, &all_resources);
+    let yml = render_xtool_yml(&xcode.bundle_id, info_path, None, &all_resources);
     build_root.write_if_changed(&build_root.path().join("xtool.yml"), yml.as_bytes())?;
     Ok(())
 }
@@ -1211,8 +1448,10 @@ fn prepare_nitro_swift_path(
     swift_bin: &Path,
     swift_cpp_include: Option<&Path>,
     existing_path: &str,
+    xdev_exe: Option<&Path>,
 ) -> Result<String, XdevError> {
-    let base_path = prepend_swift_path(swift_bin, existing_path);
+    let base_path =
+        crate::darwin_tools::build_swift_tool_path(build_root, swift_bin, existing_path, xdev_exe)?;
     let Some(include_dir) = swift_cpp_include else {
         return Ok(base_path);
     };
@@ -1292,23 +1531,31 @@ fn copy_nitro_swift_sources(
 
 fn find_nitro_ios_source_dir(
     project_dir: &Path,
+    xcodeproj_dir: Option<&Path>,
     app_name: &str,
     info_plist_rel: Option<&str>,
 ) -> Option<PathBuf> {
-    let mut candidates = vec![
+    let mut candidates = Vec::new();
+    if let Some(info_rel) = info_plist_rel
+        && let Some(parent) = Path::new(info_rel).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Some(xdir) = xcodeproj_dir {
+            candidates.push(xdir.join(parent).join("AppDelegate.swift"));
+        }
+        candidates.push(project_dir.join(parent).join("AppDelegate.swift"));
+    }
+    if let Some(xdir) = xcodeproj_dir {
+        candidates.push(xdir.join(app_name).join("AppDelegate.swift"));
+    }
+    candidates.extend([
         project_dir
             .join("ios")
             .join(app_name)
             .join("AppDelegate.swift"),
         project_dir.join("node_modules/nitro-ui-cli/ios/NitroUI/AppDelegate.swift"),
         project_dir.join("../../packages/nitro-ui-cli/ios/NitroUI/AppDelegate.swift"),
-    ];
-    if let Some(info_rel) = info_plist_rel
-        && let Some(parent) = Path::new(info_rel).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        candidates.insert(0, project_dir.join(parent).join("AppDelegate.swift"));
-    }
+    ]);
     candidates
         .into_iter()
         .find(|p| p.is_file())
@@ -1329,10 +1576,13 @@ fn safe_resource_stem(path: &Path) -> Option<&str> {
 fn stage_nitro_storyboards(
     build_root: &SafeOutputRoot,
     project_dir: &Path,
+    xcodeproj_dir: Option<&Path>,
     app_name: &str,
     info_plist_rel: Option<&str>,
 ) -> Result<Vec<String>, XdevError> {
-    let Some(source_dir) = find_nitro_ios_source_dir(project_dir, app_name, info_plist_rel) else {
+    let Some(source_dir) =
+        find_nitro_ios_source_dir(project_dir, xcodeproj_dir, app_name, info_plist_rel)
+    else {
         return Ok(Vec::new());
     };
     let entries = fs::read_dir(&source_dir).map_err(|err| XdevError::io(&source_dir, &err))?;
@@ -1368,12 +1618,15 @@ fn stage_nitro_storyboards(
 fn stage_nitro_app_delegate(
     build_root: &SafeOutputRoot,
     project_dir: &Path,
+    xcodeproj_dir: Option<&Path>,
     app_name: &str,
     info_plist_rel: Option<&str>,
     has_dev_pkg: bool,
 ) -> Result<(), XdevError> {
     reset_generated(build_root, "Sources")?;
-    if let Some(source_dir) = find_nitro_ios_source_dir(project_dir, app_name, info_plist_rel) {
+    if let Some(source_dir) =
+        find_nitro_ios_source_dir(project_dir, xcodeproj_dir, app_name, info_plist_rel)
+    {
         return copy_nitro_swift_sources(build_root, &source_dir, app_name);
     }
 
@@ -1391,34 +1644,55 @@ fn stage_nitro_app_delegate(
     Ok(())
 }
 
+fn resolve_info_plist_source(
+    project_dir: &Path,
+    xcodeproj_dir: &Path,
+    rel: &str,
+) -> Option<PathBuf> {
+    let xproj_candidate = xcodeproj_dir.join(rel);
+    if xproj_candidate.is_file() {
+        return Some(xproj_candidate);
+    }
+    let proj_candidate = project_dir.join(rel);
+    proj_candidate.is_file().then_some(proj_candidate)
+}
+
 fn stage_nitro_info_plist(
     build_root: &SafeOutputRoot,
     project_dir: &Path,
-    app_name: &str,
-    bundle_id: &str,
-    info_plist_rel: Option<&str>,
+    xcode: &NitroXcodeMetadata,
     port: u16,
 ) -> Result<Option<&'static str>, XdevError> {
-    let Some(rel) = info_plist_rel else {
+    let Some(rel) = xcode.info_plist_rel.as_deref() else {
         return Ok(None);
     };
-    let src = project_dir.join(rel);
-    if !src.is_file() {
+    let Some(src) = resolve_info_plist_source(project_dir, &xcode.xcodeproj_dir, rel) else {
         return Ok(None);
-    }
+    };
     let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
-    let vars = BTreeMap::from([
-        ("DEVELOPMENT_LANGUAGE".to_owned(), "en".to_owned()),
-        ("EXECUTABLE_NAME".to_owned(), app_name.to_owned()),
-        (
-            "PRODUCT_MODULE_NAME".to_owned(),
-            swift_module_name(app_name),
-        ),
-        ("PRODUCT_BUNDLE_IDENTIFIER".to_owned(), bundle_id.to_owned()),
-        ("PRODUCT_NAME".to_owned(), app_name.to_owned()),
-        ("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned()),
-        ("RCT_METRO_PORT".to_owned(), port.to_string()),
-    ]);
+    let mut vars = BTreeMap::new();
+    for (key, raw_val) in &xcode.build_settings {
+        let expanded = raw_val
+            .replace("$(TARGET_NAME)", &xcode.app_name)
+            .replace("$(PRODUCT_NAME)", &xcode.app_name);
+        if !expanded.contains("$(") {
+            vars.insert(key.clone(), expanded);
+        }
+    }
+    vars.insert("TARGET_NAME".to_owned(), xcode.app_name.clone());
+    vars.insert("DEVELOPMENT_LANGUAGE".to_owned(), "en".to_owned());
+    vars.insert("EXECUTABLE_NAME".to_owned(), xcode.app_name.clone());
+    vars.insert(
+        "PRODUCT_MODULE_NAME".to_owned(),
+        swift_module_name(&xcode.app_name),
+    );
+    vars.insert(
+        "PRODUCT_BUNDLE_IDENTIFIER".to_owned(),
+        xcode.bundle_id.clone(),
+    );
+    vars.insert("PRODUCT_NAME".to_owned(), xcode.app_name.clone());
+    vars.insert("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned());
+    vars.insert("RCT_METRO_PORT".to_owned(), port.to_string());
     let expanded = prepare_ios_info_plist(&raw, &vars, &[1, 2])?;
     build_root.write_if_changed(&build_root.path().join("Info.plist"), &expanded)?;
     Ok(Some("Info.plist"))
@@ -1480,14 +1754,19 @@ mod tests {
         .unwrap();
 
         let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let xcode = NitroXcodeMetadata {
+            app_name: "MyNitroApp".to_owned(),
+            bundle_id: "dev.stackflip.nitro".to_owned(),
+            deployment_target: "16.0".to_owned(),
+            info_plist_rel: None,
+            xcodeproj_dir: proj.clone(),
+            build_settings: BTreeMap::new(),
+        };
         stage_nitro_wrapper_package(
             &wrapper,
             &proj,
-            "MyNitroApp",
-            "dev.stackflip.nitro",
-            "16.0",
+            &xcode,
             LinuxBuildTarget::DeviceArm64,
-            None,
             8081,
             &["Resources/main.hbc".to_owned()],
         )
@@ -1589,12 +1868,12 @@ mod tests {
             fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let no_inc = prepare_nitro_swift_path(&root, &mock_swift, None, "/usr/bin").unwrap();
+        let no_inc = prepare_nitro_swift_path(&root, &mock_swift, None, "/usr/bin", None).unwrap();
         assert_eq!(no_inc, format!("{}:/usr/bin", bin_dir.display()));
         assert!(!root.path().join("shims/nitro-ui/swift").exists());
 
         let with_inc =
-            prepare_nitro_swift_path(&root, &mock_swift, Some(&inc_dir), "/usr/bin").unwrap();
+            prepare_nitro_swift_path(&root, &mock_swift, Some(&inc_dir), "/usr/bin", None).unwrap();
         let shim_dir = root.path().join("shims/nitro-ui");
         assert!(with_inc.starts_with(&format!("{}:", shim_dir.display())));
         let shim = shim_dir.join("swift");
@@ -1675,14 +1954,19 @@ mod tests {
         )
         .unwrap();
 
+        let xcode = NitroXcodeMetadata {
+            app_name: "NitroUI Example".to_owned(),
+            bundle_id: "com.example.NitroUI".to_owned(),
+            deployment_target: "16.0".to_owned(),
+            info_plist_rel: Some("NitroUI Example/Info.plist".to_owned()),
+            xcodeproj_dir: proj.clone(),
+            build_settings: BTreeMap::new(),
+        };
         stage_nitro_wrapper_package(
             &wrapper,
             &proj,
-            "NitroUI Example",
-            "com.example.NitroUI",
-            "16.0",
+            &xcode,
             LinuxBuildTarget::DeviceArm64,
-            Some("NitroUI Example/Info.plist"),
             8081,
             &[],
         )
@@ -1782,14 +2066,19 @@ mod tests {
         .unwrap();
 
         let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let xcode = NitroXcodeMetadata {
+            app_name: "NitroUI Example".to_owned(),
+            bundle_id: "com.example.NitroUI".to_owned(),
+            deployment_target: "16.0".to_owned(),
+            info_plist_rel: Some("NitroUI Example/Info.plist".to_owned()),
+            xcodeproj_dir: proj.clone(),
+            build_settings: BTreeMap::new(),
+        };
         stage_nitro_wrapper_package(
             &wrapper,
             &proj,
-            "NitroUI Example",
-            "com.example.NitroUI",
-            "16.0",
+            &xcode,
             LinuxBuildTarget::DeviceArm64,
-            Some("NitroUI Example/Info.plist"),
             8081,
             &["Resources/main.hbc".to_owned()],
         )
@@ -1971,5 +2260,146 @@ printf '<svg/>' > "$cat_dir/nitro_image_demo.imageset/image.svg"
         fs::create_dir_all(&bare).unwrap();
         mirror_nitro_last_build_app(&bare, "src/index.tsx", "Demo", &src_app).unwrap();
         assert!(!bare.join(".nitro").exists());
+    }
+
+    #[test]
+    fn forwards_all_nitro_app_local_products_and_deduplicates_packages() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        for pkg in [
+            "nitro-ui-runtime",
+            "nitro-ui-dev",
+            "app-t3platform",
+            "app-t3uikit",
+        ] {
+            let p = proj.join(".nitro/native").join(pkg);
+            fs::create_dir_all(&p).unwrap();
+            fs::write(p.join("Package.swift"), "// stub").unwrap();
+        }
+        let app_dir = proj.join(".nitro/app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let manifest = r#"
+let package = Package(
+  name: "NitroUIApp",
+  dependencies: [
+    .package(path: "../native/nitro-ui-runtime"),
+    .package(path: "../native/nitro-ui-dev"),
+    .package(path: "../native/app-t3platform"),
+    .package(path: "../native/app-t3uikit")
+  ],
+  targets: [
+    .target(
+      name: "NitroUIApp",
+      dependencies: [
+        .product(name: "NitroUIRuntime", package: "nitro-ui-runtime"),
+        .product(name: "NitroUIDev", package: "nitro-ui-dev"),
+        .product(name: "T3Platform", package: "app-t3platform"),
+        .product(name: "T3PlatformExtra", package: "app-t3platform"),
+        .product(name: "T3UIKit", package: "app-t3uikit")
+      ]
+    )
+  ]
+)
+"#;
+        fs::write(app_dir.join("Package.swift"), manifest).unwrap();
+        let (_, products) = resolve_nitro_deps(&proj).unwrap();
+        assert_eq!(products.len(), 5);
+        let pkg_swift = render_nitro_ui_wrapper_package_with_products(
+            "ReactNitro",
+            "17.0",
+            &app_dir,
+            &products,
+            &[],
+        );
+        assert_eq!(pkg_swift.matches("app-t3platform\"").count(), 3);
+        assert!(pkg_swift.contains(".product(name: \"T3Platform\", package: \"app-t3platform\")"));
+        assert!(
+            pkg_swift.contains(".product(name: \"T3PlatformExtra\", package: \"app-t3platform\")")
+        );
+        assert!(pkg_swift.contains(".product(name: \"T3UIKit\", package: \"app-t3uikit\")"));
+        assert!(pkg_swift.contains(".product(name: \"NitroUIDev\", package: \"nitro-ui-dev\")"));
+    }
+
+    const NESTED_PBX: &str = r#"// !$*UTF8*$!
+{ objects = {
+  APP = { isa = PBXNativeTarget; buildConfigurationList = ALIST; name = ReactNitro; productType = "com.apple.product-type.application"; };
+  ALIST = { isa = XCConfigurationList; buildConfigurations = (ADBG); };
+  ADBG = { isa = XCBuildConfiguration; buildSettings = {
+    APP_DISPLAY_NAME = "T3Nitro Dev";
+    APP_URL_SCHEME = "t3nitro-dev";
+    INFOPLIST_FILE = "ReactNitro/Info.plist";
+    IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+    PRODUCT_BUNDLE_IDENTIFIER = "com.t3tools.nitrotrial.dev";
+    PRODUCT_NAME = "$(TARGET_NAME)";
+  }; name = Debug; };
+}; }"#;
+
+    #[test]
+    fn stages_nested_xcodeproj_info_plist_with_custom_build_settings() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join(".nitro/app")).unwrap();
+        fs::write(proj.join(".nitro/app/Package.swift"), "// stub").unwrap();
+        fs::create_dir_all(proj.join("ios/ReactNitro.xcodeproj")).unwrap();
+        fs::create_dir_all(proj.join("ios/ReactNitro")).unwrap();
+        fs::write(proj.join("ios/ReactNitro/AppDelegate.swift"), "// app\n").unwrap();
+        fs::write(
+            proj.join("ios/ReactNitro/SceneDelegate.swift"),
+            "// scene\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("ios/ReactNitro/Info.plist"),
+            "<plist version=\"1.0\"><dict>\
+<key>CFBundleDisplayName</key><string>$(APP_DISPLAY_NAME)</string>\
+<key>CFBundleURLSchemes</key><array><string>$(APP_URL_SCHEME)</string></array>\
+<key>UISceneDelegateClassName</key><string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>\
+</dict></plist>",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("ios/ReactNitro.xcodeproj/project.pbxproj"),
+            NESTED_PBX,
+        )
+        .unwrap();
+        let cfg = NitroUiAppConfig {
+            name: "T3Nitro".to_owned(),
+            entry: "src/index.tsx".to_owned(),
+            layout_engine: None,
+            ios: NitroUiIosConfig {
+                project: "ios/ReactNitro.xcodeproj".to_owned(),
+                scheme: "ReactNitro".to_owned(),
+                target: None,
+            },
+        };
+        let xcode = resolve_nitro_xcode_metadata(
+            &proj.join("ios/ReactNitro.xcodeproj"),
+            &cfg,
+            BuildConfiguration::Debug,
+        )
+        .unwrap();
+        let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        stage_nitro_wrapper_package(
+            &wrapper,
+            &proj,
+            &xcode,
+            LinuxBuildTarget::DeviceArm64,
+            8081,
+            &[],
+        )
+        .unwrap();
+
+        let plist_txt = fs::read_to_string(wrapper.path().join("Info.plist")).unwrap();
+        assert!(plist_txt.contains("<string>T3Nitro Dev</string>"));
+        assert!(plist_txt.contains("<string>t3nitro-dev</string>"));
+        assert!(plist_txt.contains("<string>ReactNitro.SceneDelegate</string>"));
+        let xtool_yml = fs::read_to_string(wrapper.path().join("xtool.yml")).unwrap();
+        assert!(xtool_yml.contains("infoPath: \"Info.plist\""));
+        assert!(
+            wrapper
+                .path()
+                .join("Sources/ReactNitro/SceneDelegate.swift")
+                .is_file()
+        );
     }
 }
