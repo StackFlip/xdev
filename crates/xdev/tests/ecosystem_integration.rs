@@ -768,6 +768,159 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn run_rust_fixture(env: &HermeticEnv, project: &Path, extra: &[(&str, &str)]) -> PathBuf {
+        let out = env.cmd_with_env(
+            &[
+                "run:ios",
+                project.to_str().unwrap(),
+                "--no-install",
+                "--device",
+                "generic",
+                "--json",
+            ],
+            extra,
+        );
+        assert!(
+            out.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        PathBuf::from(report["artifact_path"].as_str().unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rust_cargo_preserves_explicit_deployment_target_and_ignores_empty_values() {
+        for (caller, expected) in [("18.1", "18.1"), ("", "17.2")] {
+            let env = HermeticEnv::new();
+            let project = env.root.path().join("mobile");
+            create_rust_ios_fixture(&project, "tauri");
+            fs::write(
+                project.join("src-tauri/tauri.conf.json"),
+                r#"{"bundle":{"iOS":{"minimumSystemVersion":"17.2"}}}"#,
+            )
+            .unwrap();
+            env.write_tool(
+                "cargo",
+                "#!/bin/sh\nprintf '%s' \"$IPHONEOS_DEPLOYMENT_TARGET\" > deployment\n",
+            );
+            let app = run_rust_fixture(&env, &project, &[("IPHONEOS_DEPLOYMENT_TARGET", caller)]);
+            let plist = fs::read_to_string(app.join("Info.plist")).unwrap();
+            assert!(plist.contains(&format!("<string>{expected}</string>")));
+            assert_eq!(
+                fs::read_to_string(project.join("src-tauri/deployment")).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rust_cargo_uses_swift_sibling_llvm_ar_and_clang_off_path() {
+        let env = HermeticEnv::new();
+        let project = env.root.path().join("mobile");
+        create_rust_ios_fixture(&project, "bevy");
+        let swift = env.root.path().join("managed swift/bin");
+        for tool in ["swift", "clang", "llvm-ar"] {
+            write_exec(&swift, tool, "#!/bin/sh\nexit 0\n");
+        }
+        env.write_tool("ar", "#!/bin/sh\nexit 1\n");
+        env.write_tool(
+            "cargo",
+            r#"#!/bin/sh
+set -eu
+[ "$AR_aarch64_apple_ios" = "$(command -v llvm-ar)" ]
+"$AR_aarch64_apple_ios"
+"$CC_aarch64_apple_ios"
+"#,
+        );
+        let snapshot = EnvSnapshot {
+            path: env.bin_dir.display().to_string(),
+            xtoolbox_darwin_sdk: Some(env.sdk_bundle),
+            ..EnvSnapshot::default()
+        };
+        let mut probe = probe_toolchain(HostPlatform::Linux, &snapshot);
+        probe.swift_bin = Some(swift.join("swift"));
+        xdev_runtime::ecosystem::run_linux_rust_ios_build(
+            &make_run_ios_opts(&project, BuildConfiguration::Debug),
+            &probe,
+            &snapshot,
+            None,
+        )
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rust_workspace_stages_binary_from_cargo_target_or_nearest_default() {
+        for (target, expected) in [
+            ("", "workspace"),
+            ("custom", "custom"),
+            ("absent", "crate"),
+            ("absolute", "custom"),
+        ] {
+            let env = HermeticEnv::new();
+            let project = env.root.path().join("workspace");
+            let member = project.join("apps/mobile");
+            fs::create_dir_all(member.join("src")).unwrap();
+            fs::write(
+                project.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"apps/mobile\"]\n",
+            )
+            .unwrap();
+            fs::write(member.join("src/main.rs"), "fn main() {}").unwrap();
+            fs::write(
+                member.join("Cargo.toml"),
+                "[package]\nname = \"my-app\"\nversion = \"0.1.0\"\n[package.metadata.ios]\n",
+            )
+            .unwrap();
+            let absolute = env.root.path().join("artifacts");
+            let target_dir = if target == "absolute" {
+                absolute.to_str().unwrap()
+            } else {
+                target
+            };
+            env.write_tool(
+                "cargo",
+                r#"#!/bin/sh
+set -eu
+[ "$IPHONEOS_DEPLOYMENT_TARGET" = 16.0 ]
+slice=aarch64-apple-ios/debug
+mkdir -p "../../target/$slice"
+printf workspace > "../../target/$slice/my_app"
+if [ -n "$CARGO_TARGET_DIR" ]; then
+    mkdir -p "target/$slice"
+    printf crate > "target/$slice/my-app"
+fi
+if [ -n "$CARGO_TARGET_DIR" ] && [ "$CARGO_TARGET_DIR" != absent ]; then
+    mkdir -p "$CARGO_TARGET_DIR/$slice"
+    printf custom > "$CARGO_TARGET_DIR/$slice/my_app"
+fi
+"#,
+            );
+            let app = run_rust_fixture(&env, &project, &[("CARGO_TARGET_DIR", target_dir)]);
+            assert_eq!(fs::read_to_string(app.join("my-app")).unwrap(), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rust_staging_does_not_search_above_the_project() {
+        let env = HermeticEnv::new();
+        let project = env.root.path().join("app");
+        create_rust_ios_fixture(&project, "bevy");
+        fs::write(env.root.path().join("Cargo.toml"), "[workspace]\n").unwrap();
+        let outside = env.root.path().join("target/aarch64-apple-ios/debug");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("bevy_game"), "outside").unwrap();
+        env.write_tool("cargo", "#!/bin/sh\nexit 0\n");
+        let app = run_rust_fixture(&env, &project, &[]);
+        assert!(!app.join("bevy_game").exists());
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_ios_linux_dotnet_with_mock_tool() {
         let env = HermeticEnv::new();

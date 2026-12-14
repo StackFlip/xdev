@@ -284,6 +284,19 @@ fn find_first_executable(dirs: &[PathBuf], names: &[&str]) -> Option<PathBuf> {
     None
 }
 
+fn swift_bin_dir(probe: &ToolchainProbe) -> Option<&Path> {
+    probe
+        .swift_bin
+        .as_deref()?
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+}
+
+fn swift_sibling(probe: &ToolchainProbe, tool: &str) -> Option<PathBuf> {
+    let candidate = swift_bin_dir(probe)?.join(tool);
+    executable(&candidate).then_some(candidate)
+}
+
 /// Materializes isolated executable shims strictly inside `build_root/shims/<scope>/` via
 /// [`SafeOutputRoot`] (never mutating `node_modules/` or system paths).
 ///
@@ -328,7 +341,8 @@ pub fn ensure_ecosystem_shims(
     let xdev_bin = xdev_exe.map_or_else(|| "xdev".to_owned(), |p| p.to_string_lossy().into_owned());
     let clang_bin = eco_probe
         .clang
-        .as_ref()
+        .clone()
+        .or_else(|| swift_sibling(probe, "clang"))
         .map_or_else(|| "clang".to_owned(), |p| p.to_string_lossy().into_owned());
 
     let mut files = Vec::new();
@@ -346,7 +360,10 @@ pub fn ensure_ecosystem_shims(
         files.push(path);
     }
 
-    let path_env = prepend_dir_to_path(&shim_dir, existing_path);
+    let swift_path = swift_bin_dir(probe)
+        .filter(|dir| !std::env::split_paths(existing_path).any(|entry| entry == *dir))
+        .map(|dir| prepend_dir_to_path(dir, existing_path));
+    let path_env = prepend_dir_to_path(&shim_dir, swift_path.as_deref().unwrap_or(existing_path));
     Ok(GeneratedShimSet {
         shim_dir,
         files,
@@ -1194,7 +1211,16 @@ pub fn run_linux_rust_ios_build(
     let should_install = should_install_device(options);
     let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let build_root = resolve_build_root(&options.project_dir, env);
-    let eco_probe = probe_ecosystem_tools(env);
+    let mut eco_probe = probe_ecosystem_tools(env);
+    // Prefer Swift's llvm-ar over the generic ar fallback, but keep an explicit llvm-ar.
+    if eco_probe
+        .llvm_ar
+        .as_ref()
+        .is_none_or(|ar| ar.ends_with("ar"))
+        && let Some(llvm_ar) = swift_sibling(probe, "llvm-ar")
+    {
+        eco_probe.llvm_ar = Some(llvm_ar);
+    }
     let shims =
         ensure_ecosystem_shims(&build_root, "rust", probe, &eco_probe, xdev_exe, &env.path)?;
     let sdk_root = select_sdk_root_for_target(probe, target);
@@ -1241,7 +1267,7 @@ pub fn run_linux_rust_ios_build(
 fn execute_rust_ios_build(
     options: &RunIosOptions,
     build_root: &Path,
-    plan: RustIosBuildPlan,
+    mut plan: RustIosBuildPlan,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     shims: GeneratedShimSet,
@@ -1250,13 +1276,13 @@ fn execute_rust_ios_build(
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    run_rust_cargo_subprocess(eco_probe, &plan, &shims)?;
+    run_rust_cargo_subprocess(eco_probe, &mut plan, &shims)?;
 
     let app_bundle = stage_rust_app_bundle(
         build_root,
         &cache_state.fingerprint,
         &plan,
-        options.configuration,
+        &options.project_dir,
     )?;
     let (rpath_audit, installed, sim_out) = finalize_built_artifact(
         &ArtifactTarget {
@@ -1298,9 +1324,13 @@ fn execute_rust_ios_build(
     ))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "preserve the caller's deployment target at the Cargo process boundary"
+)]
 fn run_rust_cargo_subprocess(
     tools: &EcosystemToolProbe,
-    plan: &RustIosBuildPlan,
+    plan: &mut RustIosBuildPlan,
     shims: &GeneratedShimSet,
 ) -> Result<(), XdevError> {
     let cargo_bin = tools.cargo.as_deref().ok_or_else(|| {
@@ -1312,6 +1342,18 @@ fn run_rust_cargo_subprocess(
             ),
         )
     })?;
+    if let Ok(target) = std::env::var("IPHONEOS_DEPLOYMENT_TARGET")
+        && !target.trim().is_empty()
+    {
+        plan.min_ios.clone_from(&target);
+        plan.darwin_env
+            .insert("IPHONEOS_DEPLOYMENT_TARGET".to_owned(), target);
+    }
+    if let Some(ar) = &tools.llvm_ar {
+        let key = format!("AR_{}", plan.target_triple.replace('-', "_"));
+        plan.darwin_env
+            .insert(key, ar.to_string_lossy().into_owned());
+    }
     let args: Vec<&str> = plan.cargo_args.iter().map(String::as_str).collect();
     let mut extra_env: Vec<(&str, &str)> = vec![("PATH", shims.path_env.as_str())];
     for (k, v) in &plan.darwin_env {
@@ -1335,11 +1377,55 @@ fn run_rust_cargo_subprocess(
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "read the inherited output directory used by the Cargo subprocess"
+)]
+fn cargo_target_dir() -> Option<PathBuf> {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+}
+
+fn rust_executable(
+    plan: &RustIosBuildPlan,
+    project_dir: &Path,
+    target_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    const WORKSPACE_DEPTH_MAX: usize = 64;
+    let profile = match plan.configuration {
+        BuildConfiguration::Debug => "debug",
+        BuildConfiguration::Release => "release",
+    };
+    // Cargo runs in the member directory, including for relative CARGO_TARGET_DIR values.
+    let custom = target_dir.map(|dir| plan.crate_dir.join(dir));
+    let local = plan.crate_dir.join("target");
+    let workspaces = plan
+        .crate_dir
+        .ancestors()
+        .skip(1)
+        .take(WORKSPACE_DEPTH_MAX)
+        .take_while(|dir| dir.starts_with(project_dir))
+        .filter(|dir| dir.join("Cargo.toml").is_file())
+        .map(|dir| dir.join("target"));
+    let underscored = plan.package_name.replace('-', "_");
+    for root in custom.into_iter().chain([local]).chain(workspaces) {
+        let output = root.join(&plan.target_triple).join(profile);
+        for name in [&plan.package_name, &underscored] {
+            let candidate = output.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn stage_rust_app_bundle(
     build_root: &Path,
     fingerprint_sha256: &str,
     plan: &RustIosBuildPlan,
-    configuration: BuildConfiguration,
+    project_dir: &Path,
 ) -> Result<PathBuf, XdevError> {
     let app_dir_parent = fingerprint_app_dir(build_root, fingerprint_sha256);
     let safe_parent = SafeOutputRoot::open_or_create(&app_dir_parent)?;
@@ -1350,17 +1436,7 @@ fn stage_rust_app_bundle(
     safe_bundle.write_if_changed(Path::new("Info.plist"), &plist_bytes)?;
     safe_bundle.write_if_changed(Path::new("PkgInfo"), b"APPL????")?;
 
-    let profile_dir = match configuration {
-        BuildConfiguration::Debug => "debug",
-        BuildConfiguration::Release => "release",
-    };
-    let candidate_bin = plan
-        .crate_dir
-        .join("target")
-        .join(&plan.target_triple)
-        .join(profile_dir)
-        .join(&plan.package_name);
-    if candidate_bin.is_file() {
+    if let Some(candidate_bin) = rust_executable(plan, project_dir, cargo_target_dir().as_deref()) {
         let bytes = fs::read(&candidate_bin).map_err(|err| XdevError::io(&candidate_bin, &err))?;
         let exe_path = safe_bundle.write_if_changed(Path::new(&plan.display_name), &bytes)?;
         #[cfg(unix)]
@@ -2237,6 +2313,66 @@ mod tests {
         let xcode_stub = ensure_dotnet_xcode_stub(&build_root, &probe).unwrap();
         assert!(xcode_stub.join("Contents/Info.plist").is_file());
         assert!(xcode_stub.join("Contents/MacOS/Xcode").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_tools_supplement_shims_without_replacing_path_tools() {
+        let dir = TempDir::new().unwrap();
+        let swift = dir.path().join("toolchain/bin");
+        let bin = dir.path().join("bin");
+        let build = dir.path().join(".xdev/build");
+        let env = EnvSnapshot {
+            path: bin.display().to_string(),
+            ..EnvSnapshot::default()
+        };
+        let mut probe = probe_toolchain(HostPlatform::Linux, &env);
+        probe.swift_bin = Some(swift.join("swift"));
+        let toolchain = SafeOutputRoot::open_or_create(&swift).unwrap();
+        for tool in ["swift", "clang", "llvm-ar"] {
+            write_executable_shim(&toolchain, tool, "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let eco = probe_ecosystem_tools(&env);
+        let shims = ensure_ecosystem_shims(&build, "rust", &probe, &eco, None, &env.path).unwrap();
+        assert_eq!(
+            shims.path_env,
+            format!(
+                "{}:{}:{}",
+                shims.shim_dir.display(),
+                swift.display(),
+                bin.display()
+            )
+        );
+        let cc = shims.shim_dir.join("aarch64-apple-ios-cc");
+        assert!(
+            Command::new(&cc)
+                .env_clear()
+                .env("PATH", &bin)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let system = SafeOutputRoot::open_or_create(&bin).unwrap();
+        write_executable_shim(&system, "clang", "#!/bin/sh\nexit 1\n").unwrap();
+        let env = EnvSnapshot {
+            path: format!("{}:{}", bin.display(), swift.display()),
+            ..env
+        };
+        let eco = probe_ecosystem_tools(&env);
+        let shims = ensure_ecosystem_shims(&build, "rust", &probe, &eco, None, &env.path).unwrap();
+        assert_eq!(
+            shims.path_env,
+            format!("{}:{}", shims.shim_dir.display(), env.path)
+        );
+        assert!(
+            !Command::new(cc)
+                .env_clear()
+                .env("PATH", &bin)
+                .status()
+                .unwrap()
+                .success()
+        );
     }
 
     #[test]

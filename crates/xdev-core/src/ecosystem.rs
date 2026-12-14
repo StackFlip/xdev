@@ -3209,10 +3209,18 @@ pub fn plan_rust_ios_build_for_target(
         crate_dir.join("Dioxus.toml").is_file() || project_dir.join("Dioxus.toml").is_file();
     let cargo_raw = read_bounded_utf8(&manifest_path, ECOSYSTEM_MANIFEST_BYTES_MAX)?;
     let meta = parse_rust_ios_cargo_toml(&cargo_raw, tauri_conf_path.is_some(), has_dioxus_toml)?;
+    let tauri = read_tauri_overrides(tauri_conf_path.as_deref())?;
+    let deployment_target = meta
+        .min_os
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or(tauri.deployment_target.as_deref())
+        .unwrap_or("16.0")
+        .to_owned();
     let (bundle_identifier, display_name, version) =
-        resolve_rust_app_identity(&meta, tauri_conf_path.as_deref(), &crate_dir, project_dir)?;
+        resolve_rust_app_identity(&meta, tauri, &crate_dir, project_dir)?;
 
-    let min_ios = meta.min_os.clone().unwrap_or_else(|| "17.0".to_owned());
     let target_triple = target.rust_triple();
     let needs_staticlib_entry = meta.framework == RustIosFramework::Tauri
         || meta.entry_symbol.is_some()
@@ -3233,7 +3241,7 @@ pub fn plan_rust_ios_build_for_target(
         display_name,
         bundle_identifier,
         version,
-        min_ios,
+        min_ios: deployment_target.clone(),
         target_triple: target_triple.to_owned(),
         configuration,
         needs_staticlib_entry,
@@ -3248,17 +3256,16 @@ pub fn plan_rust_ios_build_for_target(
             &meta.features,
             meta.framework,
         ),
-        darwin_env: build_rust_darwin_env(target, shim_dir, sdk_root),
+        darwin_env: build_rust_darwin_env(target, shim_dir, sdk_root, deployment_target),
     })
 }
 
 fn resolve_rust_app_identity(
     meta: &RustIosCargoMetadata,
-    tauri_conf_path: Option<&Path>,
+    tauri: TauriConfigOverrides,
     crate_dir: &Path,
     project_dir: &Path,
 ) -> Result<(String, String, String), XdevError> {
-    let tauri = read_tauri_overrides(tauri_conf_path)?;
     let (dx_name, dx_id) = read_dioxus_overrides(crate_dir, project_dir)?;
     let bundle_identifier = meta
         .bundle_id
@@ -3313,6 +3320,7 @@ struct TauriConfigOverrides {
     identifier: Option<String>,
     product_name: Option<String>,
     version: Option<String>,
+    deployment_target: Option<String>,
 }
 
 fn read_tauri_overrides(conf_path: Option<&Path>) -> Result<TauriConfigOverrides, XdevError> {
@@ -3338,6 +3346,12 @@ fn read_tauri_overrides(conf_path: Option<&Path>) -> Result<TauriConfigOverrides
         version: val
             .get("version")
             .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        deployment_target: val
+            .pointer("/bundle/iOS/minimumSystemVersion")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .map(str::to_owned),
     })
 }
@@ -3446,6 +3460,7 @@ fn build_rust_darwin_env(
     target: EcosystemIosTarget,
     shim_dir: &Path,
     sdk_root: Option<&Path>,
+    deployment_target: String,
 ) -> BTreeMap<String, String> {
     let rust_triple = target.rust_triple();
     let clang_triple = target.triple();
@@ -3465,6 +3480,9 @@ fn build_rust_darwin_env(
         |p| p.to_string_lossy().into_owned(),
     );
     let mut env = BTreeMap::new();
+    // Without a deployment target ld64.lld defaults to LC_VERSION_MIN_IPHONEOS 10.0,
+    // which lacks the device/simulator platform recorded by LC_BUILD_VERSION.
+    env.insert("IPHONEOS_DEPLOYMENT_TARGET".to_owned(), deployment_target);
     env.insert(format!("CARGO_TARGET_{upper}_LINKER"), cc_shim.clone());
     env.insert(format!("CC_{under}"), cc_shim.clone());
     env.insert(format!("CXX_{under}"), cc_shim);
@@ -5458,6 +5476,68 @@ mod tests {
     }
 
     #[test]
+    fn rust_deployment_target_uses_nonempty_tauri_ios_version() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"mobile\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        for (config, expected) in [
+            ("{}", "16.0"),
+            (
+                r#"{"bundle":{"iOS":{"minimumSystemVersion":"  "}}}"#,
+                "16.0",
+            ),
+            (r#"{"bundle":{"iOS":{"minimumSystemVersion":17}}}"#, "16.0"),
+            (
+                r#"{"bundle":{"macOS":{"minimumSystemVersion":"13.0"}}}"#,
+                "16.0",
+            ),
+            (
+                r#"{"bundle":{"iOS":{"minimumSystemVersion":"17.4"}}}"#,
+                "17.4",
+            ),
+        ] {
+            fs::write(dir.path().join("tauri.conf.json"), config).unwrap();
+            let plan = plan_rust_ios_build(
+                dir.path(),
+                BuildConfiguration::Debug,
+                false,
+                &dir.path().join("shims"),
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.darwin_env["IPHONEOS_DEPLOYMENT_TARGET"], expected);
+            assert_eq!(plan.min_ios, expected);
+        }
+    }
+
+    #[test]
+    fn rust_deployment_target_respects_cargo_min_os() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("tauri.conf.json"),
+            r#"{"bundle":{"iOS":{"minimumSystemVersion":"17.4"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"mobile\"\n[package.metadata.ios]\nmin-os = \"18.0\"\n",
+        )
+        .unwrap();
+        let explicit = plan_rust_ios_build(
+            dir.path(),
+            BuildConfiguration::Debug,
+            false,
+            &dir.path().join("shims"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit.darwin_env["IPHONEOS_DEPLOYMENT_TARGET"], "18.0");
+    }
+
+    #[test]
     fn plans_rust_and_dotnet_for_simulator_targets() {
         let dir = TempDir::new().unwrap();
         let rs_dir = dir.path().join("rs_sim");
@@ -5494,6 +5574,7 @@ mod tests {
             None,
         )
         .unwrap();
+        assert_eq!(rs_arm.darwin_env["IPHONEOS_DEPLOYMENT_TARGET"], "16.0");
         assert_eq!(rs_arm.target_triple, "aarch64-apple-ios-sim");
 
         let dn_dir = dir.path().join("dn_sim");
