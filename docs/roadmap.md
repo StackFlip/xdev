@@ -228,3 +228,12 @@ audit across `26` logs), and verified `xdev sim list`, `xdev debug lldb`
 interactive `i`/`shift+i` workflows), Bare React Native boots, `RustIos` live
 app boots, `xdev test` live `xsim` runs, interactive LLDB/WebView DOM sessions,
 live App Store Connect uploads, macOS passthrough, and hosted CI runs.
+
+## Long-Term Goals (Post-v1.0)
+
+- **Production App Store `.ipa` Parity with EAS Cloud Build on Linux:**
+  - Ahead-of-time Hermes `.hbc` bytecode compilation (`hermesc -emit-binary -O`) in `Release` builds instead of raw minified JavaScript text.
+  - End-to-end App Store distribution signing (`xtoolbox sign`) plus automated Apple certificate and `.mobileprovision` provisioning profile management (removing manual `--profile <file.mobileprovision>` flags).
+  - Full Linux asset-catalog (`Assets.car`, AppIcon, and light/dark splash variants) and LaunchScreen compilation parity.
+  - Release binary symbol stripping, separate `.dSYM` bundle generation, and App Store binary metadata parity.
+  - Native `xtoolbox upload` (Stage 2.3) App Store Connect and TestFlight submission directly over Apple's REST Build Uploads API (without Java `iTMSTransporter` or `AppStoreInfo.plist`), plus optional remote/local build-number increment and `expo-updates` channel wiring.
