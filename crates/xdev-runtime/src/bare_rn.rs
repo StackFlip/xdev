@@ -212,8 +212,16 @@ pub fn run_linux_bare_rn_build_with_hook(
     )?;
     let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
-    let swift_path =
-        build_swift_tool_path(&build_root, swift_bin, &env.path, env.xdev_exe.as_deref())?;
+    let swift_path = build_swift_tool_path(
+        &build_root,
+        swift_bin,
+        &env.path,
+        env.xdev_exe.as_deref(),
+        probe
+            .darwin_sdk
+            .as_ref()
+            .map(|sdk| sdk.bundle_root.as_path()),
+    )?;
     let need_signed_cache = should_install && !target.is_simulator();
 
     if can_reuse_native_build_cache(options)

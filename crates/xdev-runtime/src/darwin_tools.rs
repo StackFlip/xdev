@@ -1,16 +1,17 @@
 //! Isolated Linux shims and dispatchers for Darwin build tools (`actool`, `ibtool`, `xcstringstool`).
 //!
-//! Materializes tiny POSIX wrappers strictly inside `<build_root>/shims/darwin-tools/` and appends
-//! that directory onto `PATH` for `xtool` / Swift Build subprocesses without touching `node_modules/`
-//! or shadowing user-installed overrides.
+//! Materializes tiny POSIX wrappers strictly inside `<build_root>/shims/darwin-tools/`, links
+//! an isolated `<build_root>/shims/darwin-overlay/` platform tree for `SwiftBuild`
+//! (`XCODE_EXTRA_PLATFORM_FOLDERS`) without mutating the read-only Darwin SDK, and configures
+//! `swift` / `swift-build` wrappers when needed without touching `node_modules/`.
 
-use std::fs;
-use std::io::Write;
+use std::fs::{self, File};
+use std::io::{Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use xdev_core::actool::run_actool;
-use xdev_core::error::XdevError;
+use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::ibtool::run_ibtool;
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::xcstrings::run_xcstringstool;
@@ -23,6 +24,29 @@ use crate::nitro_ui::{
 use crate::toolchain::{EnvSnapshot, find_executable_in_env};
 
 const DARWIN_TOOLS_SHIM_SUBDIR: &str = "darwin-tools";
+const DARWIN_OVERLAY_SHIM_SUBDIR: &str = "darwin-overlay";
+const SWIFT_WRAPPER_SHIM_SUBDIR: &str = "swift";
+const DARWIN_BUILD_TOOLS: [&str; 3] = ["actool", "ibtool", "xcstringstool"];
+const MAX_PLATFORMS: usize = 32;
+const MAX_SDK_DIR_ENTRIES: usize = 256;
+const MAX_PLATFORM_PLIST_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Configuration for building an isolated `PATH` and optional `swift` / `swift-build` wrappers.
+#[derive(Debug, Clone, Copy)]
+pub struct SwiftToolPathOptions<'a> {
+    /// Host `swift` driver executable path.
+    pub swift_bin: &'a Path,
+    /// Caller's baseline `PATH` string.
+    pub existing_path: &'a str,
+    /// Running `xdev` executable path used to materialize `actool` / `ibtool` / `xcstringstool`.
+    pub xdev_exe: Option<&'a Path>,
+    /// Root directory of `darwin.artifactbundle` for the isolated `Developer/Platforms` overlay.
+    pub darwin_sdk_root: Option<&'a Path>,
+    /// Optional Swift C++ interop include directory injected during `swift build`.
+    pub swift_cpp_include: Option<&'a Path>,
+    /// Subdirectory under `<build_root>/shims/` storing the `swift` and `swift-build` wrappers.
+    pub wrapper_subdir: &'a str,
+}
 
 /// Materializes `actool`, `ibtool`, and `xcstringstool` shims inside
 /// `<build_root>/shims/darwin-tools/` invoking `xdev __darwin-tool <tool>`, returning the
@@ -38,35 +62,353 @@ pub fn prepare_darwin_build_tool_shims(
     let shims_parent = build_root.open_subdir(Path::new("shims"))?;
     let shim_root = shims_parent.open_subdir(Path::new(DARWIN_TOOLS_SHIM_SUBDIR))?;
     let quoted_exe = shell_single_quote(&xdev_exe.to_string_lossy());
-    for tool in ["actool", "ibtool", "xcstringstool"] {
+    for tool in DARWIN_BUILD_TOOLS {
         let script = format!("#!/bin/sh\nexec {quoted_exe} __darwin-tool {tool} \"$@\"\n");
         write_executable_shim(&shim_root, tool, &script)?;
     }
     Ok(shim_root.path().to_path_buf())
 }
 
-/// Builds the `PATH` value for `xtool` / Swift Build subprocesses: `<swift_bin_dir>` first,
-/// `existing_path` middle, and `<build_root>/shims/darwin-tools` appended when `xdev_exe` is known.
+fn is_linux_runnable_tool(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    let Ok(read_len) = file.read(&mut magic) else {
+        return false;
+    };
+    let Some(header) = magic.get(..read_len) else {
+        return false;
+    };
+    header.starts_with(b"\x7fELF") || header.starts_with(b"#!")
+}
+
+fn read_sorted_dir_entries(
+    dir: &Path,
+    max_entries: usize,
+) -> Result<Vec<(String, PathBuf)>, XdevError> {
+    let iter = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
+    let mut items = Vec::new();
+    for entry_res in iter {
+        let entry = entry_res.map_err(|err| XdevError::io(dir, &err))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("._") {
+            continue;
+        }
+        items.push((name, entry.path()));
+        if items.len() >= max_entries {
+            break;
+        }
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(items)
+}
+
+fn ensure_platform_strings_defaults(root_dict: &mut plist::Dictionary) {
+    if !root_dict.contains_key("DefaultProperties") {
+        root_dict.insert(
+            "DefaultProperties".to_owned(),
+            plist::Value::Dictionary(plist::Dictionary::new()),
+        );
+    }
+    let Some(props_dict) = root_dict
+        .get_mut("DefaultProperties")
+        .and_then(plist::Value::as_dictionary_mut)
+    else {
+        return;
+    };
+    if !props_dict.contains_key("STRINGS_FILE_INPUT_ENCODING") {
+        props_dict.insert(
+            "STRINGS_FILE_INPUT_ENCODING".to_owned(),
+            plist::Value::String("utf-8".to_owned()),
+        );
+    }
+    if !props_dict.contains_key("STRINGS_FILE_OUTPUT_ENCODING") {
+        props_dict.insert(
+            "STRINGS_FILE_OUTPUT_ENCODING".to_owned(),
+            plist::Value::String("binary".to_owned()),
+        );
+    }
+}
+
+fn write_patched_platform_info_plist(
+    plat_root: &SafeOutputRoot,
+    src_plist: &Path,
+) -> Result<(), XdevError> {
+    let meta = fs::metadata(src_plist).map_err(|err| XdevError::io(src_plist, &err))?;
+    if meta.len() > MAX_PLATFORM_PLIST_BYTES {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "platform Info.plist exceeds {MAX_PLATFORM_PLIST_BYTES} bytes: {}",
+                src_plist.display()
+            ),
+        ));
+    }
+    let raw = fs::read(src_plist).map_err(|err| XdevError::io(src_plist, &err))?;
+    let Ok(mut doc) = plist::Value::from_reader(std::io::Cursor::new(&raw)) else {
+        plat_root.write_if_changed(Path::new("Info.plist"), &raw)?;
+        return Ok(());
+    };
+    if let Some(root_dict) = doc.as_dictionary_mut() {
+        ensure_platform_strings_defaults(root_dict);
+    }
+    let mut xml = Vec::new();
+    plist::to_writer_xml(&mut xml, &doc).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "failed to serialize platform Info.plist {}: {err}",
+                src_plist.display()
+            ),
+        )
+    })?;
+    plat_root.write_if_changed(Path::new("Info.plist"), &xml)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_sibling_entries(
+    dest_root: &SafeOutputRoot,
+    src_dir: &Path,
+    skip_names: &[&str],
+) -> Result<(), XdevError> {
+    for (name, src_path) in read_sorted_dir_entries(src_dir, MAX_SDK_DIR_ENTRIES)? {
+        if skip_names.contains(&name.as_str()) {
+            continue;
+        }
+        let Ok(canonical) = fs::canonicalize(&src_path) else {
+            continue;
+        };
+        dest_root.link_readonly(&canonical, Path::new(&name))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn link_platform_usr_bin(
+    plat_bin: &SafeOutputRoot,
+    src_plat_bin: &Path,
+    tools_shims_dir: &Path,
+) -> Result<(), XdevError> {
+    if src_plat_bin.is_dir() {
+        for (name, src_path) in read_sorted_dir_entries(src_plat_bin, MAX_SDK_DIR_ENTRIES)? {
+            if DARWIN_BUILD_TOOLS.contains(&name.as_str()) && !is_linux_runnable_tool(&src_path) {
+                continue;
+            }
+            let Ok(canonical) = fs::canonicalize(&src_path) else {
+                continue;
+            };
+            plat_bin.link_readonly(&canonical, Path::new(&name))?;
+        }
+    }
+    for tool in DARWIN_BUILD_TOOLS {
+        if !is_linux_runnable_tool(&src_plat_bin.join(tool)) {
+            plat_bin.link_readonly(&tools_shims_dir.join(tool), Path::new(tool))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn materialize_platform_overlay(
+    platforms_root: &SafeOutputRoot,
+    src_plat: &Path,
+    plat_name: &str,
+    tools_shims_dir: &Path,
+) -> Result<(), XdevError> {
+    let plat_root = platforms_root.open_subdir(Path::new(plat_name))?;
+    let info_plist = src_plat.join("Info.plist");
+    if info_plist.is_file() {
+        write_patched_platform_info_plist(&plat_root, &info_plist)?;
+    }
+    link_sibling_entries(&plat_root, src_plat, &["Info.plist", "Developer"])?;
+
+    let src_plat_dev = src_plat.join("Developer");
+    if !src_plat_dev.is_dir() {
+        return Ok(());
+    }
+    let plat_dev = plat_root.open_subdir(Path::new("Developer"))?;
+    link_sibling_entries(&plat_dev, &src_plat_dev, &["usr"])?;
+
+    let plat_usr = plat_dev.open_subdir(Path::new("usr"))?;
+    let src_plat_usr = src_plat_dev.join("usr");
+    if src_plat_usr.is_dir() {
+        link_sibling_entries(&plat_usr, &src_plat_usr, &["bin"])?;
+    }
+
+    let plat_bin = plat_usr.open_subdir(Path::new("bin"))?;
+    link_platform_usr_bin(&plat_bin, &src_plat_usr.join("bin"), tools_shims_dir)
+}
+
+/// Materializes a read-only overlay of `darwin_sdk_root/Developer/Platforms` strictly inside
+/// `<build_root>/shims/darwin-overlay/Developer/Platforms`, injecting Linux `actool`, `ibtool`,
+/// and `xcstringstool` shims into each platform's `Developer/usr/bin` and patching
+/// `STRINGS_FILE_INPUT_ENCODING` / `STRINGS_FILE_OUTPUT_ENCODING` in each platform's `Info.plist`
+/// without mutating the source SDK bundle.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if materializing the Darwin tool shims fails.
+/// Returns [`XdevError`] if writing files or symlinks inside [`SafeOutputRoot`] fails.
+#[cfg(unix)]
+pub fn prepare_darwin_platform_overlay(
+    build_root: &SafeOutputRoot,
+    darwin_sdk_root: &Path,
+    tools_shims_dir: &Path,
+) -> Result<Option<PathBuf>, XdevError> {
+    let src_dev = darwin_sdk_root.join("Developer");
+    let src_platforms = src_dev.join("Platforms");
+    if !src_platforms.is_dir() {
+        return Ok(None);
+    }
+    let shims_parent = build_root.open_subdir(Path::new("shims"))?;
+    let overlay_root = shims_parent.open_subdir(Path::new(DARWIN_OVERLAY_SHIM_SUBDIR))?;
+    let dev_root = overlay_root.open_subdir(Path::new("Developer"))?;
+    link_sibling_entries(&dev_root, &src_dev, &["Platforms"])?;
+    let platforms_root = dev_root.open_subdir(Path::new("Platforms"))?;
+    for (name, src_plat) in read_sorted_dir_entries(&src_platforms, MAX_PLATFORMS)? {
+        if name.ends_with(".platform") && src_plat.is_dir() {
+            materialize_platform_overlay(&platforms_root, &src_plat, &name, tools_shims_dir)?;
+        }
+    }
+    Ok(Some(platforms_root.path().to_path_buf()))
+}
+
+/// Non-Unix stub returning `Ok(None)` when symlink platform overlays are unsupported.
+///
+/// # Errors
+///
+/// Never returns an error on non-Unix hosts.
+#[cfg(not(unix))]
+pub fn prepare_darwin_platform_overlay(
+    _build_root: &SafeOutputRoot,
+    _darwin_sdk_root: &Path,
+    _tools_shims_dir: &Path,
+) -> Result<Option<PathBuf>, XdevError> {
+    Ok(None)
+}
+
+/// Materializes Darwin tool shims and the isolated `Developer/Platforms` overlay for direct
+/// `SwiftBuild` invocations when `xdev_exe` is known.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if materializing the shims or platform overlay fails.
+pub fn prepare_darwin_platform_overlay_for_build(
+    build_root: &SafeOutputRoot,
+    darwin_sdk_root: &Path,
+    xdev_exe: Option<&Path>,
+) -> Result<Option<PathBuf>, XdevError> {
+    let Some(exe) = xdev_exe else {
+        return Ok(None);
+    };
+    let tools_dir = prepare_darwin_build_tool_shims(build_root, exe)?;
+    prepare_darwin_platform_overlay(build_root, darwin_sdk_root, &tools_dir)
+}
+
+fn write_swift_wrapper_shims(
+    build_root: &SafeOutputRoot,
+    base_path: &str,
+    opts: &SwiftToolPathOptions<'_>,
+    overlay_platforms: Option<&Path>,
+) -> Result<PathBuf, XdevError> {
+    let shims_parent = build_root.open_subdir(Path::new("shims"))?;
+    let wrapper_root = shims_parent.open_subdir(Path::new(opts.wrapper_subdir))?;
+    let quoted_swift = shell_single_quote(&opts.swift_bin.to_string_lossy());
+    let quoted_base_path = shell_single_quote(base_path);
+    let overlay_block = overlay_platforms.map_or_else(String::new, |platforms_dir| {
+        let quoted_overlay = shell_single_quote(&platforms_dir.to_string_lossy());
+        format!(
+            "if [ -n \"${{XCODE_EXTRA_PLATFORM_FOLDERS:-}}\" ]; then\n  export XCODE_EXTRA_PLATFORM_FOLDERS={quoted_overlay}\nfi\n"
+        )
+    });
+    let injected_flags = opts.swift_cpp_include.map(|include_dir| {
+        let inc_flag = shell_single_quote(&format!("-I{}", include_dir.display()));
+        format!("-Xcc {inc_flag} -Xcxx {inc_flag} -Xswiftc -Xcc -Xswiftc {inc_flag}")
+    });
+
+    let swift_shim = match injected_flags.as_deref() {
+        Some(injected) => format!(
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}if [ \"${{1:-}}\" = \"build\" ]; then\n  shift\n  exec {quoted_swift} build {injected} \"$@\"\nfi\nexec {quoted_swift} \"$@\"\n"
+        ),
+        None => format!(
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}exec {quoted_swift} \"$@\"\n"
+        ),
+    };
+    let swift_build_shim = match injected_flags.as_deref() {
+        Some(injected) => format!(
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}exec {quoted_swift} build {injected} \"$@\"\n"
+        ),
+        None => format!(
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}exec {quoted_swift} build \"$@\"\n"
+        ),
+    };
+    write_executable_shim(&wrapper_root, "swift", &swift_shim)?;
+    write_executable_shim(&wrapper_root, "swift-build", &swift_build_shim)?;
+    Ok(wrapper_root.path().to_path_buf())
+}
+
+/// Builds the isolated `PATH` for `xtool` / `SwiftBuild` subprocesses, materializing Darwin tool
+/// shims, an optional `Developer/Platforms` overlay, and `swift` / `swift-build` wrappers when
+/// an overlay or C++ include directory is configured.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if materializing the shims, overlay, or `swift` wrappers fails.
+pub fn build_swift_tool_path_with_options(
+    build_root: &SafeOutputRoot,
+    opts: &SwiftToolPathOptions<'_>,
+) -> Result<String, XdevError> {
+    let mut base_path = prepend_swift_path(opts.swift_bin, opts.existing_path);
+    let mut overlay_platforms = None;
+    if let Some(exe) = opts.xdev_exe {
+        let tools_dir = prepare_darwin_build_tool_shims(build_root, exe)?;
+        if base_path.is_empty() {
+            base_path = tools_dir.display().to_string();
+        } else {
+            base_path = format!("{base_path}:{}", tools_dir.display());
+        }
+        if let Some(sdk_root) = opts.darwin_sdk_root {
+            overlay_platforms = prepare_darwin_platform_overlay(build_root, sdk_root, &tools_dir)?;
+        }
+    }
+    if overlay_platforms.is_none() && opts.swift_cpp_include.is_none() {
+        return Ok(base_path);
+    }
+    let wrapper_dir =
+        write_swift_wrapper_shims(build_root, &base_path, opts, overlay_platforms.as_deref())?;
+    if base_path.is_empty() {
+        Ok(wrapper_dir.display().to_string())
+    } else {
+        Ok(format!("{}:{base_path}", wrapper_dir.display()))
+    }
+}
+
+/// Builds the `PATH` value for `xtool` / `SwiftBuild` subprocesses: `<swift_bin_dir>` first,
+/// `existing_path` middle, `<build_root>/shims/darwin-tools` appended when `xdev_exe` is known,
+/// and an isolated `swift` wrapper prepended when `darwin_sdk_root` provides `Developer/Platforms`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if materializing the Darwin tool shims or platform overlay fails.
 pub fn build_swift_tool_path(
     build_root: &SafeOutputRoot,
     swift_bin: &Path,
     existing_path: &str,
     xdev_exe: Option<&Path>,
+    darwin_sdk_root: Option<&Path>,
 ) -> Result<String, XdevError> {
-    let base = prepend_swift_path(swift_bin, existing_path);
-    let Some(exe) = xdev_exe else {
-        return Ok(base);
-    };
-    let shims_dir = prepare_darwin_build_tool_shims(build_root, exe)?;
-    if base.is_empty() {
-        Ok(shims_dir.display().to_string())
-    } else {
-        Ok(format!("{base}:{}", shims_dir.display()))
-    }
+    build_swift_tool_path_with_options(
+        build_root,
+        &SwiftToolPathOptions {
+            swift_bin,
+            existing_path,
+            xdev_exe,
+            darwin_sdk_root,
+            swift_cpp_include: None,
+            wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
+        },
+    )
 }
 
 enum PdfRasterizer {
@@ -184,9 +526,14 @@ mod tests {
         let swift_bin = dir.path().join("swift-bin/swift");
         let fake_xdev = dir.path().join("bin/xdev binary");
 
-        let no_exe =
-            build_swift_tool_path(&build_root, &swift_bin, "/usr/local/bin:/usr/bin", None)
-                .unwrap();
+        let no_exe = build_swift_tool_path(
+            &build_root,
+            &swift_bin,
+            "/usr/local/bin:/usr/bin",
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             no_exe,
             format!(
@@ -201,6 +548,7 @@ mod tests {
             &swift_bin,
             "/usr/local/bin:/usr/bin",
             Some(&fake_xdev),
+            None,
         )
         .unwrap();
         let shims_dir = build_root.path().join("shims/darwin-tools");
@@ -268,5 +616,206 @@ mod tests {
         let bad_code = run_darwin_tool("momc", &[], &env, &mut stdout, &mut stderr);
         assert_eq!(bad_code, 1);
         assert!(String::from_utf8_lossy(&stderr).contains("unknown darwin build tool"));
+    }
+
+    #[cfg(unix)]
+    fn create_mock_swift_logger(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let swift_dir = dir.join("swift-bin");
+        fs::create_dir_all(&swift_dir).unwrap();
+        let log_file = dir.join("swift-invocations.log");
+        let mock_swift = swift_dir.join("swift");
+        fs::write(
+            &mock_swift,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"${{XCODE_EXTRA_PLATFORM_FOLDERS:-}}\" \"$*\" >> {}\n",
+                shell_single_quote(&log_file.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+        (mock_swift, log_file)
+    }
+
+    #[cfg(unix)]
+    fn create_fake_darwin_sdk_fixture(sdk_root: &Path) -> (String, String) {
+        use std::os::unix::fs::symlink;
+
+        let toolchains_clang =
+            sdk_root.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang");
+        fs::create_dir_all(&toolchains_clang).unwrap();
+        fs::write(
+            sdk_root.join("OpenAppleMacrosServer"),
+            b"#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+
+        let ios_plat = sdk_root.join("Developer/Platforms/iPhoneOS.platform");
+        let ios_plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>DefaultProperties</key>\n\t<dict>\n\t\t<key>SDKROOT</key>\n\t\t<string>iphoneos</string>\n\t\t<key>STRINGS_FILE_OUTPUT_ENCODING</key>\n\t\t<string>binary</string>\n\t</dict>\n\t<key>Name</key>\n\t<string>iphoneos</string>\n</dict>\n</plist>\n";
+        fs::create_dir_all(ios_plat.join("Developer/SDKs/iPhoneOS.sdk")).unwrap();
+        fs::create_dir_all(ios_plat.join("Developer/Library")).unwrap();
+        fs::create_dir_all(ios_plat.join("Developer/usr/lib")).unwrap();
+        fs::create_dir_all(ios_plat.join("Developer/usr/bin")).unwrap();
+        fs::write(ios_plat.join("Info.plist"), ios_plist_xml).unwrap();
+        symlink(
+            "../../../../../../OpenAppleMacrosServer",
+            ios_plat.join("Developer/usr/bin/swift-plugin-server"),
+        )
+        .unwrap();
+
+        let mac_plat = sdk_root.join("Developer/Platforms/MacOSX.platform");
+        let mac_plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>DefaultProperties</key>\n\t<dict>\n\t\t<key>SDKROOT</key>\n\t\t<string>macosx</string>\n\t</dict>\n\t<key>Name</key>\n\t<string>macosx</string>\n</dict>\n</plist>\n";
+        fs::create_dir_all(mac_plat.join("Developer/usr/bin")).unwrap();
+        fs::write(mac_plat.join("Info.plist"), mac_plist_xml).unwrap();
+        fs::write(
+            mac_plat.join("Developer/usr/bin/actool"),
+            [0xcf, 0xfa, 0xed, 0xfe],
+        )
+        .unwrap();
+        fs::write(
+            mac_plat.join("Developer/usr/bin/ibtool"),
+            b"#!/bin/sh\necho custom\n",
+        )
+        .unwrap();
+        (ios_plist_xml.to_owned(), mac_plist_xml.to_owned())
+    }
+
+    #[cfg(unix)]
+    fn assert_patched_strings_defaults(plist_path: &Path) {
+        let patched = plist::Value::from_file(plist_path).unwrap();
+        let props = patched
+            .as_dictionary()
+            .unwrap()
+            .get("DefaultProperties")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            props
+                .get("STRINGS_FILE_INPUT_ENCODING")
+                .and_then(plist::Value::as_string),
+            Some("utf-8")
+        );
+        assert_eq!(
+            props
+                .get("STRINGS_FILE_OUTPUT_ENCODING")
+                .and_then(plist::Value::as_string),
+            Some("binary")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepares_isolated_darwin_platform_overlay_without_mutating_sdk() {
+        let dir = TempDir::new().unwrap();
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let (mock_swift, log_file) = create_mock_swift_logger(dir.path());
+        let fake_xdev = dir.path().join("bin/xdev");
+        let sdk_root = dir.path().join("darwin.artifactbundle");
+        let (ios_plist_xml, mac_plist_xml) = create_fake_darwin_sdk_fixture(&sdk_root);
+        let ios_plat = sdk_root.join("Developer/Platforms/iPhoneOS.platform");
+        let mac_plat = sdk_root.join("Developer/Platforms/MacOSX.platform");
+
+        let swift_path = build_swift_tool_path(
+            &build_root,
+            &mock_swift,
+            "/usr/bin",
+            Some(&fake_xdev),
+            Some(&sdk_root),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(ios_plat.join("Info.plist")).unwrap(),
+            ios_plist_xml
+        );
+        assert_eq!(
+            fs::read_to_string(mac_plat.join("Info.plist")).unwrap(),
+            mac_plist_xml
+        );
+        for tool in DARWIN_BUILD_TOOLS {
+            assert!(!ios_plat.join("Developer/usr/bin").join(tool).exists());
+        }
+
+        let overlay_dev = build_root.path().join("shims/darwin-overlay/Developer");
+        let overlay_platforms = overlay_dev.join("Platforms");
+        assert!(swift_path.starts_with(&format!(
+            "{}:",
+            build_root.path().join("shims/swift").display()
+        )));
+        assert_eq!(
+            fs::canonicalize(overlay_dev.join("Toolchains")).unwrap(),
+            fs::canonicalize(sdk_root.join("Developer/Toolchains")).unwrap()
+        );
+        assert_patched_strings_defaults(&overlay_platforms.join("iPhoneOS.platform/Info.plist"));
+        assert_patched_strings_defaults(&overlay_platforms.join("MacOSX.platform/Info.plist"));
+        assert_overlay_usr_bins(build_root.path(), &sdk_root, &mac_plat, &overlay_platforms);
+        assert_wrapper_env_redirect(build_root.path(), &log_file, &overlay_platforms);
+    }
+
+    #[cfg(unix)]
+    fn assert_overlay_usr_bins(
+        build_dir: &Path,
+        sdk_root: &Path,
+        mac_plat: &Path,
+        overlay_platforms: &Path,
+    ) {
+        let overlay_ios_bin = overlay_platforms.join("iPhoneOS.platform/Developer/usr/bin");
+        assert_eq!(
+            fs::canonicalize(overlay_ios_bin.join("swift-plugin-server")).unwrap(),
+            fs::canonicalize(sdk_root.join("OpenAppleMacrosServer")).unwrap()
+        );
+        let tools_dir = build_dir.join("shims/darwin-tools");
+        for tool in DARWIN_BUILD_TOOLS {
+            assert_eq!(
+                fs::read_link(overlay_ios_bin.join(tool)).unwrap(),
+                tools_dir.join(tool)
+            );
+        }
+        let overlay_mac_bin = overlay_platforms.join("MacOSX.platform/Developer/usr/bin");
+        assert_eq!(
+            fs::read_link(overlay_mac_bin.join("actool")).unwrap(),
+            tools_dir.join("actool")
+        );
+        assert_eq!(
+            fs::read_link(overlay_mac_bin.join("ibtool")).unwrap(),
+            fs::canonicalize(mac_plat.join("Developer/usr/bin/ibtool")).unwrap()
+        );
+        assert_eq!(
+            fs::read_link(overlay_mac_bin.join("xcstringstool")).unwrap(),
+            tools_dir.join("xcstringstool")
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_wrapper_env_redirect(build_dir: &Path, log_file: &Path, overlay_platforms: &Path) {
+        let wrapper_swift = build_dir.join("shims/swift/swift");
+        assert!(
+            Command::new(&wrapper_swift)
+                .env_remove("XCODE_EXTRA_PLATFORM_FOLDERS")
+                .args(["--version"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new(&wrapper_swift)
+                .env("XCODE_EXTRA_PLATFORM_FOLDERS", "/orig/platforms")
+                .args(["build", "--triple", "arm64-apple-ios"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let logged = fs::read_to_string(log_file).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines[0], "|--version");
+        assert_eq!(
+            lines[1],
+            format!(
+                "{}|build --triple arm64-apple-ios",
+                overlay_platforms.display()
+            )
+        );
     }
 }

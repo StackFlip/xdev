@@ -410,6 +410,10 @@ fn prepare_nitro_build_session<'a>(
             probe.swift_cpp_include.as_deref(),
             &env.path,
             env.xdev_exe.as_deref(),
+            probe
+                .darwin_sdk
+                .as_ref()
+                .map(|sdk| sdk.bundle_root.as_path()),
         )?,
         should_install,
         dev_server_url: nitro_dev_server_url(options, packager_host.as_deref()),
@@ -1449,27 +1453,19 @@ fn prepare_nitro_swift_path(
     swift_cpp_include: Option<&Path>,
     existing_path: &str,
     xdev_exe: Option<&Path>,
+    darwin_sdk_root: Option<&Path>,
 ) -> Result<String, XdevError> {
-    let base_path =
-        crate::darwin_tools::build_swift_tool_path(build_root, swift_bin, existing_path, xdev_exe)?;
-    let Some(include_dir) = swift_cpp_include else {
-        return Ok(base_path);
-    };
-    let shims_parent = build_root.open_subdir(Path::new("shims"))?;
-    let shim_root = shims_parent.open_subdir(Path::new("nitro-ui"))?;
-    let quoted_swift = shell_single_quote(&swift_bin.to_string_lossy());
-    let quoted_base_path = shell_single_quote(&base_path);
-    let inc_flag = shell_single_quote(&format!("-I{}", include_dir.display()));
-    let injected = format!("-Xcc {inc_flag} -Xcxx {inc_flag} -Xswiftc -Xcc -Xswiftc {inc_flag}");
-    let swift_shim = format!(
-        "#!/bin/sh\nexport PATH={quoted_base_path}\nif [ \"${{1:-}}\" = \"build\" ]; then\n  shift\n  exec {quoted_swift} build {injected} \"$@\"\nfi\nexec {quoted_swift} \"$@\"\n"
-    );
-    let swift_build_shim = format!(
-        "#!/bin/sh\nexport PATH={quoted_base_path}\nexec {quoted_swift} build {injected} \"$@\"\n"
-    );
-    write_executable_shim(&shim_root, "swift", &swift_shim)?;
-    write_executable_shim(&shim_root, "swift-build", &swift_build_shim)?;
-    Ok(format!("{}:{base_path}", shim_root.path().display()))
+    crate::darwin_tools::build_swift_tool_path_with_options(
+        build_root,
+        &crate::darwin_tools::SwiftToolPathOptions {
+            swift_bin,
+            existing_path,
+            xdev_exe,
+            darwin_sdk_root,
+            swift_cpp_include,
+            wrapper_subdir: "nitro-ui",
+        },
+    )
 }
 
 pub(crate) fn write_executable_shim(
@@ -1868,12 +1864,14 @@ mod tests {
             fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let no_inc = prepare_nitro_swift_path(&root, &mock_swift, None, "/usr/bin", None).unwrap();
+        let no_inc =
+            prepare_nitro_swift_path(&root, &mock_swift, None, "/usr/bin", None, None).unwrap();
         assert_eq!(no_inc, format!("{}:/usr/bin", bin_dir.display()));
         assert!(!root.path().join("shims/nitro-ui/swift").exists());
 
         let with_inc =
-            prepare_nitro_swift_path(&root, &mock_swift, Some(&inc_dir), "/usr/bin", None).unwrap();
+            prepare_nitro_swift_path(&root, &mock_swift, Some(&inc_dir), "/usr/bin", None, None)
+                .unwrap();
         let shim_dir = root.path().join("shims/nitro-ui");
         assert!(with_inc.starts_with(&format!("{}:", shim_dir.display())));
         let shim = shim_dir.join("swift");
@@ -1908,6 +1906,70 @@ mod tests {
             assert!(lines[1].contains("-Xswiftc -Xcc -Xswiftc") && lines[1].ends_with("-c debug"));
             assert!(lines[2].starts_with("build -Xcc ") && lines[2].ends_with("-c release"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepares_nitro_swift_shim_redirects_extra_platforms_when_set() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let bin_dir = dir.path().join("swift-bin");
+        let inc_dir = dir.path().join("swift include");
+        let fake_sdk = dir.path().join("sdk");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&inc_dir).unwrap();
+        fs::create_dir_all(fake_sdk.join("Developer/Platforms/iPhoneOS.platform")).unwrap();
+        let env_log = dir.path().join("swift-overlay.log");
+        let mock_swift = bin_dir.join("swift-overlay");
+        fs::write(
+            &mock_swift,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"${{XCODE_EXTRA_PLATFORM_FOLDERS:-}}\" \"$*\" >> {}\n",
+                shell_single_quote(&env_log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_xdev = dir.path().join("xdev-bin");
+        prepare_nitro_swift_path(
+            &root,
+            &mock_swift,
+            Some(&inc_dir),
+            "/usr/bin",
+            Some(&fake_xdev),
+            Some(&fake_sdk),
+        )
+        .unwrap();
+        let shim = root.path().join("shims/nitro-ui/swift");
+        assert!(
+            Command::new(&shim)
+                .env_remove("XCODE_EXTRA_PLATFORM_FOLDERS")
+                .args(["--version"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new(&shim)
+                .env("XCODE_EXTRA_PLATFORM_FOLDERS", "/orig/platforms")
+                .args(["build", "-c", "debug"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let overlay_logged = fs::read_to_string(&env_log).unwrap();
+        let overlay_lines: Vec<&str> = overlay_logged.lines().collect();
+        assert_eq!(overlay_lines[0], "|--version");
+        assert!(overlay_lines[1].starts_with(&format!(
+            "{}|build -Xcc ",
+            root.path()
+                .join("shims/darwin-overlay/Developer/Platforms")
+                .display()
+        )));
     }
 
     #[test]

@@ -49,7 +49,7 @@ use crate::build_common::{
     resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run,
     verify_rpath_for_target, xtool_configuration_flag,
 };
-use crate::darwin_tools::build_swift_tool_path;
+use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, collect_header_dirs,
@@ -565,15 +565,13 @@ fn assemble_and_compile_app(
         packager_host,
     )?;
 
-    let swift_path_env =
-        build_swift_tool_path(build_root, tc.swift_bin, &env.path, env.xdev_exe.as_deref())?;
-    reset_generated(&app_root, "xtool")?;
-    run_xtool_build_for_triple(
-        tc.xtool_bin,
-        app_root.path(),
-        &swift_path_env,
+    let swift_path_env = compile_expo_with_xtool(
+        build_root,
+        &app_root,
+        tc,
+        env,
         options.configuration,
-        target.is_simulator().then_some(target.triple()),
+        target,
     )?;
     verify_and_install_built_app(
         options,
@@ -589,6 +587,32 @@ fn assemble_and_compile_app(
         jsi_abi,
         before_launch,
     )
+}
+
+fn compile_expo_with_xtool(
+    build_root: &SafeOutputRoot,
+    app_root: &SafeOutputRoot,
+    tc: ExpoToolchain<'_>,
+    env: &EnvSnapshot,
+    config: BuildConfiguration,
+    target: LinuxBuildTarget,
+) -> Result<String, XdevError> {
+    let swift_path_env = build_swift_tool_path(
+        build_root,
+        tc.swift_bin,
+        &env.path,
+        env.xdev_exe.as_deref(),
+        Some(tc.sdk.bundle_root.as_path()),
+    )?;
+    reset_generated(app_root, "xtool")?;
+    run_xtool_build_for_triple(
+        tc.xtool_bin,
+        app_root.path(),
+        &swift_path_env,
+        config,
+        target.is_simulator().then_some(target.triple()),
+    )?;
+    Ok(swift_path_env)
 }
 
 #[expect(
@@ -1233,7 +1257,12 @@ fn compile_expo_jsi_xcframework(
         tc.swift_bin.parent().unwrap_or(tc.swift_bin).display(),
         env.path
     );
-    let extra_platforms = tc.sdk.bundle_root.join("Developer/Platforms");
+    let extra_platforms = prepare_darwin_platform_overlay_for_build(
+        build_root,
+        &tc.sdk.bundle_root,
+        env.xdev_exe.as_deref(),
+    )?
+    .unwrap_or_else(|| tc.sdk.bundle_root.join("Developer/Platforms"));
     run_checked_cmd(
         tc.swift_bin,
         &[

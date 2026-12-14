@@ -33,7 +33,7 @@ use crate::build_common::{
     prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root,
     resolve_linux_build_target, run_xtool_build_for_triple, validate_app_name,
 };
-use crate::darwin_tools::build_swift_tool_path;
+use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::passthrough::PassthroughInvocation;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, executable, remedy};
 
@@ -722,10 +722,23 @@ fn execute_swbuild_plan(
     let arg_refs: Vec<&str> = plan.swbuild_args.iter().map(String::as_str).collect();
     let mut extra_env = vec![("PATH", shims.path_env.as_str())];
     let sdk_bundle_str;
+    let overlay_platforms_str;
     if let Some(sdk) = &probe.darwin_sdk {
         sdk_bundle_str = sdk.bundle_root.to_string_lossy().into_owned();
         extra_env.push(("DARWIN_SDK_BUNDLE", sdk_bundle_str.as_str()));
         extra_env.push(("SWEETPAD_DARWIN_SDK", sdk_bundle_str.as_str()));
+        if xdev_exe.is_some() {
+            let safe_root = SafeOutputRoot::open_or_create(build_root)?;
+            if let Some(overlay_platforms) =
+                prepare_darwin_platform_overlay_for_build(&safe_root, &sdk.bundle_root, xdev_exe)?
+            {
+                overlay_platforms_str = overlay_platforms.to_string_lossy().into_owned();
+                extra_env.push((
+                    "XCODE_EXTRA_PLATFORM_FOLDERS",
+                    overlay_platforms_str.as_str(),
+                ));
+            }
+        }
     }
     run_checked_ecosystem_cmd(swbuild, &arg_refs, project_dir, &extra_env)?;
 
@@ -792,7 +805,16 @@ pub fn run_linux_swift_package_build(
     }
     let (xtool, base_swift_path) = xtool_build_tools(probe, env)?;
     let swift_path = if let Some(swift_bin) = probe.swift_bin.as_deref() {
-        build_swift_tool_path(&root, swift_bin, &env.path, env.xdev_exe.as_deref())?
+        build_swift_tool_path(
+            &root,
+            swift_bin,
+            &env.path,
+            env.xdev_exe.as_deref(),
+            probe
+                .darwin_sdk
+                .as_ref()
+                .map(|sdk| sdk.bundle_root.as_path()),
+        )?
     } else {
         base_swift_path
     };
