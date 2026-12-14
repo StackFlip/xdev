@@ -3041,9 +3041,9 @@ fn write_objc_podspec_target(
     }
     for rel in &cfg.target.sources {
         let src = cfg.spec_base.join(rel);
-        let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
+        let stub = render_c_include_forwarding_stub(&src)?;
         ctx.app_root
-            .write_if_changed(&source_target.join("native").join(rel), &raw)?;
+            .write_if_changed(&source_target.join("native").join(rel), &stub)?;
     }
     let header_alias = cfg
         .spec
@@ -3066,6 +3066,39 @@ fn write_objc_podspec_target(
         render_linker_settings(&cfg.spec.frameworks, &cfg.spec.libraries, true),
     ));
     Ok(())
+}
+
+fn resolve_forwarding_source_path(src: &Path) -> Result<PathBuf, XdevError> {
+    let abs = if src.is_absolute() {
+        src.to_path_buf()
+    } else {
+        fs::canonicalize(src).map_err(|err| XdevError::io(src, &err))?
+    };
+    if abs.to_string_lossy().chars().any(char::is_control) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("source path contains control characters: {}", src.display()),
+        ));
+    }
+    Ok(abs)
+}
+
+fn render_c_include_forwarding_stub(src: &Path) -> Result<Vec<u8>, XdevError> {
+    let meta = fs::metadata(src).map_err(|err| XdevError::io(src, &err))?;
+    if !meta.is_file() {
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            format!("expected regular source file: {}", src.display()),
+        ));
+    }
+    let abs = resolve_forwarding_source_path(src)?;
+    let quoted = serde_json::to_string(&abs.to_string_lossy().as_ref()).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("failed to quote source path {}: {err}", abs.display()),
+        )
+    })?;
+    Ok(format!("#include {quoted}\n").into_bytes())
 }
 
 fn assemble_objc_podspec_flags(
@@ -5403,5 +5436,53 @@ mod tests {
             .unwrap();
         assert!(v5_target.contains(".swiftLanguageMode(.v5)"));
         assert!(!v5_target.contains(".swiftLanguageMode(.v6)"));
+    }
+
+    #[test]
+    fn write_objc_podspec_target_forwards_c_sources_so_sibling_includes_resolve() {
+        let h = PodFallbackHarness::new(&["vendor-include-demo"], &["VendorIncludeDemo"]);
+        let pkg_root = h.project_dir.join("node_modules/vendor-include-demo");
+        let vendor_dir = pkg_root.join("vendor");
+        fs::create_dir_all(&vendor_dir).unwrap();
+        fs::write(
+            pkg_root.join("VendorIncludeDemo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'VendorIncludeDemo'\n  s.version = '1.0.0'\n  s.source_files = 'vendor/parser.c', 'vendor/scanner.c'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor_dir.join("parser.c"),
+            "int parse(void) { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor_dir.join("scanner.c"),
+            "#include \"schema.core.c\"\nint scan(void) { return core_val(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor_dir.join("schema.core.c"),
+            "static int core_val(void) { return 42; }\n",
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("VendorIncludeDemo.podspec"),
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        let staged_native = h.app_root.path().join("Sources/VendorIncludeDemo/native");
+        let scanner_stub = fs::read_to_string(staged_native.join("vendor/scanner.c")).unwrap();
+        let expected_src = vendor_dir.join("scanner.c");
+        assert_eq!(
+            scanner_stub,
+            format!("#include {:?}\n", expected_src.to_string_lossy().as_ref())
+        );
+        assert!(!staged_native.join("vendor/schema.core.c").exists());
     }
 }
