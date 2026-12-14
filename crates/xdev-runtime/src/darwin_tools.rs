@@ -1,4 +1,4 @@
-//! Isolated Linux shims and dispatchers for Darwin build tools (`actool`, `xcstringstool`).
+//! Isolated Linux shims and dispatchers for Darwin build tools (`actool`, `ibtool`, `xcstringstool`).
 //!
 //! Materializes tiny POSIX wrappers strictly inside `<build_root>/shims/darwin-tools/` and appends
 //! that directory onto `PATH` for `xtool` / Swift Build subprocesses without touching `node_modules/`
@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 
 use xdev_core::actool::run_actool;
 use xdev_core::error::XdevError;
+use xdev_core::ibtool::run_ibtool;
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::xcstrings::run_xcstringstool;
 
@@ -23,8 +24,9 @@ use crate::toolchain::{EnvSnapshot, find_executable_in_env};
 
 const DARWIN_TOOLS_SHIM_SUBDIR: &str = "darwin-tools";
 
-/// Materializes `actool` and `xcstringstool` shims inside `<build_root>/shims/darwin-tools/`
-/// invoking `xdev __darwin-tool <tool>`, returning the created shim directory path.
+/// Materializes `actool`, `ibtool`, and `xcstringstool` shims inside
+/// `<build_root>/shims/darwin-tools/` invoking `xdev __darwin-tool <tool>`, returning the
+/// created shim directory path.
 ///
 /// # Errors
 ///
@@ -36,7 +38,7 @@ pub fn prepare_darwin_build_tool_shims(
     let shims_parent = build_root.open_subdir(Path::new("shims"))?;
     let shim_root = shims_parent.open_subdir(Path::new(DARWIN_TOOLS_SHIM_SUBDIR))?;
     let quoted_exe = shell_single_quote(&xdev_exe.to_string_lossy());
-    for tool in ["actool", "xcstringstool"] {
+    for tool in ["actool", "ibtool", "xcstringstool"] {
         let script = format!("#!/bin/sh\nexec {quoted_exe} __darwin-tool {tool} \"$@\"\n");
         write_executable_shim(&shim_root, tool, &script)?;
     }
@@ -153,6 +155,7 @@ pub fn run_darwin_tool(
 ) -> u8 {
     match tool {
         "xcstringstool" => run_xcstringstool(args, stdout, stderr),
+        "ibtool" => run_ibtool(args, stdout, stderr),
         "actool" => {
             let svg_tool = find_svg_rasterizer(env);
             let pdf_tool = find_pdf_rasterizer(env);
@@ -218,6 +221,8 @@ mod tests {
         let actool_script = fs::read_to_string(shims_dir.join("actool")).unwrap();
         assert!(actool_script.contains("__darwin-tool actool \"$@\""));
         assert!(actool_script.contains("xdev binary"));
+        let ibtool_script = fs::read_to_string(shims_dir.join("ibtool")).unwrap();
+        assert!(ibtool_script.contains("__darwin-tool ibtool \"$@\""));
         let xcstrings_script = fs::read_to_string(shims_dir.join("xcstringstool")).unwrap();
         assert!(xcstrings_script.contains("__darwin-tool xcstringstool \"$@\""));
     }
@@ -244,7 +249,23 @@ mod tests {
 
         stdout.clear();
         stderr.clear();
-        let bad_code = run_darwin_tool("ibtool", &[], &env, &mut stdout, &mut stderr);
+        let ib_code = run_darwin_tool(
+            "ibtool",
+            &[
+                "--version".to_owned(),
+                "--output-format".to_owned(),
+                "xml1".to_owned(),
+            ],
+            &env,
+            &mut stdout,
+            &mut stderr,
+        );
+        assert_eq!(ib_code, 0);
+        assert!(String::from_utf8_lossy(&stdout).contains("com.apple.ibtool.version"));
+
+        stdout.clear();
+        stderr.clear();
+        let bad_code = run_darwin_tool("momc", &[], &env, &mut stdout, &mut stderr);
         assert_eq!(bad_code, 1);
         assert!(String::from_utf8_lossy(&stderr).contains("unknown darwin build tool"));
     }

@@ -19,6 +19,7 @@ pub mod ecosystem;
 pub mod error;
 pub mod fingerprint;
 pub mod glob;
+pub mod ibtool;
 pub mod macho;
 pub mod model;
 pub mod overlay;

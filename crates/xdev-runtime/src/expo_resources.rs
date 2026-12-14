@@ -4,7 +4,7 @@
 //! `UILaunchScreen`), `main.jsbundle`, `assets/`, `UIAppFonts`, `Expo.plist`,
 //! `EXConstants.bundle`, `EXUpdates.bundle`, `RNSVGFilters.bundle`, `ip.txt`, and `iconPath`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +12,10 @@ use std::process::{Command, Stdio};
 use xdev_core::autolinking::RnAutolinkingManifest;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::overlay::SafeOutputRoot;
-use xdev_core::plist_util::{build_bundle_info_plist, prepare_ios_info_plist};
+use xdev_core::plist_util::{
+    build_bundle_info_plist, prepare_ios_info_plist_with_launch_storyboard,
+};
+use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
 use crate::toolchain::child_stderr_stdio;
 
@@ -88,14 +91,25 @@ pub fn stage_expo_app_resources(
         ("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned()),
         ("RCT_METRO_PORT".to_owned(), req.metro_port.to_string()),
     ]);
-    let prepared_plist = prepare_ios_info_plist(&raw_plist, &vars, &device_family)?;
-    app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared_plist)?;
-
     crate::build_common::reset_generated(app_root, "Resources")?;
     let res_dir = app_root
         .open_subdir(Path::new("Resources"))?
         .path()
         .to_path_buf();
+
+    let compiled_stems = stage_expo_launch_storyboards(app_root, req.app_ios_src)?;
+    let requested_storyboard = extract_launch_storyboard_name(&raw_plist);
+    let matched_storyboard = requested_storyboard
+        .as_deref()
+        .and_then(|name| compiled_stems.iter().find(|stem| stem.as_str() == name))
+        .map(String::as_str);
+    let prepared_plist = prepare_ios_info_plist_with_launch_storyboard(
+        &raw_plist,
+        &vars,
+        &device_family,
+        matched_storyboard,
+    )?;
+    app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared_plist)?;
 
     stage_core_bundle_files(app_root, &res_dir, req)?;
     stage_ui_app_fonts(app_root, &res_dir, req.project_dir, &prepared_plist)?;
@@ -106,6 +120,78 @@ pub fn stage_expo_app_resources(
     let entries = list_staged_resource_entries(&res_dir)?;
     let icon_path = resolve_icon_path(req.project_dir, req.expo_public_config);
     Ok(StagedResources { entries, icon_path })
+}
+
+fn extract_launch_storyboard_name(raw_plist: &[u8]) -> Option<String> {
+    let val = plist::from_bytes::<plist::Value>(raw_plist).ok()?;
+    let raw = val
+        .as_dictionary()?
+        .get("UILaunchStoryboardName")
+        .and_then(plist::Value::as_string)?
+        .trim();
+    let trimmed = raw.strip_suffix(".storyboard").unwrap_or(raw);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn safe_storyboard_stem(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    let valid = !stem.is_empty()
+        && !stem.starts_with('.')
+        && !stem.contains("..")
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    valid.then_some(stem)
+}
+
+fn collect_storyboard_files(dir: &Path) -> Result<Vec<PathBuf>, XdevError> {
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
+    let mut files = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| XdevError::io(dir, &err))?;
+        let path = entry.path();
+        let is_regular = fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+        let is_sb = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("storyboard"));
+        if is_regular && is_sb {
+            files.push(path);
+        }
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(files)
+}
+
+fn stage_expo_launch_storyboards(
+    app_root: &SafeOutputRoot,
+    app_ios_src: &Path,
+) -> Result<Vec<String>, XdevError> {
+    let mut staged_stems = Vec::new();
+    let mut seen = BTreeSet::new();
+    for dir in [app_ios_src.to_path_buf(), app_ios_src.join("Base.lproj")] {
+        for src in collect_storyboard_files(&dir)? {
+            let Some(stem) = safe_storyboard_stem(&src) else {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!("unsafe storyboard filename: {}", src.display()),
+                ));
+            };
+            if !seen.insert(stem.to_owned()) {
+                continue;
+            }
+            let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
+            let xml = String::from_utf8_lossy(&raw);
+            let rel_dir = format!("Resources/{stem}.storyboardc");
+            compile_launch_storyboard_to_dir(&xml, app_root, Path::new(&rel_dir))?;
+            staged_stems.push(stem.to_owned());
+        }
+    }
+    staged_stems.sort();
+    Ok(staged_stems)
 }
 
 fn stage_core_bundle_files(
@@ -486,5 +572,68 @@ mod tests {
         );
         assert!(out_root.path().join("Resources/ip.txt").is_file());
         assert!(out_root.path().join("Resources/Expo.plist").is_file());
+    }
+
+    #[test]
+    fn compiles_expo_splash_storyboard_and_preserves_launch_key() {
+        let dir = TempDir::new().unwrap();
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+        fs::write(
+            app_ios.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>UILaunchStoryboardName</key><string>SplashScreen</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(
+            app_ios.join("SplashScreen.storyboard"),
+            r#"<document initialViewController="splash-controller"><scenes><scene><objects>
+  <viewController id="splash-controller"><view key="view" id="splash-view"><rect key="frame" x="0.0" y="0.0" width="393" height="852"/></view></viewController>
+</objects></scene></scenes></document>"#,
+        )
+        .unwrap();
+
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let req = ResourceStageRequest {
+            project_dir: &proj,
+            app_ios_src: &app_ios,
+            app_name: "DemoApp",
+            bundle_id: "dev.stackflip.demo",
+            js_bundle_path: &js_bundle,
+            bundle_assets_dir: &dir.path().join("bundle-assets"),
+            js_entry_path: None,
+            expo_updates_root: None,
+            expo_public_config: None,
+            rn_manifest: &rn_manifest,
+            node_bin: Path::new("node"),
+            metro_port: 8081,
+            packager_host: None,
+            is_simulator: false,
+            embed_js_bundle: true,
+        };
+        let staged = stage_expo_app_resources(&out_root, &req).unwrap();
+        assert!(
+            staged
+                .entries
+                .contains(&"Resources/SplashScreen.storyboardc".to_owned())
+        );
+        assert!(
+            out_root
+                .path()
+                .join("Resources/SplashScreen.storyboardc/Info.plist")
+                .is_file()
+        );
+        assert!(
+            out_root
+                .path()
+                .join("Resources/SplashScreen.storyboardc/UIViewController-splash-controller.nib")
+                .is_file()
+        );
+        let staged_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
+        assert!(staged_plist.contains("<key>UILaunchStoryboardName</key>"));
+        assert!(staged_plist.contains("<string>SplashScreen</string>"));
+        assert!(!staged_plist.contains("<key>UILaunchScreen</key>"));
     }
 }

@@ -687,6 +687,17 @@ pub fn compile_launch_storyboard_to_dir(
     Ok(dir.path().to_path_buf())
 }
 
+/// Compiles a standalone `.xib` document into a `NIBArchive` `.nib` binary using its canvas
+/// frame dimensions (`393x852` fallback).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `NIBArchive` encoding fails.
+pub fn compile_launch_xib_to_bytes(xib_xml: &str) -> Result<Vec<u8>, XdevError> {
+    let meta = parse_launch_storyboard_metadata(xib_xml);
+    encode_scene_view_nib(meta.width, meta.height)
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -890,5 +901,14 @@ mod tests {
             std::fs::read(out_dir.join("splash-controller-view-splash-view.nib")).unwrap();
         assert_valid_nibarchive(&vc_nib, 19, 7);
         assert_valid_nibarchive(&view_nib, 16, 9);
+    }
+
+    #[test]
+    fn compiles_standalone_launch_xib_to_valid_nibarchive() {
+        let xib = r#"<document><objects>
+  <view key="view" id="root-view"><rect key="frame" x="0.0" y="0.0" width="430" height="932"/></view>
+</objects></document>"#;
+        let bytes = compile_launch_xib_to_bytes(xib).unwrap();
+        assert_valid_nibarchive(&bytes, 16, 9);
     }
 }

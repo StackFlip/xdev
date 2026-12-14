@@ -873,3 +873,107 @@ fn darwin_tool_cli_xcstringstool_dry_run_and_compile() {
     assert!(fr_strings.contains("<key>Hi</key>"));
     assert!(fr_strings.contains("<string>Salut</string>"));
 }
+
+const SAMPLE_CLI_STORYBOARD: &str = r#"<document initialViewController="splash-controller"><scenes><scene><objects>
+  <viewController id="splash-controller"><view key="view" id="splash-view"><rect key="frame" x="0.0" y="0.0" width="393" height="852"/></view></viewController>
+</objects></scene></scenes></document>"#;
+
+#[test]
+fn darwin_tool_cli_ibtool_version_and_compile() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).unwrap();
+
+    let ver_out = isolated(root)
+        .args([
+            "__darwin-tool",
+            "ibtool",
+            "--version",
+            "--output-format",
+            "xml1",
+        ])
+        .output()
+        .unwrap();
+    assert!(ver_out.status.success());
+    let ver_txt = String::from_utf8(ver_out.stdout).unwrap();
+    assert!(ver_txt.contains("com.apple.ibtool.version") && ver_txt.contains("25098"));
+
+    let sb_in = root.join("SplashScreen.storyboard");
+    fs::write(&sb_in, SAMPLE_CLI_STORYBOARD).unwrap();
+    let sb_out = root.join("Base.lproj/SplashScreen.storyboardc");
+    assert!(
+        isolated(root)
+            .args([
+                "__darwin-tool",
+                "ibtool",
+                "--compile",
+                sb_out.to_str().unwrap(),
+                sb_in.to_str().unwrap()
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(sb_out.join("Info.plist").is_file());
+    assert!(
+        sb_out
+            .join("UIViewController-splash-controller.nib")
+            .is_file()
+    );
+}
+
+#[test]
+fn darwin_tool_cli_ibtool_directory_and_link() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let sb_in = root.join("SplashScreen.storyboard");
+    fs::write(&sb_in, SAMPLE_CLI_STORYBOARD).unwrap();
+
+    let comp_dir = root.join("comp-dir");
+    let dir_out = isolated(root)
+        .args([
+            "__darwin-tool",
+            "ibtool",
+            "--output-format",
+            "xml1",
+            "--compilation-directory",
+            comp_dir.to_str().unwrap(),
+            sb_in.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dir_out.status.success());
+    let built_sbc = comp_dir.join("SplashScreen.storyboardc");
+    assert!(built_sbc.join("Info.plist").is_file());
+    assert!(
+        String::from_utf8(dir_out.stdout)
+            .unwrap()
+            .contains("com.apple.ibtool.compilation-results")
+    );
+
+    let lproj_src = root.join("Base.lproj/Main.storyboardc");
+    fs::create_dir_all(&lproj_src).unwrap();
+    fs::copy(built_sbc.join("Info.plist"), lproj_src.join("Info.plist")).unwrap();
+    let linked_dir = root.join("linked");
+    assert!(
+        isolated(root)
+            .args([
+                "__darwin-tool",
+                "ibtool",
+                "--link",
+                linked_dir.to_str().unwrap(),
+                lproj_src.to_str().unwrap()
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        linked_dir
+            .join("Base.lproj/Main.storyboardc/Info.plist")
+            .is_file()
+    );
+}

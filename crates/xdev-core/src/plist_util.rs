@@ -72,6 +72,24 @@ pub fn prepare_ios_info_plist(
     variables: &BTreeMap<String, String>,
     device_family: &[i64],
 ) -> Result<Vec<u8>, XdevError> {
+    prepare_ios_info_plist_with_launch_storyboard(raw_plist, variables, device_family, None)
+}
+
+/// Parses an iOS `Info.plist`, expands nested Xcode settings, sets `UIDeviceFamily`, and
+/// either retains/sets `UILaunchStoryboardName` when a compiled `.storyboardc` name is provided
+/// or replaces it with an empty `UILaunchScreen` dictionary when `compiled_storyboard_name` is
+/// `None`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] on oversized input, malformed plist XML/binary, non-dictionary root,
+/// or unresolved `$(VAR)` build settings.
+pub fn prepare_ios_info_plist_with_launch_storyboard(
+    raw_plist: &[u8],
+    variables: &BTreeMap<String, String>,
+    device_family: &[i64],
+    compiled_storyboard_name: Option<&str>,
+) -> Result<Vec<u8>, XdevError> {
     if raw_plist.len() > INFO_PLIST_BYTES_MAX {
         return Err(XdevError::new(
             ErrorCode::ManifestTooLarge,
@@ -103,11 +121,18 @@ pub fn prepare_ios_info_plist(
         dict.insert("UIDeviceFamily".to_owned(), Value::Array(family_values));
     }
 
-    dict.remove("UILaunchStoryboardName");
-    dict.insert(
-        "UILaunchScreen".to_owned(),
-        Value::Dictionary(Dictionary::new()),
-    );
+    if let Some(sb_name) = compiled_storyboard_name.filter(|s| !s.is_empty()) {
+        dict.insert(
+            "UILaunchStoryboardName".to_owned(),
+            Value::String(sb_name.to_owned()),
+        );
+    } else {
+        dict.remove("UILaunchStoryboardName");
+        dict.insert(
+            "UILaunchScreen".to_owned(),
+            Value::Dictionary(Dictionary::new()),
+        );
+    }
 
     encode_xml_plist(&value)
 }
@@ -400,6 +425,29 @@ mod tests {
                 .unwrap()["UISceneDelegateClassName"]
                 .as_string();
         assert_eq!(scene, Some("MedMate.SceneDelegate"));
+    }
+
+    #[test]
+    fn preserves_compiled_launch_storyboard_name_when_provided() {
+        let vars = BTreeMap::from([
+            ("EXECUTABLE_NAME".to_owned(), "MedMate".to_owned()),
+            ("PRODUCT_MODULE_NAME".to_owned(), "MedMate".to_owned()),
+        ]);
+        let rendered = prepare_ios_info_plist_with_launch_storyboard(
+            SAMPLE_INFO_PLIST,
+            &vars,
+            &[1],
+            Some("SplashScreen"),
+        )
+        .unwrap();
+        let parsed = Value::from_reader(Cursor::new(&rendered)).unwrap();
+        let dict = parsed.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("UILaunchStoryboardName")
+                .and_then(Value::as_string),
+            Some("SplashScreen")
+        );
+        assert!(dict.get("UILaunchScreen").is_none());
     }
 
     #[test]
