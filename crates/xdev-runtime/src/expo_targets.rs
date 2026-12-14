@@ -3873,7 +3873,10 @@ fn splice_target_swift_flags(snippet: &mut String, extra: &[String]) {
     let Some(Ok(mut flags)) = stream.next() else {
         return;
     };
-    let Some(rest) = after_unsafe.get(stream.byte_offset()..) else {
+    let Some(rest) = after_unsafe
+        .get(stream.byte_offset()..)
+        .and_then(|tail| tail.strip_prefix(')'))
+    else {
         return;
     };
     append_unique_xcc_flags(&mut flags, extra);
@@ -6437,7 +6440,10 @@ mod tests {
             .iter()
             .find(|t| t.contains("name: \"EXDevLauncher\""))
             .unwrap();
-        assert!(launcher_swift.contains("Bridges/EXDevMenu_Bridge.modulemap"));
+        assert!(
+            launcher_swift.contains("Bridges/EXDevMenu_Bridge.modulemap\"])], linkerSettings:")
+        );
+        assert!(!launcher_swift.contains("]))"));
         assert_eq!(
             launcher_swift
                 .matches("Bridges/EXDevLauncher_Bridge.modulemap")
