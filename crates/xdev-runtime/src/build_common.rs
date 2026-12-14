@@ -993,7 +993,7 @@ pub fn run_xtool_launch(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum UsbLaunchOutcome {
+pub(crate) enum UsbLaunchOutcome {
     Launched,
     UnavailableExpected,
     FailedUnexpected(String),
@@ -1041,7 +1041,7 @@ fn classify_xtool_launch_failure(
     UsbLaunchOutcome::FailedUnexpected(detail)
 }
 
-fn try_xtool_launch_quiet(
+pub(crate) fn try_xtool_launch_quiet(
     xtool_bin: &Path,
     bundle_identifier: &str,
     device: &DeviceSelector,

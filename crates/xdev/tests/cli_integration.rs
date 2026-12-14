@@ -671,3 +671,98 @@ fn debug_rejects_invalid_inspector_inputs_and_simulator_selectors() {
     }
     assert!(!dir.path().join(".xdev").exists());
 }
+
+#[cfg(unix)]
+fn write_nitro_shim_cli_fixture(
+    root: &std::path::Path,
+) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir)?;
+    let mock_simctl = bin_dir.join("simctl");
+    fs::write(
+        &mock_simctl,
+        "#!/bin/sh\necho '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-5\":[{\"name\":\"iPhone 17 Pro\",\"udid\":\"SIM-CLI-1\",\"state\":\"Booted\",\"isAvailable\":true}]}}'\n",
+    )?;
+    fs::set_permissions(&mock_simctl, fs::Permissions::from_mode(0o755))?;
+
+    let info_plist = root.join("Info.plist");
+    fs::write(
+        &info_plist,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+         <key>CFBundleIdentifier</key><string>dev.nitro.cli</string>\
+         <key>CFBundleExecutable</key><string>NitroCli</string>\
+         </dict></plist>\n",
+    )?;
+    Ok((bin_dir, info_plist))
+}
+
+#[cfg(unix)]
+#[test]
+fn nitro_shim_cli_handles_plutil_xcode_select_open_and_simctl_list() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let (bin_dir, info_plist) = write_nitro_shim_cli_fixture(root).unwrap();
+
+    let plutil_out = isolated(root)
+        .args([
+            "__nitro-shim",
+            "plutil",
+            "-extract",
+            "CFBundleIdentifier",
+            "raw",
+            "-o",
+            "-",
+            info_plist.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(plutil_out.status.success());
+    assert_eq!(
+        String::from_utf8(plutil_out.stdout).unwrap().trim(),
+        "dev.nitro.cli"
+    );
+
+    let xcs_out = isolated(root)
+        .env("XDEV_NITRO_SHIM_BUILD_ROOT", root.join("build-root"))
+        .args(["__nitro-shim", "xcode-select", "-p"])
+        .output()
+        .unwrap();
+    assert!(xcs_out.status.success());
+    assert_eq!(
+        String::from_utf8(xcs_out.stdout).unwrap().trim(),
+        root.join("build-root/shims/nitro-dev/Developer")
+            .to_str()
+            .unwrap()
+    );
+
+    assert!(
+        isolated(root)
+            .args(["__nitro-shim", "open", "-a", "Simulator.app"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let list_out = isolated(root)
+        .env("XDEV_NITRO_SHIM_BASE_PATH", bin_dir.to_str().unwrap())
+        .args([
+            "__nitro-shim",
+            "xcrun",
+            "simctl",
+            "list",
+            "devices",
+            "available",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(
+        parsed["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"][0]["udid"],
+        "SIM-CLI-1"
+    );
+}

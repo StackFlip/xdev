@@ -14,6 +14,7 @@ pub mod expo_build;
 pub mod expo_resources;
 pub mod expo_targets;
 pub mod metro;
+pub mod nitro_shim;
 pub mod nitro_ui;
 pub mod passthrough;
 pub mod plan;

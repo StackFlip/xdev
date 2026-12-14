@@ -35,6 +35,7 @@ use xdev_runtime::metro::{
     ManagedDevServer, ensure_dev_server_ready_before_launch, run_dev_client_fast_path,
     run_linux_start,
 };
+use xdev_runtime::nitro_shim::{NitroShimEnv, NitroShimRunContext, run_nitro_shim};
 use xdev_runtime::nitro_ui::run_linux_nitro_ui_build_with_hook;
 use xdev_runtime::passthrough::{
     execute_passthrough, plan_run_ios_passthrough, plan_start_passthrough,
@@ -55,6 +56,7 @@ struct ProcessInputs {
     xdev_exe: Option<PathBuf>,
     debug_env: DebugEnvConfig,
     remote_env: RemoteCacheEnv,
+    nitro_shim_env: NitroShimEnv,
 }
 
 #[expect(
@@ -84,6 +86,7 @@ fn collect_process_inputs() -> ProcessInputs {
         xtoolbox_bin: std::env::var_os("XTOOLBOX_BIN").map(PathBuf::from),
         xdev_rpc_socket: std::env::var_os("XDEV_RPC_SOCKET").map(PathBuf::from),
     };
+    let nitro_shim_env = collect_nitro_shim_env();
     ProcessInputs {
         args,
         cwd,
@@ -91,6 +94,24 @@ fn collect_process_inputs() -> ProcessInputs {
         xdev_exe,
         debug_env,
         remote_env,
+        nitro_shim_env,
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "helper called exclusively from collect_process_inputs at binary entry point boundary"
+)]
+fn collect_nitro_shim_env() -> NitroShimEnv {
+    NitroShimEnv {
+        base_path: std::env::var("XDEV_NITRO_SHIM_BASE_PATH").ok(),
+        project_dir: std::env::var_os("XDEV_NITRO_SHIM_PROJECT_DIR").map(PathBuf::from),
+        port: std::env::var("XDEV_NITRO_SHIM_PORT")
+            .ok()
+            .and_then(|raw| raw.parse::<u16>().ok()),
+        build_root: std::env::var_os("XDEV_NITRO_SHIM_BUILD_ROOT").map(PathBuf::from),
+        device_hint: std::env::var("XDEV_NITRO_SHIM_DEVICE").ok(),
+        advertise_host: std::env::var("XDEV_NITRO_SHIM_ADVERTISE_HOST").ok(),
     }
 }
 
@@ -144,6 +165,27 @@ fn main() -> ExitCode {
         env: &inputs.env,
         xdev_exe: inputs.xdev_exe.as_deref(),
     };
+
+    if inputs.args.first().map(String::as_str) == Some("__nitro-shim") {
+        let Some(tool) = inputs.args.get(1) else {
+            drop(writeln!(stderr, "xdev __nitro-shim: missing tool name"));
+            return ExitCode::from(EXIT_ERROR);
+        };
+        let shim_args = inputs.args.get(2..).unwrap_or_default();
+        let shim_ctx = NitroShimRunContext {
+            cwd: &inputs.cwd,
+            env: &inputs.env,
+            shim_env: &inputs.nitro_shim_env,
+            xdev_exe: inputs.xdev_exe.as_deref(),
+        };
+        return ExitCode::from(run_nitro_shim(
+            tool,
+            shim_args,
+            &shim_ctx,
+            &mut stdout,
+            &mut stderr,
+        ));
+    }
 
     let code = match parse_command(&inputs.args, &inputs.cwd) {
         Ok(command) => {
@@ -305,7 +347,9 @@ fn dispatch_core_command(
         Command::RunIos(options) => {
             run_ios_command(options, ctx.host, ctx.env, ctx.xdev_exe, stdout, stderr)
         }
-        Command::Start(options) => run_start_command(options, ctx.host, ctx.env, stdout, stderr),
+        Command::Start(options) => {
+            run_start_command(options, ctx.host, ctx.env, ctx.xdev_exe, stdout, stderr)
+        }
         Command::Sim(sim_cmd) => {
             cmd_sim::run_sim_command(sim_cmd, ctx.host, ctx.env, stdout, stderr)
         }
@@ -707,16 +751,16 @@ fn run_ios_command(
     }
 
     let probe = probe_toolchain(host, env);
-
-    if let Some(ipa_path) = &options.dev_client_ipa {
-        return run_dev_client_cli(summary.kind, ipa_path, options, host, env, stdout, stderr);
-    }
-
     let eco_ctx = cmd_ecosystem::ExecContext {
         host,
         env,
         xdev_exe,
     };
+
+    if let Some(ipa_path) = &options.dev_client_ipa {
+        return run_dev_client_cli(summary.kind, ipa_path, options, &eco_ctx, stdout, stderr);
+    }
+
     run_linux_ios_build_and_metro(&summary, options, &probe, &eco_ctx, stdout, stderr)
 }
 
@@ -741,6 +785,7 @@ fn run_linux_ios_build_and_metro(
                             summary.capabilities.has_expo_dev_client,
                             probe,
                             eco_ctx.env,
+                            eco_ctx.xdev_exe,
                             stderr,
                         )?;
                     }
@@ -992,13 +1037,20 @@ fn run_dev_client_cli(
     kind: ProjectKind,
     ipa_path: &Path,
     options: &RunIosOptions,
-    host: HostPlatform,
-    env: &EnvSnapshot,
+    ctx: &cmd_ecosystem::ExecContext<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let probe = probe_toolchain(host, env);
-    match run_dev_client_fast_path(kind, ipa_path, options, &probe, env, stderr) {
+    let probe = probe_toolchain(ctx.host, ctx.env);
+    match run_dev_client_fast_path(
+        kind,
+        ipa_path,
+        options,
+        &probe,
+        ctx.env,
+        ctx.xdev_exe,
+        stderr,
+    ) {
         Ok((info, code)) => {
             if options.output_format == OutputFormat::Json
                 && let Ok(json) = serde_json::to_string_pretty(&info)
@@ -1016,6 +1068,7 @@ fn run_start_command(
     options: &StartOptions,
     host: HostPlatform,
     env: &EnvSnapshot,
+    xdev_exe: Option<&Path>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
@@ -1034,7 +1087,7 @@ fn run_start_command(
     }
 
     let probe = probe_toolchain(host, env);
-    match run_linux_start(summary.kind, options, &probe, env, stderr) {
+    match run_linux_start(summary.kind, options, &probe, env, xdev_exe, stderr) {
         Ok(code) => code,
         Err(err) => emit_error(&err, options.output_format, stdout, stderr),
     }

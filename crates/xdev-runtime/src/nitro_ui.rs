@@ -290,6 +290,8 @@ struct NitroBuildSession<'a> {
     bun_bin: PathBuf,
     xtool_bin: &'a Path,
     app_name: String,
+    ios_scheme: String,
+    entry: String,
     bundle_id: String,
     deployment_target: String,
     info_plist_rel: Option<String>,
@@ -342,6 +344,8 @@ fn prepare_nitro_build_session<'a>(
         bun_bin,
         xtool_bin,
         app_name,
+        ios_scheme: app_cfg.ios.scheme,
+        entry: app_cfg.entry,
         bundle_id,
         deployment_target,
         info_plist_rel,
@@ -381,14 +385,14 @@ pub fn run_linux_nitro_ui_build_with_hook(
     ))?)?;
     let mut session = prepare_nitro_build_session(options, probe, env)?;
     let need_signed_cache = session.should_install && !session.target.is_simulator();
-    if can_reuse_native_build_cache(options)
+    let report = if can_reuse_native_build_cache(options)
         && let Some(hit) = session
             .cache
             .lookup_valid_for(&session.fingerprint, need_signed_cache)
         && cache_matches_target(hit, &session.build_dir, session.target)
         && (session.target.is_simulator() || !hit.app_bundle_path.join("main.hbc").exists())
     {
-        return reuse_cached_nitro_build(
+        reuse_cached_nitro_build(
             options,
             hit,
             session.target,
@@ -398,10 +402,72 @@ pub fn run_linux_nitro_ui_build_with_hook(
             session.dev_server_url.as_deref(),
             session.should_install,
             before_launch,
-        );
+        )?
+    } else {
+        build_fresh_nitro_ui(options, &mut session, env, before_launch)?
+    };
+    if options.configuration == BuildConfiguration::Debug
+        && options.bundler == BundlerPolicy::Start
+        && options.output.is_none()
+    {
+        drop(mirror_nitro_last_build_app(
+            &options.project_dir,
+            &session.entry,
+            &session.ios_scheme,
+            &report.app_bundle_path,
+        ));
     }
+    Ok(report)
+}
 
-    build_fresh_nitro_ui(options, &mut session, env, before_launch)
+fn resolve_nitro_derived_base(project_dir: &Path, entry: &str) -> PathBuf {
+    let rel = Path::new(entry);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+    {
+        return project_dir.to_path_buf();
+    }
+    let resolved = project_dir.join(rel);
+    match resolved.parent().and_then(Path::parent) {
+        Some(base) if base.starts_with(project_dir) => base.to_path_buf(),
+        _ => project_dir.to_path_buf(),
+    }
+}
+
+fn mirror_nitro_last_build_app(
+    project_dir: &Path,
+    entry: &str,
+    scheme: &str,
+    app_bundle_path: &Path,
+) -> Result<(), XdevError> {
+    if scheme.is_empty()
+        || scheme.contains('/')
+        || scheme.contains('\\')
+        || scheme.contains("..")
+        || crate::build_common::validate_app_name(scheme).is_err()
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("unsafe NitroUI iOS scheme '{scheme}'"),
+        ));
+    }
+    let derived_base = resolve_nitro_derived_base(project_dir, entry);
+    let nitro_dir = derived_base.join(".nitro");
+    let exists_non_symlink = fs::symlink_metadata(&nitro_dir)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink());
+    if !exists_non_symlink {
+        return Ok(());
+    }
+    let root = SafeOutputRoot::open_or_create(&nitro_dir)?;
+    let rel_dst = PathBuf::from("ios")
+        .join("Build")
+        .join("Products")
+        .join("Debug-iphonesimulator")
+        .join(format!("{scheme}.app"));
+    let dst_app = root.assert_contained(&rel_dst)?;
+    copy_app_bundle_to(app_bundle_path, &dst_app)
 }
 
 fn build_fresh_nitro_ui(
@@ -1136,7 +1202,7 @@ fn nitro_wrapper_linker_flags(target: LinuxBuildTarget) -> Vec<String> {
     flags
 }
 
-fn shell_single_quote(raw: &str) -> String {
+pub(crate) fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
@@ -1167,7 +1233,7 @@ fn prepare_nitro_swift_path(
     Ok(format!("{}:{base_path}", shim_root.path().display()))
 }
 
-fn write_executable_shim(
+pub(crate) fn write_executable_shim(
     root: &SafeOutputRoot,
     name: &str,
     content: &str,
@@ -1877,5 +1943,33 @@ printf '<svg/>' > "$cat_dir/nitro_image_demo.imageset/image.svg"
                 .join("Resources/nitro_image_demo.png")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn mirrors_nitro_last_build_app_and_rejects_traversal() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        fs::create_dir_all(proj.join(".nitro")).unwrap();
+        let src_app = dir.path().join("cached/NitroUI Example.app");
+        fs::create_dir_all(&src_app).unwrap();
+        fs::write(src_app.join("Info.plist"), "<plist/>").unwrap();
+        fs::write(src_app.join("NitroUI Example"), b"bin").unwrap();
+
+        mirror_nitro_last_build_app(&proj, "src/index.tsx", "NitroUI Example", &src_app).unwrap();
+        let mirrored =
+            proj.join(".nitro/ios/Build/Products/Debug-iphonesimulator/NitroUI Example.app");
+        assert!(mirrored.join("Info.plist").is_file());
+        assert_eq!(fs::read(mirrored.join("NitroUI Example")).unwrap(), b"bin");
+
+        // traversal/unsafe scheme rejected
+        let err =
+            mirror_nitro_last_build_app(&proj, "src/index.tsx", "../Escape", &src_app).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidManifest);
+
+        // missing .nitro directory is a clean no-op
+        let bare = dir.path().join("bare");
+        fs::create_dir_all(&bare).unwrap();
+        mirror_nitro_last_build_app(&bare, "src/index.tsx", "Demo", &src_app).unwrap();
+        assert!(!bare.join(".nitro").exists());
     }
 }

@@ -487,6 +487,7 @@ pub fn ensure_dev_server_ready_before_launch(
     has_expo_dev_client: bool,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
+    xdev_exe: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> Result<Option<ManagedDevServer>, XdevError> {
     match probe_metro_status(options.port, Duration::from_millis(150)) {
@@ -505,7 +506,9 @@ pub fn ensure_dev_server_ready_before_launch(
     }
 
     let start_opts = start_options_from_run_ios(options, has_expo_dev_client);
-    let plan = build_linux_start_plan(kind, &start_opts, probe, env, stderr)?;
+    let mut plan = build_linux_start_plan(kind, &start_opts, probe, env, stderr)?;
+    let device_hint = nitro_device_hint_from_run_ios(options);
+    attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
     let _ = writeln!(
         stderr,
         "starting Metro on :{} ({}) before launch...",
@@ -546,11 +549,59 @@ pub fn run_linux_start(
     options: &StartOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
+    xdev_exe: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> Result<u8, XdevError> {
-    let plan = build_linux_start_plan(kind, options, probe, env, stderr)?;
+    let mut plan = build_linux_start_plan(kind, options, probe, env, stderr)?;
+    attach_nitro_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
     let _bonjour = spawn_nitro_bonjour_advertiser(kind, &options.project_dir, plan.port, env);
     spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
+}
+
+fn nitro_device_hint_from_run_ios(options: &RunIosOptions) -> String {
+    if options.simulator || options.sim_os.is_some() || options.sim_arch.is_some() {
+        return "simulator".to_owned();
+    }
+    match &options.device {
+        xdev_core::model::DeviceSelector::Named(name) => name.clone(),
+        xdev_core::model::DeviceSelector::Auto
+        | xdev_core::model::DeviceSelector::GenericBuildOnly => "auto".to_owned(),
+    }
+}
+
+fn attach_nitro_dev_shims(
+    plan: &mut DevServerPlan,
+    kind: ProjectKind,
+    device_hint: &str,
+    xdev_exe: Option<&Path>,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) {
+    if kind != ProjectKind::NitroUi || probe.host != HostPlatform::Linux {
+        return;
+    }
+    let Some(exe) = xdev_exe else {
+        return;
+    };
+    match crate::nitro_shim::prepare_nitro_dev_shims(
+        &plan.cwd,
+        plan.port,
+        device_hint,
+        &plan.advertise_host,
+        exe,
+        env,
+    ) {
+        Ok(overrides) => plan.env_overrides.extend(overrides),
+        Err(err) => {
+            let _ = writeln!(
+                stderr,
+                "warning: failed preparing NitroUI terminal shims: {}",
+                err.message()
+            )
+            .ok();
+        }
+    }
 }
 
 /// Converts `RunIosOptions` into corresponding [`StartOptions`] for Dev Client or post-build Metro.
@@ -598,6 +649,7 @@ pub fn run_dev_client_fast_path(
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
+    xdev_exe: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> Result<(DevClientIpaInfo, u8), XdevError> {
     let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
@@ -612,7 +664,7 @@ pub fn run_dev_client_fast_path(
         return Ok((info, 0));
     }
     let start_options = start_options_from_run_ios(options, true);
-    let code = run_linux_start(kind, &start_options, probe, env, stderr)?;
+    let code = run_linux_start(kind, &start_options, probe, env, xdev_exe, stderr)?;
     Ok((info, code))
 }
 
@@ -1244,5 +1296,87 @@ mod tests {
             Some(DevServerProcess::Background(_))
         ));
         drop(non_tty);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_probe_with_socket(sock: PathBuf) -> ToolchainProbe {
+        ToolchainProbe {
+            host: HostPlatform::Linux,
+            swift_bin: None,
+            swift_version: None,
+            swift_cpp_include: None,
+            xtool_bin: None,
+            xtool_version: None,
+            xtool_meets_floor: false,
+            simctl_bin: None,
+            darwin_sdk: None,
+            ruby_bin: None,
+            node_bin: None,
+            bun_bin: None,
+            usbmuxd_socket: sock,
+            usbmuxd_available: false,
+            issues: Vec::new(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_nitro_dev_shims_wires_env_for_nitro_ui_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("nitro-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let build_root = dir.path().join("build");
+        let xdev = dir.path().join("xdev-bin");
+        let env = EnvSnapshot {
+            path: "/usr/bin".to_owned(),
+            xdev_build_dir: Some(build_root.clone()),
+            ..EnvSnapshot::default()
+        };
+        let probe = test_probe_with_socket(dir.path().join("absent.sock"));
+
+        let mut expo_plan = DevServerPlan {
+            program: PathBuf::from("/usr/bin/node"),
+            args: Vec::new(),
+            cwd: proj.clone(),
+            env_overrides: BTreeMap::new(),
+            advertise_host: "192.168.1.50".to_owned(),
+            port: 8081,
+        };
+        attach_nitro_dev_shims(
+            &mut expo_plan,
+            ProjectKind::Expo,
+            "auto",
+            Some(&xdev),
+            &probe,
+            &env,
+            &mut Vec::new(),
+        );
+        assert!(expo_plan.env_overrides.is_empty());
+
+        let mut nitro_plan = DevServerPlan {
+            program: PathBuf::from("/usr/bin/bun"),
+            cwd: proj,
+            ..expo_plan
+        };
+        attach_nitro_dev_shims(
+            &mut nitro_plan,
+            ProjectKind::NitroUi,
+            "simulator",
+            Some(&xdev),
+            &probe,
+            &env,
+            &mut Vec::new(),
+        );
+        let shim_dir = build_root.join("shims/nitro-dev");
+        assert!(
+            nitro_plan.env_overrides["PATH"]
+                .starts_with(&format!("{}:/usr/bin", shim_dir.display()))
+        );
+        assert_eq!(
+            nitro_plan.env_overrides["XDEV_NITRO_SHIM_DEVICE"],
+            "simulator"
+        );
+        assert_eq!(nitro_plan.env_overrides["XDEV_NITRO_SHIM_PORT"], "8081");
+        assert!(shim_dir.join("xcrun").is_file() && shim_dir.join("plutil").is_file());
     }
 }
