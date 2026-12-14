@@ -1250,6 +1250,12 @@ fn emit_single_spm_target(
         .filter(|prod| !matches!(spm_pkg_map.get(prod.as_str()), Some(None)))
         .cloned()
         .collect();
+    let flags = resolve_compiler_flags(
+        &target.name,
+        target.compiler_flags.as_ref(),
+        ctx.configuration,
+        vars,
+    )?;
     if target.kind == "swift" {
         return emit_swift_spm_target(
             ctx,
@@ -1261,6 +1267,7 @@ fn emit_single_spm_target(
             &local_deps,
             &enabled_products,
             &remote_clauses,
+            &flags.c,
             headers_dir,
             is_expo_module,
             swift_v6,
@@ -1268,12 +1275,6 @@ fn emit_single_spm_target(
         );
     }
 
-    let flags = resolve_compiler_flags(
-        &target.name,
-        target.compiler_flags.as_ref(),
-        ctx.configuration,
-        vars,
-    )?;
     emit_c_family_spm_target(
         ctx,
         pkg_root,
@@ -1397,6 +1398,7 @@ fn emit_swift_spm_target(
     local_deps: &[String],
     enabled_products: &[String],
     remote_clauses: &[String],
+    compiler_flags: &[String],
     headers_dir: &Path,
     is_expo_module: bool,
     swift_v6: bool,
@@ -1408,23 +1410,12 @@ fn emit_swift_spm_target(
         swift_flags.extend(ctx.macro_plugin_flags.iter().cloned());
     }
     swift_flags.extend(target.swift_flags.iter().cloned());
+    append_spm_swift_compiler_flags(&mut swift_flags, compiler_flags);
 
-    let mut imports = vec![
-        "Foundation".to_owned(),
-        "UIKit".to_owned(),
-        if is_expo_module {
-            "ExpoModulesCore".to_owned()
-        } else {
-            "React".to_owned()
-        },
-    ];
-    for local in local_deps {
-        if !imports.contains(local) {
-            imports.push(local.clone());
-        }
-    }
-    if !is_expo_module
-        && let Some(bridge) = write_spm_swift_bridge(
+    let bridge = if is_expo_module {
+        None
+    } else {
+        write_spm_swift_bridge(
             ctx.app_root,
             pkg_root,
             roots,
@@ -1432,18 +1423,13 @@ fn emit_swift_spm_target(
             files,
             &mut swift_flags,
         )?
-    {
-        imports.push(bridge);
-    }
-    for prod in enabled_products {
-        imports.push(prod.clone());
-    }
-    let mut prefix = String::new();
-    for item in &imports {
-        prefix.push_str("import ");
-        prefix.push_str(item);
-        prefix.push('\n');
-    }
+    };
+    let prefix = build_spm_swift_import_prefix(
+        is_expo_module,
+        local_deps,
+        enabled_products,
+        bridge.as_deref(),
+    );
 
     for path in files {
         if !has_ext(path, "swift")
@@ -1468,6 +1454,68 @@ fn emit_swift_spm_target(
         render_linker_settings(&target.linked_frameworks, &target.linked_libraries, false),
     ));
     Ok(())
+}
+
+fn build_spm_swift_import_prefix(
+    is_expo_module: bool,
+    local_deps: &[String],
+    enabled_products: &[String],
+    bridge: Option<&str>,
+) -> String {
+    let mut imports = vec![
+        "Foundation".to_owned(),
+        "UIKit".to_owned(),
+        if is_expo_module {
+            "ExpoModulesCore".to_owned()
+        } else {
+            "React".to_owned()
+        },
+    ];
+    for local in local_deps {
+        if !imports.contains(local) {
+            imports.push(local.clone());
+        }
+    }
+    if let Some(b) = bridge {
+        imports.push(b.to_owned());
+    }
+    for prod in enabled_products {
+        imports.push(prod.clone());
+    }
+    let mut prefix = String::new();
+    for item in &imports {
+        prefix.push_str("import ");
+        prefix.push_str(item);
+        prefix.push('\n');
+    }
+    prefix
+}
+
+fn append_spm_swift_compiler_flags(swift_flags: &mut Vec<String>, compiler_flags: &[String]) {
+    let mut iter = compiler_flags.iter();
+    while let Some(flag) = iter.next() {
+        if flag == "-Xcc" {
+            if let Some(next) = iter.next() {
+                swift_flags.push("-Xcc".to_owned());
+                swift_flags.push(next.clone());
+            }
+        } else if flag.starts_with("-D") {
+            swift_flags.push("-Xcc".to_owned());
+            swift_flags.push(flag.clone());
+            if !flag.contains('=') {
+                swift_flags.push(flag.clone());
+            }
+        } else if flag.starts_with("-I")
+            || flag.starts_with("-U")
+            || flag.starts_with("-f")
+            || flag.starts_with("-W")
+        {
+            swift_flags.push("-Xcc".to_owned());
+            swift_flags.push(flag.clone());
+        } else {
+            swift_flags.push(flag.clone());
+        }
+    }
 }
 
 fn write_spm_swift_bridge(
@@ -4985,5 +5033,53 @@ mod tests {
         )
         .unwrap();
         assert!(cxx_mm.contains("requires cplusplus"));
+    }
+
+    #[test]
+    fn spm_swift_target_forwards_compiler_flags_as_xcc_and_swift_defines() {
+        let h = PodFallbackHarness::new(&["expo-sqlite"], &["ExpoSQLite"]);
+        let pkg_root = h.project_dir.join("node_modules/expo-sqlite");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::write(
+            pkg_root.join("ios/SQLiteModule.swift"),
+            "public struct SQLiteModule {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("spm.config.json"),
+            r#"{"products":[{"name":"ExpoSQLite","targets":[{"type":"swift","name":"ExpoSQLite","path":"ios","pattern":"**/*.swift","compilerFlags":["-DSQLITE_ENABLE_SESSION=1","-DWITH_SQLITE_VEC","-Xcc","-UOLD_MACRO"]}]}]}"#,
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        let cfg = read_spm_config(&pkg_root.join("spm.config.json")).unwrap();
+        emit_spm_product_targets(
+            &ctx,
+            &pkg_root,
+            "58.0.0",
+            &cfg.products[0],
+            true,
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        let target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ExpoSQLite\""))
+            .unwrap();
+        let (_, swift_settings) = target.split_once("swiftSettings:").unwrap();
+        assert!(swift_settings.contains(r#""-Xcc","-DSQLITE_ENABLE_SESSION=1""#));
+        assert_eq!(
+            swift_settings
+                .matches(r#""-DSQLITE_ENABLE_SESSION=1""#)
+                .count(),
+            1
+        );
+        assert!(swift_settings.contains(r#""-Xcc","-DWITH_SQLITE_VEC","-DWITH_SQLITE_VEC""#));
+        assert!(swift_settings.contains(r#""-Xcc","-UOLD_MACRO""#));
+        assert!(!swift_settings.contains(r#""-Xcc","-Xcc""#));
     }
 }
