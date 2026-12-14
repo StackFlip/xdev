@@ -2060,6 +2060,7 @@ fn emit_planned_podspec_targets(
     if emit.is_expo_module {
         reorient_expo_mixed_targets(emit.spec_base, &emit.spec.name, planned);
     }
+    align_mixed_swift_target_name(emit.spec_base, &emit.spec.name, planned);
     emit_standard_podspec_targets(ctx, emit, planned, out)?;
     Ok(vec![emit.spec.name.clone()])
 }
@@ -2285,7 +2286,7 @@ fn objc_target_imports_swift_header(spec_base: &Path, objc_target: &DerivedPodTa
         })
 }
 
-fn reorient_expo_mixed_targets(spec_base: &Path, pod_name: &str, planned: &mut [DerivedPodTarget]) {
+fn find_single_swift_and_objc_indices(planned: &[DerivedPodTarget]) -> Option<(usize, usize)> {
     let mut swift_idx = None;
     let mut objc_idx = None;
     for (idx, target) in planned.iter().enumerate() {
@@ -2293,10 +2294,14 @@ fn reorient_expo_mixed_targets(spec_base: &Path, pod_name: &str, planned: &mut [
             DerivedTargetKind::Swift if swift_idx.is_none() => swift_idx = Some(idx),
             DerivedTargetKind::ObjcCxx if objc_idx.is_none() => objc_idx = Some(idx),
             DerivedTargetKind::Assembly => {}
-            DerivedTargetKind::Swift | DerivedTargetKind::ObjcCxx => return,
+            DerivedTargetKind::Swift | DerivedTargetKind::ObjcCxx => return None,
         }
     }
-    let (Some(s_idx), Some(o_idx)) = (swift_idx, objc_idx) else {
+    Some((swift_idx?, objc_idx?))
+}
+
+fn reorient_expo_mixed_targets(spec_base: &Path, pod_name: &str, planned: &mut [DerivedPodTarget]) {
+    let Some((s_idx, o_idx)) = find_single_swift_and_objc_indices(planned) else {
         return;
     };
     if planned
@@ -2323,6 +2328,106 @@ fn reorient_expo_mixed_targets(spec_base: &Path, pod_name: &str, planned: &mut [
     });
 }
 
+fn align_mixed_swift_target_name(
+    spec_base: &Path,
+    pod_name: &str,
+    planned: &mut [DerivedPodTarget],
+) {
+    let Some((s_idx, o_idx)) = find_single_swift_and_objc_indices(planned) else {
+        return;
+    };
+    let old_swift_name = format!("{pod_name}Swift");
+    if planned
+        .get(s_idx)
+        .is_none_or(|swift| swift.name != old_swift_name)
+    {
+        return;
+    }
+    let existing: BTreeSet<String> = planned.iter().map(|t| t.name.clone()).collect();
+    let Some(objc) = planned.get(o_idx) else {
+        return;
+    };
+    let Some(alias) =
+        detect_swift_package_import_alias(spec_base, pod_name, &old_swift_name, objc, &existing)
+    else {
+        return;
+    };
+    if let Some(swift) = planned.get_mut(s_idx) {
+        swift.name.clone_from(&alias);
+    }
+    if let Some(objc_mut) = planned.get_mut(o_idx) {
+        for dep in &mut objc_mut.internal_dependencies {
+            if dep == &old_swift_name {
+                dep.clone_from(&alias);
+            }
+        }
+    }
+}
+
+fn detect_swift_package_import_alias(
+    spec_base: &Path,
+    pod_name: &str,
+    old_swift_name: &str,
+    objc: &DerivedPodTarget,
+    existing: &BTreeSet<String>,
+) -> Option<String> {
+    let package_swift = fs::read_to_string(spec_base.join("Package.swift")).unwrap_or_default();
+    for rel in objc.sources.iter().chain(objc.headers.iter()) {
+        let Ok(text) = fs::read_to_string(spec_base.join(rel)) else {
+            continue;
+        };
+        for ident in extract_swift_package_at_imports(&text) {
+            if is_valid_swift_module_ident(&ident)
+                && ident != pod_name
+                && ident != old_swift_name
+                && !existing.contains(&ident)
+                && (ident.starts_with(pod_name)
+                    || package_swift.contains(&format!("name: {ident:?}")))
+            {
+                return Some(ident);
+            }
+        }
+    }
+    None
+}
+
+fn is_valid_swift_module_ident(ident: &str) -> bool {
+    !ident.is_empty()
+        && !ident.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn extract_swift_package_at_imports(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut swift_pkg_depth: usize = 0;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if swift_pkg_depth == 0 {
+            if let Some(cond) = trimmed.strip_prefix("#if")
+                && cond.contains("SWIFT_PACKAGE")
+            {
+                swift_pkg_depth = 1;
+            }
+            continue;
+        }
+        if trimmed.starts_with("#if") {
+            swift_pkg_depth = swift_pkg_depth.saturating_add(1);
+        } else if trimmed.starts_with("#endif") {
+            swift_pkg_depth = swift_pkg_depth.saturating_sub(1);
+        } else if swift_pkg_depth == 1
+            && (trimmed.starts_with("#elif") || trimmed.starts_with("#else"))
+        {
+            swift_pkg_depth = 0;
+        } else if let Some(rest) = trimmed.strip_prefix("@import")
+            && rest.chars().next().is_some_and(char::is_whitespace)
+            && let Some(ident) = rest.trim().split([';', ' ', '\t']).next()
+        {
+            found.push(ident.to_owned());
+        }
+    }
+    found
+}
+
 fn emit_standard_podspec_targets(
     ctx: &BuildContext<'_>,
     emit: &PodspecEmitContext<'_>,
@@ -2333,6 +2438,11 @@ fn emit_standard_podspec_targets(
     let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
     let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
+    let swift_targets: BTreeSet<&str> = planned
+        .iter()
+        .filter(|t| t.kind == DerivedTargetKind::Swift)
+        .map(|t| t.name.as_str())
+        .collect();
     for derived_target in planned {
         let mut deps = normalize_base_deps(ctx.core_frameworks, emit.is_expo_module);
         append_unique_deps(&mut deps, &local_pod_deps);
@@ -2358,6 +2468,7 @@ fn emit_standard_podspec_targets(
                     emit.headers_dir,
                     &emit.spec.name,
                     derived_target,
+                    &swift_targets,
                 )?;
                 let cfg = PodCxxTarget {
                     spec_base: emit.spec_base,
@@ -2961,11 +3072,12 @@ fn write_objc_swift_interop_if_mixed(
     headers_dir: &Path,
     pod_name: &str,
     target: &DerivedPodTarget,
+    swift_targets: &BTreeSet<&str>,
 ) -> Result<(), XdevError> {
     if let Some(swift_dep) = target
         .internal_dependencies
         .iter()
-        .find(|d| d.ends_with("Swift"))
+        .find(|d| swift_targets.contains(d.as_str()))
     {
         let swift_interop = headers_dir.join("SwiftInterop");
         let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
@@ -5484,5 +5596,59 @@ mod tests {
             format!("#include {:?}\n", expected_src.to_string_lossy().as_ref())
         );
         assert!(!staged_native.join("vendor/schema.core.c").exists());
+    }
+
+    #[test]
+    fn mixed_podspec_renames_swift_target_when_objc_uses_swift_package_at_import() {
+        let h = PodFallbackHarness::new(&["math-markdown-demo"], &["MathMarkdownDemo"]);
+        let pkg_root = h.project_dir.join("node_modules/math-markdown-demo");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::write(
+            pkg_root.join("MathMarkdownDemo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'MathMarkdownDemo'\n  s.version = '1.0.0'\n  s.source_files = 'ios/*.{h,m,swift}'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/Bridge.swift"),
+            "@objc public class Bridge: NSObject {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/View.m"),
+            "#if SWIFT_PACKAGE\n@import MathMarkdownDemoMath;\n#elif __has_include(\"MathMarkdownDemo-Swift.h\")\n#import \"MathMarkdownDemo-Swift.h\"\n#endif\n",
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("MathMarkdownDemo.podspec"),
+            false,
+            &mut out,
+        )
+        .unwrap();
+
+        assert!(
+            out.targets
+                .iter()
+                .any(|t| t.contains("name: \"MathMarkdownDemoMath\"")),
+            "expected Swift target renamed to MathMarkdownDemoMath: {:?}",
+            out.targets
+        );
+        let objc_target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"MathMarkdownDemo\""))
+            .unwrap();
+        assert!(objc_target.contains("\"MathMarkdownDemoMath\""));
+        let interop = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Headers/SwiftInterop/MathMarkdownDemo-Swift.h"),
+        )
+        .unwrap();
+        assert!(interop.contains("MathMarkdownDemoMath-Swift.h"));
     }
 }
