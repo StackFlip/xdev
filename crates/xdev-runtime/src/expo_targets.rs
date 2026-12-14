@@ -2715,14 +2715,25 @@ fn emit_podspec_swift_target(
     } else {
         ""
     };
+    let mode = if podspec_swift_is_v6(spec) {
+        ".v6"
+    } else {
+        ".v5"
+    };
     out.targets.push(format!(
-        ".target(name: {:?}, dependencies: {}, {resources_clause}swiftSettings: [{interop}.swiftLanguageMode(.v5), .unsafeFlags({})], linkerSettings: {})",
+        ".target(name: {:?}, dependencies: {}, {resources_clause}swiftSettings: [{interop}.swiftLanguageMode({mode}), .unsafeFlags({})], linkerSettings: {})",
         target.name,
         render_dependency_list(deps, remote_clauses),
         json_array(&swift_flags),
         render_linker_settings(&spec.frameworks, &spec.libraries, false),
     ));
     Ok(())
+}
+
+fn podspec_swift_is_v6(spec: &PodSpec) -> bool {
+    spec.swift_version
+        .as_deref()
+        .is_some_and(|v| v.trim().starts_with('6'))
 }
 
 fn stage_swift_target_resources(
@@ -5332,5 +5343,65 @@ mod tests {
         assert!(staged_dir.join("PrivacyInfo.xcprivacy").is_file());
         assert!(staged_dir.join("Extra.txt").is_file());
         assert!(!staged_dir.join("secret.txt").exists());
+    }
+
+    #[test]
+    fn podspec_swift_target_honors_swift_version_6_language_mode() {
+        let h = PodFallbackHarness::new(
+            &["expo-metrics-demo", "expo-legacy-demo"],
+            &["ExpoMetricsDemo", "ExpoLegacyDemo"],
+        );
+        let v6_dir = h.project_dir.join("node_modules/expo-metrics-demo/ios");
+        fs::create_dir_all(&v6_dir).unwrap();
+        fs::write(
+            v6_dir.join("ExpoMetricsDemo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'ExpoMetricsDemo'\n  s.version = '1.0.0'\n  s.swift_version = '6.0'\n  s.source_files = '**/*.swift'\nend\n",
+        )
+        .unwrap();
+        fs::write(v6_dir.join("Metrics.swift"), "let re = /^expo\\..+/\n").unwrap();
+
+        let v5_dir = h.project_dir.join("node_modules/expo-legacy-demo/ios");
+        fs::create_dir_all(&v5_dir).unwrap();
+        fs::write(
+            v5_dir.join("ExpoLegacyDemo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'ExpoLegacyDemo'\n  s.version = '1.0.0'\n  s.swift_version = '5.9'\n  s.source_files = '**/*.swift'\nend\n",
+        )
+        .unwrap();
+        fs::write(v5_dir.join("Legacy.swift"), "public struct Legacy {}\n").unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            v6_dir.parent().unwrap(),
+            &v6_dir.join("ExpoMetricsDemo.podspec"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+        emit_podspec_fallback_targets(
+            &ctx,
+            v5_dir.parent().unwrap(),
+            &v5_dir.join("ExpoLegacyDemo.podspec"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+
+        let v6_target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ExpoMetricsDemo\""))
+            .unwrap();
+        assert!(v6_target.contains(".swiftLanguageMode(.v6)"));
+        assert!(!v6_target.contains(".swiftLanguageMode(.v5)"));
+
+        let v5_target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ExpoLegacyDemo\""))
+            .unwrap();
+        assert!(v5_target.contains(".swiftLanguageMode(.v5)"));
+        assert!(!v5_target.contains(".swiftLanguageMode(.v6)"));
     }
 }
