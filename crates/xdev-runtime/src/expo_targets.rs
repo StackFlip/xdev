@@ -4,7 +4,7 @@
 //! `expo-modules-autolinking/external-configs/ios/`), then minimal built-in pod quirks, and falls
 //! back to the embedded Ruby `Pod::Spec` JSON stub for all remaining CocoaPods-only libraries.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -125,6 +125,10 @@ pub struct GeneratedTargetSet {
     pub pending_packages: Vec<String>,
     /// CocoaPods `s.resource_bundles` staged into `<App>/Resources/<Bundle>.bundle`.
     pub pod_resource_bundles: Vec<PodResourceBundle>,
+    /// Bridge `-Xcc` flags emitted by Swift targets, keyed by Swift target name, for transitive propagation.
+    pub swift_bridge_flags: BTreeMap<String, Vec<String>>,
+    /// Direct local SwiftPM dependency names for each emitted Swift target, keyed by Swift target name.
+    pub swift_target_deps: BTreeMap<String, Vec<String>>,
 }
 
 /// Shared paths and flags passed into target generators.
@@ -1415,7 +1419,7 @@ fn emit_swift_spm_target(
     swift_flags.extend(target.swift_flags.iter().cloned());
     append_spm_swift_compiler_flags(&mut swift_flags, compiler_flags);
 
-    let bridge = if is_expo_module {
+    let bridge_info = if is_expo_module {
         None
     } else {
         write_spm_swift_bridge(
@@ -1424,8 +1428,13 @@ fn emit_swift_spm_target(
             roots,
             target,
             files,
+            deps,
             &mut swift_flags,
         )?
+    };
+    let (bridge, bridge_flags) = match bridge_info {
+        Some((name, flags)) => (Some(name), Some(flags)),
+        None => (None, None),
     };
     let prefix = build_spm_swift_import_prefix(
         is_expo_module,
@@ -1452,6 +1461,11 @@ fn emit_swift_spm_target(
         stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, &target.resources)?;
     let mode = if swift_v6 { ".v6" } else { ".v5" };
     let deps_clause = render_dependency_list(deps, remote_clauses);
+    out.swift_target_deps
+        .insert(target.name.clone(), deps.to_vec());
+    if let Some(flags) = bridge_flags {
+        out.swift_bridge_flags.insert(target.name.clone(), flags);
+    }
     out.targets.push(format!(
         ".target(name: {:?}, dependencies: {deps_clause}, {resources_clause}swiftSettings: [.swiftLanguageMode({mode}), .unsafeFlags({})], linkerSettings: {})",
         target.name,
@@ -1529,49 +1543,52 @@ fn write_spm_swift_bridge(
     roots: &[PathBuf],
     target: &SpmTarget,
     files: &[PathBuf],
+    deps: &[String],
     swift_flags: &mut Vec<String>,
-) -> Result<Option<String>, XdevError> {
-    let mut headers = Vec::new();
+) -> Result<Option<(String, Vec<String>)>, XdevError> {
+    let mut header_specs: Vec<(PathBuf, PathBuf, String)> = Vec::new();
     if let Some(bridging) = &target.bridging_header {
         let abs = pkg_root.join(bridging);
-        if abs.is_file() {
-            headers.push(abs);
+        if abs.is_file()
+            && let Ok(text) = fs::read_to_string(&abs)
+        {
+            header_specs.push((PathBuf::from(bridging), abs, text));
         }
     }
     for path in files {
         if has_ext(path, "h")
             && let Ok(text) = fs::read_to_string(path)
             && is_swift_importable_objc_header(&text)
-            && !headers.contains(path)
+            && !header_specs.iter().any(|(_, existing, _)| existing == path)
         {
-            headers.push(path.clone());
+            let rel = path.strip_prefix(pkg_root).map_or_else(
+                |_| PathBuf::from(path.file_name().unwrap_or_default()),
+                Path::to_path_buf,
+            );
+            header_specs.push((rel, path.clone(), text));
         }
     }
-    if headers.is_empty() {
+    if header_specs.is_empty() {
         return Ok(None);
     }
     let bridge = format!("{}_Bridge", sanitize_module_ident(&target.name));
-    let map_path = app_root
-        .path()
-        .join("Bridges")
-        .join(format!("{bridge}.modulemap"));
-    let mut body = format!("module {bridge} {{\n");
-    for h in &headers {
-        let quoted = serde_json::to_string(&h.to_string_lossy())
-            .unwrap_or_else(|_| format!("\"{}\"", h.display()));
-        body.push_str("  header ");
-        body.push_str(&quoted);
-        body.push('\n');
+    let mut headers = Vec::with_capacity(header_specs.len());
+    for (rel, abs, text) in &header_specs {
+        headers.push(stage_bridge_header_if_rewritten(
+            app_root, &bridge, rel, abs, text, deps,
+        )?);
     }
-    body.push_str("  export *\n}\n");
-    app_root.write_if_changed(&map_path, body.as_bytes())?;
-    swift_flags.push("-Xcc".to_owned());
-    swift_flags.push(format!("-fmodule-map-file={}", map_path.display()));
+    let map_path = write_bridge_modulemap(app_root, &bridge, &headers)?;
+    let mut bridge_flags = vec![
+        "-Xcc".to_owned(),
+        format!("-fmodule-map-file={}", map_path.display()),
+    ];
     for root in roots {
-        swift_flags.push("-Xcc".to_owned());
-        swift_flags.push(format!("-I{}", root.display()));
+        bridge_flags.push("-Xcc".to_owned());
+        bridge_flags.push(format!("-I{}", root.display()));
     }
-    Ok(Some(bridge))
+    swift_flags.extend(bridge_flags.iter().cloned());
+    Ok(Some((bridge, bridge_flags)))
 }
 
 #[expect(
@@ -3041,14 +3058,19 @@ fn emit_podspec_swift_target(
     if cxx_interop {
         append_cxx_swift_cc_flags(ctx, headers_dir, spec_base, spec, &mut swift_flags)?;
     }
-    let bridge_name = write_swift_bridge_if_needed(
+    let bridge_info = write_swift_bridge_if_needed(
         ctx.app_root,
         spec_base,
         spec,
         &target.name,
         &target.headers,
+        deps,
         &mut swift_flags,
     )?;
+    let (bridge_name, bridge_flags) = match bridge_info {
+        Some((name, flags)) => (Some(name), Some(flags)),
+        None => (None, None),
+    };
     let import_header = build_swift_import_header(
         is_expo_module,
         &target.internal_dependencies,
@@ -3074,6 +3096,11 @@ fn emit_podspec_swift_target(
     } else {
         ".v5"
     };
+    out.swift_target_deps
+        .insert(target.name.clone(), deps.to_vec());
+    if let Some(flags) = bridge_flags {
+        out.swift_bridge_flags.insert(target.name.clone(), flags);
+    }
     out.targets.push(format!(
         ".target(name: {:?}, dependencies: {}, {resources_clause}swiftSettings: [{interop}.swiftLanguageMode({mode}), .unsafeFlags({})], linkerSettings: {})",
         target.name,
@@ -3605,14 +3632,90 @@ fn is_swift_bridge_header_visible(spec: &PodSpec, rel: &str) -> bool {
     public_globs.iter().any(|pat| matches_glob(rel, pat))
 }
 
+fn rewrite_bridge_swift_module_imports(text: &str, deps: &[String]) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let code = line.split("//").next().unwrap_or(line).trim();
+        if let Some(rest) = code.strip_prefix("@import ")
+            && let Some(mod_name) = rest.strip_suffix(';').map(str::trim)
+            && is_valid_swift_module_ident(mod_name)
+            && deps.iter().any(|dep| dep == mod_name)
+        {
+            out.push_str("#if __has_include(\"");
+            out.push_str(mod_name);
+            out.push_str("-Swift.h\")\n#import \"");
+            out.push_str(mod_name);
+            out.push_str("-Swift.h\"\n#else\n");
+            out.push_str(line);
+            out.push_str("\n#endif\n");
+            changed = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if changed {
+        if !text.ends_with('\n') && out.ends_with('\n') {
+            out.pop();
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn stage_bridge_header_if_rewritten(
+    app_root: &SafeOutputRoot,
+    bridge: &str,
+    rel: &Path,
+    abs: &Path,
+    text: &str,
+    deps: &[String],
+) -> Result<PathBuf, XdevError> {
+    let Some(rewritten) = rewrite_bridge_swift_module_imports(text, deps) else {
+        return Ok(abs.to_path_buf());
+    };
+    let staged = app_root
+        .path()
+        .join("Bridges/Headers")
+        .join(bridge)
+        .join(rel);
+    app_root.write_if_changed(&staged, rewritten.as_bytes())?;
+    Ok(staged)
+}
+
+fn write_bridge_modulemap(
+    app_root: &SafeOutputRoot,
+    bridge: &str,
+    headers: &[PathBuf],
+) -> Result<PathBuf, XdevError> {
+    let map_path = app_root
+        .path()
+        .join("Bridges")
+        .join(format!("{bridge}.modulemap"));
+    let mut body = format!("module {bridge} {{\n");
+    for header in headers {
+        let quoted = serde_json::to_string(&header.to_string_lossy())
+            .unwrap_or_else(|_| format!("\"{}\"", header.display()));
+        body.push_str("  header ");
+        body.push_str(&quoted);
+        body.push('\n');
+    }
+    body.push_str("  export *\n}\n");
+    app_root.write_if_changed(&map_path, body.as_bytes())?;
+    Ok(map_path)
+}
+
 fn write_swift_bridge_if_needed(
     app_root: &SafeOutputRoot,
     spec_base: &Path,
     spec: &PodSpec,
     target_name: &str,
     headers: &[String],
+    deps: &[String],
     swift_flags: &mut Vec<String>,
-) -> Result<Option<String>, XdevError> {
+) -> Result<Option<(String, Vec<String>)>, XdevError> {
     let mut importable = Vec::new();
     for rel in headers {
         if !is_swift_bridge_header_visible(spec, rel) {
@@ -3623,11 +3726,23 @@ fn write_swift_bridge_if_needed(
             && !header_imports_own_swift_header(&text, spec, target_name)
             && is_swift_importable_objc_header(&text)
         {
-            importable.push(abs);
+            importable.push((rel.as_str(), abs, text));
         }
     }
     if importable.is_empty() {
         return Ok(None);
+    }
+    let bridge = format!("{}_Bridge", sanitize_module_ident(target_name));
+    let mut header_paths = Vec::with_capacity(importable.len());
+    for (rel, abs, text) in &importable {
+        header_paths.push(stage_bridge_header_if_rewritten(
+            app_root,
+            &bridge,
+            Path::new(rel),
+            abs,
+            text,
+            deps,
+        )?);
     }
     let mut include_dirs = BTreeSet::new();
     include_dirs.insert(spec_base.to_path_buf());
@@ -3636,35 +3751,136 @@ fn write_swift_bridge_if_needed(
             include_dirs.insert(parent.to_path_buf());
         }
     }
-    for dir in extract_xcconfig_header_search_dirs(spec_base, spec) {
-        include_dirs.insert(dir);
-    }
+    include_dirs.extend(extract_xcconfig_header_search_dirs(spec_base, spec));
+
+    let map_path = write_bridge_modulemap(app_root, &bridge, &header_paths)?;
+    let mut bridge_flags = Vec::new();
     for dir in include_dirs {
-        swift_flags.push("-Xcc".to_owned());
-        swift_flags.push(format!("-I{}", dir.display()));
+        bridge_flags.push("-Xcc".to_owned());
+        bridge_flags.push(format!("-I{}", dir.display()));
     }
     for flag in extract_xcconfig_c_flags(spec) {
-        swift_flags.push("-Xcc".to_owned());
-        swift_flags.push(flag);
+        bridge_flags.push("-Xcc".to_owned());
+        bridge_flags.push(flag);
     }
-    let bridge = format!("{}_Bridge", sanitize_module_ident(target_name));
-    let map_path = app_root
-        .path()
-        .join("Bridges")
-        .join(format!("{bridge}.modulemap"));
-    let mut body = format!("module {bridge} {{\n");
-    for header in &importable {
-        let quoted = serde_json::to_string(&header.to_string_lossy())
-            .unwrap_or_else(|_| format!("\"{}\"", header.display()));
-        body.push_str("  header ");
-        body.push_str(&quoted);
-        body.push('\n');
+    bridge_flags.push("-Xcc".to_owned());
+    bridge_flags.push(format!("-fmodule-map-file={}", map_path.display()));
+    swift_flags.extend(bridge_flags.iter().cloned());
+    Ok(Some((bridge, bridge_flags)))
+}
+
+/// Propagates `<Dep>_Bridge` `-Xcc` search/modulemap flags transitively across Swift targets
+/// and onto `app_swift_flags` so explicit-module builds resolve upstream Swift bridge modules.
+pub fn propagate_swift_bridge_flags(merged: &mut GeneratedTargetSet) {
+    if merged.swift_bridge_flags.is_empty() {
+        return;
     }
-    body.push_str("  export *\n}\n");
-    app_root.write_if_changed(&map_path, body.as_bytes())?;
-    swift_flags.push("-Xcc".to_owned());
-    swift_flags.push(format!("-fmodule-map-file={}", map_path.display()));
-    Ok(Some(bridge))
+    for snippet in &mut merged.targets {
+        let Some(name) = extract_target_name(snippet) else {
+            continue;
+        };
+        let Some(deps) = merged.swift_target_deps.get(&name) else {
+            continue;
+        };
+        let extra = collect_transitive_bridge_flags(
+            deps,
+            &merged.swift_target_deps,
+            &merged.swift_bridge_flags,
+            Some(&name),
+        );
+        if !extra.is_empty() {
+            splice_target_swift_flags(snippet, &extra);
+        }
+    }
+    let app_extra = collect_transitive_bridge_flags(
+        &merged.app_dependencies,
+        &merged.swift_target_deps,
+        &merged.swift_bridge_flags,
+        None,
+    );
+    append_unique_xcc_flags(&mut merged.app_swift_flags, &app_extra);
+}
+
+fn collect_transitive_bridge_flags(
+    roots: &[String],
+    target_deps: &BTreeMap<String, Vec<String>>,
+    bridge_flags: &BTreeMap<String, Vec<String>>,
+    exclude_self: Option<&str>,
+) -> Vec<String> {
+    let mut queue: VecDeque<&str> = roots.iter().map(String::as_str).collect();
+    let mut visited = BTreeSet::new();
+    let mut out = Vec::new();
+    while let Some(dep) = queue.pop_front() {
+        if !visited.insert(dep) {
+            continue;
+        }
+        if exclude_self != Some(dep)
+            && let Some(flags) = bridge_flags.get(dep)
+        {
+            append_unique_xcc_flags(&mut out, flags);
+        }
+        if let Some(sub_deps) = target_deps.get(dep) {
+            for sub in sub_deps {
+                if !visited.contains(sub.as_str()) {
+                    queue.push_back(sub.as_str());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn has_xcc_arg(flags: &[String], target: &str) -> bool {
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        if flag == "-Xcc" && iter.next().is_some_and(|arg| arg == target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_unique_xcc_flags(dest: &mut Vec<String>, extra: &[String]) {
+    let mut iter = extra.iter();
+    while let Some(flag) = iter.next() {
+        if flag == "-Xcc" {
+            if let Some(arg) = iter.next()
+                && !has_xcc_arg(dest, arg)
+            {
+                dest.push("-Xcc".to_owned());
+                dest.push(arg.clone());
+            }
+        } else if !dest.iter().any(|existing| existing == flag) {
+            dest.push(flag.clone());
+        }
+    }
+}
+
+fn extract_target_name(snippet: &str) -> Option<String> {
+    let rest = snippet.strip_prefix(".target(name: ")?;
+    let (raw_name, _) = rest.split_once(", dependencies:")?;
+    serde_json::from_str(raw_name).ok()
+}
+
+fn splice_target_swift_flags(snippet: &mut String, extra: &[String]) {
+    let Some((before_settings, after_settings)) = snippet.split_once("swiftSettings: [") else {
+        return;
+    };
+    let Some((settings_prefix, after_unsafe)) = after_settings.split_once(".unsafeFlags(") else {
+        return;
+    };
+    let mut stream = serde_json::Deserializer::from_str(after_unsafe).into_iter::<Vec<String>>();
+    let Some(Ok(mut flags)) = stream.next() else {
+        return;
+    };
+    let Some(rest) = after_unsafe.get(stream.byte_offset()..) else {
+        return;
+    };
+    append_unique_xcc_flags(&mut flags, extra);
+    *snippet = format!(
+        "{before_settings}swiftSettings: [{settings_prefix}.unsafeFlags({}){rest}",
+        json_array(&flags),
+    );
 }
 
 fn header_imports_own_swift_header(text: &str, spec: &PodSpec, target_name: &str) -> bool {
@@ -6189,5 +6405,103 @@ mod tests {
         assert_eq!(menu_deps, vec!["EXDevMenu", "expo-dev-menu"]);
         assert_eq!(launcher_deps, vec!["EXDevLauncher", "expo-dev-launcher"]);
         assert_dev_client_alias_outputs(&h, &out);
+    }
+
+    fn assert_bridge_rewrite_and_propagation(
+        h: &PodFallbackHarness,
+        out: &GeneratedTargetSet,
+        parser_path: &Path,
+        parser_src: &str,
+    ) {
+        let staged_parser = h
+            .app_root
+            .path()
+            .join("Bridges/Headers/EXDevLauncher_Bridge/ios/EXDevLauncherManifestParser.h");
+        let staged_text = fs::read_to_string(&staged_parser).unwrap();
+        assert!(staged_text.contains("#if __has_include(\"EXManifests-Swift.h\")"));
+        assert!(staged_text.contains("#import \"EXManifests-Swift.h\""));
+        assert_eq!(fs::read_to_string(parser_path).unwrap(), parser_src);
+        let launcher_map = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Bridges/EXDevLauncher_Bridge.modulemap"),
+        )
+        .unwrap();
+        assert!(
+            launcher_map
+                .contains("Bridges/Headers/EXDevLauncher_Bridge/ios/EXDevLauncherManifestParser.h")
+        );
+
+        let launcher_swift = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"EXDevLauncher\""))
+            .unwrap();
+        assert!(launcher_swift.contains("Bridges/EXDevMenu_Bridge.modulemap"));
+        assert_eq!(
+            launcher_swift
+                .matches("Bridges/EXDevLauncher_Bridge.modulemap")
+                .count(),
+            1
+        );
+        let app_flags_joined = out.app_swift_flags.join(" ");
+        assert!(app_flags_joined.contains("Bridges/EXDevMenu_Bridge.modulemap"));
+        assert!(app_flags_joined.contains("Bridges/EXDevLauncher_Bridge.modulemap"));
+    }
+
+    #[test]
+    fn podspec_bridge_rewrites_swift_module_at_import_and_propagates_flags() {
+        let mut h = PodFallbackHarness::new(
+            &[
+                "expo-dev-menu-interface",
+                "expo-dev-menu",
+                "expo-dev-launcher",
+            ],
+            &[
+                "expo-dev-menu-interface",
+                "expo-dev-menu",
+                "expo-dev-launcher",
+                "EXManifests",
+            ],
+        );
+        let (iface_dir, menu_dir, launcher_dir) = setup_dev_client_alias_fixture(&h.project_dir);
+        let parser_src = "#import <Foundation/Foundation.h>\n@import EXManifests;\n@interface EXDevLauncherManifestParser : NSObject\n@end\n";
+        let parser_path = launcher_dir.join("ios/EXDevLauncherManifestParser.h");
+        fs::write(&parser_path, parser_src).unwrap();
+        let (expo_manifest, rn_manifest) =
+            build_dev_client_manifests(&iface_dir, &menu_dir, &launcher_dir);
+        let disc_ctx = PodAliasDiscoveryContext {
+            project_dir: &h.project_dir,
+            app_root: h.app_root.path(),
+            project_ios_dir: None,
+            ruby_bin: None,
+            autolinking_root: None,
+            configuration: BuildConfiguration::Debug,
+            installed_rn_packages: &h.installed,
+        };
+        h.pod_aliases =
+            discover_podspec_target_aliases(&disc_ctx, &expo_manifest, &rn_manifest).unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &launcher_dir,
+            &launcher_dir.join("expo-dev-launcher.podspec"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &menu_dir,
+            &menu_dir.join("ios/expo-dev-menu.podspec"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+        out.app_dependencies = vec!["EXDevLauncher".to_owned(), "EXDevMenu".to_owned()];
+        propagate_swift_bridge_flags(&mut out);
+        assert_bridge_rewrite_and_propagation(&h, &out, &parser_path, parser_src);
     }
 }

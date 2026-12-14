@@ -45,6 +45,7 @@ use crate::darwin_tools::build_swift_tool_path;
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, append_staged_pod_resource_bundles,
     collect_header_dirs, prepare_codegen_targets, prepare_rn_library_targets,
+    propagate_swift_bridge_flags,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
@@ -529,6 +530,13 @@ fn merge_bare_rn_targets(
     merged
         .pod_resource_bundles
         .extend(rn_targets.pod_resource_bundles);
+    merged
+        .swift_bridge_flags
+        .extend(rn_targets.swift_bridge_flags);
+    merged
+        .swift_target_deps
+        .extend(rn_targets.swift_target_deps);
+    propagate_swift_bridge_flags(&mut merged);
     Ok(merged)
 }
 

@@ -57,7 +57,7 @@ use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, PodAliasDiscoveryContext,
     append_staged_pod_resource_bundles, collect_header_dirs, discover_podspec_target_aliases,
     prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
-    prepare_rn_library_targets,
+    prepare_rn_library_targets, propagate_swift_bridge_flags,
 };
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
@@ -782,6 +782,7 @@ fn build_merged_expo_targets(
             ),
         ));
     }
+    propagate_swift_bridge_flags(&mut merged);
     Ok(merged)
 }
 
@@ -880,6 +881,23 @@ fn write_app_manifests(
         ),
         "-Xcc".to_owned(),
         "-Wno-incomplete-umbrella".to_owned(),
+        "-Xcc".to_owned(),
+        format!(
+            "-I{}",
+            app_root.path().join("Headers/SwiftInterop").display()
+        ),
+        "-Xcc".to_owned(),
+        format!(
+            "-I{}",
+            app_root
+                .path()
+                .join(".build/out/Intermediates.noindex")
+                .join(format!(
+                    "GeneratedModuleMaps-{}",
+                    target.platform_dir_suffix()
+                ))
+                .display()
+        ),
     ];
     if configuration == BuildConfiguration::Debug {
         app_swift_flags.push("-DEXPO_CONFIGURATION_DEBUG".to_owned());
@@ -2195,6 +2213,8 @@ fn merge_targets(dest: &mut GeneratedTargetSet, part: GeneratedTargetSet) {
     dest.app_swift_flags.extend(part.app_swift_flags);
     dest.pending_packages.extend(part.pending_packages);
     dest.pod_resource_bundles.extend(part.pod_resource_bundles);
+    dest.swift_bridge_flags.extend(part.swift_bridge_flags);
+    dest.swift_target_deps.extend(part.swift_target_deps);
 }
 
 fn insert_rel_binary(map: &mut BTreeMap<String, String>, base: &Path, name: &str, path: &Path) {
