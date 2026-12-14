@@ -41,13 +41,14 @@ pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
     cache_app_path, cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
-    configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
-    prepare_simulator_app_bundle, prepend_swift_path, require_bundle, reset_generated,
-    resolve_build_root, resolve_default_packager_host, resolve_excluded_expo_modules,
-    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run,
-    verify_rpath_for_target, xtool_configuration_flag,
+    compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
+    discover_configured_target, install_and_launch_app_with_hook, install_and_launch_on_simulator,
+    invalidate_stale_xcbuilddata, lock_build, prepare_simulator_app_bundle, prepend_swift_path,
+    record_xcbuilddata_stamp, require_bundle, reset_generated, resolve_build_root,
+    resolve_default_packager_host, resolve_excluded_expo_modules, resolve_linux_build_target,
+    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
+    run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
+    xtool_configuration_flag,
 };
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
@@ -1250,6 +1251,20 @@ fn compile_expo_jsi_xcframework(
         target,
     )?;
 
+    run_expo_jsi_swiftbuild(build_root, &pkg_dir, tc, config, target, env)?;
+
+    relink_expo_jsi_dylib(&pkg_dir, &products_dir, tc.sdk, target)?;
+    package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw, target)
+}
+
+fn run_expo_jsi_swiftbuild(
+    build_root: &SafeOutputRoot,
+    pkg_dir: &SafeOutputRoot,
+    tc: ExpoToolchain<'_>,
+    config: BuildConfiguration,
+    target: LinuxBuildTarget,
+    env: &EnvSnapshot,
+) -> Result<(), XdevError> {
     let toolset_bin = tc.sdk.bundle_root.join("toolset/bin");
     let combined_path = format!(
         "{}:{}:{}",
@@ -1263,12 +1278,17 @@ fn compile_expo_jsi_xcframework(
         env.xdev_exe.as_deref(),
     )?
     .unwrap_or_else(|| tc.sdk.bundle_root.join("Developer/Platforms"));
+    let extra_platforms_str = extra_platforms.to_string_lossy();
+    let cfg = xtool_configuration_flag(config);
+    let stamp_input = format!("{combined_path}\0{extra_platforms_str}");
+    let stamp = compute_xcbuilddata_stamp(&stamp_input, cfg, Some(target.triple()));
+    invalidate_stale_xcbuilddata(pkg_dir.path(), &stamp)?;
     run_checked_cmd(
         tc.swift_bin,
         &[
             "build",
             "--configuration",
-            xtool_configuration_flag(config),
+            cfg,
             "--build-system",
             "swiftbuild",
             "--triple",
@@ -1279,15 +1299,10 @@ fn compile_expo_jsi_xcframework(
         pkg_dir.path(),
         &[
             ("PATH", &combined_path),
-            (
-                "XCODE_EXTRA_PLATFORM_FOLDERS",
-                &extra_platforms.to_string_lossy(),
-            ),
+            ("XCODE_EXTRA_PLATFORM_FOLDERS", extra_platforms_str.as_ref()),
         ],
     )?;
-
-    relink_expo_jsi_dylib(&pkg_dir, &products_dir, tc.sdk, target)?;
-    package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw, target)
+    record_xcbuilddata_stamp(pkg_dir.path(), &stamp)
 }
 
 fn write_expo_jsi_modulemap(

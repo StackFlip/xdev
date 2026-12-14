@@ -348,6 +348,10 @@ fn write_swift_wrapper_shims(
     Ok(wrapper_root.path().to_path_buf())
 }
 
+fn path_contains_dir(path_env: &str, candidate: &Path) -> bool {
+    std::env::split_paths(path_env).any(|entry| entry == candidate)
+}
+
 /// Builds the isolated `PATH` for `xtool` / `SwiftBuild` subprocesses, materializing Darwin tool
 /// shims, an optional `Developer/Platforms` overlay, and `swift` / `swift-build` wrappers when
 /// an overlay or C++ include directory is configured.
@@ -360,6 +364,16 @@ pub fn build_swift_tool_path_with_options(
     opts: &SwiftToolPathOptions<'_>,
 ) -> Result<String, XdevError> {
     let mut base_path = prepend_swift_path(opts.swift_bin, opts.existing_path);
+    if let Some(sdk_root) = opts.darwin_sdk_root {
+        let toolset_bin = sdk_root.join("toolset/bin");
+        if toolset_bin.is_dir() && !path_contains_dir(&base_path, &toolset_bin) {
+            base_path = if base_path.is_empty() {
+                toolset_bin.display().to_string()
+            } else {
+                format!("{}:{base_path}", toolset_bin.display())
+            };
+        }
+    }
     let mut overlay_platforms = None;
     if let Some(exe) = opts.xdev_exe {
         let tools_dir = prepare_darwin_build_tool_shims(build_root, exe)?;
@@ -645,6 +659,7 @@ mod tests {
         let toolchains_clang =
             sdk_root.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/clang");
         fs::create_dir_all(&toolchains_clang).unwrap();
+        fs::create_dir_all(sdk_root.join("toolset/bin")).unwrap();
         fs::write(
             sdk_root.join("OpenAppleMacrosServer"),
             b"#!/bin/sh\nexit 0\n",
@@ -744,6 +759,11 @@ mod tests {
             "{}:",
             build_root.path().join("shims/swift").display()
         )));
+        let toolset_bin = sdk_root.join("toolset/bin");
+        assert!(swift_path.contains(&toolset_bin.display().to_string()));
+        let wrapper_script =
+            fs::read_to_string(build_root.path().join("shims/swift/swift")).unwrap();
+        assert!(wrapper_script.contains(&toolset_bin.display().to_string()));
         assert_eq!(
             fs::canonicalize(overlay_dev.join("Toolchains")).unwrap(),
             fs::canonicalize(sdk_root.join("Developer/Toolchains")).unwrap()

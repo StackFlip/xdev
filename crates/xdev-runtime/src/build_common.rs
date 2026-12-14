@@ -6,11 +6,12 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use plist::Value;
+use sha2::{Digest, Sha256};
 use xdev_core::codesign::adhoc_sign_app_bundle;
 use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
@@ -834,6 +835,132 @@ pub fn resolve_node_package_root(
     Ok(PathBuf::from(trimmed))
 }
 
+const XCBUILDDATA_STAMP_FILE: &str = ".xdev-platform-overlay-stamp";
+const MAX_SWIFT_WRAPPER_STAMP_BYTES: u64 = 16 * 1024;
+const MAX_XCBUILDDATA_STAMP_BYTES: u64 = 256;
+
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn non_symlink_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+}
+
+fn is_regular_non_symlink_file(path: &Path, max_bytes: u64) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= max_bytes
+    })
+}
+
+/// Computes a deterministic SHA-256 stamp capturing the effective `SwiftBuild` `PATH`, build
+/// configuration, target triple, and active `<wrapper_dir>/swift` wrapper contents.
+#[must_use]
+pub(crate) fn compute_xcbuilddata_stamp(
+    swift_path: &str,
+    cfg: &str,
+    triple: Option<&str>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"xdev-xcbuilddata-v1\0");
+    hasher.update(swift_path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(cfg.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(triple.unwrap_or("arm64-apple-ios").as_bytes());
+    hasher.update(b"\0");
+    if let Some(first_dir) = std::env::split_paths(swift_path).next() {
+        let wrapper = first_dir.join("swift");
+        if is_regular_non_symlink_file(&wrapper, MAX_SWIFT_WRAPPER_STAMP_BYTES)
+            && let Ok(bytes) = read_bounded_bytes(&wrapper, MAX_SWIFT_WRAPPER_STAMP_BYTES)
+        {
+            hasher.update(b"wrapper\0");
+            hasher.update(&bytes);
+        }
+    }
+    let digest = hasher.finalize();
+    format!("v1:{digest:x}\n")
+}
+
+/// Removes stale `SwiftBuild` `XCBuildData` and `manifest.pif` when the stamp is missing or
+/// differs from `expected_stamp`, leaving `.build/checkouts` and compiled objects intact.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if deleting stale non-symlink cache entries fails.
+pub(crate) fn invalidate_stale_xcbuilddata(
+    pkg_dir: &Path,
+    expected_stamp: &str,
+) -> Result<(), XdevError> {
+    let dot_build = pkg_dir.join(".build");
+    let out = dot_build.join("out");
+    let intermediates = out.join("Intermediates.noindex");
+    let xcbuilddata = intermediates.join("XCBuildData");
+    if !(non_symlink_dir(pkg_dir)
+        && non_symlink_dir(&dot_build)
+        && non_symlink_dir(&out)
+        && non_symlink_dir(&intermediates)
+        && non_symlink_dir(&xcbuilddata))
+    {
+        return Ok(());
+    }
+    let stamp_path = intermediates.join(XCBUILDDATA_STAMP_FILE);
+    if is_regular_non_symlink_file(&stamp_path, MAX_XCBUILDDATA_STAMP_BYTES)
+        && let Ok(existing) = read_bounded_bytes(&stamp_path, MAX_XCBUILDDATA_STAMP_BYTES)
+        && existing == expected_stamp.as_bytes()
+    {
+        return Ok(());
+    }
+    fs::remove_dir_all(&xcbuilddata).map_err(|err| XdevError::io(&xcbuilddata, &err))?;
+    let manifest_pif = dot_build.join("manifest.pif");
+    if is_regular_non_symlink_file(&manifest_pif, u64::MAX) {
+        fs::remove_file(&manifest_pif).map_err(|err| XdevError::io(&manifest_pif, &err))?;
+    }
+    if is_regular_non_symlink_file(&stamp_path, u64::MAX) {
+        fs::remove_file(&stamp_path).map_err(|err| XdevError::io(&stamp_path, &err))?;
+    }
+    Ok(())
+}
+
+/// Records `stamp` inside `<pkg_dir>/.build/out/Intermediates.noindex` after a successful build.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if writing the stamp file inside [`SafeOutputRoot`] fails.
+pub(crate) fn record_xcbuilddata_stamp(pkg_dir: &Path, stamp: &str) -> Result<(), XdevError> {
+    let dot_build = pkg_dir.join(".build");
+    let out = dot_build.join("out");
+    let intermediates = out.join("Intermediates.noindex");
+    if !(non_symlink_dir(pkg_dir)
+        && non_symlink_dir(&dot_build)
+        && non_symlink_dir(&out)
+        && non_symlink_dir(&intermediates))
+    {
+        return Ok(());
+    }
+    let root = SafeOutputRoot::open_or_create(&intermediates)?;
+    root.write_if_changed(Path::new(XCBUILDDATA_STAMP_FILE), stamp.as_bytes())?;
+    Ok(())
+}
+
+fn run_xtool_checked_with_stamp(
+    xtool_bin: &Path,
+    args: &[&str],
+    pkg_dir: &Path,
+    swift_path: &str,
+    cfg: &str,
+    triple: Option<&str>,
+) -> Result<(), XdevError> {
+    let stamp = compute_xcbuilddata_stamp(swift_path, cfg, triple);
+    invalidate_stale_xcbuilddata(pkg_dir, &stamp)?;
+    run_checked_cmd(xtool_bin, args, pkg_dir, &[("PATH", swift_path)])?;
+    record_xcbuilddata_stamp(pkg_dir, &stamp)
+}
+
 /// Runs `xtool dev build --configuration <debug|release> --sign` inside `pkg_dir`.
 ///
 /// # Errors
@@ -846,11 +973,13 @@ pub fn run_xtool_build_signed(
     config: BuildConfiguration,
 ) -> Result<(), XdevError> {
     let cfg = xtool_configuration_flag(config);
-    run_checked_cmd(
+    run_xtool_checked_with_stamp(
         xtool_bin,
         &["dev", "build", "--configuration", cfg, "--sign"],
         pkg_dir,
-        &[("PATH", swift_path)],
+        swift_path,
+        cfg,
+        None,
     )
 }
 
@@ -879,7 +1008,7 @@ pub fn run_xtool_dev_run(
         DeviceSelector::GenericBuildOnly => return Ok(()),
     }
 
-    run_checked_cmd(xtool_bin, &args, pkg_dir, &[("PATH", swift_path)])
+    run_xtool_checked_with_stamp(xtool_bin, &args, pkg_dir, swift_path, cfg, None)
 }
 
 /// Runs `xtool dev build --configuration <debug|release>` inside `pkg_dir`.
@@ -914,7 +1043,7 @@ pub fn run_xtool_build_for_triple(
         args.push("--triple");
         args.push(triple_str);
     }
-    run_checked_cmd(xtool_bin, &args, pkg_dir, &[("PATH", swift_path)])
+    run_xtool_checked_with_stamp(xtool_bin, &args, pkg_dir, swift_path, cfg, triple)
 }
 
 /// Installs an `.app` bundle or `.ipa` archive onto the selected device via `xtool install`.
@@ -2139,5 +2268,56 @@ mod tests {
             classify_xtool_launch_failure(b"", b"", Some(2)),
             UsbLaunchOutcome::FailedUnexpected("exit code 2".to_owned())
         );
+    }
+
+    #[test]
+    fn invalidates_stale_xcbuilddata_on_missing_or_changed_stamp_and_preserves_checkouts() {
+        let dir = TempDir::new().unwrap();
+        let pkg = dir.path().join("pkg");
+        let checkout_pkg = pkg.join(".build/checkouts/clerk-ios/Package.swift");
+        let manifest_pif = pkg.join(".build/manifest.pif");
+        let intermediates = pkg.join(".build/out/Intermediates.noindex");
+        let msgpack = intermediates.join("XCBuildData/old.xcbuilddata/description.msgpack");
+        let clerk_obj = intermediates.join("Clerk.build/obj.o");
+        for file in [&checkout_pkg, &manifest_pif, &msgpack, &clerk_obj] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"fixture").unwrap();
+        }
+
+        let shim_dir = dir.path().join("shims/swift");
+        fs::create_dir_all(&shim_dir).unwrap();
+        let swift_wrapper = shim_dir.join("swift");
+        fs::write(&swift_wrapper, b"#!/bin/sh\necho v1\n").unwrap();
+        let swift_path = format!("{}:/usr/bin", shim_dir.display());
+        let stamp_v1 = compute_xcbuilddata_stamp(&swift_path, "debug", None);
+
+        invalidate_stale_xcbuilddata(&pkg, &stamp_v1).unwrap();
+        assert!(!intermediates.join("XCBuildData").exists());
+        assert!(!manifest_pif.exists());
+        assert!(checkout_pkg.is_file());
+        assert!(clerk_obj.is_file());
+
+        fs::create_dir_all(msgpack.parent().unwrap()).unwrap();
+        fs::write(&msgpack, b"fresh").unwrap();
+        record_xcbuilddata_stamp(&pkg, &stamp_v1).unwrap();
+        invalidate_stale_xcbuilddata(&pkg, &stamp_v1).unwrap();
+        assert!(msgpack.is_file());
+
+        fs::write(&swift_wrapper, b"#!/bin/sh\necho v2\n").unwrap();
+        let stamp_v2 = compute_xcbuilddata_stamp(&swift_path, "debug", None);
+        assert_ne!(stamp_v1, stamp_v2);
+        invalidate_stale_xcbuilddata(&pkg, &stamp_v2).unwrap();
+        assert!(!intermediates.join("XCBuildData").exists());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-xcbuilddata");
+            fs::create_dir_all(&outside).unwrap();
+            let marker = outside.join("keep.txt");
+            fs::write(&marker, b"safe").unwrap();
+            std::os::unix::fs::symlink(&outside, intermediates.join("XCBuildData")).unwrap();
+            invalidate_stale_xcbuilddata(&pkg, &stamp_v2).unwrap();
+            assert!(marker.is_file());
+        }
     }
 }
