@@ -320,6 +320,9 @@ fn dispatch_linux_release_build(
         | ProjectKind::KotlinMultiplatform
         | ProjectKind::RustIos
         | ProjectKind::DotnetIos => run_ecosystem_release_build(kind, run_opts, probe, env),
+        ProjectKind::SwiftPackage if run_opts.project_dir.join("xtool.yml").is_file() => {
+            run_ecosystem_release_build(kind, run_opts, probe, env)
+        }
         ProjectKind::SwiftPackage => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             "pass --app-bundle <path.app> when packaging a standalone SwiftPackage release IPA",
@@ -334,6 +337,9 @@ fn run_ecosystem_release_build(
     env: &EnvSnapshot,
 ) -> Result<(String, Option<String>, PathBuf), XdevError> {
     let rep = match kind {
+        ProjectKind::SwiftPackage => {
+            crate::ecosystem::run_linux_swift_package_build(run_opts, probe, env)?
+        }
         ProjectKind::XcodeProject => {
             crate::ecosystem::run_linux_xcode_project_build(run_opts, probe, env, None)?
         }

@@ -17,8 +17,8 @@ use xdev_runtime::ecosystem::{
     plan_carthage_macos_passthrough, plan_cocoapods_macos_passthrough,
     plan_fastlane_macos_passthrough, plan_xcodebuild_macos_passthrough, run_carthage,
     run_cocoapods, run_fastlane, run_linux_dotnet_ios_build, run_linux_flutter_build,
-    run_linux_kmp_build, run_linux_rust_ios_build, run_linux_xcode_project_build,
-    run_xcodebuild_standin,
+    run_linux_kmp_build, run_linux_rust_ios_build, run_linux_swift_package_build,
+    run_linux_xcode_project_build, run_xcodebuild_standin,
 };
 use xdev_runtime::passthrough::{PassthroughInvocation, execute_passthrough};
 use xdev_runtime::toolchain::{EnvSnapshot, ToolchainProbe, probe_toolchain};
@@ -215,6 +215,7 @@ pub(crate) fn run_linux_ecosystem_run_ios(
     stderr: &mut dyn Write,
 ) -> u8 {
     let result = match kind {
+        ProjectKind::SwiftPackage => run_linux_swift_package_build(options, probe, ctx.env),
         ProjectKind::XcodeProject => {
             run_linux_xcode_project_build(options, probe, ctx.env, ctx.xdev_exe)
         }

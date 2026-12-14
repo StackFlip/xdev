@@ -27,10 +27,11 @@ use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::encode_xml_plist;
 
 use crate::build_common::{
-    LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, can_reuse_native_build_cache,
-    copy_app_bundle_to, default_fingerprint_context, install_and_launch_app,
-    install_and_launch_on_simulator, prepare_simulator_app_bundle, prepend_swift_path,
-    resolve_build_root, resolve_linux_build_target,
+    LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path, cache_matches_target,
+    can_reuse_native_build_cache, copy_app_bundle_to, default_fingerprint_context,
+    install_and_launch_app, install_and_launch_on_simulator, lock_build,
+    prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root,
+    resolve_linux_build_target, run_xtool_build_for_triple, validate_app_name,
 };
 use crate::passthrough::PassthroughInvocation;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, executable, remedy};
@@ -739,8 +740,283 @@ fn execute_swbuild_plan(
 }
 
 // ---------------------------------------------------------------------------
-// 5 New Framework Linux Builders
+// Linux framework builders
 // ---------------------------------------------------------------------------
+
+/// Builds a Swift package containing an `xtool.yml` iOS app manifest on Linux.
+///
+/// # Errors
+///
+/// Returns an error for an invalid manifest, missing tools, or a build, staging or install failure.
+pub fn run_linux_swift_package_build(
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<EcosystemBuildReport, XdevError> {
+    let project = &options.project_dir;
+    let manifest = XtoolManifest::read(project)?;
+    let yaml = &manifest.0;
+    let product = swift_product(project, yaml)?;
+    let should_install = should_install_device(options);
+    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let root = SafeOutputRoot::open_or_create(&resolve_build_root(project, env))?;
+    let _lock = lock_build(&root)?;
+    let req = EcosystemCacheRequest {
+        kind: ProjectKind::SwiftPackage,
+        options,
+        configuration: options.configuration,
+        target,
+        sim_install: sim_install.as_ref(),
+        build_root: root.path(),
+        shim_dir: &root.path().join("shims/xtool"),
+        xtool_manifest: Some(&manifest),
+        probe,
+        env,
+    };
+    let output = project.join("xtool");
+    if output.is_symlink() || output.join(format!("{product}.app")).is_symlink() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "refusing symlinked xtool output",
+        ));
+    }
+    if let Some(dest) = &options.output
+        && output.is_dir()
+    {
+        xdev_core::overlay::artifact_destination(&output, dest)?;
+    }
+    let cache_state = prepare_ecosystem_cache(&req)?;
+    if let Some(hit) = cache_state.hit_report {
+        return Ok(hit);
+    }
+    let (xtool, swift_path) = xtool_build_tools(probe, env)?;
+    run_xtool_build_for_triple(
+        xtool,
+        project,
+        &swift_path,
+        options.configuration,
+        target.is_simulator().then(|| target.triple()),
+    )?;
+    let source = locate_xtool_app(&output, &product)?;
+    if let Some(dest) = &options.output {
+        xdev_core::overlay::artifact_destination(&output, dest)?;
+    }
+    stage_swift_app(&req, cache_state, &source, xtool_scalar(yaml, "bundleID"))
+}
+
+fn stage_swift_app(
+    req: &EcosystemCacheRequest<'_>,
+    mut state: EcosystemCacheState,
+    source: &Path,
+    bundle_id: Option<&str>,
+) -> Result<EcosystemBuildReport, XdevError> {
+    let name = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| XdevError::new(ErrorCode::InvalidManifest, "invalid xtool app filename"))?;
+    let artifact_path = cache_app_path(req.build_root, &state.fingerprint, name)?;
+    copy_app_bundle_to(source, &artifact_path)?;
+    let bundle_identifier = resolve_bundle_id(&artifact_path, bundle_id);
+    let (audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &artifact_path,
+            app_name: name,
+            bundle_id_hint: Some(&bundle_identifier),
+            target: req.target,
+            sim_install: req.sim_install,
+        },
+        req.options,
+        req.probe,
+        req.env,
+    )?;
+    record_cache_if_app_bundle(
+        &mut state.cache,
+        &state.cache_path,
+        &state.fingerprint,
+        name,
+        Some(&bundle_identifier),
+        &artifact_path,
+        installed || req.target.is_simulator(),
+    )?;
+    Ok(make_ecosystem_report(
+        EcosystemReportMeta {
+            kind: req.kind,
+            app_name: name.to_owned(),
+            bundle_identifier: Some(bundle_identifier),
+            artifact_path,
+            fingerprint: state.fingerprint,
+            cache_hit: false,
+            shim_dir: req.shim_dir.to_path_buf(),
+            notes: Vec::new(),
+        },
+        req.target,
+        audit,
+        installed,
+        sim_out,
+    ))
+}
+
+/// Bounded app metadata that SwiftPM's native source fingerprint does not include.
+pub struct XtoolManifest(String);
+
+impl std::fmt::Debug for XtoolManifest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XtoolManifest").finish_non_exhaustive()
+    }
+}
+
+impl XtoolManifest {
+    /// Reads the project's regular `xtool.yml` without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for missing, unreadable, oversized or non-UTF-8 manifests.
+    pub fn read(project: &Path) -> Result<Self, XdevError> {
+        read_swift_manifest(&project.join("xtool.yml")).map(Self)
+    }
+
+    /// Binds the app build settings to the native source and target digest.
+    #[must_use]
+    pub fn fingerprint(&self, native: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let digest = Sha256::new()
+            .chain_update(native)
+            .chain_update(&self.0)
+            .finalize();
+        format!("{digest:x}")
+    }
+}
+
+fn read_swift_manifest(path: &Path) -> Result<String, XdevError> {
+    use rustix::fs::{Mode, OFlags, open};
+    const MANIFEST_BYTES_MAX: u64 = 1024 * 1024;
+    let invalid = || {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "{} must be a regular, non-symlink UTF-8 file of at most 1 MiB",
+                path.display()
+            ),
+        )
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match open(path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) if path.ends_with("xtool.yml") => {
+            return Err(
+                XdevError::new(ErrorCode::InvalidManifest, "missing xtool.yml").with_hint(
+                    "add xtool.yml to build a SwiftPackage as an iOS app with xtool dev build, \
+                     or run swift build for libraries",
+                ),
+            );
+        }
+        Err(rustix::io::Errno::LOOP) => return Err(invalid()),
+        Err(err) => return Err(XdevError::io(path, &err.into())),
+    };
+    let meta = file.metadata().map_err(|err| XdevError::io(path, &err))?;
+    if !meta.is_file() || meta.len() > MANIFEST_BYTES_MAX {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    file.take(MANIFEST_BYTES_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| XdevError::io(path, &err))?;
+    if bytes.len() as u64 > MANIFEST_BYTES_MAX {
+        return Err(invalid());
+    }
+    String::from_utf8(bytes).map_err(|_| invalid())
+}
+
+// Only top-level scalar hints are needed. xtool validates the full YAML document.
+fn xtool_scalar<'a>(yaml: &'a str, key: &str) -> Option<&'a str> {
+    let raw = yaml.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        (name.trim_end() == key).then(|| value.trim())
+    })?;
+    let value = match raw.chars().next()? {
+        quote @ ('"' | '\'') => raw.strip_prefix(quote)?.split_once(quote)?.0,
+        '#' => return None,
+        _ => raw
+            .split_once(" #")
+            .map_or(raw, |(value, _)| value.trim_end()),
+    };
+    (!value.is_empty()).then_some(value)
+}
+
+fn swift_package_name(text: &str) -> Option<&str> {
+    let (_, package) = text.split_once("Package(")?;
+    let (_, name) = package.split_once("name:")?;
+    let (name, _) = name.trim_start().strip_prefix('"')?.split_once('"')?;
+    (!name.is_empty()).then_some(name)
+}
+
+fn swift_product(project: &Path, yaml: &str) -> Result<String, XdevError> {
+    let name = if let Some(product) = xtool_scalar(yaml, "product") {
+        product.to_owned()
+    } else {
+        let manifest = read_swift_manifest(&project.join("Package.swift"))?;
+        let directory = project
+            .canonicalize()
+            .map_err(|err| XdevError::io(project, &err))?;
+        swift_package_name(&manifest)
+            .or_else(|| directory.file_name()?.to_str())
+            .ok_or_else(|| {
+                XdevError::new(ErrorCode::InvalidManifest, "missing Swift package name")
+            })?
+            .to_owned()
+    };
+    validate_app_name(&name)?;
+    Ok(name)
+}
+
+fn locate_xtool_app(output: &Path, product: &str) -> Result<PathBuf, XdevError> {
+    const ENTRIES_MAX: usize = 1024;
+    if output.is_symlink() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "refusing symlinked xtool output",
+        ));
+    }
+    let expected = output.join(format!("{product}.app"));
+    if expected.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        return Ok(expected);
+    }
+    let missing = || {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "xtool did not produce {} or a single .app directory",
+                expected.display()
+            ),
+        )
+        .with_hint("set product in xtool.yml to the app target name")
+    };
+    if !output.is_dir() {
+        return Err(missing());
+    }
+    let mut found = None;
+    let entries = fs::read_dir(output).map_err(|err| XdevError::io(output, &err))?;
+    for (index, entry) in entries.take(ENTRIES_MAX + 1).enumerate() {
+        if index == ENTRIES_MAX {
+            return Err(missing());
+        }
+        let entry = entry.map_err(|err| XdevError::io(output, &err))?;
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "app")
+            || !entry
+                .file_type()
+                .map_err(|err| XdevError::io(&path, &err))?
+                .is_dir()
+        {
+            continue;
+        }
+        if found.is_some() {
+            return Err(missing());
+        }
+        found = Some(path);
+    }
+    found.ok_or_else(missing)
+}
 
 /// Runs a Linux `SwiftBuild` build for [`ProjectKind::XcodeProject`].
 ///
@@ -766,6 +1042,7 @@ pub fn run_linux_xcode_project_build(
         sim_install: sim_install.as_ref(),
         build_root: &build_root,
         shim_dir: &build_root.join("shims/swiftbuild"),
+        xtool_manifest: None,
         probe,
         env,
     })?;
@@ -905,6 +1182,7 @@ pub fn run_linux_flutter_build(
         sim_install: sim_install.as_ref(),
         build_root: &build_root,
         shim_dir: &build_root.join("shims/flutter"),
+        xtool_manifest: None,
         probe,
         env,
     })?;
@@ -1240,6 +1518,7 @@ pub fn run_linux_rust_ios_build(
         sim_install: sim_install.as_ref(),
         build_root: &build_root,
         shim_dir: &shims.shim_dir,
+        xtool_manifest: None,
         probe,
         env,
     })?;
@@ -1917,6 +2196,7 @@ struct EcosystemCacheRequest<'a> {
     sim_install: Option<&'a SimInstallTarget>,
     build_root: &'a Path,
     shim_dir: &'a Path,
+    xtool_manifest: Option<&'a XtoolManifest>,
     probe: &'a ToolchainProbe,
     env: &'a EnvSnapshot,
 }
@@ -1982,11 +2262,17 @@ fn prepare_ecosystem_cache(
         req.probe,
         req.env,
     )?;
+    let fingerprint = match req.xtool_manifest {
+        Some(manifest) => manifest.fingerprint(&fingerprint),
+        None => fingerprint,
+    };
     let cache_path = req.build_root.join("fingerprint-cache.json");
     let cache = NativeBuildCache::load_or_empty(&cache_path)?;
     let need_signed = should_install_device(req.options) && !req.target.is_simulator();
     let hit_report = if can_reuse_native_build_cache(req.options)
         && let Some(hit) = cache.lookup_valid_for(&fingerprint, need_signed)
+        && (req.kind != ProjectKind::SwiftPackage
+            || cache_matches_target(hit, req.build_root, req.target))
     {
         Some(reuse_cached_ecosystem_build(
             req.kind,
@@ -2140,13 +2426,10 @@ fn audit_ecosystem_macho(
     Ok(report)
 }
 
-fn install_ecosystem_usb(
-    artifact_path: &Path,
-    bundle_id: &str,
-    options: &RunIosOptions,
-    probe: &ToolchainProbe,
+fn xtool_build_tools<'a>(
+    probe: &'a ToolchainProbe,
     env: &EnvSnapshot,
-) -> Result<(), XdevError> {
+) -> Result<(&'a Path, String), XdevError> {
     let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
         XdevError::new(ErrorCode::ProjectNotFound, "xtool not found on PATH")
             .with_hint(remedy::XTOOL)
@@ -2155,6 +2438,17 @@ fn install_ecosystem_usb(
         .swift_bin
         .as_deref()
         .map_or_else(|| env.path.clone(), |b| prepend_swift_path(b, &env.path));
+    Ok((xtool_bin, swift_path))
+}
+
+fn install_ecosystem_usb(
+    artifact_path: &Path,
+    bundle_id: &str,
+    options: &RunIosOptions,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<(), XdevError> {
+    let (xtool_bin, swift_path) = xtool_build_tools(probe, env)?;
     install_and_launch_app(
         xtool_bin,
         artifact_path,
@@ -2294,6 +2588,53 @@ mod tests {
 
     use super::*;
     use crate::toolchain::probe_toolchain;
+
+    #[test]
+    fn swift_package_reads_top_level_scalars_and_package_name() {
+        let yaml = "settings:\n  product: Nested\nproduct: 'My #App' # ignore\nbundleID: dev.test # note\n";
+        assert_eq!(xtool_scalar(yaml, "product"), Some("My #App"));
+        assert_eq!(xtool_scalar(yaml, "bundleID"), Some("dev.test"));
+        assert_eq!(xtool_scalar("product: # missing", "product"), None);
+        assert_eq!(xtool_scalar("product: \"Demo\"", "product"), Some("Demo"));
+        let swift = "// swift-tools-version: 6.0\nlet package = Package(\n name: \"Wave\",\n targets: [.target(name: \"Other\")])";
+        assert_eq!(swift_package_name(swift), Some("Wave"));
+        assert_eq!(
+            swift_package_name("let package = Package(name: variable)"),
+            None
+        );
+    }
+
+    #[test]
+    fn swift_package_prefers_product_then_manifest_name_then_directory() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("Fallback");
+        fs::create_dir(&project).unwrap();
+        let manifest = project.join("Package.swift");
+        fs::write(&manifest, r#"let package = Package(name: "Wave")"#).unwrap();
+        assert_eq!(swift_product(&project, "product: Tide").unwrap(), "Tide");
+        assert_eq!(swift_product(&project, "").unwrap(), "Wave");
+        fs::write(&manifest, "let package = Package(name: variable)").unwrap();
+        assert_eq!(swift_product(&project, "").unwrap(), "Fallback");
+    }
+
+    #[test]
+    fn swift_package_selects_only_unambiguous_app_directories() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        fs::write(root.join("File.app"), b"").unwrap();
+        assert!(locate_xtool_app(root, "Wave").is_err());
+        fs::create_dir(root.join("Solo.app")).unwrap();
+        assert_eq!(
+            locate_xtool_app(root, "Wave").unwrap(),
+            root.join("Solo.app")
+        );
+        fs::create_dir(root.join("Other.app")).unwrap();
+        assert!(locate_xtool_app(root, "Wave").is_err());
+        assert_eq!(
+            locate_xtool_app(root, "Other").unwrap(),
+            root.join("Other.app")
+        );
+    }
 
     #[test]
     fn probes_ecosystem_tools_and_writes_contained_shims() {

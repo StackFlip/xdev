@@ -638,6 +638,281 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn swift_package_fixture(env: &HermeticEnv) -> PathBuf {
+        let dir = env.root.path().join("Sample");
+        let mut device = minimal_arm64_macho().to_vec();
+        device
+            .get_mut(16..20)
+            .unwrap()
+            .copy_from_slice(&1_u32.to_le_bytes());
+        device
+            .get_mut(20..24)
+            .unwrap()
+            .copy_from_slice(&24_u32.to_le_bytes());
+        for word in [0x32_u32, 24, 2, 0, 0, 0] {
+            // LC_BUILD_VERSION for iOS
+            device.extend_from_slice(&word.to_le_bytes());
+        }
+        fs::write(&env.macho_fixture, device).unwrap();
+        fs::create_dir_all(dir.join("Sources")).unwrap();
+        fs::write(dir.join("Sources/main.swift"), "print(42)").unwrap();
+        fs::write(
+            dir.join("Package.swift"),
+            r#"let package = Package(name: "Wave")"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("xtool.yml"),
+            "product: 'Tide' # target\nbundleID: \"dev.example.tide\"\n",
+        )
+        .unwrap();
+        env.write_tool(
+            "xtool",
+            r#"#!/bin/sh
+set -eu
+case "$*" in
+  "dev build "*) ;;
+  *) exit 0 ;;
+esac
+test -f Package.swift
+echo "$*" >> builds.log
+app=xtool/Tide.app
+mkdir -p "$app"
+cp "$FIXTURE_MACHO" "$app/Tide"
+cat > "$app/Info.plist" <<'PLIST'
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.example.tide</string>
+<key>CFBundleExecutable</key><string>Tide</string>
+<key>CFBundleName</key><string>Tide</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>MinimumOSVersion</key><string>15.0</string>
+<key>UIDeviceFamily</key><array><integer>1</integer></array>
+</dict></plist>
+PLIST
+"#,
+        );
+        dir
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swift_package_device_stages_named_app_and_caches_per_manifest() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        fs::create_dir_all(dir.join("xtool/Other.app")).unwrap();
+        let args = [
+            "run:ios",
+            dir.to_str().unwrap(),
+            "--device",
+            "generic",
+            "--json",
+        ];
+        let first = run_json_ok(&env, &args);
+        assert_eq!(first["kind"], "swift_package");
+        assert_eq!(first["target_triple"], "arm64-apple-ios");
+        assert_eq!(first["installed"], false);
+        assert_eq!(first["app_name"], "Tide");
+        assert_eq!(first["bundle_identifier"], "dev.example.tide");
+        assert_eq!(first["rpath_audit"]["binaries_checked"], 1);
+        let app = Path::new(first["artifact_path"].as_str().unwrap());
+        assert!(app.starts_with(dir.join(".xdev/build")));
+        assert!(app.join("Tide").is_file());
+        assert_eq!(run_json_ok(&env, &args)["cache_hit"], true);
+        let fp = run_json_ok(&env, &["fingerprint", dir.to_str().unwrap(), "--json"]);
+        assert_eq!(fp["sha256"], first["fingerprint"]);
+        assert_eq!(fp["cache_hit"], true);
+        assert_eq!(
+            fs::read_to_string(dir.join("builds.log")).unwrap(),
+            "dev build --configuration debug\n"
+        );
+        fs::write(
+            dir.join("xtool.yml"),
+            "product: Tide\nbundleID: dev.example.new\n",
+        )
+        .unwrap();
+        let changed = run_json_ok(&env, &args);
+        assert_eq!(changed["cache_hit"], false);
+        assert_eq!(changed["bundle_identifier"], "dev.example.new");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swift_package_simulator_installs_staged_copy_and_launches() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let (simctl, log) = install_simctl_recorder(env.root.path());
+        let original = x86_64_macho_with_platform(7);
+        fs::write(&env.macho_fixture, &original).unwrap();
+        fs::write(dir.join("xtool.yml"), "version: 1\n").unwrap();
+        let result = run_sim_json_ok(
+            &env,
+            &simctl,
+            &[],
+            &[
+                "run:ios",
+                dir.to_str().unwrap(),
+                "--simulator",
+                "--arch",
+                "x86_64",
+                "--json",
+            ],
+        );
+        assert_eq!(result["target_triple"], "x86_64-apple-ios-simulator");
+        assert_eq!(result["simulator_pid"], 4242);
+        assert_eq!(result["installed"], true);
+        assert_eq!(result["app_name"], "Tide");
+        assert_eq!(result["rpath_audit"]["platform"], "ios_simulator");
+        assert_eq!(
+            fs::read_to_string(dir.join("builds.log")).unwrap(),
+            "dev build --configuration debug --triple x86_64-apple-ios-simulator\n"
+        );
+        let log = fs::read_to_string(log).unwrap();
+        let app = result["artifact_path"].as_str().unwrap();
+        let udid = "11111111-1111-4111-8111-111111111111";
+        assert!(log.contains(&format!("install {udid} {app}")));
+        assert!(log.contains(&format!("launch {udid} dev.example.tide")));
+        assert_eq!(fs::read(dir.join("xtool/Tide.app/Tide")).unwrap(), original);
+        assert_ne!(fs::read(Path::new(app).join("Tide")).unwrap(), original);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swift_package_release_packages_profile_without_changing_source() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let profile = dir.join("test.mobileprovision");
+        fs::write(&profile, b"synthetic profile").unwrap();
+        let report = run_json_ok(
+            &env,
+            &[
+                "build",
+                dir.to_str().unwrap(),
+                "--release",
+                "--profile",
+                profile.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(report["mode"], "packaged");
+        assert_eq!(report["validated"], true);
+        assert_eq!(report["uploaded"], false);
+        assert_eq!(report["bundle_identifier"], "dev.example.tide");
+        assert_eq!(
+            fs::read_to_string(dir.join("builds.log")).unwrap(),
+            "dev build --configuration release\n"
+        );
+        let ipa = Path::new(report["ipa_path"].as_str().unwrap());
+        assert!(ipa.ends_with("Tide.ipa"));
+        assert!(ipa.is_file());
+        let profile_entry = b"Payload/Tide.app/embedded.mobileprovision";
+        assert!(
+            fs::read(ipa)
+                .unwrap()
+                .windows(profile_entry.len())
+                .any(|entry| entry == profile_entry)
+        );
+        let app = Path::new(report["app_bundle_path"].as_str().unwrap());
+        assert!(!app.join("embedded.mobileprovision").exists());
+        assert!(!dir.join("xtool/Tide.app/embedded.mobileprovision").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swift_package_rejects_missing_symlink_and_invalid_manifests_before_build() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let manifest = dir.join("xtool.yml");
+        let run = [
+            "run:ios",
+            dir.to_str().unwrap(),
+            "--device",
+            "generic",
+            "--json",
+        ];
+        let release = ["build", dir.to_str().unwrap(), "--release", "--json"];
+        let fail = |args: &[&str]| -> Value {
+            let out = env.cmd(args);
+            assert!(!out.status.success());
+            assert_eq!(out.stderr, [] as [u8; 0]);
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        fs::rename(&manifest, dir.join("original")).unwrap();
+        let missing = fail(&run);
+        assert_eq!(missing["code"], "invalid_manifest");
+        let hint = missing["hint"].as_str().unwrap();
+        assert!(hint.contains("xtool.yml"));
+        assert!(hint.contains("swift build"));
+        assert!(
+            fail(&release)["message"]
+                .as_str()
+                .unwrap()
+                .contains("--app-bundle")
+        );
+        std::os::unix::fs::symlink("original", &manifest).unwrap();
+        assert_eq!(fail(&run)["code"], "invalid_manifest");
+        assert_eq!(fail(&release)["code"], "invalid_manifest");
+        fs::remove_file(&manifest).unwrap();
+        for bytes in [
+            vec![0xff],
+            vec![b'a'; 1024 * 1024 + 1],
+            b"product: ../Escape".to_vec(),
+        ] {
+            fs::write(&manifest, bytes).unwrap();
+            assert_eq!(fail(&run)["code"], "invalid_manifest");
+        }
+        assert!(!dir.join("builds.log").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swift_package_output_cannot_replace_xtool_app_even_on_cache_hit() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let export = dir.join("Export.app");
+        let source = dir.join("xtool/Tide.app");
+        let build = |output: &Path| {
+            env.cmd(&[
+                "run:ios",
+                dir.to_str().unwrap(),
+                "--device",
+                "generic",
+                "--output",
+                output.to_str().unwrap(),
+                "--json",
+            ])
+        };
+        let first = build(&export);
+        assert!(
+            first.status.success(),
+            "{}",
+            String::from_utf8_lossy(&first.stdout)
+        );
+        assert!(export.join("Tide").is_file());
+        fs::write(source.join("marker"), b"original").unwrap();
+        let denied = build(&source);
+        assert!(!denied.status.success());
+        assert!(source.join("marker").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn swift_package_missing_xtool_provides_install_command() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        fs::remove_file(env.bin_dir.join("xtool")).unwrap();
+        let out = first_run(&env, &dir)
+            .args(["run:ios", "--device", "generic", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(err["code"], "project_not_found");
+        assert_eq!(err["hint"], xdev_runtime::toolchain::remedy::XTOOL);
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn run_ios_linux_xcode_project_with_cache_hit() {
         let env = HermeticEnv::new();

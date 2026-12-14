@@ -569,10 +569,18 @@ fn run_fingerprint(
         Err(err) => return emit_error(&err, output_format, stdout, stderr),
     };
     let ctx = build_cli_fingerprint_context(project_dir, summary.kind, configuration, host, env);
-    let fp = match compute_native_fingerprint(project_dir, &ctx) {
+    let mut fp = match compute_native_fingerprint(project_dir, &ctx) {
         Ok(val) => val,
         Err(err) => return emit_error(&err, output_format, stdout, stderr),
     };
+    if summary.kind == ProjectKind::SwiftPackage && project_dir.join("xtool.yml").is_file() {
+        let manifest = match xdev_runtime::ecosystem::XtoolManifest::read(project_dir) {
+            Ok(manifest) => manifest,
+            Err(err) => return emit_error(&err, output_format, stdout, stderr),
+        };
+        fp.sha256 = manifest.fingerprint(&fp.sha256);
+        fp.files_hashed = fp.files_hashed.saturating_add(1);
+    }
     let cache_path = resolve_build_root(project_dir, env).join("fingerprint-cache.json");
     let cache_hit = NativeBuildCache::load_or_empty(&cache_path)
         .is_ok_and(|cache| cache.lookup_valid(&fp.sha256).is_some());
@@ -754,7 +762,14 @@ fn run_linux_ios_build_and_metro(
                 Err(err) => emit_error(&err, options.output_format, stdout, stderr),
             }
         }
-        _ => run_linux_non_metro_kind_build(summary.kind, options, probe, eco_ctx, stdout, stderr),
+        _ => cmd_ecosystem::run_linux_ecosystem_run_ios(
+            summary.kind,
+            options,
+            probe,
+            eco_ctx,
+            stdout,
+            stderr,
+        ),
     };
     if build_exit != EXIT_OK {
         return build_exit;
@@ -803,32 +818,6 @@ fn run_linux_metro_kind_build(
             ))
         }
         _ => Ok(EXIT_OK),
-    }
-}
-
-fn run_linux_non_metro_kind_build(
-    kind: ProjectKind,
-    options: &RunIosOptions,
-    probe: &ToolchainProbe,
-    eco_ctx: &cmd_ecosystem::ExecContext<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> u8 {
-    match kind {
-        ProjectKind::XcodeProject
-        | ProjectKind::Flutter
-        | ProjectKind::KotlinMultiplatform
-        | ProjectKind::RustIos
-        | ProjectKind::DotnetIos => cmd_ecosystem::run_linux_ecosystem_run_ios(
-            kind, options, probe, eco_ctx, stdout, stderr,
-        ),
-        _ => {
-            let err = XdevError::new(
-                ErrorCode::StageUnimplemented,
-                "Linux `run:ios` for standalone SwiftPackage workspaces is handled directly by `xtool dev build`",
-            ).with_hint("xtool dev build");
-            emit_error(&err, options.output_format, stdout, stderr)
-        }
     }
 }
 
