@@ -28,7 +28,7 @@ const PODSPEC_STDERR_BYTES_MAX: usize = 64 * 1024;
 /// Wall-clock deadline for Ruby `.podspec` evaluation.
 const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Schema version mixed into `.xdev/podspecs.lock.json` companion hashes.
-const PODSPEC_LOCK_SCHEMA: u32 = 1;
+const PODSPEC_LOCK_SCHEMA: u32 = 2;
 
 /// Minimal Ruby `Pod::Spec` DSL stub that evaluates a `.podspec` and emits normalized JSON.
 pub const RUBY_PODSPEC_STUB: &str = r"
@@ -61,6 +61,17 @@ def install_modules_dependencies(spec, *_args, **_kwargs)
 end
 def use_native_modules!(*_args); end
 def use_frameworks!(*_args); end
+
+class SPMManager
+  def dependency(spec, url:, requirement: nil, products: [])
+    return unless spec.respond_to?(:_add_spm_dependency)
+    spec._add_spm_dependency(url, requirement, products)
+  end
+end
+SPM = SPMManager.new unless defined?(SPM)
+def spm_dependency(spec, url:, requirement: nil, products: [])
+  SPM.dependency(spec, url: url, requirement: requirement, products: products)
+end
 
 module Pod
   VERSION = '1.16.2'
@@ -110,6 +121,7 @@ module Pod
       @xcconfig = {}
       @user_target_xcconfig = {}
       @dependencies = []
+      @spm_dependencies = []
       @resource_bundles = {}
       @subspecs = []
       @requires_arc = true
@@ -203,6 +215,20 @@ module Pod
       @attributes_hash['resource_bundles'] = @resource_bundles.dup
     end
     def dependency(dep_name, *_reqs); @dependencies << dep_name.to_s unless @dependencies.include?(dep_name.to_s); end
+    def _norm_spm_requirement(req)
+      return nil unless req.is_a?(Hash)
+      req.each_with_object({}) do |(k, v), acc|
+        acc[k.to_s] = v.to_s unless v.nil?
+      end
+    end
+    def _add_spm_dependency(url, requirement, products)
+      entry = {
+        url: url.to_s,
+        requirement: _norm_spm_requirement(requirement),
+        products: _arr(products).uniq
+      }
+      @spm_dependencies << entry unless @spm_dependencies.include?(entry)
+    end
     def swift_versions=(v); @swift_version = _arr(v).last; end
     def _discard_proxy
       dummy = Spec.allocate
@@ -244,6 +270,7 @@ module Pod
         xcconfig: @xcconfig,
         user_target_xcconfig: @user_target_xcconfig,
         dependencies: @dependencies.uniq,
+        spm_dependencies: @spm_dependencies,
         resource_bundles: @resource_bundles,
         subspecs: @subspecs.map(&:to_h)
       }
@@ -363,6 +390,42 @@ where
     Ok(out)
 }
 
+/// Version or ref constraint passed to React Native's `spm_dependency`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct PodspecSpmRequirement {
+    /// Constraint kind (`exactVersion`, `upToNextMajorVersion`, `upToNextMinorVersion`, `versionRange`, `branch`, `revision`).
+    #[serde(default)]
+    pub kind: String,
+    /// Exact version string (`kind == "exactVersion"`).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Minimum version constraint (`upToNextMajorVersion`, `upToNextMinorVersion`, `versionRange`).
+    #[serde(default, rename = "minimumVersion", alias = "minimum_version")]
+    pub minimum_version: Option<String>,
+    /// Maximum version constraint (`kind == "versionRange"`).
+    #[serde(default, rename = "maximumVersion", alias = "maximum_version")]
+    pub maximum_version: Option<String>,
+    /// Git branch name (`kind == "branch"`).
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Git commit revision (`kind == "revision"`).
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+/// Swift package dependency declared inside a `.podspec` via `spm_dependency`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct PodspecSpmDependency {
+    /// Repository URL or local SwiftPM package path.
+    pub url: String,
+    /// Optional version, branch, or revision requirement hash.
+    #[serde(default)]
+    pub requirement: Option<PodspecSpmRequirement>,
+    /// SwiftPM product names required from the package.
+    #[serde(default, deserialize_with = "de_string_or_vec")]
+    pub products: Vec<String>,
+}
+
 /// Normalized CocoaPods `.podspec` metadata returned by [`RUBY_PODSPEC_STUB`] or JSON/declarative parsing.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct PodSpec {
@@ -420,6 +483,9 @@ pub struct PodSpec {
     /// Pod dependency names (`s.dependency`).
     #[serde(default, deserialize_with = "de_dependencies")]
     pub dependencies: Vec<String>,
+    /// Swift package dependencies (`spm_dependency`).
+    #[serde(default)]
+    pub spm_dependencies: Vec<PodspecSpmDependency>,
     /// Resource bundle globs (`s.resource_bundles`).
     #[serde(default, deserialize_with = "de_resource_bundles")]
     pub resource_bundles: BTreeMap<String, Vec<String>>,
@@ -976,6 +1042,8 @@ fn contains_forbidden_ruby(line: &str) -> bool {
         "subspec",
         "test_spec",
         "app_spec",
+        "spm_dependency",
+        "SPM.",
         "Dir.",
         "Pathname",
     ];
@@ -1926,5 +1994,94 @@ end
         assert_eq!(parsed.name, "NitroModules");
         assert_eq!(parsed.version.as_deref(), Some("1.0.0-alpha.0"));
         assert_eq!(parsed.source_files, vec!["**/*.swift"]);
+    }
+
+    #[test]
+    fn evaluates_spm_dependency_podspec_and_round_trips_lockfile() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("app");
+        let pod_dir = proj.join("node_modules/clerk-expo/ios");
+        fs::create_dir_all(&pod_dir).unwrap();
+        let podspec = pod_dir.join("ClerkExpo.podspec");
+        let src = r"
+Pod::Spec.new do |s|
+  s.name = 'ClerkExpo'
+  s.version = '1.0.0'
+  s.swift_version = '5.10'
+  s.source_files = '*.swift'
+  s.dependency 'ExpoModulesCore'
+  if defined?(spm_dependency)
+    spm_dependency(
+      s,
+      url: 'https://github.com/clerk/clerk-ios.git',
+      requirement: { :kind => 'exactVersion', :version => '1.8.0' },
+      products: ['ClerkKit', 'ClerkKitUI']
+    )
+  else
+    raise 'ClerkExpo requires spm_dependency'
+  end
+  s.subspec 'Extra' do |sub|
+    sub.source_files = 'Extra/*.swift'
+    SPM.dependency(
+      sub,
+      url: 'https://github.com/example/helper.git',
+      requirement: { kind: 'upToNextMajorVersion', minimumVersion: '2.1.0' },
+      products: 'HelperKit'
+    )
+  end
+end
+";
+        fs::write(&podspec, src).unwrap();
+
+        assert!(try_parse_declarative_podspec(src, None).is_none());
+        assert!(try_parse_declarative_podspec(
+            "Pod::Spec.new do |s|\n  s.name = 'Simple'\n  spm_dependency(s, url: 'https://example.com/a.git', requirement: { :kind => 'branch', :branch => 'main' }, products: ['A'])\nend\n",
+            None,
+        ).is_none());
+
+        let ctx = PodspecResolveContext {
+            cache_dir: None,
+            project_dir: Some(&proj),
+            ios_dir: None,
+            ruby_bin: Some(Path::new("ruby")),
+            env_fingerprint: None,
+        };
+        let evaled = resolve_podspec(&podspec, &ctx).unwrap();
+        assert_eq!(evaled.name, "ClerkExpo");
+        assert_eq!(evaled.spm_dependencies.len(), 1);
+        assert_eq!(
+            evaled.spm_dependencies[0].url,
+            "https://github.com/clerk/clerk-ios.git"
+        );
+        assert_eq!(
+            evaled.spm_dependencies[0].products,
+            vec!["ClerkKit", "ClerkKitUI"]
+        );
+        let req = evaled.spm_dependencies[0].requirement.as_ref().unwrap();
+        assert_eq!(req.kind, "exactVersion");
+        assert_eq!(req.version.as_deref(), Some("1.8.0"));
+
+        assert_eq!(evaled.subspecs.len(), 1);
+        assert_eq!(evaled.subspecs[0].spm_dependencies.len(), 1);
+        assert_eq!(
+            evaled.subspecs[0].spm_dependencies[0].products,
+            vec!["HelperKit"]
+        );
+        let sub_req = evaled.subspecs[0].spm_dependencies[0]
+            .requirement
+            .as_ref()
+            .unwrap();
+        assert_eq!(sub_req.kind, "upToNextMajorVersion");
+        assert_eq!(sub_req.minimum_version.as_deref(), Some("2.1.0"));
+
+        let cached = resolve_podspec(
+            &podspec,
+            &PodspecResolveContext {
+                project_dir: Some(&proj),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cached, evaled);
     }
 }

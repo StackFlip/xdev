@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use xdev_core::autolinking::{
     ExpoAutolinkingManifest, ExpoModuleEntry, RnAutolinkingManifest, RnDependencyEntry,
 };
-use xdev_core::error::XdevError;
+use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::glob::matches_glob;
 use xdev_core::model::BuildConfiguration;
 use xdev_core::overlay::{
@@ -19,8 +19,8 @@ use xdev_core::overlay::{
     write_swift_interop_headers,
 };
 use xdev_core::podspec::{
-    DerivedPodTarget, DerivedTargetKind, PodSpec, PodspecResolveContext, plan_targets_from_podspec,
-    resolve_podspec,
+    DerivedPodTarget, DerivedTargetKind, PodSpec, PodspecResolveContext, PodspecSpmDependency,
+    PodspecSpmRequirement, plan_targets_from_podspec, resolve_podspec,
 };
 use xdev_core::spm_config::{
     SpmFileMapping, SpmPackageDep, SpmProduct, SpmTarget, read_spm_config, resolve_compiler_flags,
@@ -416,8 +416,177 @@ fn render_spm_package_clause(pkg: &SpmPackageDep) -> String {
 
 fn spm_package_slug(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
-    let last = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
     last.strip_suffix(".git").unwrap_or(last).to_owned()
+}
+
+fn is_remote_spm_url(url: &str) -> bool {
+    url.contains("://") || url.starts_with("git@")
+}
+
+fn validate_podspec_spm_url(url: &str) -> Result<(), XdevError> {
+    if url.is_empty()
+        || url.chars().any(char::is_control)
+        || (is_remote_spm_url(url) && url.chars().any(char::is_whitespace))
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "spm_dependency URL must be non-empty without whitespace or control characters",
+        ));
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        if rest.contains(['?', '#'])
+            || (authority.contains('@') && !(scheme == "ssh" && authority.starts_with("git@")))
+        {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "SwiftPM package URL must not contain credentials, queries, or fragments: {url}"
+                ),
+            ));
+        }
+    } else if url.starts_with("git@") && url.contains(['?', '#']) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("SwiftPM SSH package URL must not contain queries or fragments: {url}"),
+        ));
+    }
+    Ok(())
+}
+
+fn require_clean_spm_field<'a>(
+    url: &str,
+    field: &str,
+    raw: Option<&'a str>,
+) -> Result<&'a str, XdevError> {
+    if raw.is_some_and(|s| s.chars().any(char::is_control)) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("spm_dependency for '{url}' has control characters in '{field}'"),
+        ));
+    }
+    let val = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("spm_dependency for '{url}' is missing non-empty '{field}'"),
+            )
+        })?;
+    Ok(val)
+}
+
+fn next_minor_version(min_ver: &str) -> Option<String> {
+    let trimmed = min_ver.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = stripped.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next()?.parse().ok()?;
+    let next_minor = minor.checked_add(1)?;
+    Some(format!("{major}.{next_minor}.0"))
+}
+
+fn format_remote_spm_requirement(
+    url: &str,
+    req: &PodspecSpmRequirement,
+) -> Result<String, XdevError> {
+    match req.kind.trim() {
+        "exactVersion" => {
+            let ver = require_clean_spm_field(url, "version", req.version.as_deref())?;
+            Ok(format!(".package(url: {url:?}, exact: {ver:?})"))
+        }
+        "upToNextMajorVersion" => {
+            let min =
+                require_clean_spm_field(url, "minimumVersion", req.minimum_version.as_deref())?;
+            Ok(format!(".package(url: {url:?}, from: {min:?})"))
+        }
+        "upToNextMinorVersion" => {
+            let min =
+                require_clean_spm_field(url, "minimumVersion", req.minimum_version.as_deref())?;
+            Ok(match next_minor_version(min) {
+                Some(upper) => format!(".package(url: {url:?}, {min:?}..<{upper:?})"),
+                None => format!(".package(url: {url:?}, from: {min:?})"),
+            })
+        }
+        "versionRange" => {
+            let min =
+                require_clean_spm_field(url, "minimumVersion", req.minimum_version.as_deref())?;
+            let max =
+                require_clean_spm_field(url, "maximumVersion", req.maximum_version.as_deref())?;
+            Ok(format!(".package(url: {url:?}, {min:?}..<{max:?})"))
+        }
+        "branch" => {
+            let branch = require_clean_spm_field(url, "branch", req.branch.as_deref())?;
+            Ok(format!(".package(url: {url:?}, branch: {branch:?})"))
+        }
+        "revision" => {
+            let rev = require_clean_spm_field(url, "revision", req.revision.as_deref())?;
+            Ok(format!(".package(url: {url:?}, revision: {rev:?})"))
+        }
+        other => Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("unsupported spm_dependency requirement kind '{other}' for '{url}'"),
+        )),
+    }
+}
+
+fn render_podspec_spm_package_clause(
+    spec_base: &Path,
+    dep: &PodspecSpmDependency,
+) -> Result<(String, String), XdevError> {
+    if dep.url.chars().any(char::is_control) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "spm_dependency URL must not contain control characters",
+        ));
+    }
+    let url = dep.url.trim();
+    validate_podspec_spm_url(url)?;
+    if !is_remote_spm_url(url) {
+        let raw_path = Path::new(url);
+        let resolved = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            spec_base.join(raw_path)
+        };
+        let slug_source = if resolved.file_name().is_some_and(|n| n == "..") {
+            resolved.canonicalize().unwrap_or_else(|_| resolved.clone())
+        } else {
+            resolved.clone()
+        };
+        let slug = slug_source
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .ok_or_else(|| {
+                XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!("local spm_dependency path missing package directory name: {url}"),
+                )
+            })?;
+        return Ok((
+            format!(".package(path: {:?})", resolved.to_string_lossy()),
+            slug.to_owned(),
+        ));
+    }
+    let slug = spm_package_slug(url);
+    if slug.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("spm_dependency URL missing package slug: {url}"),
+        ));
+    }
+    let clause = match dep.requirement.as_ref() {
+        None => format!(".package(url: {url:?}, branch: \"main\")"),
+        Some(req) => format_remote_spm_requirement(url, req)?,
+    };
+    Ok((clause, slug))
 }
 
 /// Collects all unique subdirectories under `root` that contain at least one `.h` or `.hpp` file.
@@ -1651,6 +1820,7 @@ fn emit_standard_podspec_targets(
     is_expo_module: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
+    let remote_clauses = collect_podspec_remote_deps(spec_base, spec, out)?;
     let mut merged_c_flags = tokenize_compiler_flags(&spec.compiler_flags);
     merged_c_flags.extend(xcconfig_flags.iter().cloned());
     for derived_target in planned {
@@ -1663,6 +1833,7 @@ fn emit_standard_podspec_targets(
                 spec,
                 derived_target,
                 &deps,
+                &remote_clauses,
                 headers_dir,
                 is_expo_module,
                 false,
@@ -1676,7 +1847,7 @@ fn emit_standard_podspec_targets(
                     extra_flags: &merged_c_flags,
                     target: derived_target,
                     deps: &deps,
-                    remote_clauses: &[],
+                    remote_clauses: &remote_clauses,
                     headers_dir,
                     shared_dirs,
                     cxx_public_headers: None,
@@ -1750,7 +1921,7 @@ fn emit_nitro_three_stage_podspec_targets(
     {
         base_deps.push("NitroModules_Cxx".to_owned());
     }
-    let remote_clauses = collect_podspec_remote_deps(spec, out);
+    let remote_clauses = collect_podspec_remote_deps(spec_base, spec, out)?;
     let pub_headers = resolve_cxx_interop_public_headers(spec, &objc_t.headers);
     let mut merged_c_flags = tokenize_compiler_flags(&spec.compiler_flags);
     merged_c_flags.extend(xcconfig_flags.iter().cloned());
@@ -1793,15 +1964,60 @@ struct NitroStageConfig<'a> {
     is_expo_module: bool,
 }
 
-fn collect_podspec_remote_deps(spec: &PodSpec, out: &mut GeneratedTargetSet) -> Vec<String> {
+fn push_unique_clause(clauses: &mut Vec<String>, clause: &str) {
+    if !clauses.iter().any(|existing| existing == clause) {
+        clauses.push(clause.to_owned());
+    }
+}
+
+fn active_subspecs(spec: &PodSpec) -> impl Iterator<Item = &PodSpec> {
+    spec.subspecs.iter().filter(|sub| {
+        spec.default_subspecs.is_empty()
+            || spec
+                .default_subspecs
+                .iter()
+                .any(|d| d == &sub.name || d.ends_with(&format!("/{}", sub.name)))
+    })
+}
+
+fn collect_podspec_remote_deps(
+    spec_base: &Path,
+    spec: &PodSpec,
+    out: &mut GeneratedTargetSet,
+) -> Result<Vec<String>, XdevError> {
     let mut clauses = Vec::new();
     for dep_name in &spec.dependencies {
         if let Some(remote) = lookup_remote_spm_product(dep_name) {
             out.remote_packages.insert(remote.package_clause.to_owned());
-            clauses.push(remote.product_clause.to_owned());
+            push_unique_clause(&mut clauses, remote.product_clause);
         }
     }
-    clauses
+    for spm_dep in spec
+        .spm_dependencies
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.spm_dependencies.iter()))
+    {
+        let (package_clause, slug) = render_podspec_spm_package_clause(spec_base, spm_dep)?;
+        out.remote_packages.insert(package_clause);
+        for product in &spm_dep.products {
+            let trimmed = product.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.chars().any(char::is_control) {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!(
+                        "spm_dependency product name contains control chars for '{}'",
+                        spm_dep.url
+                    ),
+                ));
+            }
+            let clause = format!(".product(name: {trimmed:?}, package: {slug:?})");
+            push_unique_clause(&mut clauses, &clause);
+        }
+    }
+    Ok(clauses)
 }
 
 fn resolve_cxx_interop_public_headers(spec: &PodSpec, all_headers: &[String]) -> Vec<String> {
@@ -1876,6 +2092,7 @@ fn emit_nitro_cxx_and_swift_stages(
         stage.spec,
         &swift_target,
         &swift_deps,
+        stage.remote_clauses,
         stage.headers_dir,
         stage.is_expo_module,
         true,
@@ -1942,6 +2159,7 @@ fn emit_podspec_swift_target(
     spec: &PodSpec,
     target: &DerivedPodTarget,
     deps: &[String],
+    remote_clauses: &[String],
     headers_dir: &Path,
     is_expo_module: bool,
     cxx_interop: bool,
@@ -1994,7 +2212,7 @@ fn emit_podspec_swift_target(
     out.targets.push(format!(
         ".target(name: {:?}, dependencies: {}, swiftSettings: [{interop}.swiftLanguageMode(.v5), .unsafeFlags({})], linkerSettings: {})",
         target.name,
-        json_array(deps),
+        render_dependency_list(deps, remote_clauses),
         json_array(&swift_flags),
         render_linker_settings(&spec.frameworks, &spec.libraries, false),
     ));
@@ -3066,5 +3284,220 @@ mod tests {
                 .join("Sources/SomePod/native/ios/generated/build/generated/ios/ReactCodegen/Spec/Spec-generated.mm")
                 .exists()
         );
+    }
+
+    fn make_test_spm_dep(
+        url: &str,
+        kind: &str,
+        field: Option<(&str, &str)>,
+        products: &[&str],
+    ) -> PodspecSpmDependency {
+        let requirement = (!kind.is_empty()).then(|| {
+            let mut req = PodspecSpmRequirement {
+                kind: kind.to_owned(),
+                ..Default::default()
+            };
+            match field {
+                Some(("version", v)) => req.version = Some(v.to_owned()),
+                Some(("minimumVersion", v)) => req.minimum_version = Some(v.to_owned()),
+                Some(("branch", v)) => req.branch = Some(v.to_owned()),
+                Some(("revision", v)) => req.revision = Some(v.to_owned()),
+                _ => {}
+            }
+            req
+        });
+        PodspecSpmDependency {
+            url: url.to_owned(),
+            requirement,
+            products: products.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    fn assert_spm_case(
+        spec_base: &Path,
+        url: &str,
+        kind: &str,
+        field: Option<(&str, &str)>,
+        expected_clause: &str,
+        expected_slug: &str,
+    ) {
+        let dep = make_test_spm_dep(url, kind, field, &["Prod"]);
+        let (clause, slug) = render_podspec_spm_package_clause(spec_base, &dep).unwrap();
+        assert_eq!(clause, expected_clause);
+        assert_eq!(slug, expected_slug);
+    }
+
+    #[test]
+    fn collects_podspec_spm_dependencies_across_requirements() {
+        let dir = TempDir::new().unwrap();
+        let spec_base = dir.path().join("pkg/ios");
+        fs::create_dir_all(&spec_base).unwrap();
+        for (url, kind, field, expected, slug) in [
+            (
+                "https://github.com/clerk/clerk-ios.git",
+                "exactVersion",
+                Some(("version", "1.8.0")),
+                r#".package(url: "https://github.com/clerk/clerk-ios.git", exact: "1.8.0")"#,
+                "clerk-ios",
+            ),
+            (
+                "https://github.com/example/major.git",
+                "upToNextMajorVersion",
+                Some(("minimumVersion", "1.4.0")),
+                r#".package(url: "https://github.com/example/major.git", from: "1.4.0")"#,
+                "major",
+            ),
+            (
+                "https://github.com/example/minor.git",
+                "upToNextMinorVersion",
+                Some(("minimumVersion", "1.2.3")),
+                r#".package(url: "https://github.com/example/minor.git", "1.2.3"..<"1.3.0")"#,
+                "minor",
+            ),
+            (
+                "https://github.com/example/branched.git",
+                "branch",
+                Some(("branch", "release/v2")),
+                r#".package(url: "https://github.com/example/branched.git", branch: "release/v2")"#,
+                "branched",
+            ),
+            (
+                "https://github.com/example/pinned.git",
+                "revision",
+                Some(("revision", "0123456789abcdef")),
+                r#".package(url: "https://github.com/example/pinned.git", revision: "0123456789abcdef")"#,
+                "pinned",
+            ),
+        ] {
+            assert_spm_case(&spec_base, url, kind, field, expected, slug);
+        }
+    }
+
+    #[test]
+    fn collects_version_range_and_local_podspec_spm_dependencies() {
+        let dir = TempDir::new().unwrap();
+        let spec_base = dir.path().join("pkg/ios");
+        fs::create_dir_all(&spec_base).unwrap();
+        let mut range_dep = make_test_spm_dep(
+            "https://github.com/example/ranged.git",
+            "versionRange",
+            Some(("minimumVersion", "2.0.0")),
+            &["Ranged"],
+        );
+        if let Some(req) = range_dep.requirement.as_mut() {
+            req.maximum_version = Some("3.0.0".to_owned());
+        }
+        let (r_clause, r_slug) = render_podspec_spm_package_clause(&spec_base, &range_dep).unwrap();
+        assert_eq!(
+            r_clause,
+            r#".package(url: "https://github.com/example/ranged.git", "2.0.0"..<"3.0.0")"#
+        );
+        assert_eq!(r_slug, "ranged");
+        let local_clause = format!(
+            ".package(path: {:?})",
+            spec_base.join("../vendor/LocalKit").to_string_lossy()
+        );
+        assert_spm_case(
+            &spec_base,
+            "../vendor/LocalKit",
+            "",
+            None,
+            &local_clause,
+            "LocalKit",
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_podspec_spm_dependencies() {
+        let dir = TempDir::new().unwrap();
+        let spec_base = dir.path().join("pkg/ios");
+        fs::create_dir_all(&spec_base).unwrap();
+        for bad_dep in [
+            make_test_spm_dep("https://user:token@github.com/a/b.git", "", None, &["B"]),
+            make_test_spm_dep("https://github.com/a/b.git?foo=1", "", None, &["B"]),
+            make_test_spm_dep("https://github.com/a/b.git#frag", "", None, &["B"]),
+            make_test_spm_dep("https://github.com/a/b.git\n", "", None, &["B"]),
+            make_test_spm_dep("https://github.com/a/b.git", "unknownKind", None, &["B"]),
+        ] {
+            let err = render_podspec_spm_package_clause(&spec_base, &bad_dep).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidManifest);
+        }
+    }
+
+    fn setup_clerk_style_pod_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let project_dir = root.join("proj");
+        let pkg_root = project_dir.join("node_modules/@clerk/expo-native-components");
+        let ios_dir = pkg_root.join("ios");
+        fs::create_dir_all(&ios_dir).unwrap();
+        fs::write(pkg_root.join("package.json"), r#"{"version":"1.0.0"}"#).unwrap();
+        fs::write(
+            ios_dir.join("ClerkExpo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'ClerkExpo'\n  s.version = '1.0.0'\n  s.swift_version = '5.10'\n  s.dependency 'ExpoModulesCore'\n  spm_dependency(s, url: 'https://github.com/clerk/clerk-ios.git', requirement: { :kind => 'exactVersion', :version => '1.8.0' }, products: ['ClerkKit', 'ClerkKitUI'])\n  s.source_files = 'ClerkBridge.swift'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            ios_dir.join("ClerkBridge.swift"),
+            "import ClerkKit\nimport ClerkKitUI\npublic struct ClerkBridge {}\n",
+        )
+        .unwrap();
+        (project_dir, pkg_root, ios_dir)
+    }
+
+    #[test]
+    fn emit_podspec_fallback_propagates_clerk_style_swift_spm_dependency() {
+        let dir = TempDir::new().unwrap();
+        let (project_dir, pkg_root, ios_dir) = setup_clerk_style_pod_fixture(dir.path());
+        let (react_xcfw, deps_xcfw, hermes_xcfw) = setup_fake_frameworks(dir.path());
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&build_root, &react_xcfw).unwrap();
+        let app_root = build_root.open_subdir(Path::new("app")).unwrap();
+        let swift_cpp = dir.path().join("swift_inc");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_fw = CoreFrameworkPaths {
+            react: react_xcfw,
+            react_dependencies: deps_xcfw,
+            hermes: hermes_xcfw,
+            expo_jsi: None,
+            expo_core: Some(dir.path().join("ExpoModulesCore.xcframework")),
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let installed = BTreeSet::from(["@clerk/expo-native-components".to_owned()]);
+        let ctx = BuildContext {
+            project_dir: &project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_fw,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "88",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: None,
+            ruby_bin: Some(Path::new("ruby")),
+            platform_dir_suffix: "iphoneos",
+            installed_rn_packages: &installed,
+        };
+        let mut out = GeneratedTargetSet::default();
+        let deps = emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &ios_dir.join("ClerkExpo.podspec"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(deps, vec!["ClerkExpo"]);
+        assert!(out.remote_packages.contains(
+            r#".package(url: "https://github.com/clerk/clerk-ios.git", exact: "1.8.0")"#
+        ));
+        let target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ClerkExpo\""))
+            .unwrap();
+        assert!(target.contains(r#".product(name: "ClerkKit", package: "clerk-ios")"#));
+        assert!(target.contains(r#".product(name: "ClerkKitUI", package: "clerk-ios")"#));
     }
 }
