@@ -1475,6 +1475,23 @@ fn build_rust_info_plist(plan: &RustIosBuildPlan) -> Result<Vec<u8>, XdevError> 
         "CFBundlePackageType".to_owned(),
         plist::Value::String("APPL".to_owned()),
     );
+    dict.insert("LSRequiresIPhoneOS".to_owned(), plist::Value::Boolean(true));
+    dict.insert(
+        "UIDeviceFamily".to_owned(),
+        plist::Value::Array(vec![
+            plist::Value::Integer(1.into()),
+            plist::Value::Integer(2.into()),
+        ]),
+    );
+    let platform_name = if plan.target_triple == "aarch64-apple-ios" {
+        "iPhoneOS"
+    } else {
+        "iPhoneSimulator"
+    };
+    dict.insert(
+        "CFBundleSupportedPlatforms".to_owned(),
+        plist::Value::Array(vec![plist::Value::String(platform_name.to_owned())]),
+    );
     dict.insert(
         "MinimumOSVersion".to_owned(),
         plist::Value::String(plan.min_ios.clone()),
@@ -1484,35 +1501,39 @@ fn build_rust_info_plist(plan: &RustIosBuildPlan) -> Result<Vec<u8>, XdevError> 
         plist::Value::Dictionary(plist::Dictionary::new()),
     );
     if let Some(delegate) = &plan.scene_delegate_class {
-        let mut cfg = plist::Dictionary::new();
-        cfg.insert(
-            "UISceneConfigurationName".to_owned(),
-            plist::Value::String("Default Configuration".to_owned()),
-        );
-        cfg.insert(
-            "UISceneDelegateClassName".to_owned(),
-            plist::Value::String(delegate.clone()),
-        );
-        let mut roles = plist::Dictionary::new();
-        roles.insert(
-            "UIWindowSceneSessionRoleApplication".to_owned(),
-            plist::Value::Array(vec![plist::Value::Dictionary(cfg)]),
-        );
-        let mut manifest = plist::Dictionary::new();
-        manifest.insert(
-            "UIApplicationSupportsMultipleScenes".to_owned(),
-            plist::Value::Boolean(false),
-        );
-        manifest.insert(
-            "UISceneConfigurations".to_owned(),
-            plist::Value::Dictionary(roles),
-        );
-        dict.insert(
-            "UIApplicationSceneManifest".to_owned(),
-            plist::Value::Dictionary(manifest),
-        );
+        insert_rust_scene_manifest(&mut dict, delegate);
     }
     encode_xml_plist(&plist::Value::Dictionary(dict))
+}
+
+fn insert_rust_scene_manifest(dict: &mut plist::Dictionary, delegate: &str) {
+    let mut cfg = plist::Dictionary::new();
+    cfg.insert(
+        "UISceneConfigurationName".to_owned(),
+        plist::Value::String("Default Configuration".to_owned()),
+    );
+    cfg.insert(
+        "UISceneDelegateClassName".to_owned(),
+        plist::Value::String(delegate.to_owned()),
+    );
+    let mut roles = plist::Dictionary::new();
+    roles.insert(
+        "UIWindowSceneSessionRoleApplication".to_owned(),
+        plist::Value::Array(vec![plist::Value::Dictionary(cfg)]),
+    );
+    let mut manifest = plist::Dictionary::new();
+    manifest.insert(
+        "UIApplicationSupportsMultipleScenes".to_owned(),
+        plist::Value::Boolean(false),
+    );
+    manifest.insert(
+        "UISceneConfigurations".to_owned(),
+        plist::Value::Dictionary(roles),
+    );
+    dict.insert(
+        "UIApplicationSceneManifest".to_owned(),
+        plist::Value::Dictionary(manifest),
+    );
 }
 
 /// Runs the Linux `.NET` for `iOS` builder (`NativeAOT` / `PublishAot=true` enforced).
@@ -2538,5 +2559,91 @@ mod tests {
             locate_built_app_bundle_for_target(&search, LinuxBuildTarget::DeviceArm64),
             Some(dev_app)
         );
+    }
+
+    fn make_test_rust_plan(target_triple: &str, scene: Option<&str>) -> RustIosBuildPlan {
+        use std::collections::BTreeMap;
+        use xdev_core::ecosystem::RustIosFramework;
+
+        RustIosBuildPlan {
+            framework: RustIosFramework::GenericCargo,
+            crate_dir: PathBuf::from("crate"),
+            manifest_path: PathBuf::from("crate/Cargo.toml"),
+            package_name: "demo_ios".to_owned(),
+            display_name: "DemoIos".to_owned(),
+            bundle_identifier: "com.example.demo-ios".to_owned(),
+            version: "0.2.0".to_owned(),
+            min_ios: "16.0".to_owned(),
+            target_triple: target_triple.to_owned(),
+            configuration: BuildConfiguration::Release,
+            needs_staticlib_entry: false,
+            needs_scene_adapter: scene.is_some(),
+            scene_delegate_class: scene.map(str::to_owned),
+            resources: Vec::new(),
+            cargo_args: Vec::new(),
+            darwin_env: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn rust_info_plist_includes_required_release_keys_and_platform_tags() {
+        use std::io::Cursor;
+
+        let dev_bytes = build_rust_info_plist(&make_test_rust_plan(
+            "aarch64-apple-ios",
+            Some("RustSceneAdapter"),
+        ))
+        .unwrap();
+        let dev_val = plist::Value::from_reader_xml(Cursor::new(&dev_bytes)).unwrap();
+        let dev_dict = dev_val.as_dictionary().unwrap();
+        for (key, expected) in [
+            ("CFBundleIdentifier", "com.example.demo-ios"),
+            ("CFBundleVersion", "1"),
+            ("CFBundleShortVersionString", "0.2.0"),
+            ("CFBundleExecutable", "DemoIos"),
+            ("MinimumOSVersion", "16.0"),
+        ] {
+            let actual = dev_dict.get(key).and_then(plist::Value::as_string);
+            assert_eq!(actual, Some(expected), "mismatch for key {key}");
+        }
+        assert_eq!(
+            dev_dict
+                .get("LSRequiresIPhoneOS")
+                .and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+        let families: Vec<i64> = dev_dict
+            .get("UIDeviceFamily")
+            .and_then(plist::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_signed_integer)
+            .collect();
+        assert_eq!(families, vec![1, 2]);
+        let dev_platforms: Vec<&str> = dev_dict
+            .get("CFBundleSupportedPlatforms")
+            .and_then(plist::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_string)
+            .collect();
+        assert_eq!(dev_platforms, vec!["iPhoneOS"]);
+        assert!(dev_dict.contains_key("UIApplicationSceneManifest"));
+
+        // Negative space: simulator target reports iPhoneSimulator (not iPhoneOS) and omits
+        // scene manifest when scene_delegate_class is None.
+        let sim_bytes =
+            build_rust_info_plist(&make_test_rust_plan("x86_64-apple-ios", None)).unwrap();
+        let sim_val = plist::Value::from_reader_xml(Cursor::new(&sim_bytes)).unwrap();
+        let sim_dict = sim_val.as_dictionary().unwrap();
+        let sim_platforms: Vec<&str> = sim_dict
+            .get("CFBundleSupportedPlatforms")
+            .and_then(plist::Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_string)
+            .collect();
+        assert_eq!(sim_platforms, vec!["iPhoneSimulator"]);
+        assert!(!sim_dict.contains_key("UIApplicationSceneManifest"));
     }
 }
