@@ -757,6 +757,7 @@ fn build_merged_expo_targets(
         installed_rn_packages: &installed_rn_packages,
         installed_pod_names: &installed_pod_names,
         pod_target_aliases: &pod_target_aliases,
+        darwin_sdk_version: Some(tc.sdk.sdk_version.as_str()),
     };
 
     let mut merged = GeneratedTargetSet::default();

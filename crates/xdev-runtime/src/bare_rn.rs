@@ -256,6 +256,10 @@ pub fn run_linux_bare_rn_build_with_hook(
         swift_cpp_inc,
         xtool_bin,
         probe.ruby_bin.as_deref(),
+        probe
+            .darwin_sdk
+            .as_ref()
+            .map(|sdk| sdk.sdk_version.as_str()),
         &node_bin,
         &swift_path,
         should_install,
@@ -282,6 +286,7 @@ fn build_and_record_bare_rn(
     swift_cpp_inc: &Path,
     xtool_bin: &Path,
     ruby_bin: Option<&Path>,
+    darwin_sdk_version: Option<&str>,
     node_bin: &Path,
     swift_path: &str,
     should_install: bool,
@@ -345,6 +350,7 @@ fn build_and_record_bare_rn(
         fingerprint,
         swift_cpp_inc,
         ruby_bin,
+        darwin_sdk_version,
         xtool_bin,
         swift_path,
         &rn_minor,
@@ -377,6 +383,7 @@ fn assemble_and_build_bare_rn(
     fingerprint: &str,
     swift_cpp_inc: &Path,
     ruby_bin: Option<&Path>,
+    darwin_sdk_version: Option<&str>,
     xtool_bin: &Path,
     swift_path: &str,
     rn_minor: &str,
@@ -424,6 +431,7 @@ fn assemble_and_build_bare_rn(
         installed_rn_packages: &installed_rn_packages,
         installed_pod_names: &installed_pod_names,
         pod_target_aliases: &BTreeMap::new(),
+        darwin_sdk_version,
     };
 
     let nitro_modules = stage_bare_rn_package(
