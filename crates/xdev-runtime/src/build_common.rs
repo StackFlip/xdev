@@ -183,14 +183,70 @@ pub struct SimLaunchOutcome {
 
 /// Returns `true` when `main.jsbundle` should be exported and embedded in the app bundle.
 ///
-/// Live-Metro Debug simulator builds skip embedding a stale `__DEV__` `main.jsbundle` so
-/// `RCTBundleURLProvider` never falls back to a broken `file://` `__DEV__` bundle on startup;
-/// Release, `--no-bundler`, and physical USB device builds keep full embedded bundles.
+/// Live-Metro Debug builds skip embedding a stale `__DEV__` `main.jsbundle` on both simulator
+/// and physical USB targets so `RCTBundleURLProvider` and `EXDevLauncher` never fall back to a
+/// broken or standalone local bundle on startup; Release and `--no-bundler` builds keep full
+/// embedded bundles.
 #[must_use]
-pub const fn should_embed_js_bundle(options: &RunIosOptions, target: LinuxBuildTarget) -> bool {
-    !(target.is_simulator()
-        && matches!(options.configuration, BuildConfiguration::Debug)
+pub const fn should_embed_js_bundle(options: &RunIosOptions, _target: LinuxBuildTarget) -> bool {
+    !(matches!(options.configuration, BuildConfiguration::Debug)
         && matches!(options.bundler, BundlerPolicy::Start))
+}
+
+#[must_use]
+pub(crate) fn format_dev_server_http_url(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("http://[{trimmed}]:{port}")
+    } else {
+        format!("http://{trimmed}:{port}")
+    }
+}
+
+#[must_use]
+pub(crate) fn live_metro_default_url(
+    options: &RunIosOptions,
+    target: LinuxBuildTarget,
+    packager_host: Option<&str>,
+) -> Option<String> {
+    if should_embed_js_bundle(options, target) {
+        return None;
+    }
+    let host = packager_host?.trim();
+    (!host.is_empty()).then(|| format_dev_server_http_url(host, options.port))
+}
+
+const MAX_CACHE_INFO_PLIST_BYTES: u64 = 4 * 1024 * 1024;
+
+#[must_use]
+pub(crate) fn cache_matches_live_metro_policy(
+    app_bundle_path: &Path,
+    embed_js_bundle: bool,
+    expected_default_launcher_url: Option<&str>,
+) -> bool {
+    if embed_js_bundle {
+        return true;
+    }
+    if app_bundle_path.join("main.jsbundle").exists() {
+        return false;
+    }
+    let Some(expected_url) = expected_default_launcher_url else {
+        return true;
+    };
+    let plist_path = app_bundle_path.join("Info.plist");
+    if !is_regular_non_symlink_file(&plist_path, MAX_CACHE_INFO_PLIST_BYTES) {
+        return false;
+    }
+    let Ok(bytes) = read_bounded_bytes(&plist_path, MAX_CACHE_INFO_PLIST_BYTES) else {
+        return false;
+    };
+    let Ok(val) = plist::from_bytes::<Value>(&bytes) else {
+        return false;
+    };
+    val.as_dictionary()
+        .and_then(|dict| dict.get("DEV_CLIENT_DEFAULT_LAUNCHER_URL"))
+        .and_then(Value::as_string)
+        == Some(expected_url)
 }
 
 /// Resolves the target Apple build slice (`DeviceArm64`, `SimulatorX86_64`, or `SimulatorArm64`)
@@ -1304,6 +1360,38 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+pub(crate) fn launch_installed_usb_app_quiet(
+    xtool_bin: &Path,
+    artifact_path: &Path,
+    bundle_identifier: &str,
+    device: &DeviceSelector,
+    swift_path: &str,
+    launch_args: &[&str],
+) {
+    let launch_bundle_id = resolve_launch_bundle_identifier(artifact_path, bundle_identifier);
+    match try_xtool_launch_quiet(
+        xtool_bin,
+        &launch_bundle_id,
+        device,
+        swift_path,
+        launch_args,
+    ) {
+        UsbLaunchOutcome::Launched => {}
+        UsbLaunchOutcome::UnavailableExpected => {
+            drop(writeln!(
+                std::io::stderr(),
+                "note: installed on device; open the app on your device (automatic USB launch unavailable)"
+            ));
+        }
+        UsbLaunchOutcome::FailedUnexpected(detail) => {
+            drop(writeln!(
+                std::io::stderr(),
+                "warning: installed on device, but automatic USB launch failed ({detail}); open the app on your device"
+            ));
+        }
+    }
+}
+
 /// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and attempts to launch
 /// `bundle_identifier`.
 ///
@@ -1333,31 +1421,14 @@ pub fn install_and_launch_app_with_hook(
                 if let Some(hook) = before_launch {
                     hook()?;
                 }
-                let launch_bundle_id =
-                    resolve_launch_bundle_identifier(artifact_path, bundle_identifier);
-                match try_xtool_launch_quiet(
+                launch_installed_usb_app_quiet(
                     xtool_bin,
-                    &launch_bundle_id,
+                    artifact_path,
+                    bundle_identifier,
                     device,
                     swift_path,
                     launch_args,
-                ) {
-                    UsbLaunchOutcome::Launched => {}
-                    UsbLaunchOutcome::UnavailableExpected => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "note: installed on device; open the app on your device (automatic USB launch unavailable)"
-                        )
-                        .ok();
-                    }
-                    UsbLaunchOutcome::FailedUnexpected(detail) => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "warning: installed on device, but automatic USB launch failed ({detail}); open the app on your device"
-                        )
-                        .ok();
-                    }
-                }
+                );
                 return Ok(());
             }
             Err(err) => last_err = Some(err),
@@ -2488,5 +2559,68 @@ mod tests {
             .unwrap();
         assert!(fresh_db.is_file());
         assert!(stamp_file.is_file());
+    }
+
+    #[test]
+    fn format_dev_server_http_url_formats_ipv4_hostname_and_ipv6() {
+        assert_eq!(
+            format_dev_server_http_url("192.168.10.210", 8081),
+            "http://192.168.10.210:8081"
+        );
+        assert_eq!(
+            format_dev_server_http_url("  devbox.local  ", 8082),
+            "http://devbox.local:8082"
+        );
+        assert_eq!(format_dev_server_http_url("::1", 8081), "http://[::1]:8081");
+        assert_eq!(
+            format_dev_server_http_url("[fd00::1]", 8081),
+            "http://[fd00::1]:8081"
+        );
+    }
+
+    #[test]
+    fn cache_matches_live_metro_policy_validates_bundle_absence_and_default_url() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let plist_path = app_dir.join("Info.plist");
+        let stale_bundle = app_dir.join("main.jsbundle");
+        fs::write(&stale_bundle, b"// stale").unwrap();
+        fs::write(
+            &plist_path,
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>dev.demo</string></dict></plist>",
+        )
+        .unwrap();
+
+        assert!(cache_matches_live_metro_policy(&app_dir, true, None));
+        assert!(!cache_matches_live_metro_policy(
+            &app_dir,
+            false,
+            Some("http://192.168.1.10:8081")
+        ));
+
+        fs::remove_file(&stale_bundle).unwrap();
+        assert!(!cache_matches_live_metro_policy(
+            &app_dir,
+            false,
+            Some("http://192.168.1.10:8081")
+        ));
+        assert!(cache_matches_live_metro_policy(&app_dir, false, None));
+
+        fs::write(
+            &plist_path,
+            "<plist version=\"1.0\"><dict><key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key><string>http://192.168.1.99:8081</string></dict></plist>",
+        )
+        .unwrap();
+        assert!(!cache_matches_live_metro_policy(
+            &app_dir,
+            false,
+            Some("http://192.168.1.10:8081")
+        ));
+        assert!(cache_matches_live_metro_policy(
+            &app_dir,
+            false,
+            Some("http://192.168.1.99:8081")
+        ));
     }
 }

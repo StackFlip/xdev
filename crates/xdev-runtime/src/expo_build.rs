@@ -40,11 +40,12 @@ use crate::artifacts::{
 pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
-    cache_app_path, cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
-    compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
-    discover_configured_target, ensure_build_nofile_limit, has_xcbuilddata_dir,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator,
-    invalidate_stale_xcbuilddata, lock_build, prepare_simulator_app_bundle, prepend_swift_path,
+    cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
+    can_reuse_native_build_cache, capture_checked_cmd, compute_xcbuilddata_stamp,
+    configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
+    ensure_build_nofile_limit, has_xcbuilddata_dir, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, launch_installed_usb_app_quiet,
+    live_metro_default_url, lock_build, prepare_simulator_app_bundle, prepend_swift_path,
     record_xcbuilddata_stamp, require_bundle, reset_generated, resolve_build_root,
     resolve_default_packager_host, resolve_excluded_expo_modules, resolve_linux_build_target,
     resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
@@ -109,7 +110,10 @@ struct ExpoToolchain<'a> {
 
 #[derive(Clone, Copy)]
 enum InstallArtifactSource<'a> {
-    FreshBuild { app_pkg_dir: &'a Path },
+    FreshBuild {
+        app_pkg_dir: &'a Path,
+        built_app_path: &'a Path,
+    },
     Cached,
 }
 
@@ -173,7 +177,13 @@ pub fn run_linux_expo_build_with_hook(
     let need_signed_cache = should_install && !target.is_simulator();
     if can_reuse_native_build_cache(options)
         && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
-        && cache_matches_target(hit, build_root.path(), target)
+        && expo_cache_matches(
+            hit,
+            build_root.path(),
+            options,
+            target,
+            packager_host.as_deref(),
+        )
     {
         return reuse_cached_expo_build(
             options,
@@ -353,6 +363,19 @@ fn compute_expo_fingerprint(
     Ok(compute_native_fingerprint(project_dir, &ctx)?.sha256)
 }
 
+fn expo_cache_matches(
+    hit: &CachedBuildEntry,
+    build_dir: &Path,
+    options: &RunIosOptions,
+    target: LinuxBuildTarget,
+    packager_host: Option<&str>,
+) -> bool {
+    let embed_js = should_embed_js_bundle(options, target);
+    let default_url = live_metro_default_url(options, target, packager_host);
+    cache_matches_target(hit, build_dir, target)
+        && cache_matches_live_metro_policy(&hit.app_bundle_path, embed_js, default_url.as_deref())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "verifies, signs/strips cached .app bundle, and invokes install+launch flow"
@@ -382,6 +405,8 @@ fn reuse_cached_expo_build(
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
     let swift_path = prepend_swift_path(swift_bin, &env.path);
+    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
+    let default_launcher_url = live_metro_default_url(options, target, packager_host.as_deref());
     let sim_out = install_expo_artifact(
         InstallArtifactSource::Cached,
         target,
@@ -392,6 +417,7 @@ fn reuse_cached_expo_build(
         &hit.bundle_identifier,
         options,
         &swift_path,
+        default_launcher_url.as_deref(),
         before_launch,
     )?;
     Ok(LinuxExpoBuildReport {
@@ -589,6 +615,7 @@ fn assemble_and_compile_app(
         fingerprint,
         tc.xtool_bin,
         &swift_path_env,
+        packager_host,
         jsi_abi,
         before_launch,
     )
@@ -942,6 +969,7 @@ fn verify_and_install_built_app(
     fingerprint: &str,
     xtool_bin: &Path,
     swift_path_env: &str,
+    packager_host: Option<&str>,
     jsi_abi: Option<ExpoJsiAbiReport>,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
@@ -967,9 +995,11 @@ fn verify_and_install_built_app(
         copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     }
 
+    let default_launcher_url = live_metro_default_url(options, target, packager_host);
     let sim_out = install_expo_artifact(
         InstallArtifactSource::FreshBuild {
             app_pkg_dir: app_root.path(),
+            built_app_path: &built_app_path,
         },
         target,
         sim_install,
@@ -979,6 +1009,7 @@ fn verify_and_install_built_app(
         bundle_id,
         options,
         swift_path_env,
+        default_launcher_url.as_deref(),
         before_launch,
     )?;
 
@@ -1021,22 +1052,31 @@ fn install_expo_artifact(
     bundle_id: &str,
     options: &RunIosOptions,
     swift_path_env: &str,
+    default_launcher_url: Option<&str>,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<SimLaunchOutcome, XdevError> {
     if !should_install {
         return Ok(SimLaunchOutcome::default());
     }
+    let launch_args_owned: Vec<String> = match default_launcher_url {
+        Some(url) => vec!["--initialUrl".to_owned(), url.to_owned()],
+        None => Vec::new(),
+    };
+    let launch_arg_refs: Vec<&str> = launch_args_owned.iter().map(String::as_str).collect();
     if target.is_simulator() {
         return install_and_launch_on_simulator(
             sim_install,
             app_bundle_path,
             bundle_id,
-            &[],
+            &launch_args_owned,
             before_launch,
         );
     }
     match source {
-        InstallArtifactSource::FreshBuild { app_pkg_dir } => {
+        InstallArtifactSource::FreshBuild {
+            app_pkg_dir,
+            built_app_path,
+        } => {
             if let Some(hook) = before_launch {
                 hook()?;
             }
@@ -1047,6 +1087,14 @@ fn install_expo_artifact(
                 &options.device,
                 swift_path_env,
             )?;
+            launch_installed_usb_app_quiet(
+                xtool_bin,
+                built_app_path,
+                bundle_id,
+                &options.device,
+                swift_path_env,
+                &launch_arg_refs,
+            );
         }
         InstallArtifactSource::Cached => {
             install_and_launch_app_with_hook(
@@ -1055,7 +1103,7 @@ fn install_expo_artifact(
                 bundle_id,
                 &options.device,
                 swift_path_env,
-                &[],
+                &launch_arg_refs,
                 before_launch,
             )?;
         }
@@ -2490,7 +2538,7 @@ mod tests {
     }
 
     #[test]
-    fn should_embed_js_bundle_skips_debug_simulator_with_live_metro() {
+    fn should_embed_js_bundle_skips_debug_with_live_metro() {
         let mut opts = RunIosOptions {
             project_dir: PathBuf::from("/tmp/proj"),
             configuration: BuildConfiguration::Debug,
@@ -2517,13 +2565,17 @@ mod tests {
             &opts,
             LinuxBuildTarget::SimulatorArm64
         ));
-        assert!(should_embed_js_bundle(&opts, LinuxBuildTarget::DeviceArm64));
+        assert!(!should_embed_js_bundle(
+            &opts,
+            LinuxBuildTarget::DeviceArm64
+        ));
 
         opts.bundler = BundlerPolicy::Skip;
         assert!(should_embed_js_bundle(
             &opts,
             LinuxBuildTarget::SimulatorX86_64
         ));
+        assert!(should_embed_js_bundle(&opts, LinuxBuildTarget::DeviceArm64));
 
         opts.bundler = BundlerPolicy::Start;
         opts.configuration = BuildConfiguration::Release;
@@ -2531,6 +2583,7 @@ mod tests {
             &opts,
             LinuxBuildTarget::SimulatorX86_64
         ));
+        assert!(should_embed_js_bundle(&opts, LinuxBuildTarget::DeviceArm64));
     }
 
     #[cfg(unix)]

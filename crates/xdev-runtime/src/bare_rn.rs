@@ -33,9 +33,10 @@ use crate::artifacts::{
 };
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
-    cache_app_path, cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
-    configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
+    cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
+    can_reuse_native_build_cache, capture_checked_cmd, configured_subdir, copy_app_bundle_to,
+    copy_root_swift_if_needed, discover_configured_target, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, launch_installed_usb_app_quiet, lock_build,
     prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
     resolve_default_packager_host, resolve_linux_build_target, resolve_node_package_root,
     resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
@@ -227,7 +228,7 @@ pub fn run_linux_bare_rn_build_with_hook(
 
     if can_reuse_native_build_cache(options)
         && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
-        && cache_matches_target(hit, build_root.path(), target)
+        && bare_rn_cache_matches(hit, build_root.path(), options, target)
     {
         return reuse_cached_bare_rn_build(
             options,
@@ -265,6 +266,20 @@ pub fn run_linux_bare_rn_build_with_hook(
         should_install,
         before_launch,
     )
+}
+
+fn bare_rn_cache_matches(
+    hit: &CachedBuildEntry,
+    build_dir: &Path,
+    options: &RunIosOptions,
+    target: LinuxBuildTarget,
+) -> bool {
+    cache_matches_target(hit, build_dir, target)
+        && cache_matches_live_metro_policy(
+            &hit.app_bundle_path,
+            should_embed_js_bundle(options, target),
+            None,
+        )
 }
 
 #[expect(
@@ -594,13 +609,18 @@ fn compile_verify_and_install_bare_rn(
     if target.is_simulator() {
         copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     }
+    let install_artifact_path = if target.is_simulator() {
+        &app_bundle_path
+    } else {
+        &built_app_path
+    };
     let sim_out = install_bare_rn_artifact(
         target,
         sim_install,
         should_install,
         xtool_bin,
         app_root.path(),
-        &app_bundle_path,
+        install_artifact_path,
         bundle_id,
         options,
         swift_path,
@@ -641,7 +661,7 @@ fn install_bare_rn_artifact(
     should_install: bool,
     xtool_bin: &Path,
     app_pkg_dir: &Path,
-    app_bundle_path: &Path,
+    artifact_path: &Path,
     bundle_id: &str,
     options: &RunIosOptions,
     swift_path: &str,
@@ -653,7 +673,7 @@ fn install_bare_rn_artifact(
     if target.is_simulator() {
         return install_and_launch_on_simulator(
             sim_install,
-            app_bundle_path,
+            artifact_path,
             bundle_id,
             &[],
             before_launch,
@@ -669,6 +689,14 @@ fn install_bare_rn_artifact(
         &options.device,
         swift_path,
     )?;
+    launch_installed_usb_app_quiet(
+        xtool_bin,
+        artifact_path,
+        bundle_id,
+        &options.device,
+        swift_path,
+        &[],
+    );
     Ok(SimLaunchOutcome::default())
 }
 

@@ -1,6 +1,7 @@
 //! Linux Metro and NitroUI dev server orchestration and `--dev-client <ipa>` fast-path (ADR-003).
 
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{IsTerminal as _, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt as _;
@@ -16,6 +17,7 @@ use xdev_core::model::{
     StartRuntimeTarget, TransportScheme,
 };
 
+use crate::build_common::discover_ios_app_target;
 use crate::dev_client::{DevClientIpaInfo, install_dev_client_ipa_for_device};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
@@ -509,6 +511,7 @@ pub fn ensure_dev_server_ready_before_launch(
     let mut plan = build_linux_start_plan(kind, &start_opts, probe, env, stderr)?;
     let device_hint = nitro_device_hint_from_run_ios(options);
     attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
+    disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
     let _ = writeln!(
         stderr,
         "starting Metro on :{} ({}) before launch...",
@@ -522,10 +525,11 @@ pub fn ensure_dev_server_ready_before_launch(
         DEFAULT_METRO_READY_TIMEOUT,
         DEFAULT_METRO_POLL_INTERVAL,
     )?;
-    server.attach_bonjour(spawn_nitro_bonjour_advertiser(
+    server.attach_bonjour(spawn_bonjour_advertiser(
         kind,
         &options.project_dir,
         plan.port,
+        probe.node_bin.as_deref(),
         env,
     ));
     let _ = writeln!(
@@ -554,7 +558,14 @@ pub fn run_linux_start(
 ) -> Result<u8, XdevError> {
     let mut plan = build_linux_start_plan(kind, options, probe, env, stderr)?;
     attach_nitro_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
-    let _bonjour = spawn_nitro_bonjour_advertiser(kind, &options.project_dir, plan.port, env);
+    disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
+    let _bonjour = spawn_bonjour_advertiser(
+        kind,
+        &options.project_dir,
+        plan.port,
+        probe.node_bin.as_deref(),
+        env,
+    );
     spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
 }
 
@@ -814,8 +825,36 @@ fn plan_bare_rn_dev_server(
     }
 }
 
-fn nitro_bonjour_service_name(project_dir: &Path) -> String {
-    let owned_name = project_dir
+const MAX_EXPO_BONJOUR_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_BONJOUR_SERVICE_NAME_BYTES: usize = 63;
+const MAX_BONJOUR_TXT_VALUE_BYTES: usize = 255;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ExpoBonjourMetadata {
+    service_name: String,
+    name: Option<String>,
+    slug: Option<String>,
+    ios_bundle_identifier: Option<String>,
+    android_package: Option<String>,
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> &str {
+    if raw.len() <= max_bytes {
+        return raw;
+    }
+    let mut end = 0;
+    for (idx, ch) in raw.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    raw.get(..end).unwrap_or("")
+}
+
+fn project_basename(project_dir: &Path) -> Option<String> {
+    project_dir
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::to_owned)
@@ -823,32 +862,213 @@ fn nitro_bonjour_service_name(project_dir: &Path) -> String {
             std::fs::canonicalize(project_dir)
                 .ok()
                 .and_then(|abs| abs.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-        });
-    let raw = owned_name.as_deref().map_or_default(str::trim);
-    if raw.is_empty() {
-        "NitroUI".to_owned()
-    } else if raw.starts_with('-') {
-        format!("NitroUI-{raw}")
+        })
+}
+
+fn sanitize_bonjour_service_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return fallback.to_owned();
+    }
+    let prefixed;
+    let candidate = if trimmed.starts_with('-') {
+        prefixed = format!("{fallback}-{trimmed}");
+        prefixed.as_str()
     } else {
-        raw.to_owned()
+        trimmed
+    };
+    truncate_utf8_bytes(candidate, MAX_BONJOUR_SERVICE_NAME_BYTES).to_owned()
+}
+
+fn sanitize_bonjour_txt_value(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_bytes(trimmed, MAX_BONJOUR_TXT_VALUE_BYTES);
+    (!bounded.is_empty()).then(|| bounded.to_owned())
+}
+
+fn nitro_bonjour_service_name(project_dir: &Path) -> String {
+    let owned_name = project_basename(project_dir);
+    sanitize_bonjour_service_name(owned_name.as_deref().unwrap_or(""), "NitroUI")
+}
+
+fn apply_expo_config_json(meta: &mut ExpoBonjourMetadata, doc: &serde_json::Value) {
+    let sanitized_str = |val: Option<&serde_json::Value>| {
+        val.and_then(serde_json::Value::as_str)
+            .and_then(sanitize_bonjour_txt_value)
+    };
+    if meta.name.is_none() {
+        meta.name = sanitized_str(doc.get("name"));
+    }
+    if meta.slug.is_none() {
+        meta.slug = sanitized_str(doc.get("slug"));
+    }
+    if meta.ios_bundle_identifier.is_none() {
+        meta.ios_bundle_identifier =
+            sanitized_str(doc.get("ios").and_then(|ios| ios.get("bundleIdentifier")));
+    }
+    if meta.android_package.is_none() {
+        meta.android_package = sanitized_str(doc.get("android").and_then(|and| and.get("package")));
     }
 }
 
-fn spawn_nitro_bonjour_advertiser(
+fn read_expo_public_config_json(
+    project_dir: &Path,
+    node_bin: Option<&Path>,
+) -> Option<serde_json::Value> {
+    let node = node_bin?;
+    let cli_script = project_dir.join("node_modules/expo/bin/cli");
+    if !cli_script.is_file() {
+        return None;
+    }
+    let out = Command::new(node)
+        .args([
+            cli_script.to_string_lossy().as_ref(),
+            "config",
+            "--type",
+            "public",
+            "--json",
+        ])
+        .current_dir(project_dir)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success()
+        || out.stdout.len() > usize::try_from(MAX_EXPO_BONJOUR_CONFIG_BYTES).ok()?
+    {
+        return None;
+    }
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn read_expo_app_json_config(project_dir: &Path) -> Option<serde_json::Value> {
+    let app_json = project_dir.join("app.json");
+    let file = File::open(app_json).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_EXPO_BONJOUR_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > usize::try_from(MAX_EXPO_BONJOUR_CONFIG_BYTES).ok()? {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some(doc.get("expo").cloned().unwrap_or(doc))
+}
+
+fn resolve_expo_bonjour_metadata(
+    project_dir: &Path,
+    node_bin: Option<&Path>,
+) -> ExpoBonjourMetadata {
+    let mut meta = ExpoBonjourMetadata::default();
+    if let Some(cfg) = read_expo_public_config_json(project_dir, node_bin) {
+        apply_expo_config_json(&mut meta, &cfg);
+    }
+    if (meta.name.is_none()
+        || meta.slug.is_none()
+        || meta.ios_bundle_identifier.is_none()
+        || meta.android_package.is_none())
+        && let Some(cfg) = read_expo_app_json_config(project_dir)
+    {
+        apply_expo_config_json(&mut meta, &cfg);
+    }
+    let project_ios = project_dir.join("ios");
+    if (meta.ios_bundle_identifier.is_none() || meta.name.is_none())
+        && project_ios.is_dir()
+        && let Ok(target) = discover_ios_app_target(&project_ios, None, None, "15.1")
+    {
+        if meta.ios_bundle_identifier.is_none() {
+            meta.ios_bundle_identifier = sanitize_bonjour_txt_value(&target.bundle_id);
+        }
+        if meta.name.is_none() {
+            meta.name = sanitize_bonjour_txt_value(&target.app_name);
+        }
+    }
+    let base_name = project_basename(project_dir);
+    let raw_service = meta
+        .name
+        .as_deref()
+        .or(meta.slug.as_deref())
+        .or(base_name.as_deref())
+        .unwrap_or("");
+    meta.service_name = sanitize_bonjour_service_name(raw_service, "Expo");
+    meta
+}
+
+fn build_bonjour_publish_args(
     kind: ProjectKind,
     project_dir: &Path,
     port: u16,
+    node_bin: Option<&Path>,
+) -> Option<Vec<String>> {
+    match kind {
+        ProjectKind::NitroUi => Some(vec![
+            "-f".to_owned(),
+            nitro_bonjour_service_name(project_dir),
+            "_nitroui._tcp".to_owned(),
+            port.to_string(),
+        ]),
+        ProjectKind::Expo => {
+            let meta = resolve_expo_bonjour_metadata(project_dir, node_bin);
+            let mut args = vec![
+                "-f".to_owned(),
+                meta.service_name,
+                "_expo._tcp".to_owned(),
+                port.to_string(),
+            ];
+            for (key, value) in [
+                ("name", meta.name),
+                ("slug", meta.slug),
+                ("iosBundleIdentifier", meta.ios_bundle_identifier),
+                ("androidPackage", meta.android_package),
+            ] {
+                if let Some(val) = value {
+                    args.push(format!("{key}={val}"));
+                }
+            }
+            Some(args)
+        }
+        ProjectKind::BareReactNative
+        | ProjectKind::SwiftPackage
+        | ProjectKind::XcodeProject
+        | ProjectKind::Flutter
+        | ProjectKind::KotlinMultiplatform
+        | ProjectKind::RustIos
+        | ProjectKind::DotnetIos => None,
+    }
+}
+
+fn disable_expo_js_bonjour_if_avahi_available(
+    plan: &mut DevServerPlan,
+    kind: ProjectKind,
+    env: &EnvSnapshot,
+) {
+    if kind == ProjectKind::Expo
+        && cfg!(target_os = "linux")
+        && find_executable_in_env(env, "avahi-publish-service").is_some()
+    {
+        plan.env_overrides
+            .insert("EXPO_UNSTABLE_BONJOUR".to_owned(), "0".to_owned());
+    }
+}
+
+fn spawn_bonjour_advertiser(
+    kind: ProjectKind,
+    project_dir: &Path,
+    port: u16,
+    node_bin: Option<&Path>,
     env: &EnvSnapshot,
 ) -> Option<ManagedChild> {
-    if kind != ProjectKind::NitroUi || !cfg!(target_os = "linux") {
+    if !cfg!(target_os = "linux") {
         return None;
     }
+    let args = build_bonjour_publish_args(kind, project_dir, port, node_bin)?;
     let avahi = find_executable_in_env(env, "avahi-publish-service")?;
-    let service_name = nitro_bonjour_service_name(project_dir);
     let mut cmd = Command::new(avahi);
-    cmd.args(["-f", &service_name, "_nitroui._tcp", &port.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
     ManagedChild::spawn(&mut cmd).ok()
 }
 
@@ -1208,10 +1428,33 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn spawns_nitro_bonjour_advertiser_only_for_nitro_ui_when_avahi_present() {
+    fn write_recording_avahi(bin_dir: &Path, log_file: &Path) {
         use std::os::unix::fs::PermissionsExt as _;
 
+        let avahi = bin_dir.join("avahi-publish-service");
+        let quoted_log = format!("'{}'", log_file.to_string_lossy().replace('\'', "'\\''"));
+        let script =
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {quoted_log}\nexec /bin/sleep 30\n");
+        std::fs::write(&avahi, script).unwrap();
+        std::fs::set_permissions(&avahi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_avahi_args(log_file: &Path) -> Vec<String> {
+        for _ in 0..50 {
+            if let Ok(content) = std::fs::read_to_string(log_file)
+                && !content.is_empty()
+            {
+                return content.lines().map(str::to_owned).collect();
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        Vec::new()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawns_bonjour_advertiser_for_nitro_ui_when_avahi_present() {
         let dir = tempfile::TempDir::new().unwrap();
         let proj = dir.path().join("example");
         let bin_dir = dir.path().join("bin");
@@ -1221,12 +1464,7 @@ mod tests {
         std::fs::create_dir_all(&empty_bin).unwrap();
 
         let log_file = dir.path().join("avahi.args");
-        let avahi = bin_dir.join("avahi-publish-service");
-        let quoted_log = format!("'{}'", log_file.to_string_lossy().replace('\'', "'\\''"));
-        let script =
-            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > {quoted_log}\nexec /bin/sleep 30\n");
-        std::fs::write(&avahi, script).unwrap();
-        std::fs::set_permissions(&avahi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_recording_avahi(&bin_dir, &log_file);
 
         let env_with_avahi = EnvSnapshot {
             path: bin_dir.to_string_lossy().into_owned(),
@@ -1238,29 +1476,165 @@ mod tests {
         };
 
         assert!(
-            spawn_nitro_bonjour_advertiser(ProjectKind::Expo, &proj, 8081, &env_with_avahi)
-                .is_none()
+            spawn_bonjour_advertiser(
+                ProjectKind::BareReactNative,
+                &proj,
+                8081,
+                None,
+                &env_with_avahi
+            )
+            .is_none()
         );
         assert!(
-            spawn_nitro_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, &env_without_avahi)
+            spawn_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, None, &env_without_avahi)
                 .is_none()
         );
 
         let guard =
-            spawn_nitro_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, &env_with_avahi)
-                .expect("avahi advertiser should spawn");
-        let mut logged = String::new();
-        for _ in 0..50 {
-            if let Ok(content) = std::fs::read_to_string(&log_file)
-                && !content.is_empty()
-            {
-                logged = content;
-                break;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        assert_eq!(logged.trim(), "-f example _nitroui._tcp 8081");
+            spawn_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, None, &env_with_avahi)
+                .expect("avahi advertiser should spawn for NitroUI");
+        assert_eq!(
+            wait_for_avahi_args(&log_file),
+            vec!["-f", "example", "_nitroui._tcp", "8081"]
+        );
         drop(guard);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawns_bonjour_advertiser_for_expo_with_txt_records() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let expo_proj = dir.path().join("expo-demo");
+        let bin_dir = dir.path().join("bin");
+        let empty_bin = dir.path().join("empty-bin");
+        std::fs::create_dir_all(&expo_proj).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        std::fs::write(
+            expo_proj.join("app.json"),
+            r#"{"expo":{"name":"My App","slug":"my-app","ios":{"bundleIdentifier":"com.example.myapp"},"android":{"package":"com.example.myapp"}}}"#,
+        )
+        .unwrap();
+
+        let log_file = dir.path().join("avahi.args");
+        write_recording_avahi(&bin_dir, &log_file);
+
+        let env_with_avahi = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+        let env_without_avahi = EnvSnapshot {
+            path: empty_bin.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+
+        assert!(
+            spawn_bonjour_advertiser(
+                ProjectKind::Expo,
+                &expo_proj,
+                8081,
+                None,
+                &env_without_avahi
+            )
+            .is_none()
+        );
+        let expo_guard =
+            spawn_bonjour_advertiser(ProjectKind::Expo, &expo_proj, 8081, None, &env_with_avahi)
+                .expect("avahi advertiser should spawn for Expo");
+        assert_eq!(
+            wait_for_avahi_args(&log_file),
+            vec![
+                "-f",
+                "My App",
+                "_expo._tcp",
+                "8081",
+                "name=My App",
+                "slug=my-app",
+                "iosBundleIdentifier=com.example.myapp",
+                "androidPackage=com.example.myapp",
+            ]
+        );
+        drop(expo_guard);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn disable_expo_js_bonjour_sets_env_only_for_expo_with_avahi() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let empty_bin = dir.path().join("empty");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let avahi = bin_dir.join("avahi-publish-service");
+        std::fs::write(&avahi, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&avahi, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let env_with = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+        let env_without = EnvSnapshot {
+            path: empty_bin.to_string_lossy().into_owned(),
+            ..EnvSnapshot::default()
+        };
+        let base_plan = DevServerPlan {
+            program: PathBuf::from("/usr/bin/node"),
+            args: Vec::new(),
+            cwd: dir.path().to_path_buf(),
+            env_overrides: BTreeMap::new(),
+            advertise_host: "192.168.1.50".to_owned(),
+            port: 8081,
+        };
+
+        let mut p1 = base_plan.clone();
+        disable_expo_js_bonjour_if_avahi_available(&mut p1, ProjectKind::Expo, &env_with);
+        assert_eq!(
+            p1.env_overrides
+                .get("EXPO_UNSTABLE_BONJOUR")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        let mut p2 = base_plan.clone();
+        disable_expo_js_bonjour_if_avahi_available(&mut p2, ProjectKind::Expo, &env_without);
+        assert!(!p2.env_overrides.contains_key("EXPO_UNSTABLE_BONJOUR"));
+
+        let mut p3 = base_plan;
+        disable_expo_js_bonjour_if_avahi_available(&mut p3, ProjectKind::NitroUi, &env_with);
+        assert!(!p3.env_overrides.contains_key("EXPO_UNSTABLE_BONJOUR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_expo_bonjour_metadata_prefers_expo_cli_and_falls_back_to_app_json() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(proj.join("node_modules/expo/bin")).unwrap();
+        std::fs::write(proj.join("node_modules/expo/bin/cli"), "// cli\n").unwrap();
+        std::fs::write(
+            proj.join("app.json"),
+            r#"{"expo":{"name":"Fallback Name","slug":"fallback-slug","android":{"package":"dev.fallback"}}}"#,
+        )
+        .unwrap();
+
+        let fake_node = dir.path().join("node");
+        std::fs::write(
+            &fake_node,
+            "#!/bin/sh\nif [ \"$2\" = \"config\" ]; then\n  printf '%s' '{\"name\":\"Config Name\",\"slug\":\"cfg-slug\",\"ios\":{\"bundleIdentifier\":\"com.cfg.app\"}}'\n  exit 0\nfi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let meta = resolve_expo_bonjour_metadata(&proj, Some(&fake_node));
+        assert_eq!(meta.service_name, "Config Name");
+        assert_eq!(meta.name.as_deref(), Some("Config Name"));
+        assert_eq!(meta.slug.as_deref(), Some("cfg-slug"));
+        assert_eq!(meta.ios_bundle_identifier.as_deref(), Some("com.cfg.app"));
+        assert_eq!(meta.android_package.as_deref(), Some("dev.fallback"));
     }
 
     #[cfg(unix)]

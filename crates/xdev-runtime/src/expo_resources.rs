@@ -111,6 +111,12 @@ pub fn stage_expo_app_resources(
         matched_storyboard,
     )?;
     stage_expo_asset_catalogs(app_root, &res_dir, req, &device_family, &mut prepared_plist)?;
+    if !req.embed_js_bundle
+        && let Some(host) = req.packager_host.map(str::trim).filter(|h| !h.is_empty())
+    {
+        let url = crate::build_common::format_dev_server_http_url(host, req.metro_port);
+        inject_default_launcher_url_if_absent(&mut prepared_plist, &url)?;
+    }
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared_plist)?;
 
     stage_core_bundle_files(app_root, &res_dir, req)?;
@@ -389,6 +395,35 @@ fn merge_partial_info_plist(
         XdevError::new(
             ErrorCode::IoError,
             format!("failed serializing merged Info.plist: {e}"),
+        )
+    })?;
+    encoded.push(b'\n');
+    *prepared_plist = encoded;
+    Ok(())
+}
+
+fn inject_default_launcher_url_if_absent(
+    prepared_plist: &mut Vec<u8>,
+    url: &str,
+) -> Result<(), XdevError> {
+    let Ok(mut val) = plist::from_bytes::<plist::Value>(prepared_plist) else {
+        return Ok(());
+    };
+    let Some(dict) = val.as_dictionary_mut() else {
+        return Ok(());
+    };
+    if dict.contains_key("DEV_CLIENT_DEFAULT_LAUNCHER_URL") {
+        return Ok(());
+    }
+    dict.insert(
+        "DEV_CLIENT_DEFAULT_LAUNCHER_URL".to_owned(),
+        plist::Value::String(url.to_owned()),
+    );
+    let mut encoded = Vec::new();
+    val.to_writer_xml(&mut encoded).map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("failed serializing Info.plist with dev launcher URL: {err}"),
         )
     })?;
     encoded.push(b'\n');
@@ -752,6 +787,8 @@ mod tests {
         );
         assert!(staged.entries.contains(&"Resources/ip.txt".to_owned()));
         assert!(staged.icon_path.is_some());
+        let embedded_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
+        assert!(!embedded_plist.contains("DEV_CLIENT_DEFAULT_LAUNCHER_URL"));
 
         // Live-Metro Debug mode strips stale main.jsbundle while preserving ip.txt & Expo.plist.
         let mut live_req = req;
@@ -774,6 +811,79 @@ mod tests {
         );
         assert!(out_root.path().join("Resources/ip.txt").is_file());
         assert!(out_root.path().join("Resources/Expo.plist").is_file());
+        let sim_live_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
+        assert!(sim_live_plist.contains("<key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key>"));
+        assert!(sim_live_plist.contains("<string>http://192.168.1.5:8081</string>"));
+    }
+
+    #[test]
+    fn injects_or_preserves_default_launcher_url_for_usb_live_metro() {
+        let dir = TempDir::new().unwrap();
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let usb_req = ResourceStageRequest {
+            project_dir: &proj,
+            app_ios_src: &app_ios,
+            app_name: "DemoApp",
+            bundle_id: "dev.stackflip.demo",
+            js_bundle_path: &js_bundle,
+            bundle_assets_dir: &dir.path().join("bundle-assets"),
+            js_entry_path: None,
+            expo_updates_root: None,
+            expo_public_config: None,
+            rn_manifest: &rn_manifest,
+            node_bin: Path::new("node"),
+            metro_port: 8081,
+            packager_host: Some("192.168.1.5"),
+            is_simulator: false,
+            embed_js_bundle: false,
+        };
+        stage_expo_app_resources(&out_root, &usb_req).unwrap();
+        let usb_live_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
+        assert!(usb_live_plist.contains("<key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key>"));
+        assert!(usb_live_plist.contains("<string>http://192.168.1.5:8081</string>"));
+    }
+
+    #[test]
+    fn preserves_existing_default_launcher_url_in_info_plist() {
+        let dir = TempDir::new().unwrap();
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+        fs::write(
+            app_ios.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key><string>https://custom.dev:9000</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let req = ResourceStageRequest {
+            project_dir: &proj,
+            app_ios_src: &app_ios,
+            app_name: "DemoApp",
+            bundle_id: "dev.stackflip.demo",
+            js_bundle_path: &js_bundle,
+            bundle_assets_dir: &dir.path().join("bundle-assets"),
+            js_entry_path: None,
+            expo_updates_root: None,
+            expo_public_config: None,
+            rn_manifest: &rn_manifest,
+            node_bin: Path::new("node"),
+            metro_port: 8081,
+            packager_host: Some("192.168.1.5"),
+            is_simulator: false,
+            embed_js_bundle: false,
+        };
+        stage_expo_app_resources(&out_root, &req).unwrap();
+        let plist_val =
+            plist::from_file::<_, plist::Value>(out_root.path().join("Info.plist")).unwrap();
+        let default_url = plist_val
+            .as_dictionary()
+            .and_then(|d| d.get("DEV_CLIENT_DEFAULT_LAUNCHER_URL"))
+            .and_then(plist::Value::as_string);
+        assert_eq!(default_url, Some("https://custom.dev:9000"));
     }
 
     #[test]
