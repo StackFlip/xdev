@@ -190,14 +190,22 @@ Qualified `xdev` against the curated **72-app** open-source iOS corpus ([docs/in
 15/15 hermetic Gates 2-3 checks. Gate 1 recorded zero failures.
 
 **Current verification.** After simulator parity work, reliability fixes, `xsim`
-Phase G (`d995cb6`) contract alignment and NitroUI device fixes, `just check` passes
-**325 offline tests** with zero failures or warnings. This includes 116 `xdev-core`
-and 114 `xdev-runtime` tests plus 95 integration tests (15 `cli_integration`,
-23 `simctl_integration`, 22 `ecosystem_integration`, 22 `debug_integration` and
-13 `release_automation_integration`). Separately, `just corpus-rehearsal` passes
-**15/15 hermetic Gates 2-3 checks**. CI checks shell syntax and validates the Gate 0
-manifest on Linux and macOS. Only Linux runs the Gates 2-3 rehearsal.
+Phase G (`d995cb6`) contract alignment, NitroUI USB fixes, Linux `RustIos`
+`LC_BUILD_VERSION` / `Info.plist` / Tauri feature-gating fixes, and Linux
+`SwiftPackage` (`Package.swift` + `xtool.yml`) integration, `just check` passes
+**343 offline tests** with zero failures or warnings. This includes 119
+`xdev-core` and 119 `xdev-runtime` tests plus 105 integration tests (15
+`cli_integration`, 22 `debug_integration`, 32 `ecosystem_integration`, 13
+`release_automation_integration`, and 23 `simctl_integration`). Separately,
+`just corpus-rehearsal` passes **15/15 hermetic Gates 2-3 checks**. CI checks
+shell syntax and validates the Gate 0 manifest on Linux and macOS and runs the
+Gates 2-3 rehearsal on Linux. Separate Linux runs also live-verified `C25`
+(`NitroUI Example`) on a USB-connected iPad and live-compiled and packaged
+minimal standalone `SwiftPackage` and `RustIos` apps (`arm64-apple-ios`,
+`x86_64-apple-ios-simulator`, and `xdev build --release --profile` `.ipa`).
 
-**Pending live verification** includes the Stage 5.1 canary boots listed above.
-End-to-end `xdev` integration with `xsim` Phase G awaits Phase H completion.
-Live App Store Connect uploads, macOS passthrough and hosted CI remain pending.
+**Pending live verification** includes full Stage 5.1 corpus canary boots
+(`C63`, `C29`, `C49`, `C58`, `C67`), NitroUI simulator boots, Bare React
+Native boots, live app boots for `SwiftPackage`/`RustIos`, end-to-end `xdev`
+integration with `xsim` Phase G (awaiting Phase H completion), live App Store
+Connect uploads, macOS passthrough, and hosted CI runs.

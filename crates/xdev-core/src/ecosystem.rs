@@ -2988,6 +2988,8 @@ pub struct RustIosCargoMetadata {
     pub is_staticlib: bool,
     /// Whether `[package.metadata.ios]` was explicitly declared.
     pub has_ios_metadata: bool,
+    /// Whether `Cargo.toml` declares a `tauri` dependency.
+    pub has_tauri_dependency: bool,
 }
 
 /// Pure-Rust build plan for `Rust` iOS (`Tauri`, `Dioxus`, `Bevy`, generic `Cargo`) with Darwin
@@ -3105,6 +3107,7 @@ pub fn parse_rust_ios_cargo_toml(
         features: state.features,
         is_staticlib: state.is_staticlib,
         has_ios_metadata: state.has_ios_metadata,
+        has_tauri_dependency: state.dep_framework == Some(RustIosFramework::Tauri),
     })
 }
 
@@ -3254,7 +3257,7 @@ pub fn plan_rust_ios_build_for_target(
             needs_staticlib_entry,
             examples_only,
             &meta.features,
-            meta.framework,
+            meta.has_tauri_dependency,
         ),
         darwin_env: build_rust_darwin_env(target, shim_dir, sdk_root, deployment_target),
     })
@@ -3416,7 +3419,7 @@ fn build_rust_cargo_args(
     needs_staticlib_entry: bool,
     examples_only: bool,
     features: &[String],
-    framework: RustIosFramework,
+    has_tauri_dependency: bool,
 ) -> Vec<String> {
     let mut args = if needs_staticlib_entry {
         vec![
@@ -3444,7 +3447,8 @@ fn build_rust_cargo_args(
         args.push("--release".to_owned());
     }
     let mut all_features = features.to_vec();
-    if framework == RustIosFramework::Tauri
+    if configuration == BuildConfiguration::Release
+        && has_tauri_dependency
         && !all_features.iter().any(|f| f == "tauri/custom-protocol")
     {
         all_features.push("tauri/custom-protocol".to_owned());
@@ -5605,5 +5609,77 @@ mod tests {
         )
         .unwrap();
         assert_eq!(dn_arm.runtime_identifier, "iossimulator-arm64");
+    }
+
+    #[test]
+    fn tauri_custom_protocol_applies_only_to_release_with_tauri_dep() {
+        let dir = TempDir::new().unwrap();
+        let shims = dir.path().join("shims");
+
+        let with_tauri = dir.path().join("with_tauri");
+        fs::create_dir_all(with_tauri.join("src-tauri")).unwrap();
+        fs::write(
+            with_tauri.join("src-tauri/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[lib]\ncrate-type = [\"staticlib\"]\n[dependencies]\ntauri = \"2.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            with_tauri.join("src-tauri/tauri.conf.json"),
+            r#"{"productName":"App","identifier":"dev.example.app"}"#,
+        )
+        .unwrap();
+
+        let debug_plan =
+            plan_rust_ios_build(&with_tauri, BuildConfiguration::Debug, false, &shims, None)
+                .unwrap();
+        assert!(
+            !debug_plan
+                .cargo_args
+                .iter()
+                .any(|a| a.contains("tauri/custom-protocol"))
+        );
+
+        let rel_plan = plan_rust_ios_build(
+            &with_tauri,
+            BuildConfiguration::Release,
+            false,
+            &shims,
+            None,
+        )
+        .unwrap();
+        assert!(
+            rel_plan
+                .cargo_args
+                .iter()
+                .any(|a| a == "tauri/custom-protocol")
+        );
+
+        let no_tauri_dep = dir.path().join("no_tauri_dep");
+        fs::create_dir_all(no_tauri_dep.join("src-tauri")).unwrap();
+        fs::write(
+            no_tauri_dep.join("src-tauri/Cargo.toml"),
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[lib]\ncrate-type = [\"staticlib\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            no_tauri_dep.join("src-tauri/tauri.conf.json"),
+            r#"{"productName":"App","identifier":"dev.example.app"}"#,
+        )
+        .unwrap();
+
+        let standalone_rel = plan_rust_ios_build(
+            &no_tauri_dep,
+            BuildConfiguration::Release,
+            false,
+            &shims,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !standalone_rel
+                .cargo_args
+                .iter()
+                .any(|a| a.contains("tauri/custom-protocol"))
+        );
     }
 }
