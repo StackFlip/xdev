@@ -3502,6 +3502,9 @@ fn base_swift_cc_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<String
             "-fmodule-map-file={}",
             ctx.header_bridge.app_delegate_modulemap_path.display()
         ),
+        "-DRCT_NEW_ARCH_ENABLED".to_owned(),
+        "-Xcc".to_owned(),
+        "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
     ]
 }
 
@@ -5650,5 +5653,38 @@ mod tests {
         )
         .unwrap();
         assert!(interop.contains("MathMarkdownDemoMath-Swift.h"));
+    }
+
+    #[test]
+    fn base_swift_flags_define_rct_new_arch_enabled_for_swift_and_clang() {
+        let h = PodFallbackHarness::new(&["clerk-view-demo"], &["ClerkViewDemo"]);
+        let pkg_root = h.project_dir.join("node_modules/clerk-view-demo");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::write(
+            pkg_root.join("ClerkViewDemo.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'ClerkViewDemo'\n  s.version = '1.0.0'\n  s.source_files = 'ios/*.swift'\nend\n",
+        )
+        .unwrap();
+        fs::write(pkg_root.join("ios/View.swift"), "public struct View {}\n").unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(
+            &ctx,
+            &pkg_root,
+            &pkg_root.join("ClerkViewDemo.podspec"),
+            true,
+            &mut out,
+        )
+        .unwrap();
+
+        let target = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ClerkViewDemo\""))
+            .unwrap();
+        let (_, swift_settings) = target.split_once("swiftSettings:").unwrap();
+        assert!(swift_settings.contains(r#""-DRCT_NEW_ARCH_ENABLED""#));
+        assert!(swift_settings.contains(r#""-Xcc","-DRCT_NEW_ARCH_ENABLED=1""#));
     }
 }
