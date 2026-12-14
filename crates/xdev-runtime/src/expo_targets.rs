@@ -3311,7 +3311,9 @@ fn walk_package_files(root: &Path) -> Result<Vec<PathBuf>, XdevError> {
                 .map_err(|err| XdevError::io(&path, &err))?;
             if ft.is_dir() {
                 stack.push(path);
-            } else if ft.is_file() {
+            } else if ft.is_file()
+                || (ft.is_symlink() && fs::metadata(&path).is_ok_and(|meta| meta.is_file()))
+            {
                 files.push(path);
                 if files.len() >= PACKAGE_FILES_MAX {
                     return Ok(files);
@@ -4815,5 +4817,26 @@ mod tests {
             b"pngdata"
         );
         assert!(staged_dir.join("Info.plist").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn walk_package_files_includes_file_symlinks_and_skips_dir_or_broken_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let shared = dir.path().join("shared");
+        let ios = dir.path().join("pkg/ios");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&ios).unwrap();
+        fs::write(shared.join("Shared.swift"), "// shared\n").unwrap();
+        fs::write(ios.join("Module.swift"), "// module\n").unwrap();
+        std::os::unix::fs::symlink("../../shared/Shared.swift", ios.join("Shared.swift")).unwrap();
+        std::os::unix::fs::symlink("../../shared/Nope.swift", ios.join("Missing.swift")).unwrap();
+        std::os::unix::fs::symlink("..", ios.join("LoopDir")).unwrap();
+
+        let files = walk_package_files(&ios).unwrap();
+        assert_eq!(
+            files,
+            vec![ios.join("Module.swift"), ios.join("Shared.swift")]
+        );
     }
 }
