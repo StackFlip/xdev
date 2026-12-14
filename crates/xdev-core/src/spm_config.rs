@@ -4,7 +4,7 @@
 //! manifests shipped inside `expo-modules-autolinking`, including `autolinkWhen` build switches
 //! and `${PACKAGE_VERSION}` / `${REACT_NATIVE_MINOR_VERSION}` compiler flag expansion.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -35,6 +35,9 @@ pub struct SpmProduct {
     /// Optional Podfile property switch controlling whether this product links.
     #[serde(default)]
     pub autolink_when: Option<AutolinkWhen>,
+    /// When `true`, the product is always compiled from source rather than shipped as a prebuilt XCFramework.
+    #[serde(default)]
+    pub source_only: bool,
     /// SwiftPM targets composing this product.
     #[serde(default)]
     pub targets: Vec<SpmTarget>,
@@ -43,37 +46,57 @@ pub struct SpmProduct {
     pub spm_packages: Vec<SpmPackageDep>,
 }
 
-/// Podfile property condition matching Expo's SwiftPM `autolinkWhen` contract.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+/// Autolinking gate condition matching Expo's SwiftPM `autolinkWhen` contract.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutolinkWhen {
     /// Key inside `ios/Podfile.properties.json`.
-    pub podfile_property: String,
+    #[serde(default)]
+    pub podfile_property: Option<String>,
     /// Link unless the property equals this value.
     #[serde(default)]
     pub disabled_value: Option<String>,
     /// Link only when the property equals this value.
     #[serde(default)]
     pub equals: Option<String>,
+    /// Link only when a CocoaPods pod with this name is declared or installed.
+    #[serde(default)]
+    pub pod_name: Option<String>,
+    /// Link only when an npm package with this name is installed.
+    #[serde(default)]
+    pub npm_package: Option<String>,
 }
 
 impl AutolinkWhen {
-    /// Evaluates whether the condition enables autolinking given `Podfile.properties.json` values.
+    /// Evaluates whether the condition enables autolinking given `Podfile.properties.json`,
+    /// declared CocoaPods names, and installed npm packages (matching Expo's precedence:
+    /// `podName`, then `npmPackage`, then `podfileProperty`).
     ///
     /// # Errors
     ///
     /// Returns [`XdevError`] when both `disabledValue` and `equals` are set (invalid per Expo spec).
-    pub fn is_enabled(&self, properties: &BTreeMap<String, String>) -> Result<bool, XdevError> {
+    pub fn is_enabled_in(
+        &self,
+        properties: &BTreeMap<String, String>,
+        declared_pods: &BTreeSet<String>,
+        installed_packages: &BTreeSet<String>,
+    ) -> Result<bool, XdevError> {
+        if let Some(pod) = &self.pod_name {
+            return Ok(declared_pods.contains(pod.as_str()));
+        }
+        if let Some(pkg) = &self.npm_package {
+            return Ok(installed_packages.contains(pkg.as_str()));
+        }
+        let Some(prop) = &self.podfile_property else {
+            return Ok(false);
+        };
         if self.disabled_value.is_some() && self.equals.is_some() {
             return Err(XdevError::new(
                 ErrorCode::InvalidManifest,
-                format!(
-                    "autolinkWhen for '{}' cannot declare both disabledValue and equals",
-                    self.podfile_property
-                ),
+                format!("autolinkWhen for '{prop}' cannot declare both disabledValue and equals"),
             ));
         }
-        let actual = properties.get(&self.podfile_property).map(String::as_str);
+        let actual = properties.get(prop).map(String::as_str);
         if let Some(disabled) = &self.disabled_value {
             return Ok(actual != Some(disabled.as_str()));
         }
@@ -81,6 +104,15 @@ impl AutolinkWhen {
             return Ok(actual == Some(expected.as_str()));
         }
         Ok(true)
+    }
+
+    /// Evaluates whether the condition enables autolinking given `Podfile.properties.json` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] when both `disabledValue` and `equals` are set (invalid per Expo spec).
+    pub fn is_enabled(&self, properties: &BTreeMap<String, String>) -> Result<bool, XdevError> {
+        self.is_enabled_in(properties, &BTreeSet::new(), &BTreeSet::new())
     }
 }
 
@@ -415,28 +447,62 @@ mod tests {
     fn evaluates_autolink_when_switches_and_rejects_ambiguous_spec() {
         let props = BTreeMap::from([("expo-sqlite.useVec".to_owned(), "true".to_owned())]);
         let eq_rule = AutolinkWhen {
-            podfile_property: "expo-sqlite.useVec".to_owned(),
-            disabled_value: None,
+            podfile_property: Some("expo-sqlite.useVec".to_owned()),
             equals: Some("true".to_owned()),
+            ..Default::default()
         };
         assert!(eq_rule.is_enabled(&props).unwrap());
 
         let disabled_rule = AutolinkWhen {
-            podfile_property: "expo-image.disable-libdav1d".to_owned(),
+            podfile_property: Some("expo-image.disable-libdav1d".to_owned()),
             disabled_value: Some("true".to_owned()),
-            equals: None,
+            ..Default::default()
         };
         assert!(disabled_rule.is_enabled(&props).unwrap());
 
         let invalid = AutolinkWhen {
-            podfile_property: "x".to_owned(),
+            podfile_property: Some("x".to_owned()),
             disabled_value: Some("true".to_owned()),
             equals: Some("false".to_owned()),
+            ..Default::default()
         };
         assert_eq!(
             invalid.is_enabled(&props).unwrap_err().code(),
             ErrorCode::InvalidManifest
         );
+        assert!(!AutolinkWhen::default().is_enabled(&props).unwrap());
+    }
+
+    #[test]
+    fn evaluates_source_only_and_pod_or_package_autolink_when() {
+        let cfg: SpmConfig = serde_json::from_str(
+            r#"{
+                "products": [
+                    { "name": "ExpoModulesCore" },
+                    {
+                        "name": "ExpoModulesWorkletsAdapter",
+                        "sourceOnly": true,
+                        "autolinkWhen": { "podName": "RNWorklets" }
+                    },
+                    {
+                        "name": "OptionalByNpm",
+                        "autolinkWhen": { "npmPackage": "react-native-worklets" }
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert!(!cfg.products[0].source_only);
+        assert!(cfg.products[1].source_only);
+        let empty = BTreeMap::new();
+        let pods = BTreeSet::from(["RNWorklets".to_owned()]);
+        let pkgs = BTreeSet::from(["react-native-worklets".to_owned()]);
+        let w1 = cfg.products[1].autolink_when.as_ref().unwrap();
+        assert!(!w1.is_enabled_in(&empty, &BTreeSet::new(), &pkgs).unwrap());
+        assert!(w1.is_enabled_in(&empty, &pods, &BTreeSet::new()).unwrap());
+        let w2 = cfg.products[2].autolink_when.as_ref().unwrap();
+        assert!(!w2.is_enabled_in(&empty, &pods, &BTreeSet::new()).unwrap());
+        assert!(w2.is_enabled_in(&empty, &BTreeSet::new(), &pkgs).unwrap());
     }
 
     #[test]

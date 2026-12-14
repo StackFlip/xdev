@@ -93,6 +93,8 @@ pub struct CoreFrameworkPaths {
     pub expo_jsi: Option<PathBuf>,
     /// Optional prebuilt `ExpoModulesCore.xcframework` path.
     pub expo_core: Option<PathBuf>,
+    /// Optional prebuilt `ExpoModulesWorklets.xcframework` path.
+    pub expo_worklets: Option<PathBuf>,
 }
 
 /// Accumulated SwiftPM graph fragments produced by target generators.
@@ -145,6 +147,8 @@ pub struct BuildContext<'a> {
     pub platform_dir_suffix: &'a str,
     /// Set of installed RN package names (for optional cross-pod deps like `react-native-worklets`).
     pub installed_rn_packages: &'a BTreeSet<String>,
+    /// Set of installed/autolinked CocoaPods pod names (for `autolinkWhen.podName` gates).
+    pub installed_pod_names: &'a BTreeSet<String>,
 }
 
 /// Reads `<ios>/Podfile.properties.json` into string key/value switches for `autolinkWhen`.
@@ -826,10 +830,11 @@ pub fn prepare_expo_module_targets(
     };
 
     for module in &manifest.modules {
-        if matches!(
-            module.package_name.as_str(),
-            "expo" | "expo-modules-core" | "expo-modules-jsi"
-        ) {
+        if module.package_name == "expo-modules-core" {
+            emit_expo_modules_core_companions(ctx, module, &mut out)?;
+            continue;
+        }
+        if matches!(module.package_name.as_str(), "expo" | "expo-modules-jsi") {
             continue;
         }
         let Some(pod) = module.pods.first() else {
@@ -894,6 +899,45 @@ pub fn prepare_expo_module_targets(
     }
 
     Ok(out)
+}
+
+fn emit_expo_modules_core_companions(
+    ctx: &BuildContext<'_>,
+    module: &ExpoModuleEntry,
+    out: &mut GeneratedTargetSet,
+) -> Result<(), XdevError> {
+    let Some(pod) = module.pods.first() else {
+        return Ok(());
+    };
+    let Some(pkg_root) = locate_package_root(&pod.podspec_dir) else {
+        return Ok(());
+    };
+    let spm_path = pkg_root.join("spm.config.json");
+    if !spm_path.is_file() {
+        return Ok(());
+    }
+    let cfg = read_spm_config(&spm_path)?;
+    for prod in cfg.products {
+        let (should_emit, swift_v6) = if prod.name == "ExpoModulesWorklets" {
+            (ctx.core_frameworks.expo_worklets.is_none(), true)
+        } else {
+            (prod.source_only, false)
+        };
+        if should_emit
+            && emit_spm_product_targets(
+                ctx,
+                &pkg_root,
+                &module.package_version,
+                &prod,
+                true,
+                swift_v6,
+                out,
+            )?
+        {
+            out.app_dependencies.push(prod.name);
+        }
+    }
+    Ok(())
 }
 
 fn load_expo_spm_or_quirk(
@@ -1032,17 +1076,24 @@ fn emit_spm_product_targets(
 ) -> Result<bool, XdevError> {
     let podfile_props = read_podfile_properties(ctx.project_ios_dir);
     if let Some(when) = &product.autolink_when
-        && !when.is_enabled(&podfile_props)?
+        && !when.is_enabled_in(
+            &podfile_props,
+            ctx.installed_pod_names,
+            ctx.installed_rn_packages,
+        )?
     {
         return Ok(false);
     }
     let mut spm_pkg_map: BTreeMap<String, Option<String>> = BTreeMap::new();
     for pkg in &product.spm_packages {
-        if pkg
-            .autolink_when
-            .as_ref()
-            .is_none_or(|w| w.is_enabled(&podfile_props).unwrap_or(false))
-        {
+        if pkg.autolink_when.as_ref().is_none_or(|w| {
+            w.is_enabled_in(
+                &podfile_props,
+                ctx.installed_pod_names,
+                ctx.installed_rn_packages,
+            )
+            .unwrap_or(false)
+        }) {
             out.remote_packages.insert(render_spm_package_clause(pkg));
             spm_pkg_map.insert(pkg.product_name.clone(), Some(spm_package_slug(&pkg.url)));
         } else {
@@ -2917,9 +2968,11 @@ mod tests {
             hermes: fix.hermes_xcfw,
             expo_jsi: None,
             expo_core: None,
+            expo_worklets: None,
         };
         let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
         let installed: BTreeSet<String> = fix.manifest.dependencies.keys().cloned().collect();
+        let empty_pods = BTreeSet::new();
         let ctx = BuildContext {
             project_dir: &fix.project_dir,
             app_root: &app_root,
@@ -2936,6 +2989,7 @@ mod tests {
             ruby_bin: None,
             platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
+            installed_pod_names: &empty_pods,
         };
 
         let generated = prepare_rn_library_targets(&ctx, &fix.manifest, None).unwrap();
@@ -3007,9 +3061,11 @@ mod tests {
             hermes: fix.hermes_xcfw,
             expo_jsi: None,
             expo_core: None,
+            expo_worklets: None,
         };
         let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
         let installed = BTreeSet::new();
+        let empty_pods = BTreeSet::new();
         let ctx = BuildContext {
             project_dir: &fix.project_dir,
             app_root: &app_root,
@@ -3026,6 +3082,7 @@ mod tests {
             ruby_bin: None,
             platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
+            installed_pod_names: &empty_pods,
         };
         let mut out = GeneratedTargetSet::default();
         assert!(
@@ -3112,45 +3169,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn objcxx_interop_podspec_emits_cxx_modulemap_and_mmkvcore_remote_dep() {
-        let dir = TempDir::new().unwrap();
-        let mut fix = setup_nitro_mmkv_fixture(dir.path());
-        attach_objcxx_nitro_modules(&mut fix);
-        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
-        let header_bridge = prepare_react_header_bridge(&build_root, &fix.react_xcfw).unwrap();
-        let app_root = build_root.open_subdir(Path::new("app")).unwrap();
-        let swift_cpp = dir.path().join("swift_inc");
-        fs::create_dir_all(&swift_cpp).unwrap();
-        let core_fw = CoreFrameworkPaths {
-            react: fix.react_xcfw,
-            react_dependencies: fix.deps_xcfw,
-            hermes: fix.hermes_xcfw,
-            expo_jsi: None,
-            expo_core: None,
-        };
-        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
-        let installed: BTreeSet<String> = fix.manifest.dependencies.keys().cloned().collect();
-        let ctx = BuildContext {
-            project_dir: &fix.project_dir,
-            app_root: &app_root,
-            frameworks_root: dir.path(),
-            codegen_ios_dir: &dir.path().join("codegen"),
-            header_bridge: &header_bridge,
-            react_header_subdirs: &react_subdirs,
-            core_frameworks: &core_fw,
-            swift_cpp_include: &swift_cpp,
-            macro_plugin_flags: &[],
-            rn_minor: "86",
-            configuration: BuildConfiguration::Debug,
-            project_ios_dir: Some(&fix.ios_dir),
-            ruby_bin: None,
-            platform_dir_suffix: "iphoneos",
-            installed_rn_packages: &installed,
-        };
-        let generated = prepare_rn_library_targets(&ctx, &fix.manifest, None).unwrap();
-        assert!(!fix.project_dir.join(".xdev").exists());
-        assert!(build_root.path().join("podspecs.lock.json").is_file());
+    fn assert_mmkv_objcxx_targets(generated: &GeneratedTargetSet, app_root: &Path) {
         assert!(
             generated
                 .remote_packages
@@ -3176,14 +3195,56 @@ mod tests {
                 .all(|t| t.contains("\"MMKVCore\", package: \"MMKV\"")
                     && t.contains("\"-x\",\"objective-c++\""))
         );
-        let mmap = fs::read_to_string(
-            app_root
-                .path()
-                .join("Sources/NitroModules_Cxx/include/module.modulemap"),
-        )
-        .unwrap();
+        let mmap =
+            fs::read_to_string(app_root.join("Sources/NitroModules_Cxx/include/module.modulemap"))
+                .unwrap();
         assert!(mmap.contains("requires cplusplus"));
         assert!(mmap.contains("header \"AnyMap.hpp\""));
+    }
+
+    #[test]
+    fn objcxx_interop_podspec_emits_cxx_modulemap_and_mmkvcore_remote_dep() {
+        let dir = TempDir::new().unwrap();
+        let mut fix = setup_nitro_mmkv_fixture(dir.path());
+        attach_objcxx_nitro_modules(&mut fix);
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&build_root, &fix.react_xcfw).unwrap();
+        let app_root = build_root.open_subdir(Path::new("app")).unwrap();
+        let swift_cpp = dir.path().join("swift_inc");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_fw = CoreFrameworkPaths {
+            react: fix.react_xcfw,
+            react_dependencies: fix.deps_xcfw,
+            hermes: fix.hermes_xcfw,
+            expo_jsi: None,
+            expo_core: None,
+            expo_worklets: None,
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let installed: BTreeSet<String> = fix.manifest.dependencies.keys().cloned().collect();
+        let empty_pods = BTreeSet::new();
+        let ctx = BuildContext {
+            project_dir: &fix.project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_fw,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "86",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: Some(&fix.ios_dir),
+            ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
+            installed_rn_packages: &installed,
+            installed_pod_names: &empty_pods,
+        };
+        let generated = prepare_rn_library_targets(&ctx, &fix.manifest, None).unwrap();
+        assert!(!fix.project_dir.join(".xdev").exists());
+        assert!(build_root.path().join("podspecs.lock.json").is_file());
+        assert_mmkv_objcxx_targets(&generated, app_root.path());
     }
 
     #[test]
@@ -3236,9 +3297,11 @@ mod tests {
             hermes: hermes_xcfw,
             expo_jsi: None,
             expo_core: None,
+            expo_worklets: None,
         };
         let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
         let installed = BTreeSet::from(["some-pod".to_owned()]);
+        let pods = BTreeSet::from(["SomePod".to_owned()]);
         let ctx = BuildContext {
             project_dir: &project_dir,
             app_root: &app_root,
@@ -3255,6 +3318,7 @@ mod tests {
             ruby_bin: None,
             platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
+            installed_pod_names: &pods,
         };
         let mut out = GeneratedTargetSet::default();
         let deps = emit_podspec_fallback_targets(
@@ -3459,9 +3523,11 @@ mod tests {
             hermes: hermes_xcfw,
             expo_jsi: None,
             expo_core: Some(dir.path().join("ExpoModulesCore.xcframework")),
+            expo_worklets: None,
         };
         let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
         let installed = BTreeSet::from(["@clerk/expo-native-components".to_owned()]);
+        let pods = BTreeSet::from(["ClerkExpo".to_owned()]);
         let ctx = BuildContext {
             project_dir: &project_dir,
             app_root: &app_root,
@@ -3478,6 +3544,7 @@ mod tests {
             ruby_bin: Some(Path::new("ruby")),
             platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
+            installed_pod_names: &pods,
         };
         let mut out = GeneratedTargetSet::default();
         let deps = emit_podspec_fallback_targets(
@@ -3499,5 +3566,131 @@ mod tests {
             .unwrap();
         assert!(target.contains(r#".product(name: "ClerkKit", package: "clerk-ios")"#));
         assert!(target.contains(r#".product(name: "ClerkKitUI", package: "clerk-ios")"#));
+    }
+
+    fn setup_expo_modules_core_fixture(root: &Path) -> (PathBuf, PathBuf, ExpoAutolinkingManifest) {
+        let project_dir = root.join("proj");
+        let pkg_root = project_dir.join("node_modules/expo-modules-core");
+        fs::create_dir_all(pkg_root.join("ios/Worklets")).unwrap();
+        fs::create_dir_all(pkg_root.join("ios/WorkletsAdapter")).unwrap();
+        fs::write(
+            pkg_root.join("package.json"),
+            r#"{"name":"expo-modules-core","version":"58.1.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/Worklets/Worklets.swift"),
+            "public struct WorkletsMarker {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/WorkletsAdapter/ExpoWorkletsBridgeProvider.mm"),
+            "int adapter_stub = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("spm.config.json"),
+            r#"{
+              "products": [
+                { "name": "ExpoModulesCore", "targets": [] },
+                {
+                  "name": "ExpoModulesWorklets",
+                  "targets": [
+                    { "type": "swift", "name": "ExpoModulesWorklets", "path": "ios/Worklets", "dependencies": ["ExpoModulesCore"] }
+                  ]
+                },
+                {
+                  "name": "ExpoModulesWorkletsAdapter",
+                  "sourceOnly": true,
+                  "autolinkWhen": { "podName": "RNWorklets" },
+                  "targets": [
+                    { "type": "objc", "name": "ExpoModulesWorkletsAdapter", "path": "ios/WorkletsAdapter", "dependencies": ["ExpoModulesCore", "ExpoModulesWorklets", "RNWorklets"] }
+                  ]
+                }
+              ]
+            }"#,
+        )
+        .unwrap();
+        let manifest = ExpoAutolinkingManifest {
+            modules: vec![ExpoModuleEntry {
+                package_name: "expo-modules-core".to_owned(),
+                package_version: "58.1.0".to_owned(),
+                pods: vec![xdev_core::autolinking::ExpoPodEntry {
+                    pod_name: "ExpoModulesCore".to_owned(),
+                    podspec_dir: pkg_root.clone(),
+                }],
+                swift_module_names: Vec::new(),
+                debug_only: false,
+                modules: Vec::new(),
+                app_delegate_subscribers: Vec::new(),
+                react_delegate_handlers: Vec::new(),
+            }],
+        };
+        (project_dir, pkg_root, manifest)
+    }
+
+    #[test]
+    fn emits_expo_modules_worklets_adapter_only_when_rn_worklets_pod_installed() {
+        let dir = TempDir::new().unwrap();
+        let (project_dir, _, manifest) = setup_expo_modules_core_fixture(dir.path());
+        let (react_xcfw, deps_xcfw, hermes_xcfw) = setup_fake_frameworks(dir.path());
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&build_root, &react_xcfw).unwrap();
+        let app_root = build_root.open_subdir(Path::new("app")).unwrap();
+        let swift_cpp = dir.path().join("swift_inc");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_fw = CoreFrameworkPaths {
+            react: react_xcfw,
+            react_dependencies: deps_xcfw,
+            hermes: hermes_xcfw,
+            expo_jsi: Some(dir.path().join("ExpoModulesJSI.xcframework")),
+            expo_core: Some(dir.path().join("ExpoModulesCore.xcframework")),
+            expo_worklets: Some(dir.path().join("ExpoModulesWorklets.xcframework")),
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let empty = BTreeSet::new();
+        let pkgs = BTreeSet::from(["react-native-worklets".to_owned()]);
+        let pods = BTreeSet::from(["RNWorklets".to_owned()]);
+        let ctx_with = BuildContext {
+            project_dir: &project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_fw,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "88",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: None,
+            ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
+            installed_rn_packages: &pkgs,
+            installed_pod_names: &pods,
+        };
+        let out_with = prepare_expo_module_targets(&ctx_with, &manifest).unwrap();
+        assert_eq!(
+            out_with.app_dependencies,
+            vec!["ExpoModulesWorkletsAdapter"]
+        );
+        let rendered = out_with.targets.join("\n");
+        assert!(!rendered.contains("name: \"ExpoModulesWorklets\""));
+        let adapter = out_with
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"ExpoModulesWorkletsAdapter\""))
+            .unwrap();
+        assert!(adapter.contains("-ObjC"));
+        assert!(adapter.contains("RNWorklets"));
+        assert!(adapter.contains("ExpoModulesWorklets"));
+
+        let ctx_without = BuildContext {
+            installed_pod_names: &empty,
+            ..ctx_with
+        };
+        let out_without = prepare_expo_module_targets(&ctx_without, &manifest).unwrap();
+        assert_eq!(out_without.app_dependencies, Vec::<String>::new());
+        assert_eq!(out_without.targets, Vec::<String>::new());
     }
 }

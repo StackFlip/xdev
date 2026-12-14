@@ -52,6 +52,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             name: pod_name.to_owned(),
             codegen_name: None,
             autolink_when: None,
+            source_only: false,
             spm_packages: Vec::new(),
             targets: vec![
                 target_objc("EXConstants_ObjC", "ios/EXConstantsObjC", Some("**/*.m")),
@@ -65,6 +66,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             name: pod_name.to_owned(),
             codegen_name: None,
             autolink_when: None,
+            source_only: false,
             spm_packages: Vec::new(),
             targets: vec![
                 target_objc("EXConstants_ObjC", "ios", Some("**/*.m")),
@@ -78,6 +80,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             name: pod_name.to_owned(),
             codegen_name: None,
             autolink_when: None,
+            source_only: false,
             spm_packages: Vec::new(),
             targets: vec![target_swift(pod_name, "ios", Some("**/*.swift"))],
         }),
@@ -85,6 +88,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             name: pod_name.to_owned(),
             codegen_name: None,
             autolink_when: None,
+            source_only: false,
             spm_packages: Vec::new(),
             targets: vec![SpmTarget {
                 dependencies: vec!["RNScreens".to_owned()],
@@ -126,6 +130,7 @@ pub fn lookup_rn_quirk_with_packages(
             name: "RNCWebView".to_owned(),
             codegen_name: None,
             autolink_when: None,
+            source_only: false,
             spm_packages: Vec::new(),
             targets: vec![SpmTarget {
                 linked_frameworks: vec![
@@ -151,6 +156,7 @@ fn expo_updates_quirk(pod_name: &str) -> SpmProduct {
         name: pod_name.to_owned(),
         codegen_name: None,
         autolink_when: None,
+        source_only: false,
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -179,6 +185,7 @@ fn rn_mmkv_v3_quirk() -> SpmProduct {
         name: "RNMMKV".to_owned(),
         codegen_name: None,
         autolink_when: None,
+        source_only: false,
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -226,6 +233,7 @@ fn rn_gesture_handler_quirk(has_worklets: bool) -> SpmProduct {
         name: "RNGestureHandler".to_owned(),
         codegen_name: None,
         autolink_when: None,
+        source_only: false,
         spm_packages: Vec::new(),
         targets: vec![SpmTarget {
             name: "RNGestureHandler".to_owned(),
@@ -243,6 +251,7 @@ fn rn_uitextview_quirk() -> SpmProduct {
         name: "RNUITextView".to_owned(),
         codegen_name: None,
         autolink_when: None,
+        source_only: false,
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -262,6 +271,7 @@ fn rn_keyboard_controller_quirk() -> SpmProduct {
         name: "RNKeyboardController".to_owned(),
         codegen_name: None,
         autolink_when: None,
+        source_only: false,
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -306,6 +316,7 @@ fn rn_pager_view_quirk() -> SpmProduct {
         name: "RNCPagerView".to_owned(),
         codegen_name: None,
         autolink_when: None,
+        source_only: false,
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -332,6 +343,7 @@ fn simple_objc_product(name: &str, path: &str) -> SpmProduct {
         name: name.to_owned(),
         codegen_name: None,
         autolink_when: None,
+        source_only: false,
         spm_packages: Vec::new(),
         targets: vec![target_objc(name, path, None)],
     }

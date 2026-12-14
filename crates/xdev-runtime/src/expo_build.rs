@@ -267,6 +267,7 @@ fn build_and_record_expo_app(
     let core_frameworks = CoreFrameworkPaths {
         expo_jsi: expo_core.jsi_xcfw,
         expo_core: expo_core.core_xcfw,
+        expo_worklets: expo_core.worklets_xcfw,
         ..base_fw
     };
     let mut report = assemble_and_compile_app(
@@ -495,6 +496,7 @@ fn fetch_maven_core_frameworks(
         hermes: fetched.hermes.0,
         expo_jsi: None,
         expo_core: None,
+        expo_worklets: None,
     })
 }
 
@@ -715,6 +717,23 @@ fn build_merged_expo_targets(
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
     let installed_rn_packages: BTreeSet<String> =
         js_stage.rn_manifest.dependencies.keys().cloned().collect();
+    let mut installed_pod_names: BTreeSet<String> = js_stage
+        .rn_manifest
+        .dependencies
+        .values()
+        .filter_map(|dep| dep.platforms.ios.as_ref())
+        .filter_map(|ios| ios.podspec_path.file_stem())
+        .filter_map(|stem| stem.to_str())
+        .map(str::to_owned)
+        .collect();
+    installed_pod_names.extend(
+        js_stage
+            .expo_manifest
+            .modules
+            .iter()
+            .flat_map(|module| module.pods.iter())
+            .map(|pod| pod.pod_name.clone()),
+    );
     let ctx = BuildContext {
         project_dir,
         app_root,
@@ -731,6 +750,7 @@ fn build_merged_expo_targets(
         ruby_bin: tc.ruby_bin,
         platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
+        installed_pod_names: &installed_pod_names,
     };
 
     let mut merged = GeneratedTargetSet::default();
@@ -759,6 +779,40 @@ fn build_merged_expo_targets(
     Ok(merged)
 }
 
+fn collect_app_binary_map(
+    app_root: &Path,
+    core_frameworks: &CoreFrameworkPaths,
+    extra_binaries: &BTreeMap<String, PathBuf>,
+) -> BTreeMap<String, String> {
+    let mut binary_map = BTreeMap::new();
+    insert_rel_binary(&mut binary_map, app_root, "React", &core_frameworks.react);
+    insert_rel_binary(
+        &mut binary_map,
+        app_root,
+        "ReactNativeDependencies",
+        &core_frameworks.react_dependencies,
+    );
+    insert_rel_binary(
+        &mut binary_map,
+        app_root,
+        "hermesvm",
+        &core_frameworks.hermes,
+    );
+    if let Some(jsi) = &core_frameworks.expo_jsi {
+        insert_rel_binary(&mut binary_map, app_root, "ExpoModulesJSI", jsi);
+    }
+    if let Some(core) = &core_frameworks.expo_core {
+        insert_rel_binary(&mut binary_map, app_root, "ExpoModulesCore", core);
+    }
+    if let Some(worklets) = &core_frameworks.expo_worklets {
+        insert_rel_binary(&mut binary_map, app_root, "ExpoModulesWorklets", worklets);
+    }
+    for (name, path) in extra_binaries {
+        insert_rel_binary(&mut binary_map, app_root, name, path);
+    }
+    binary_map
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "writes generated Package.swift and xtool.yml for the assembled app"
@@ -775,35 +829,8 @@ fn write_app_manifests(
     icon_path: Option<&str>,
     target: LinuxBuildTarget,
 ) -> Result<(), XdevError> {
-    let mut binary_map = BTreeMap::new();
-    insert_rel_binary(
-        &mut binary_map,
-        app_root.path(),
-        "React",
-        &core_frameworks.react,
-    );
-    insert_rel_binary(
-        &mut binary_map,
-        app_root.path(),
-        "ReactNativeDependencies",
-        &core_frameworks.react_dependencies,
-    );
-    insert_rel_binary(
-        &mut binary_map,
-        app_root.path(),
-        "hermesvm",
-        &core_frameworks.hermes,
-    );
-    if let Some(jsi) = &core_frameworks.expo_jsi {
-        insert_rel_binary(&mut binary_map, app_root.path(), "ExpoModulesJSI", jsi);
-    }
-    if let Some(core) = &core_frameworks.expo_core {
-        insert_rel_binary(&mut binary_map, app_root.path(), "ExpoModulesCore", core);
-    }
-    for (name, path) in &merged.binary_targets {
-        insert_rel_binary(&mut binary_map, app_root.path(), name, path);
-    }
-
+    let binary_map =
+        collect_app_binary_map(app_root.path(), core_frameworks, &merged.binary_targets);
     let mut app_deps: Vec<String> = binary_map.keys().cloned().collect();
     for dep in &merged.app_dependencies {
         if !app_deps.contains(dep) {
@@ -1019,7 +1046,30 @@ fn verify_expo_gates(
 struct ExpoCoreArtifacts {
     jsi_xcfw: Option<PathBuf>,
     core_xcfw: Option<PathBuf>,
+    worklets_xcfw: Option<PathBuf>,
     jsi_abi: Option<ExpoJsiAbiReport>,
+}
+
+fn extract_optional_core_prebuild(
+    core_pkg: &Path,
+    frameworks_dir: &Path,
+    flavor: &str,
+    core_ver: &str,
+    name: &str,
+) -> Result<Option<PathBuf>, XdevError> {
+    let archive = core_pkg
+        .join("prebuilds/output")
+        .join(flavor)
+        .join(format!("xcframeworks/{name}.tar.gz"));
+    if !archive.is_file() {
+        return Ok(None);
+    }
+    let extract_dir = frameworks_dir.join(format!("{name}-{core_ver}-{flavor}"));
+    let xcfw = extract_dir.join(format!("{name}.xcframework"));
+    if !xcfw.join("Info.plist").is_file() {
+        extract_tar_gz_safely(&archive, &extract_dir)?;
+    }
+    Ok(Some(xcfw))
 }
 
 #[expect(
@@ -1047,20 +1097,20 @@ fn build_and_verify_expo_core(
     let core_pkg =
         resolve_node_package_root(tc.node_bin, expo_root, "expo-modules-core/package.json")?;
     let core_ver = read_package_version(&core_pkg).unwrap_or_else(|_| "0.0.0".to_owned());
-    let core_archive = core_pkg
-        .join("prebuilds/output")
-        .join(flavor)
-        .join("xcframeworks/ExpoModulesCore.tar.gz");
-    let core_xcfw = if core_archive.is_file() {
-        let core_extract = frameworks_dir.join(format!("ExpoModulesCore-{core_ver}-{flavor}"));
-        let xcfw = core_extract.join("ExpoModulesCore.xcframework");
-        if !xcfw.join("Info.plist").is_file() {
-            extract_tar_gz_safely(&core_archive, &core_extract)?;
-        }
-        Some(xcfw)
-    } else {
-        None
-    };
+    let core_xcfw = extract_optional_core_prebuild(
+        &core_pkg,
+        frameworks_dir,
+        flavor,
+        &core_ver,
+        "ExpoModulesCore",
+    )?;
+    let worklets_xcfw = extract_optional_core_prebuild(
+        &core_pkg,
+        frameworks_dir,
+        flavor,
+        &core_ver,
+        "ExpoModulesWorklets",
+    )?;
 
     let Ok(jsi_pkg) =
         resolve_node_package_root(tc.node_bin, expo_root, "expo-modules-jsi/package.json")
@@ -1068,6 +1118,7 @@ fn build_and_verify_expo_core(
         return Ok(ExpoCoreArtifacts {
             jsi_xcfw: None,
             core_xcfw,
+            worklets_xcfw,
             jsi_abi: None,
         });
     };
@@ -1105,6 +1156,7 @@ fn build_and_verify_expo_core(
     Ok(ExpoCoreArtifacts {
         jsi_xcfw: Some(jsi_xcfw),
         core_xcfw,
+        worklets_xcfw,
         jsi_abi,
     })
 }

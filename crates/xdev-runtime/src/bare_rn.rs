@@ -397,6 +397,14 @@ fn assemble_and_build_bare_rn(
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
     let installed_rn_packages: BTreeSet<String> =
         rn_manifest.dependencies.keys().cloned().collect();
+    let installed_pod_names: BTreeSet<String> = rn_manifest
+        .dependencies
+        .values()
+        .filter_map(|dep| dep.platforms.ios.as_ref())
+        .filter_map(|ios| ios.podspec_path.file_stem())
+        .filter_map(|stem| stem.to_str())
+        .map(str::to_owned)
+        .collect();
     let ctx = BuildContext {
         project_dir: &options.project_dir,
         app_root: &app_root,
@@ -413,6 +421,7 @@ fn assemble_and_build_bare_rn(
         ruby_bin,
         platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
+        installed_pod_names: &installed_pod_names,
     };
 
     let nitro_modules = stage_bare_rn_package(
@@ -950,6 +959,7 @@ fn fetch_bare_rn_frameworks(
         hermes: fetched.hermes.0,
         expo_jsi: None,
         expo_core: None,
+        expo_worklets: None,
     })
 }
 
