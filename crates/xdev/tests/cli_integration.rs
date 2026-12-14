@@ -1115,3 +1115,62 @@ fn darwin_tool_cli_swift_plugin_server_proxies_optional_entry_default() {
     assert!(frames[1].contains("= nil"));
     assert!(!frames[1].contains("Property missing a default value"));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_raises_low_nofile_soft_limit_for_child_processes() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let hard_out = Command::new("sh")
+        .args(["-c", "ulimit -H -n"])
+        .output()
+        .unwrap();
+    assert!(hard_out.status.success());
+    let hard_text = String::from_utf8(hard_out.stdout).unwrap();
+    let hard_trimmed = hard_text.trim();
+    let expected_target = if hard_trimmed == "unlimited" {
+        65_536u64
+    } else {
+        let hard = hard_trimmed.parse::<u64>().unwrap();
+        if hard <= 1024 {
+            return;
+        }
+        hard.min(65_536)
+    };
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let out_path = root.join("child-nofile.txt");
+    let stub = root.join("stub-server");
+    let quoted_out = out_path.to_string_lossy().replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\nulimit -S -n > '{quoted_out}'\n");
+    fs::write(&stub, script).unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let status = Command::new("sh")
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", root.join("home"))
+        .env("PATH", "/bin:/usr/bin")
+        .env("USBMUXD_SOCKET_ADDRESS", root.join("absent.sock"))
+        .env("XDEV_OFFLINE", "1")
+        .args([
+            "-c",
+            r#"ulimit -S -n 1024 && exec "$1" __darwin-tool swift-plugin-server "$2""#,
+            "_",
+            xdev_bin(),
+            stub.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let observed_raw = fs::read_to_string(&out_path).unwrap();
+    let observed = observed_raw.trim().parse::<u64>().unwrap();
+    assert!(
+        observed > 1024,
+        "expected soft limit > 1024, got {observed}"
+    );
+    assert_eq!(observed, expected_target);
+}

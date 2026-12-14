@@ -29,7 +29,7 @@ use xdev_core::plist_util::encode_xml_plist;
 use crate::build_common::{
     LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path, cache_matches_target,
     can_reuse_native_build_cache, copy_app_bundle_to, default_fingerprint_context,
-    install_and_launch_app, install_and_launch_on_simulator, lock_build,
+    ensure_build_nofile_limit, install_and_launch_app, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root,
     resolve_linux_build_target, run_xtool_build_for_triple, validate_app_name,
 };
@@ -2180,6 +2180,7 @@ fn run_checked_ecosystem_cmd(
     cwd: &Path,
     extra_env: &[(&str, &str)],
 ) -> Result<(), XdevError> {
+    ensure_build_nofile_limit();
     let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)

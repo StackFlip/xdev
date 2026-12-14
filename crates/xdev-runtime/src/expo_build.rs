@@ -42,7 +42,8 @@ use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
     cache_app_path, cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
     compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
-    discover_configured_target, install_and_launch_app_with_hook, install_and_launch_on_simulator,
+    discover_configured_target, ensure_build_nofile_limit, has_xcbuilddata_dir,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator,
     invalidate_stale_xcbuilddata, lock_build, prepare_simulator_app_bundle, prepend_swift_path,
     record_xcbuilddata_stamp, require_bundle, reset_generated, resolve_build_root,
     resolve_default_packager_host, resolve_excluded_expo_modules, resolve_linux_build_target,
@@ -1278,12 +1279,13 @@ fn run_expo_jsi_swiftbuild(
         env.xdev_exe.as_deref(),
     )?
     .unwrap_or_else(|| tc.sdk.bundle_root.join("Developer/Platforms"));
+    ensure_build_nofile_limit();
     let extra_platforms_str = extra_platforms.to_string_lossy();
     let cfg = xtool_configuration_flag(config);
     let stamp_input = format!("{combined_path}\0{extra_platforms_str}");
     let stamp = compute_xcbuilddata_stamp(&stamp_input, cfg, Some(target.triple()));
     invalidate_stale_xcbuilddata(pkg_dir.path(), &stamp)?;
-    run_checked_cmd(
+    let res = run_checked_cmd(
         tc.swift_bin,
         &[
             "build",
@@ -1301,8 +1303,16 @@ fn run_expo_jsi_swiftbuild(
             ("PATH", &combined_path),
             ("XCODE_EXTRA_PLATFORM_FOLDERS", extra_platforms_str.as_ref()),
         ],
-    )?;
-    record_xcbuilddata_stamp(pkg_dir.path(), &stamp)
+    );
+    match res {
+        Ok(()) => record_xcbuilddata_stamp(pkg_dir.path(), &stamp),
+        Err(err) => {
+            if has_xcbuilddata_dir(pkg_dir.path()) {
+                drop(record_xcbuilddata_stamp(pkg_dir.path(), &stamp));
+            }
+            Err(err)
+        }
+    }
 }
 
 fn write_expo_jsi_modulemap(

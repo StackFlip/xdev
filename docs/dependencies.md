@@ -10,7 +10,7 @@ replaced by `std` without undue risk or complexity.
 | :--- | :--- | :--- | :--- |
 | `flate2` | `=1.1.11` | Workspace (`rust_backend`) | Pure-Rust streaming gzip decompression and raw deflate compression for Maven XCFrameworks, Expo prebuild `.tar.gz` archives, and Stage 5.3 `.ipa` ZIP packaging without system C zlib coupling. |
 | `plist` | `=1.10.5` | Workspace (`serde`) | Spec-compliant XML/binary plist parsing and emission for `Info.plist`, `Expo.plist`, bundle metadata, XCFrameworks, and `usbmuxd` framing. |
-| `rustix` | `=1.1.6` | `xdev-runtime` (`fs`, `std`) | Safe advisory `flock` locking for concurrent artifact downloads and cache writes without `unsafe`. |
+| `rustix` | `=1.1.6` | `xdev-runtime` (`fs`, `process`, `std`) | Safe advisory `flock` locking, atomic directory exchanges, and raising `RLIMIT_NOFILE` for large `SwiftBuild`/bundler builds without `unsafe`. |
 | `semver` | `=1.0.28` | Workspace | Exact version comparison for toolchain floor checks (`xtool >= 1.24.0`), React Native minor parsing, and Swift versions. |
 | `serde` | `=1.0.229` | Workspace (`derive`) | Typed serialization for `--json` CLI output and deserialization of `package.json`, `spm.config.json`, autolinking JSON, and `Pod::Spec` JSON. |
 | `serde_json` | `=1.0.154` | Workspace | Standards-compliant JSON parser/emitter for manifests, autolinking outputs, and clean `--json` stdout formatting. |

@@ -27,7 +27,8 @@ use xdev_core::podspec::podspec_needs_ruby;
 use xdev_core::release::RedactedCacheToken;
 use xdev_runtime::bare_rn::run_linux_bare_rn_build_with_hook;
 use xdev_runtime::build_common::{
-    BeforeLaunchHook, default_fingerprint_context, install_prebuilt_binary, resolve_build_root,
+    BeforeLaunchHook, default_fingerprint_context, ensure_build_nofile_limit,
+    install_prebuilt_binary, resolve_build_root,
 };
 use xdev_runtime::darwin_tools::run_darwin_tool_with_stdin;
 use xdev_runtime::debug::DebugEnvConfig;
@@ -148,8 +149,50 @@ fn collect_env_snapshot() -> EnvSnapshot {
     }
 }
 
+fn try_dispatch_internal_shim(
+    inputs: &ProcessInputs,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Option<ExitCode> {
+    let first = inputs.args.first().map(String::as_str)?;
+    if first == "__nitro-shim" {
+        let Some(tool) = inputs.args.get(1) else {
+            drop(writeln!(stderr, "xdev __nitro-shim: missing tool name"));
+            return Some(ExitCode::from(EXIT_ERROR));
+        };
+        let shim_args = inputs.args.get(2..).unwrap_or_default();
+        let shim_ctx = NitroShimRunContext {
+            cwd: &inputs.cwd,
+            env: &inputs.env,
+            shim_env: &inputs.nitro_shim_env,
+            xdev_exe: inputs.xdev_exe.as_deref(),
+        };
+        return Some(ExitCode::from(run_nitro_shim(
+            tool, shim_args, &shim_ctx, stdout, stderr,
+        )));
+    }
+    if first == "__darwin-tool" {
+        let Some(tool) = inputs.args.get(1) else {
+            drop(writeln!(stderr, "xdev __darwin-tool: missing tool name"));
+            return Some(ExitCode::from(EXIT_ERROR));
+        };
+        let tool_args = inputs.args.get(2..).unwrap_or_default();
+        let mut stdin = io::stdin().lock();
+        return Some(ExitCode::from(run_darwin_tool_with_stdin(
+            tool,
+            tool_args,
+            &inputs.env,
+            &mut stdin,
+            stdout,
+            stderr,
+        )));
+    }
+    None
+}
+
 fn main() -> ExitCode {
     let inputs = collect_process_inputs();
+    ensure_build_nofile_limit();
     let wants_json = inputs.args.iter().any(|arg| {
         arg == "--json"
             || (inputs.args.first().map(String::as_str) == Some("xcodebuild") && arg == "-json")
@@ -168,41 +211,8 @@ fn main() -> ExitCode {
         xdev_exe: inputs.xdev_exe.as_deref(),
     };
 
-    if inputs.args.first().map(String::as_str) == Some("__nitro-shim") {
-        let Some(tool) = inputs.args.get(1) else {
-            drop(writeln!(stderr, "xdev __nitro-shim: missing tool name"));
-            return ExitCode::from(EXIT_ERROR);
-        };
-        let shim_args = inputs.args.get(2..).unwrap_or_default();
-        let shim_ctx = NitroShimRunContext {
-            cwd: &inputs.cwd,
-            env: &inputs.env,
-            shim_env: &inputs.nitro_shim_env,
-            xdev_exe: inputs.xdev_exe.as_deref(),
-        };
-        return ExitCode::from(run_nitro_shim(
-            tool,
-            shim_args,
-            &shim_ctx,
-            &mut stdout,
-            &mut stderr,
-        ));
-    }
-    if inputs.args.first().map(String::as_str) == Some("__darwin-tool") {
-        let Some(tool) = inputs.args.get(1) else {
-            drop(writeln!(stderr, "xdev __darwin-tool: missing tool name"));
-            return ExitCode::from(EXIT_ERROR);
-        };
-        let tool_args = inputs.args.get(2..).unwrap_or_default();
-        let mut stdin = io::stdin().lock();
-        return ExitCode::from(run_darwin_tool_with_stdin(
-            tool,
-            tool_args,
-            &inputs.env,
-            &mut stdin,
-            &mut stdout,
-            &mut stderr,
-        ));
+    if let Some(code) = try_dispatch_internal_shim(&inputs, &mut stdout, &mut stderr) {
+        return code;
     }
 
     let code = match parse_command(&inputs.args, &inputs.cwd) {

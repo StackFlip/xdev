@@ -681,6 +681,62 @@ pub fn prepend_swift_path(swift_bin: &Path, existing_path: &str) -> String {
     }
 }
 
+/// Target minimum soft `RLIMIT_NOFILE` file descriptor limit for `xdev` and build subprocesses.
+pub const TARGET_NOFILE_SOFT_LIMIT: u64 = 65_536;
+
+fn compute_target_nofile_limit(
+    current: Option<u64>,
+    maximum: Option<u64>,
+    desired: u64,
+) -> Option<u64> {
+    let soft = current?;
+    if soft >= desired {
+        return None;
+    }
+    let target = maximum.map_or(desired, |hard| hard.min(desired));
+    if target <= soft {
+        return None;
+    }
+    Some(target)
+}
+
+#[cfg(target_os = "linux")]
+fn raise_min_nofile_limit(min_soft: u64) -> Option<u64> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    let limit = getrlimit(Resource::Nofile);
+    let Some(target) = compute_target_nofile_limit(limit.current, limit.maximum, min_soft) else {
+        return limit.current;
+    };
+    let next = Rlimit {
+        current: Some(target),
+        maximum: limit.maximum,
+    };
+    if setrlimit(Resource::Nofile, next).is_ok() {
+        Some(target)
+    } else {
+        limit.current
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn raise_min_nofile_limit(_min_soft: u64) -> Option<u64> {
+    None
+}
+
+/// Raises the process soft `RLIMIT_NOFILE` limit to at least `min(hard, min_soft)` on Linux
+/// without lowering an already higher limit, returning the resulting soft limit when known.
+#[must_use]
+pub fn ensure_min_nofile_limit(min_soft: u64) -> Option<u64> {
+    raise_min_nofile_limit(min_soft)
+}
+
+/// Best-effort raises the process soft `RLIMIT_NOFILE` limit to [`TARGET_NOFILE_SOFT_LIMIT`]
+/// before invoking `SwiftBuild`, `xtool`, or JS bundlers.
+pub fn ensure_build_nofile_limit() {
+    let _ = raise_min_nofile_limit(TARGET_NOFILE_SOFT_LIMIT);
+}
+
 /// Returns `xtool`'s `--configuration` CLI value for `config`.
 #[must_use]
 pub const fn xtool_configuration_flag(config: BuildConfiguration) -> &'static str {
@@ -886,6 +942,21 @@ pub(crate) fn compute_xcbuilddata_stamp(
     format!("v1:{digest:x}\n")
 }
 
+/// Returns `true` when `<pkg_dir>/.build/out/Intermediates.noindex/XCBuildData` exists as a
+/// real (non-symlink) directory.
+#[must_use]
+pub(crate) fn has_xcbuilddata_dir(pkg_dir: &Path) -> bool {
+    let dot_build = pkg_dir.join(".build");
+    let out = dot_build.join("out");
+    let intermediates = out.join("Intermediates.noindex");
+    let xcbuilddata = intermediates.join("XCBuildData");
+    non_symlink_dir(pkg_dir)
+        && non_symlink_dir(&dot_build)
+        && non_symlink_dir(&out)
+        && non_symlink_dir(&intermediates)
+        && non_symlink_dir(&xcbuilddata)
+}
+
 /// Removes stale `SwiftBuild` `XCBuildData` and `manifest.pif` when the stamp is missing or
 /// differs from `expected_stamp`, leaving `.build/checkouts` and compiled objects intact.
 ///
@@ -896,18 +967,12 @@ pub(crate) fn invalidate_stale_xcbuilddata(
     pkg_dir: &Path,
     expected_stamp: &str,
 ) -> Result<(), XdevError> {
-    let dot_build = pkg_dir.join(".build");
-    let out = dot_build.join("out");
-    let intermediates = out.join("Intermediates.noindex");
-    let xcbuilddata = intermediates.join("XCBuildData");
-    if !(non_symlink_dir(pkg_dir)
-        && non_symlink_dir(&dot_build)
-        && non_symlink_dir(&out)
-        && non_symlink_dir(&intermediates)
-        && non_symlink_dir(&xcbuilddata))
-    {
+    if !has_xcbuilddata_dir(pkg_dir) {
         return Ok(());
     }
+    let dot_build = pkg_dir.join(".build");
+    let intermediates = dot_build.join("out/Intermediates.noindex");
+    let xcbuilddata = intermediates.join("XCBuildData");
     let stamp_path = intermediates.join(XCBUILDDATA_STAMP_FILE);
     if is_regular_non_symlink_file(&stamp_path, MAX_XCBUILDDATA_STAMP_BYTES)
         && let Ok(existing) = read_bounded_bytes(&stamp_path, MAX_XCBUILDDATA_STAMP_BYTES)
@@ -955,10 +1020,19 @@ fn run_xtool_checked_with_stamp(
     cfg: &str,
     triple: Option<&str>,
 ) -> Result<(), XdevError> {
+    ensure_build_nofile_limit();
     let stamp = compute_xcbuilddata_stamp(swift_path, cfg, triple);
     invalidate_stale_xcbuilddata(pkg_dir, &stamp)?;
-    run_checked_cmd(xtool_bin, args, pkg_dir, &[("PATH", swift_path)])?;
-    record_xcbuilddata_stamp(pkg_dir, &stamp)
+    let res = run_checked_cmd(xtool_bin, args, pkg_dir, &[("PATH", swift_path)]);
+    match res {
+        Ok(()) => record_xcbuilddata_stamp(pkg_dir, &stamp),
+        Err(err) => {
+            if has_xcbuilddata_dir(pkg_dir) {
+                drop(record_xcbuilddata_stamp(pkg_dir, &stamp));
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Runs `xtool dev build --configuration <debug|release> --sign` inside `pkg_dir`.
@@ -2319,5 +2393,100 @@ mod tests {
             invalidate_stale_xcbuilddata(&pkg, &stamp_v2).unwrap();
             assert!(marker.is_file());
         }
+    }
+
+    #[test]
+    fn computes_target_nofile_limit_without_lowering_or_exceeding_hard() {
+        assert_eq!(
+            compute_target_nofile_limit(Some(1024), Some(1_048_576), 65_536),
+            Some(65_536)
+        );
+        assert_eq!(
+            compute_target_nofile_limit(Some(1024), Some(4096), 65_536),
+            Some(4096)
+        );
+        assert_eq!(
+            compute_target_nofile_limit(Some(1024), None, 65_536),
+            Some(65_536)
+        );
+        assert_eq!(
+            compute_target_nofile_limit(Some(131_072), Some(1_048_576), 65_536),
+            None
+        );
+        assert_eq!(
+            compute_target_nofile_limit(Some(65_536), Some(1_048_576), 65_536),
+            None
+        );
+        assert_eq!(compute_target_nofile_limit(None, None, 65_536), None);
+        assert_eq!(
+            compute_target_nofile_limit(Some(1024), Some(1024), 65_536),
+            None
+        );
+        assert_eq!(
+            compute_target_nofile_limit(Some(2048), Some(1024), 65_536),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_xtool_checked_with_stamp_preserves_fresh_xcbuilddata_after_late_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let pkg = dir.path().join("pkg");
+        let stale_db = pkg.join(".build/out/Intermediates.noindex/XCBuildData/stale/build.db");
+        let fresh_db = pkg.join(".build/out/Intermediates.noindex/XCBuildData/fresh/build.db");
+        let manifest_pif = pkg.join(".build/manifest.pif");
+        let stamp_file = pkg.join(".build/out/Intermediates.noindex/.xdev-platform-overlay-stamp");
+        let fail_early = dir.path().join("fail-early");
+        let marker = dir.path().join("created-xcbuilddata");
+
+        for f in [&stale_db, &manifest_pif] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, b"stale").unwrap();
+        }
+        fs::write(&fail_early, b"1").unwrap();
+
+        let mock_xtool = dir.path().join("xtool");
+        let script = format!(
+            "#!/bin/sh\nif [ -f '{early}' ]; then exit 1; fi\nif [ ! -f '{mark}' ]; then\n  mkdir -p '{fresh_dir}' && touch '{fresh}' && touch '{mark}' && exit 1\nfi\ntest -f '{fresh}' || exit 2\n",
+            early = fail_early.display(),
+            mark = marker.display(),
+            fresh_dir = fresh_db.parent().unwrap().display(),
+            fresh = fresh_db.display(),
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err_early = run_xtool_checked_with_stamp(
+            &mock_xtool,
+            &["dev"],
+            &pkg,
+            "/usr/bin:/bin",
+            "debug",
+            None,
+        );
+        assert!(err_early.is_err());
+        assert!(!stale_db.exists());
+        assert!(!stamp_file.exists());
+
+        fs::remove_file(&fail_early).unwrap();
+        let err_late = run_xtool_checked_with_stamp(
+            &mock_xtool,
+            &["dev"],
+            &pkg,
+            "/usr/bin:/bin",
+            "debug",
+            None,
+        );
+        assert!(err_late.is_err());
+        assert!(fresh_db.is_file());
+        assert!(stamp_file.is_file());
+
+        run_xtool_checked_with_stamp(&mock_xtool, &["dev"], &pkg, "/usr/bin:/bin", "debug", None)
+            .unwrap();
+        assert!(fresh_db.is_file());
+        assert!(stamp_file.is_file());
     }
 }
