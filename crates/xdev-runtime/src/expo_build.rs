@@ -44,13 +44,12 @@ use crate::build_common::{
     can_reuse_native_build_cache, capture_checked_cmd, compute_xcbuilddata_stamp,
     configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
     ensure_build_nofile_limit, has_xcbuilddata_dir, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, launch_installed_usb_app_quiet,
-    live_metro_default_url, lock_build, prepare_simulator_app_bundle, prepend_swift_path,
-    record_xcbuilddata_stamp, require_bundle, reset_generated, resolve_build_root,
-    resolve_default_packager_host, resolve_excluded_expo_modules, resolve_linux_build_target,
-    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
-    run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
-    xtool_configuration_flag,
+    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
+    lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
+    require_bundle, reset_generated, resolve_build_root, resolve_default_packager_host,
+    resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
+    run_xtool_build_for_triple, verify_rpath_for_target, xtool_configuration_flag,
 };
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
@@ -106,15 +105,6 @@ struct ExpoToolchain<'a> {
     node_bin: &'a Path,
     ruby_bin: Option<&'a Path>,
     sdk: &'a DarwinSdkInfo,
-}
-
-#[derive(Clone, Copy)]
-enum InstallArtifactSource<'a> {
-    FreshBuild {
-        app_pkg_dir: &'a Path,
-        built_app_path: &'a Path,
-    },
-    Cached,
 }
 
 /// Runs the Stage 1 Linux Expo native build pipeline inside `<project_dir>/.xdev/build`.
@@ -408,7 +398,6 @@ fn reuse_cached_expo_build(
     let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
     let default_launcher_url = live_metro_default_url(options, target, packager_host.as_deref());
     let sim_out = install_expo_artifact(
-        InstallArtifactSource::Cached,
         target,
         sim_install,
         should_install,
@@ -991,16 +980,10 @@ fn verify_and_install_built_app(
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
     let app_bundle_path = cache_app_path(build_root.path(), fingerprint, app_name)?;
-    if target.is_simulator() {
-        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
-    }
+    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
 
     let default_launcher_url = live_metro_default_url(options, target, packager_host);
     let sim_out = install_expo_artifact(
-        InstallArtifactSource::FreshBuild {
-            app_pkg_dir: app_root.path(),
-            built_app_path: &built_app_path,
-        },
         target,
         sim_install,
         should_install,
@@ -1013,9 +996,6 @@ fn verify_and_install_built_app(
         before_launch,
     )?;
 
-    if !target.is_simulator() {
-        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
-    }
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
@@ -1040,10 +1020,9 @@ fn verify_and_install_built_app(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches fresh and cached app installation across simctl and USB xtool"
+    reason = "dispatches app installation and launch across simctl and USB xtool"
 )]
 fn install_expo_artifact(
-    source: InstallArtifactSource<'_>,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     should_install: bool,
@@ -1072,42 +1051,15 @@ fn install_expo_artifact(
             before_launch,
         );
     }
-    match source {
-        InstallArtifactSource::FreshBuild {
-            app_pkg_dir,
-            built_app_path,
-        } => {
-            if let Some(hook) = before_launch {
-                hook()?;
-            }
-            run_xtool_dev_run(
-                xtool_bin,
-                app_pkg_dir,
-                options.configuration,
-                &options.device,
-                swift_path_env,
-            )?;
-            launch_installed_usb_app_quiet(
-                xtool_bin,
-                built_app_path,
-                bundle_id,
-                &options.device,
-                swift_path_env,
-                &launch_arg_refs,
-            );
-        }
-        InstallArtifactSource::Cached => {
-            install_and_launch_app_with_hook(
-                xtool_bin,
-                app_bundle_path,
-                bundle_id,
-                &options.device,
-                swift_path_env,
-                &launch_arg_refs,
-                before_launch,
-            )?;
-        }
-    }
+    install_and_launch_app_with_hook(
+        xtool_bin,
+        app_bundle_path,
+        bundle_id,
+        &options.device,
+        swift_path_env,
+        &launch_arg_refs,
+        before_launch,
+    )?;
     Ok(SimLaunchOutcome::default())
 }
 
@@ -2617,7 +2569,7 @@ exit 0\n",
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
 
-        let mut hook = || -> Result<(), XdevError> {
+        let mut hook = |_: Option<&str>| -> Result<(), XdevError> {
             use std::fs::OpenOptions;
             let mut file = OpenOptions::new()
                 .create(true)
@@ -2654,7 +2606,7 @@ exit 0\n",
         let simctl_abort = write_recording_simctl(dir.path(), SAMPLE_SIM_INVENTORY, &err_log);
         let env_abort = env_with(Some(simctl_abort), &dir.path().join("missing-usbmuxd.sock"));
         let (_t2, sim_abort) = resolve_expo_build_target(&opts, true, &env_abort).unwrap();
-        let mut failing_hook = || -> Result<(), XdevError> {
+        let mut failing_hook = |_: Option<&str>| -> Result<(), XdevError> {
             Err(XdevError::new(ErrorCode::IoError, "metro timed out"))
         };
         let err = install_and_launch_on_simulator(

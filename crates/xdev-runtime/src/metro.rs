@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{IsTerminal as _, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -121,7 +121,7 @@ impl Drop for DevServerProcess {
 #[derive(Debug)]
 pub struct ManagedDevServer {
     child: Option<DevServerProcess>,
-    bonjour: Option<ManagedChild>,
+    bonjour: Vec<ManagedChild>,
     program: PathBuf,
     port: u16,
 }
@@ -163,13 +163,13 @@ impl ManagedDevServer {
         })?;
         Ok(Self {
             child: Some(child),
-            bonjour: None,
+            bonjour: Vec::new(),
             program: plan.program.clone(),
             port: plan.port,
         })
     }
 
-    pub(crate) fn attach_bonjour(&mut self, bonjour: Option<ManagedChild>) {
+    pub(crate) fn attach_bonjour(&mut self, bonjour: Vec<ManagedChild>) {
         self.bonjour = bonjour;
     }
 
@@ -252,7 +252,7 @@ impl ManagedDevServer {
 
     /// Terminates and reaps the child dev server and any Bonjour advertiser if still running.
     pub fn terminate(&mut self) {
-        self.bonjour = None;
+        self.bonjour.clear();
         self.child = None;
     }
 
@@ -483,25 +483,38 @@ pub fn build_linux_start_plan(
 /// # Errors
 ///
 /// Returns [`XdevError`] if planning, spawning, or readiness polling fails.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates dev server probe, spawn, readiness poll, and Bonjour advertisement"
+)]
 pub fn ensure_dev_server_ready_before_launch(
     kind: ProjectKind,
     options: &RunIosOptions,
     has_expo_dev_client: bool,
+    bundle_id_override: Option<&str>,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> Result<Option<ManagedDevServer>, XdevError> {
     match probe_metro_status(options.port, Duration::from_millis(150)) {
-        MetroStatusProbe::Ready => return Ok(None),
+        MetroStatusProbe::Ready => {
+            if kind == ProjectKind::Expo {
+                drop(writeln!(
+                    stderr,
+                    "warning: reusing existing Metro on :{}; if the app cannot discover this server, stop the existing Metro process and re-run xdev",
+                    options.port
+                ));
+            }
+            return Ok(None);
+        }
         MetroStatusProbe::ListeningOther(_) if kind == ProjectKind::NitroUi => return Ok(None),
         MetroStatusProbe::ListeningOther(status) => {
-            let _ = writeln!(
+            drop(writeln!(
                 stderr,
                 "warning: port {} already in use ({status}); skipping Metro auto-start",
                 options.port
-            )
-            .ok();
+            ));
             return Ok(None);
         }
         MetroStatusProbe::NotListening => {}
@@ -512,12 +525,11 @@ pub fn ensure_dev_server_ready_before_launch(
     let device_hint = nitro_device_hint_from_run_ios(options);
     attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
-    let _ = writeln!(
+    drop(writeln!(
         stderr,
         "starting Metro on :{} ({}) before launch...",
         plan.port, plan.advertise_host
-    )
-    .ok();
+    ));
     let mut server =
         ManagedDevServer::spawn_background(&plan, options.output_format == OutputFormat::Json)?;
     server.wait_until_ready(
@@ -525,20 +537,54 @@ pub fn ensure_dev_server_ready_before_launch(
         DEFAULT_METRO_READY_TIMEOUT,
         DEFAULT_METRO_POLL_INTERVAL,
     )?;
-    server.attach_bonjour(spawn_bonjour_advertiser(
+    let (bonjour, effective_bundle_id) = spawn_bonjour_advertiser(
         kind,
         &options.project_dir,
         plan.port,
         probe.node_bin.as_deref(),
+        &plan.advertise_host,
+        bundle_id_override,
         env,
-    ));
-    let _ = writeln!(
+    );
+    report_bonjour_ready(
+        kind,
+        plan.port,
+        &plan.advertise_host,
+        effective_bundle_id.as_deref(),
+        !bonjour.is_empty(),
+        stderr,
+    );
+    server.attach_bonjour(bonjour);
+    drop(writeln!(
         stderr,
         "Metro ready at http://127.0.0.1:{}/status",
         plan.port
-    )
-    .ok();
+    ));
     Ok(Some(server))
+}
+
+fn report_bonjour_ready(
+    kind: ProjectKind,
+    port: u16,
+    advertise_host: &str,
+    effective_bundle_id: Option<&str>,
+    bonjour_active: bool,
+    stderr: &mut dyn Write,
+) {
+    if kind != ProjectKind::Expo || !bonjour_active {
+        return;
+    }
+    if let Some(bundle_id) = effective_bundle_id {
+        drop(writeln!(
+            stderr,
+            "Bonjour ready: _expo._tcp on :{port} ({advertise_host}, bundle: {bundle_id})"
+        ));
+    } else {
+        drop(writeln!(
+            stderr,
+            "Bonjour ready: _expo._tcp on :{port} ({advertise_host})"
+        ));
+    }
 }
 
 /// Starts the project's dev server on Linux, keeping stdout reserved for valid JSON when
@@ -559,11 +605,13 @@ pub fn run_linux_start(
     let mut plan = build_linux_start_plan(kind, options, probe, env, stderr)?;
     attach_nitro_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
-    let _bonjour = spawn_bonjour_advertiser(
+    let (_bonjour, _) = spawn_bonjour_advertiser(
         kind,
         &options.project_dir,
         plan.port,
         probe.node_bin.as_deref(),
+        &plan.advertise_host,
+        None,
         env,
     );
     spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
@@ -927,7 +975,7 @@ fn read_expo_public_config_json(
     }
     let out = Command::new(node)
         .args([
-            cli_script.to_string_lossy().as_ref(),
+            "node_modules/expo/bin/cli",
             "config",
             "--type",
             "public",
@@ -962,8 +1010,12 @@ fn read_expo_app_json_config(project_dir: &Path) -> Option<serde_json::Value> {
 fn resolve_expo_bonjour_metadata(
     project_dir: &Path,
     node_bin: Option<&Path>,
+    bundle_id_override: Option<&str>,
 ) -> ExpoBonjourMetadata {
-    let mut meta = ExpoBonjourMetadata::default();
+    let mut meta = ExpoBonjourMetadata {
+        ios_bundle_identifier: bundle_id_override.and_then(sanitize_bonjour_txt_value),
+        ..ExpoBonjourMetadata::default()
+    };
     if let Some(cfg) = read_expo_public_config_json(project_dir, node_bin) {
         apply_expo_config_json(&mut meta, &cfg);
     }
@@ -998,27 +1050,45 @@ fn resolve_expo_bonjour_metadata(
     meta
 }
 
+fn ipv4_mdns_hostname(advertise_host: &str) -> Option<(String, String)> {
+    let ip = advertise_host.trim().parse::<Ipv4Addr>().ok()?;
+    if ip.is_loopback() {
+        return None;
+    }
+    let ip_str = ip.to_string();
+    let host_label = ip_str.replace('.', "-");
+    Some((format!("xdev-{host_label}.local"), ip_str))
+}
+
 fn build_bonjour_publish_args(
     kind: ProjectKind,
     project_dir: &Path,
     port: u16,
     node_bin: Option<&Path>,
-) -> Option<Vec<String>> {
+    mdns_host: Option<&str>,
+    bundle_id_override: Option<&str>,
+) -> Option<(Vec<String>, Option<String>)> {
     match kind {
-        ProjectKind::NitroUi => Some(vec![
-            "-f".to_owned(),
-            nitro_bonjour_service_name(project_dir),
-            "_nitroui._tcp".to_owned(),
-            port.to_string(),
-        ]),
-        ProjectKind::Expo => {
-            let meta = resolve_expo_bonjour_metadata(project_dir, node_bin);
-            let mut args = vec![
+        ProjectKind::NitroUi => Some((
+            vec![
                 "-f".to_owned(),
-                meta.service_name,
-                "_expo._tcp".to_owned(),
+                nitro_bonjour_service_name(project_dir),
+                "_nitroui._tcp".to_owned(),
                 port.to_string(),
-            ];
+            ],
+            None,
+        )),
+        ProjectKind::Expo => {
+            let meta = resolve_expo_bonjour_metadata(project_dir, node_bin, bundle_id_override);
+            let effective_bundle_id = meta.ios_bundle_identifier.clone();
+            let mut args = vec!["-f".to_owned()];
+            if let Some(host) = mdns_host {
+                args.push("-H".to_owned());
+                args.push(host.to_owned());
+            }
+            args.push(meta.service_name);
+            args.push("_expo._tcp".to_owned());
+            args.push(port.to_string());
             for (key, value) in [
                 ("name", meta.name),
                 ("slug", meta.slug),
@@ -1029,7 +1099,7 @@ fn build_bonjour_publish_args(
                     args.push(format!("{key}={val}"));
                 }
             }
-            Some(args)
+            Some((args, effective_bundle_id))
         }
         ProjectKind::BareReactNative
         | ProjectKind::SwiftPackage
@@ -1055,21 +1125,59 @@ fn disable_expo_js_bonjour_if_avahi_available(
     }
 }
 
+fn spawn_avahi_child(avahi: &Path, args: &[String]) -> Option<ManagedChild> {
+    let mut cmd = Command::new(avahi);
+    cmd.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+    ManagedChild::spawn(&mut cmd).ok()
+}
+
 fn spawn_bonjour_advertiser(
     kind: ProjectKind,
     project_dir: &Path,
     port: u16,
     node_bin: Option<&Path>,
+    advertise_host: &str,
+    bundle_id_override: Option<&str>,
     env: &EnvSnapshot,
-) -> Option<ManagedChild> {
+) -> (Vec<ManagedChild>, Option<String>) {
     if !cfg!(target_os = "linux") {
-        return None;
+        return (Vec::new(), None);
     }
-    let args = build_bonjour_publish_args(kind, project_dir, port, node_bin)?;
-    let avahi = find_executable_in_env(env, "avahi-publish-service")?;
-    let mut cmd = Command::new(avahi);
-    cmd.args(&args).stdout(Stdio::null()).stderr(Stdio::null());
-    ManagedChild::spawn(&mut cmd).ok()
+    let Some(avahi) = find_executable_in_env(env, "avahi-publish-service") else {
+        return (Vec::new(), None);
+    };
+    let mut children = Vec::new();
+    let mut mdns_host_owned = None;
+    if kind == ProjectKind::Expo
+        && let Some((host, ipv4)) = ipv4_mdns_hostname(advertise_host)
+    {
+        let addr_args = [
+            "-a".to_owned(),
+            "-f".to_owned(),
+            "-R".to_owned(),
+            host.clone(),
+            ipv4,
+        ];
+        if let Some(addr_child) = spawn_avahi_child(&avahi, &addr_args) {
+            children.push(addr_child);
+            mdns_host_owned = Some(host);
+        }
+    }
+    let Some((svc_args, bundle_id)) = build_bonjour_publish_args(
+        kind,
+        project_dir,
+        port,
+        node_bin,
+        mdns_host_owned.as_deref(),
+        bundle_id_override,
+    ) else {
+        return (Vec::new(), None);
+    };
+    let Some(svc_child) = spawn_avahi_child(&avahi, &svc_args) else {
+        return (Vec::new(), None);
+    };
+    children.push(svc_child);
+    (children, bundle_id)
 }
 
 fn plan_nitro_ui_dev_server(
@@ -1428,24 +1536,45 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn write_recording_avahi(bin_dir: &Path, log_file: &Path) {
+    fn write_recording_avahi(bin_dir: &Path, calls_dir: &Path) {
         use std::os::unix::fs::PermissionsExt as _;
 
+        std::fs::create_dir_all(calls_dir).unwrap();
         let avahi = bin_dir.join("avahi-publish-service");
-        let quoted_log = format!("'{}'", log_file.to_string_lossy().replace('\'', "'\\''"));
-        let script =
-            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {quoted_log}\nexec /bin/sleep 30\n");
+        let quoted_dir = format!("'{}'", calls_dir.to_string_lossy().replace('\'', "'\\''"));
+        let script = format!(
+            "#!/bin/sh\nout={quoted_dir}/call-$$.args\nprintf '%s\\n' \"$@\" > \"$out.tmp\"\nmv \"$out.tmp\" \"$out\"\nexec /bin/sleep 30\n"
+        );
         std::fs::write(&avahi, script).unwrap();
         std::fs::set_permissions(&avahi, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[cfg(target_os = "linux")]
-    fn wait_for_avahi_args(log_file: &Path) -> Vec<String> {
-        for _ in 0..50 {
-            if let Ok(content) = std::fs::read_to_string(log_file)
-                && !content.is_empty()
+    fn collect_recorded_avahi_calls(calls_dir: &Path) -> Vec<Vec<String>> {
+        let Ok(entries) = std::fs::read_dir(calls_dir) else {
+            return Vec::new();
+        };
+        let mut calls = Vec::new();
+        for path in entries.flatten().map(|e| e.path()) {
+            let is_args = path.extension().and_then(|e| e.to_str()) == Some("args");
+            if let Some(content) = is_args
+                .then(|| std::fs::read_to_string(&path).ok())
+                .flatten()
+                .filter(|c| !c.is_empty())
             {
-                return content.lines().map(str::to_owned).collect();
+                calls.push(content.lines().map(str::to_owned).collect());
+            }
+        }
+        calls.sort();
+        calls
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_avahi_calls(calls_dir: &Path, expected_count: usize) -> Vec<Vec<String>> {
+        for _ in 0..50 {
+            let calls = collect_recorded_avahi_calls(calls_dir);
+            if calls.len() >= expected_count {
+                return calls;
             }
             thread::sleep(Duration::from_millis(40));
         }
@@ -1459,12 +1588,11 @@ mod tests {
         let proj = dir.path().join("example");
         let bin_dir = dir.path().join("bin");
         let empty_bin = dir.path().join("empty-bin");
+        let calls_dir = dir.path().join("avahi-calls");
         std::fs::create_dir_all(&proj).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(&empty_bin).unwrap();
-
-        let log_file = dir.path().join("avahi.args");
-        write_recording_avahi(&bin_dir, &log_file);
+        write_recording_avahi(&bin_dir, &calls_dir);
 
         let env_with_avahi = EnvSnapshot {
             path: bin_dir.to_string_lossy().into_owned(),
@@ -1481,69 +1609,137 @@ mod tests {
                 &proj,
                 8081,
                 None,
+                "192.168.10.210",
+                None,
                 &env_with_avahi
             )
-            .is_none()
+            .0
+            .is_empty()
         );
         assert!(
-            spawn_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, None, &env_without_avahi)
-                .is_none()
+            spawn_bonjour_advertiser(
+                ProjectKind::NitroUi,
+                &proj,
+                8081,
+                None,
+                "192.168.10.210",
+                None,
+                &env_without_avahi
+            )
+            .0
+            .is_empty()
         );
 
-        let guard =
-            spawn_bonjour_advertiser(ProjectKind::NitroUi, &proj, 8081, None, &env_with_avahi)
-                .expect("avahi advertiser should spawn for NitroUI");
-        assert_eq!(
-            wait_for_avahi_args(&log_file),
-            vec!["-f", "example", "_nitroui._tcp", "8081"]
+        let (guards, _) = spawn_bonjour_advertiser(
+            ProjectKind::NitroUi,
+            &proj,
+            8081,
+            None,
+            "192.168.10.210",
+            None,
+            &env_with_avahi,
         );
-        drop(guard);
+        assert_eq!(guards.len(), 1);
+        assert_eq!(
+            wait_for_avahi_calls(&calls_dir, 1),
+            vec![vec!["-f", "example", "_nitroui._tcp", "8081"]]
+        );
+        drop(guards);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn spawns_bonjour_advertiser_for_expo_with_txt_records() {
+    fn spawns_bonjour_advertiser_for_expo_with_ipv4_host_and_bundle_override() {
         let dir = tempfile::TempDir::new().unwrap();
         let expo_proj = dir.path().join("expo-demo");
         let bin_dir = dir.path().join("bin");
-        let empty_bin = dir.path().join("empty-bin");
+        let calls_dir = dir.path().join("avahi-calls");
         std::fs::create_dir_all(&expo_proj).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
-        std::fs::create_dir_all(&empty_bin).unwrap();
         std::fs::write(
             expo_proj.join("app.json"),
             r#"{"expo":{"name":"My App","slug":"my-app","ios":{"bundleIdentifier":"com.example.myapp"},"android":{"package":"com.example.myapp"}}}"#,
         )
         .unwrap();
-
-        let log_file = dir.path().join("avahi.args");
-        write_recording_avahi(&bin_dir, &log_file);
-
+        write_recording_avahi(&bin_dir, &calls_dir);
         let env_with_avahi = EnvSnapshot {
             path: bin_dir.to_string_lossy().into_owned(),
             ..EnvSnapshot::default()
         };
-        let env_without_avahi = EnvSnapshot {
-            path: empty_bin.to_string_lossy().into_owned(),
+
+        let (guards, effective_id) = spawn_bonjour_advertiser(
+            ProjectKind::Expo,
+            &expo_proj,
+            8081,
+            None,
+            "192.168.10.210",
+            Some("XTL-TEAM123.com.example.myapp"),
+            &env_with_avahi,
+        );
+        assert_eq!(guards.len(), 2);
+        assert_eq!(
+            effective_id.as_deref(),
+            Some("XTL-TEAM123.com.example.myapp")
+        );
+        assert_eq!(
+            wait_for_avahi_calls(&calls_dir, 2),
+            vec![
+                vec![
+                    "-a",
+                    "-f",
+                    "-R",
+                    "xdev-192-168-10-210.local",
+                    "192.168.10.210"
+                ],
+                vec![
+                    "-f",
+                    "-H",
+                    "xdev-192-168-10-210.local",
+                    "My App",
+                    "_expo._tcp",
+                    "8081",
+                    "name=My App",
+                    "slug=my-app",
+                    "iosBundleIdentifier=XTL-TEAM123.com.example.myapp",
+                    "androidPackage=com.example.myapp",
+                ],
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spawns_bonjour_advertiser_for_expo_loopback_omits_mdns_host() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let expo_proj = dir.path().join("expo-demo");
+        let bin_dir = dir.path().join("bin");
+        let calls_dir = dir.path().join("avahi-loopback");
+        std::fs::create_dir_all(&expo_proj).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(
+            expo_proj.join("app.json"),
+            r#"{"expo":{"name":"My App","slug":"my-app","ios":{"bundleIdentifier":"com.example.myapp"}}}"#,
+        )
+        .unwrap();
+        write_recording_avahi(&bin_dir, &calls_dir);
+        let env_with_avahi = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
             ..EnvSnapshot::default()
         };
 
-        assert!(
-            spawn_bonjour_advertiser(
-                ProjectKind::Expo,
-                &expo_proj,
-                8081,
-                None,
-                &env_without_avahi
-            )
-            .is_none()
+        let (guards, _) = spawn_bonjour_advertiser(
+            ProjectKind::Expo,
+            &expo_proj,
+            8081,
+            None,
+            "127.0.0.1",
+            None,
+            &env_with_avahi,
         );
-        let expo_guard =
-            spawn_bonjour_advertiser(ProjectKind::Expo, &expo_proj, 8081, None, &env_with_avahi)
-                .expect("avahi advertiser should spawn for Expo");
+        assert_eq!(guards.len(), 1);
         assert_eq!(
-            wait_for_avahi_args(&log_file),
-            vec![
+            wait_for_avahi_calls(&calls_dir, 1),
+            vec![vec![
                 "-f",
                 "My App",
                 "_expo._tcp",
@@ -1551,10 +1747,8 @@ mod tests {
                 "name=My App",
                 "slug=my-app",
                 "iosBundleIdentifier=com.example.myapp",
-                "androidPackage=com.example.myapp",
-            ]
+            ]]
         );
-        drop(expo_guard);
     }
 
     #[cfg(target_os = "linux")]
@@ -1629,12 +1823,19 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let meta = resolve_expo_bonjour_metadata(&proj, Some(&fake_node));
+        let meta = resolve_expo_bonjour_metadata(&proj, Some(&fake_node), None);
         assert_eq!(meta.service_name, "Config Name");
         assert_eq!(meta.name.as_deref(), Some("Config Name"));
         assert_eq!(meta.slug.as_deref(), Some("cfg-slug"));
         assert_eq!(meta.ios_bundle_identifier.as_deref(), Some("com.cfg.app"));
         assert_eq!(meta.android_package.as_deref(), Some("dev.fallback"));
+
+        let overridden =
+            resolve_expo_bonjour_metadata(&proj, Some(&fake_node), Some("XTL-TEAM.com.cfg.app"));
+        assert_eq!(
+            overridden.ios_bundle_identifier.as_deref(),
+            Some("XTL-TEAM.com.cfg.app")
+        );
     }
 
     #[cfg(unix)]

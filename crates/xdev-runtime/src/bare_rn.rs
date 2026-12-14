@@ -36,11 +36,10 @@ use crate::build_common::{
     cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
     can_reuse_native_build_cache, capture_checked_cmd, configured_subdir, copy_app_bundle_to,
     copy_root_swift_if_needed, discover_configured_target, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, launch_installed_usb_app_quiet, lock_build,
-    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
-    resolve_default_packager_host, resolve_linux_build_target, resolve_node_package_root,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
-    run_xtool_build_for_triple, run_xtool_dev_run, should_embed_js_bundle, verify_rpath_for_target,
+    install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
+    reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
+    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
+    run_checked_cmd, run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
 };
 use crate::darwin_tools::build_swift_tool_path;
 use crate::expo_targets::{
@@ -606,29 +605,18 @@ fn compile_verify_and_install_bare_rn(
     let (rpath_audit, fabric_audit) =
         verify_bare_rn_gates(app_root, &built_app_path, app_name, target)?;
     let app_bundle_path = cache_app_path(build_root.path(), fingerprint, app_name)?;
-    if target.is_simulator() {
-        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
-    }
-    let install_artifact_path = if target.is_simulator() {
-        &app_bundle_path
-    } else {
-        &built_app_path
-    };
+    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     let sim_out = install_bare_rn_artifact(
         target,
         sim_install,
         should_install,
         xtool_bin,
-        app_root.path(),
-        install_artifact_path,
+        &app_bundle_path,
         bundle_id,
         options,
         swift_path,
         before_launch,
     )?;
-    if !target.is_simulator() {
-        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
-    }
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
@@ -653,14 +641,13 @@ fn compile_verify_and_install_bare_rn(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "routes fresh bare RN install across simctl and USB xtool dev run"
+    reason = "routes fresh bare RN install across simctl and USB xtool"
 )]
 fn install_bare_rn_artifact(
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     should_install: bool,
     xtool_bin: &Path,
-    app_pkg_dir: &Path,
     artifact_path: &Path,
     bundle_id: &str,
     options: &RunIosOptions,
@@ -679,24 +666,15 @@ fn install_bare_rn_artifact(
             before_launch,
         );
     }
-    if let Some(hook) = before_launch {
-        hook()?;
-    }
-    run_xtool_dev_run(
-        xtool_bin,
-        app_pkg_dir,
-        options.configuration,
-        &options.device,
-        swift_path,
-    )?;
-    launch_installed_usb_app_quiet(
+    install_and_launch_app_with_hook(
         xtool_bin,
         artifact_path,
         bundle_id,
         &options.device,
         swift_path,
         &[],
-    );
+        before_launch,
+    )?;
     Ok(SimLaunchOutcome::default())
 }
 

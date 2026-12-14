@@ -805,12 +805,13 @@ fn run_linux_ios_build_and_metro(
     let build_exit = match summary.kind {
         ProjectKind::Expo | ProjectKind::NitroUi | ProjectKind::BareReactNative => {
             let build_res = {
-                let mut launch_hook = || -> Result<(), XdevError> {
+                let mut launch_hook = |bundle_id_override: Option<&str>| -> Result<(), XdevError> {
                     if auto_metro && managed_metro.is_none() {
                         managed_metro = ensure_dev_server_ready_before_launch(
                             summary.kind,
                             options,
                             summary.capabilities.has_expo_dev_client,
+                            bundle_id_override,
                             probe,
                             eco_ctx.env,
                             eco_ctx.xdev_exe,

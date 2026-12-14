@@ -933,13 +933,10 @@ fn compile_and_install_nitro_app(
     }
     let rpath_audit = verify_rpath_for_target(&built_app_path, app_name, target)?;
     let app_bundle_path = cache_app_path(build_dir, fingerprint, app_name)?;
-    if target.is_simulator() {
-        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
-    }
+    copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     let sim_out = install_nitro_artifact(
         options,
         wrapper_root.path(),
-        &built_app_path,
         &app_bundle_path,
         bundle_id,
         target,
@@ -950,9 +947,6 @@ fn compile_and_install_nitro_app(
         should_install,
         before_launch,
     )?;
-    if !target.is_simulator() {
-        copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
-    }
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
@@ -966,7 +960,6 @@ fn compile_and_install_nitro_app(
 fn install_nitro_artifact(
     options: &RunIosOptions,
     wrapper_dir: &Path,
-    built_app_path: &Path,
     app_bundle_path: &Path,
     bundle_id: &str,
     target: LinuxBuildTarget,
@@ -996,7 +989,7 @@ fn install_nitro_artifact(
     if let Some(url) = dev_server_url {
         install_and_launch_app_with_hook(
             xtool_bin,
-            built_app_path,
+            app_bundle_path,
             bundle_id,
             &options.device,
             swift_path,
@@ -1005,7 +998,7 @@ fn install_nitro_artifact(
         )?;
     } else {
         if let Some(hook) = before_launch {
-            hook()?;
+            hook(Some(bundle_id))?;
         }
         run_xtool_dev_run(
             xtool_bin,

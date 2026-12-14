@@ -508,7 +508,7 @@ pub fn install_and_launch_on_simulator(
     sim.backend
         .install_app(&sim.device.device.udid, app_bundle_path)?;
     if let Some(hook) = before_launch {
-        hook()?;
+        hook(Some(bundle_id))?;
     }
     let launch = sim.backend.launch_app(
         &sim.device.device.udid,
@@ -584,8 +584,8 @@ pub fn usb_device_udid_attached(env: &EnvSnapshot, udid: &str) -> bool {
 }
 
 /// Optional callback invoked after app installation succeeds and strictly before launch
-/// (for example to wait for Metro HTTP `/status` readiness).
-pub type BeforeLaunchHook<'a> = &'a mut dyn FnMut() -> Result<(), XdevError>;
+/// (for example to wait for Metro HTTP `/status` readiness and pass the signed bundle identifier).
+pub type BeforeLaunchHook<'a> = &'a mut dyn FnMut(Option<&str>) -> Result<(), XdevError>;
 
 /// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.
 pub const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
@@ -1360,22 +1360,33 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-pub(crate) fn launch_installed_usb_app_quiet(
-    xtool_bin: &Path,
+fn stage_unsigned_app_for_xtool_install(
     artifact_path: &Path,
-    bundle_identifier: &str,
+) -> Result<(PathBuf, Option<StagingDir>), XdevError> {
+    if artifact_path.is_dir()
+        && !artifact_path.join("_CodeSignature").exists()
+        && let Some(app_name) = artifact_path.file_name()
+    {
+        let parent = match artifact_path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let stage = StagingDir::create(parent)?;
+        let staged_app = stage.path().join(app_name);
+        copy_app_bundle_to(artifact_path, &staged_app)?;
+        return Ok((staged_app, Some(stage)));
+    }
+    Ok((artifact_path.to_path_buf(), None))
+}
+
+fn launch_installed_usb_app_quiet_with_id(
+    xtool_bin: &Path,
+    launch_bundle_id: &str,
     device: &DeviceSelector,
     swift_path: &str,
     launch_args: &[&str],
 ) {
-    let launch_bundle_id = resolve_launch_bundle_identifier(artifact_path, bundle_identifier);
-    match try_xtool_launch_quiet(
-        xtool_bin,
-        &launch_bundle_id,
-        device,
-        swift_path,
-        launch_args,
-    ) {
+    match try_xtool_launch_quiet(xtool_bin, launch_bundle_id, device, swift_path, launch_args) {
         UsbLaunchOutcome::Launched => {}
         UsbLaunchOutcome::UnavailableExpected => {
             drop(writeln!(
@@ -1394,6 +1405,10 @@ pub(crate) fn launch_installed_usb_app_quiet(
 
 /// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and attempts to launch
 /// `bundle_identifier`.
+///
+/// Unsigned `.app` bundles are staged in a temporary sibling directory before `xtool install`
+/// signs in place so cached `.app` artifacts are never mutated, and the post-install
+/// `CFBundleIdentifier` is forwarded to `before_launch` and `xtool launch`.
 ///
 /// Expected USB launch restrictions emit a clean note to stderr while unexpected `xtool launch`
 /// failures emit a warning; returns `Ok(())` once installation succeeds so the build cache and live
@@ -1416,15 +1431,17 @@ pub fn install_and_launch_app_with_hook(
     }
     let mut last_err = None;
     for _ in 0..INSTALL_RETRIES_MAX {
-        match run_xtool_install(xtool_bin, artifact_path, device, swift_path) {
+        let (install_path, _stage_guard) = stage_unsigned_app_for_xtool_install(artifact_path)?;
+        match run_xtool_install(xtool_bin, &install_path, device, swift_path) {
             Ok(()) => {
+                let launch_bundle_id =
+                    resolve_launch_bundle_identifier(&install_path, bundle_identifier);
                 if let Some(hook) = before_launch {
-                    hook()?;
+                    hook(Some(&launch_bundle_id))?;
                 }
-                launch_installed_usb_app_quiet(
+                launch_installed_usb_app_quiet_with_id(
                     xtool_bin,
-                    artifact_path,
-                    bundle_identifier,
+                    &launch_bundle_id,
                     device,
                     swift_path,
                     launch_args,
@@ -2365,7 +2382,7 @@ mod tests {
         fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
 
         let mut hook_ran = false;
-        let mut hook = || {
+        let mut hook = |_: Option<&str>| {
             hook_ran = true;
             Ok(())
         };
@@ -2622,5 +2639,63 @@ mod tests {
             false,
             Some("http://192.168.1.99:8081")
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_launch_stages_unsigned_copy_and_passes_signed_bundle_id_to_hook() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>\n",
+        )
+        .unwrap();
+
+        let mock_xtool = dir.path().join("xtool");
+        let log_path = dir.path().join("xtool.log");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"install\" ]; then\n  printf '%s\\n' '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>XTL-TEAM999.com.example.Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>' > \"$2/Info.plist\"\nfi\n",
+            log_path.to_string_lossy().replace('\'', "'\\''")
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut hook_bundle_id: Option<String> = None;
+        let mut hook = |bundle_id: Option<&str>| {
+            hook_bundle_id = bundle_id.map(str::to_owned);
+            Ok(())
+        };
+        install_and_launch_app_with_hook(
+            &mock_xtool,
+            &app_dir,
+            "com.example.Demo",
+            &DeviceSelector::Auto,
+            "",
+            &["--initialUrl", "http://192.168.10.210:8081"],
+            Some(&mut hook),
+        )
+        .unwrap();
+
+        assert_eq!(
+            hook_bundle_id.as_deref(),
+            Some("XTL-TEAM999.com.example.Demo")
+        );
+        let original_plist = fs::read_to_string(app_dir.join("Info.plist")).unwrap();
+        assert!(original_plist.contains("<string>com.example.Demo</string>"));
+        assert!(!original_plist.contains("XTL-TEAM999"));
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("install "));
+        assert_ne!(lines[0], format!("install {}", app_dir.display()));
+        assert_eq!(
+            lines[1],
+            "launch -- XTL-TEAM999.com.example.Demo --initialUrl http://192.168.10.210:8081"
+        );
     }
 }
