@@ -29,7 +29,7 @@ const PODSPEC_STDERR_BYTES_MAX: usize = 64 * 1024;
 /// Wall-clock deadline for Ruby `.podspec` evaluation (allows binary xcframework downloads).
 const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Schema version mixed into `.xdev/podspecs.lock.json` companion hashes.
-const PODSPEC_LOCK_SCHEMA: u32 = 2;
+const PODSPEC_LOCK_SCHEMA: u32 = 3;
 
 /// Minimal Ruby `Pod::Spec` DSL stub that evaluates a `.podspec` and emits normalized JSON.
 pub const RUBY_PODSPEC_STUB: &str = r"
@@ -56,7 +56,7 @@ def min_ios_version_supported; '16.0'; end
 def get_folly_config
   { compiler_flags: '-DFOLLY_NO_CONFIG -DFOLLY_MOBILE=1 -DFOLLY_USE_LIBCPP=1 -DFOLLY_CFG_NO_COROUTINES=1' }
 end
-def add_dependency(spec, dep_name, *_args); spec.dependency(dep_name); end
+def add_dependency(spec, dep_name, *args); spec.dependency(dep_name, *args); end
 def install_modules_dependencies(spec, *_args, **_kwargs)
   spec.dependency 'React-Core'
 end
@@ -122,6 +122,7 @@ module Pod
       @xcconfig = {}
       @user_target_xcconfig = {}
       @dependencies = []
+      @dependency_requirements = {}
       @spm_dependencies = []
       @resource_bundles = {}
       @subspecs = []
@@ -215,7 +216,15 @@ module Pod
       @resource_bundles.merge!(v.transform_keys(&:to_s).transform_values { |a| _arr(a) })
       @attributes_hash['resource_bundles'] = @resource_bundles.dup
     end
-    def dependency(dep_name, *_reqs); @dependencies << dep_name.to_s unless @dependencies.include?(dep_name.to_s); end
+    def dependency(dep_name, *reqs)
+      name = dep_name.to_s
+      @dependencies << name unless @dependencies.include?(name)
+      cleaned = _arr(reqs).map(&:strip).reject(&:empty?)
+      unless cleaned.empty?
+        bucket = (@dependency_requirements[name] ||= [])
+        cleaned.each { |r| bucket << r unless bucket.include?(r) }
+      end
+    end
     def _norm_spm_requirement(req)
       return nil unless req.is_a?(Hash)
       req.each_with_object({}) do |(k, v), acc|
@@ -271,6 +280,7 @@ module Pod
         xcconfig: @xcconfig,
         user_target_xcconfig: @user_target_xcconfig,
         dependencies: @dependencies.uniq,
+        dependency_requirements: @dependency_requirements,
         spm_dependencies: @spm_dependencies,
         resource_bundles: @resource_bundles,
         subspecs: @subspecs.map(&:to_h)
@@ -484,6 +494,9 @@ pub struct PodSpec {
     /// Pod dependency names (`s.dependency`).
     #[serde(default, deserialize_with = "de_dependencies")]
     pub dependencies: Vec<String>,
+    /// Optional CocoaPods version requirement strings keyed by pod dependency name (`s.dependency`).
+    #[serde(default, deserialize_with = "de_resource_bundles")]
+    pub dependency_requirements: BTreeMap<String, Vec<String>>,
     /// Swift package dependencies (`spm_dependency`).
     #[serde(default)]
     pub spm_dependencies: Vec<PodspecSpmDependency>,
@@ -522,12 +535,50 @@ pub struct DerivedPodTarget {
     pub internal_dependencies: Vec<String>,
 }
 
+fn de_dep_map_requirements<'de, D>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+        Null,
+    }
+    let mut out = BTreeMap::new();
+    let raw = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    if let serde_json::Value::Object(map) = raw {
+        for (k, v) in map {
+            let parsed: OneOrMany = serde_json::from_value(v).map_err(serde::de::Error::custom)?;
+            let list = match parsed {
+                OneOrMany::One(s) => vec![s],
+                OneOrMany::Many(arr) => arr,
+                OneOrMany::Null => Vec::new(),
+            };
+            let reqs: Vec<String> = list
+                .into_iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !reqs.is_empty() {
+                out.insert(k, reqs);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 struct LegacyXcconfigFields {
     #[serde(default, deserialize_with = "de_xcconfig")]
     xcconfig: BTreeMap<String, String>,
     #[serde(default, deserialize_with = "de_xcconfig")]
     user_target_xcconfig: BTreeMap<String, String>,
+    #[serde(default, deserialize_with = "de_dep_map_requirements")]
+    dependencies: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     subspecs: Vec<LegacyXcconfigFields>,
 }
@@ -542,6 +593,13 @@ fn merge_legacy_xcconfig(spec: &mut PodSpec, legacy: &LegacyXcconfigFields) {
         spec.pod_target_xcconfig
             .entry(k.clone())
             .or_insert_with(|| v.clone());
+    }
+    for (dep, reqs) in &legacy.dependencies {
+        if !reqs.is_empty() {
+            spec.dependency_requirements
+                .entry(dep.clone())
+                .or_insert_with(|| reqs.clone());
+        }
     }
     for (sub_spec, sub_legacy) in spec.subspecs.iter_mut().zip(&legacy.subspecs) {
         merge_legacy_xcconfig(sub_spec, sub_legacy);
@@ -1149,17 +1207,30 @@ fn apply_declarative_stmt(
         );
     }
     if let Some(arg) = rest.strip_prefix("dependency").map(str::trim) {
-        if let Some(items) = parse_ruby_string_or_list(arg)
-            && let Some(first) = items.into_iter().next()
-        {
-            if !spec.dependencies.contains(&first) {
-                spec.dependencies.push(first);
-            }
-            return true;
+        if let Some(items) = parse_ruby_string_or_list(arg) {
+            return record_declarative_dependency(spec, items);
         }
         return false;
     }
     false
+}
+
+fn record_declarative_dependency(spec: &mut PodSpec, items: Vec<String>) -> bool {
+    let mut iter = items.into_iter();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if !spec.dependencies.contains(&first) {
+        spec.dependencies.push(first.clone());
+    }
+    let bucket = spec.dependency_requirements.entry(first).or_default();
+    for req in iter {
+        let trimmed = req.trim();
+        if !trimmed.is_empty() && !bucket.iter().any(|existing| existing == trimmed) {
+            bucket.push(trimmed.to_owned());
+        }
+    }
+    true
 }
 
 fn set_or_extend(target: &mut Vec<String>, vals: Vec<String>, additive: bool) {
@@ -2237,5 +2308,76 @@ end
             .filter_map(Result::ok)
             .any(|e| e.file_name().to_string_lossy().starts_with(".ruby-tmp-"));
         assert!(!leftover, "scoped Ruby TMPDIR must be cleaned up");
+    }
+
+    #[test]
+    fn preserves_dependency_requirements_across_json_declarative_and_ruby() {
+        let json = br#"{
+          "name": "BdReactNative",
+          "dependencies": {
+            "BitdriftCapture": ["0.17.26"],
+            "React-Core": []
+          }
+        }"#;
+        let from_json = parse_podspec_json(json).unwrap();
+        assert_eq!(
+            from_json.dependency_requirements.get("BitdriftCapture"),
+            Some(&vec!["0.17.26".to_owned()])
+        );
+        assert!(!from_json.dependency_requirements.contains_key("React-Core"));
+
+        let decl = r"
+Pod::Spec.new do |s|
+  s.name = 'DeclDeps'
+  s.dependency 'BitdriftCapture', '0.17.26'
+  s.dependency 'Mantis', '~> 2.20'
+end
+";
+        let from_decl = try_parse_declarative_podspec(decl, Some("1.0.0")).unwrap();
+        assert_eq!(
+            from_decl.dependency_requirements.get("BitdriftCapture"),
+            Some(&vec!["0.17.26".to_owned()])
+        );
+        assert_eq!(
+            from_decl.dependency_requirements.get("Mantis"),
+            Some(&vec!["~> 2.20".to_owned()])
+        );
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let pod_dir = proj.join("node_modules/bd");
+        fs::create_dir_all(&pod_dir).unwrap();
+        let podspec = pod_dir.join("BdReactNative.podspec");
+        fs::write(
+            &podspec,
+            r"capture_version = '0.17.26'
+Pod::Spec.new do |s|
+  s.name = 'BdReactNative'
+  s.version = '1.0.0'
+  s.dependency 'BitdriftCapture', capture_version
+  add_dependency(s, 'Mantis', '>= 2.20.0', '< 3.0.0')
+end
+",
+        )
+        .unwrap();
+        let from_ruby = resolve_podspec(
+            &podspec,
+            &PodspecResolveContext {
+                cache_dir: None,
+                project_dir: Some(&proj),
+                ios_dir: None,
+                ruby_bin: Some(Path::new("ruby")),
+                env_fingerprint: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            from_ruby.dependency_requirements.get("BitdriftCapture"),
+            Some(&vec!["0.17.26".to_owned()])
+        );
+        assert_eq!(
+            from_ruby.dependency_requirements.get("Mantis"),
+            Some(&vec![">= 2.20.0".to_owned(), "< 3.0.0".to_owned()])
+        );
     }
 }

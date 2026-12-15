@@ -50,7 +50,8 @@ use crate::build_common::{
     require_bundle, reset_generated, resolve_build_root, resolve_default_packager_host,
     resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
     resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
-    run_xtool_build_for_triple, verify_rpath_for_target, xtool_configuration_flag,
+    run_xtool_build_for_triple, verify_rpath_for_target,
+    write_app_package_swift_and_invalidate_resolved, xtool_configuration_flag,
 };
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
@@ -1009,7 +1010,7 @@ fn write_app_manifests(
         &app_swift_flags,
         &linker_flags,
     );
-    app_root.write_if_changed(&app_root.path().join("Package.swift"), pkg_swift.as_bytes())?;
+    write_app_package_swift_and_invalidate_resolved(app_root, &pkg_swift)?;
     let xtool_yml = render_xtool_yml(bundle_id, Some("Info.plist"), icon_path, resources);
     app_root.write_if_changed(&app_root.path().join("xtool.yml"), xtool_yml.as_bytes())?;
     Ok(())

@@ -1141,6 +1141,59 @@ pub(crate) fn record_xcbuilddata_stamp(pkg_dir: &Path, stamp: &str) -> Result<()
     Ok(())
 }
 
+fn extract_package_swift_dependencies_line(manifest: &str) -> Option<&str> {
+    manifest
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("dependencies:"))
+}
+
+fn remove_regular_file_if_present(path: &Path) -> Result<(), XdevError> {
+    if is_regular_non_symlink_file(path, u64::MAX) {
+        fs::remove_file(path).map_err(|err| XdevError::io(path, &err))?;
+    }
+    Ok(())
+}
+
+/// Writes `Package.swift` under `app_root` and invalidates stale `Package.resolved` and the
+/// `XCBuildData` stamp whenever the root `dependencies:` declaration changes.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if reading, removing stale resolution state, or writing fails.
+pub(crate) fn write_app_package_swift_and_invalidate_resolved(
+    app_root: &SafeOutputRoot,
+    pkg_swift: &str,
+) -> Result<(), XdevError> {
+    let pkg_path = app_root.path().join("Package.swift");
+    if is_regular_non_symlink_file(&pkg_path, 4 * 1024 * 1024)
+        && let Ok(old_bytes) = read_bounded_bytes(&pkg_path, 4 * 1024 * 1024)
+        && let Ok(old_text) = std::str::from_utf8(&old_bytes)
+    {
+        let old_deps = extract_package_swift_dependencies_line(old_text);
+        let new_deps = extract_package_swift_dependencies_line(pkg_swift);
+        if old_deps.is_some() && old_deps != new_deps {
+            remove_regular_file_if_present(&app_root.path().join("Package.resolved"))?;
+            let xtool = app_root.path().join("xtool");
+            let xtmp = xtool.join(".xtool-tmp");
+            if non_symlink_dir(&xtool) && non_symlink_dir(&xtmp) {
+                remove_regular_file_if_present(&xtmp.join("Package.resolved"))?;
+            }
+            let dot_build = app_root.path().join(".build");
+            let out = dot_build.join("out");
+            let intermediates = out.join("Intermediates.noindex");
+            if non_symlink_dir(&dot_build)
+                && non_symlink_dir(&out)
+                && non_symlink_dir(&intermediates)
+            {
+                remove_regular_file_if_present(&intermediates.join(XCBUILDDATA_STAMP_FILE))?;
+            }
+        }
+    }
+    app_root.write_if_changed(&pkg_path, pkg_swift.as_bytes())?;
+    Ok(())
+}
+
 fn run_xtool_checked_with_stamp(
     xtool_bin: &Path,
     args: &[&str],
@@ -3008,5 +3061,54 @@ mod tests {
         let (name, bundle_id) = read_prebuilt_bundle_metadata(&app_dir).unwrap();
         assert_eq!(name, "Demo");
         assert_eq!(bundle_id, "dev.expo.Payments");
+    }
+
+    #[test]
+    fn write_app_package_swift_invalidates_resolved_only_on_dependency_change() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("app");
+        let app_root = SafeOutputRoot::open_or_create(&app_dir).unwrap();
+
+        let manifest_v1 = "// swift-tools-version: 6.0\nlet package = Package(\n    name: \"Demo\",\n    platforms: [.iOS(\"16.4\")],\n    dependencies: [.package(url: \"https://example.com/a.git\", from: \"0.17.26\")]\n)\n";
+        let manifest_platform_only = "// swift-tools-version: 6.0\nlet package = Package(\n    name: \"Demo\",\n    platforms: [.iOS(\"17.0\")],\n    dependencies: [.package(url: \"https://example.com/a.git\", from: \"0.17.26\")]\n)\n";
+        let manifest_dep_changed = "// swift-tools-version: 6.0\nlet package = Package(\n    name: \"Demo\",\n    platforms: [.iOS(\"17.0\")],\n    dependencies: [.package(url: \"https://example.com/a.git\", exact: \"0.17.26\")]\n)\n";
+
+        write_app_package_swift_and_invalidate_resolved(&app_root, manifest_v1).unwrap();
+        let resolved = app_dir.join("Package.resolved");
+        let xtmp = app_dir.join("xtool/.xtool-tmp");
+        let xtmp_resolved = xtmp.join("Package.resolved");
+        let intermediates = app_dir.join(".build/out/Intermediates.noindex");
+        let stamp = intermediates.join(XCBUILDDATA_STAMP_FILE);
+        fs::create_dir_all(&xtmp).unwrap();
+        fs::create_dir_all(&intermediates).unwrap();
+        fs::write(&resolved, "{}").unwrap();
+        fs::write(&xtmp_resolved, "{}").unwrap();
+        fs::write(&stamp, "v2:stamp\n").unwrap();
+
+        write_app_package_swift_and_invalidate_resolved(&app_root, manifest_platform_only).unwrap();
+        assert!(resolved.is_file());
+        assert!(xtmp_resolved.is_file());
+        assert!(stamp.is_file());
+
+        write_app_package_swift_and_invalidate_resolved(&app_root, manifest_dep_changed).unwrap();
+        assert!(!resolved.exists());
+        assert!(!xtmp_resolved.exists());
+        assert!(!stamp.exists());
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside-resolved.json");
+            fs::write(&outside, "keep").unwrap();
+            std::os::unix::fs::symlink(&outside, &resolved).unwrap();
+            write_app_package_swift_and_invalidate_resolved(&app_root, manifest_v1).unwrap();
+            assert!(
+                resolved
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        }
     }
 }

@@ -45,7 +45,7 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             product_clause: ".product(name: \"Mantis\", package: \"Mantis\")",
         }),
         "BitdriftCapture" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", from: \"0.17.26\")",
+            package_clause: ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
             product_clause: ".product(name: \"Capture\", package: \"capture-ios\")",
         }),
         "MCEmojiPicker" => Some(RemoteSpmProduct {
@@ -54,6 +54,93 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
         }),
         _ => None,
     }
+}
+
+fn parse_semver_version(raw: &str) -> Option<(String, usize)> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(|c| !c.is_ascii_digit() && c != '.') {
+        return None;
+    }
+    let parts: Vec<&str> = t.split('.').collect();
+    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let normalized = match parts.as_slice() {
+        [major] => format!("{major}.0.0"),
+        [major, minor] => format!("{major}.{minor}.0"),
+        [major, minor, patch] => format!("{major}.{minor}.{patch}"),
+        _ => return None,
+    };
+    Some((normalized, parts.len()))
+}
+
+fn translate_single_cocoapods_req(url: &str, req: &str) -> Option<String> {
+    let t = req.trim();
+    if let Some(rest) = t.strip_prefix("~>") {
+        let (ver, count) = parse_semver_version(rest)?;
+        return Some(if count >= 3 {
+            format!(".package(url: {url:?}, .upToNextMinor(from: {ver:?}))")
+        } else {
+            format!(".package(url: {url:?}, from: {ver:?})")
+        });
+    }
+    if let Some(rest) = t.strip_prefix(">=") {
+        let (ver, _) = parse_semver_version(rest)?;
+        return Some(format!(".package(url: {url:?}, from: {ver:?})"));
+    }
+    let exact_raw = if let Some(rest) = t.strip_prefix('=') {
+        rest.trim()
+    } else if t.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        t
+    } else {
+        return None;
+    };
+    let (ver, _) = parse_semver_version(exact_raw)?;
+    Some(format!(".package(url: {url:?}, exact: {ver:?})"))
+}
+
+fn translate_pair_cocoapods_reqs(url: &str, a: &str, b: &str) -> Option<String> {
+    let parse_pair = |ge_raw: &str, lt_raw: &str| -> Option<String> {
+        let lo_str = ge_raw.trim().strip_prefix(">=")?;
+        let hi_trimmed = lt_raw.trim();
+        if hi_trimmed.starts_with("<=") {
+            return None;
+        }
+        let hi_str = hi_trimmed.strip_prefix('<')?;
+        let (lo, _) = parse_semver_version(lo_str)?;
+        let (hi, _) = parse_semver_version(hi_str)?;
+        Some(format!(".package(url: {url:?}, {lo:?}..<{hi:?})"))
+    };
+    parse_pair(a, b).or_else(|| parse_pair(b, a))
+}
+
+/// Translates CocoaPods dependency version constraints onto a remote `SwiftPM` `.package(...)`
+/// clause when the default clause is version-based (`from:`, `exact:`, etc.), falling back to
+/// `default_package_clause` for branch/revision clauses or unrecognized constraints.
+#[must_use]
+pub fn apply_cocoapods_version_requirement(
+    default_package_clause: &str,
+    requirements: &[String],
+) -> String {
+    let is_versioned = default_package_clause.contains(", from:")
+        || default_package_clause.contains(", exact:")
+        || default_package_clause.contains(", .upToNextMinor(")
+        || default_package_clause.contains(", .upToNextMajor(");
+    if requirements.is_empty() || !is_versioned {
+        return default_package_clause.to_owned();
+    }
+    let Some(after_prefix) = default_package_clause.strip_prefix(".package(url: \"") else {
+        return default_package_clause.to_owned();
+    };
+    let Some((url, _)) = after_prefix.split_once('"') else {
+        return default_package_clause.to_owned();
+    };
+    match requirements {
+        [single] => translate_single_cocoapods_req(url, single),
+        [first, second] => translate_pair_cocoapods_reqs(url, first, second),
+        _ => None,
+    }
+    .unwrap_or_else(|| default_package_clause.to_owned())
 }
 
 /// Returns a quirk [`SpmProduct`] for Expo modules whose `.podspec` uses non-standard layouts.
@@ -485,6 +572,7 @@ mod tests {
                 .package_clause
                 .contains("bitdriftlabs/capture-ios.git")
         );
+        assert!(bitdrift.package_clause.contains("exact: \"0.17.26\""));
         assert!(
             bitdrift
                 .product_clause
@@ -582,5 +670,45 @@ mod tests {
             vec!["vendor/bspatch/bspatch.c"]
         );
         assert_eq!(split.targets[1].path.as_deref(), Some("ios/EXUpdates"));
+    }
+
+    #[test]
+    fn applies_cocoapods_version_requirements_to_remote_spm_clauses() {
+        let base =
+            r#".package(url: "https://github.com/bitdriftlabs/capture-ios.git", exact: "0.17.26")"#;
+        assert_eq!(
+            apply_cocoapods_version_requirement(base, &["0.17.26".to_owned()]),
+            r#".package(url: "https://github.com/bitdriftlabs/capture-ios.git", exact: "0.17.26")"#
+        );
+        assert_eq!(
+            apply_cocoapods_version_requirement(base, &["= 0.53.0".to_owned()]),
+            r#".package(url: "https://github.com/bitdriftlabs/capture-ios.git", exact: "0.53.0")"#
+        );
+        assert_eq!(
+            apply_cocoapods_version_requirement(base, &["~> 1.2.3".to_owned()]),
+            r#".package(url: "https://github.com/bitdriftlabs/capture-ios.git", .upToNextMinor(from: "1.2.3"))"#
+        );
+        assert_eq!(
+            apply_cocoapods_version_requirement(base, &["~> 2.20".to_owned()]),
+            r#".package(url: "https://github.com/bitdriftlabs/capture-ios.git", from: "2.20.0")"#
+        );
+        assert_eq!(
+            apply_cocoapods_version_requirement(base, &[">= 1.4.0".to_owned()]),
+            r#".package(url: "https://github.com/bitdriftlabs/capture-ios.git", from: "1.4.0")"#
+        );
+        assert_eq!(
+            apply_cocoapods_version_requirement(base, &[">= 1.2".to_owned(), "< 2.0".to_owned()]),
+            r#".package(url: "https://github.com/bitdriftlabs/capture-ios.git", "1.2.0"..<"2.0.0")"#
+        );
+        let branch_clause = r#".package(url: "https://github.com/bluesky-social/MCEmojiPicker.git", branch: "main")"#;
+        assert_eq!(
+            apply_cocoapods_version_requirement(branch_clause, &["1.0.0".to_owned()]),
+            branch_clause
+        );
+        assert_eq!(apply_cocoapods_version_requirement(base, &[]), base);
+        assert_eq!(
+            apply_cocoapods_version_requirement(base, &["<= 2.0.0".to_owned()]),
+            base
+        );
     }
 }

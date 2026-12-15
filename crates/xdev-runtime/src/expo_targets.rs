@@ -39,7 +39,8 @@ use crate::artifacts::extract_tar_gz_safely;
 use crate::bare_rn::{has_nitrogen_generated_ios, is_nitrogen_registration_source};
 use crate::build_common::find_pkg_in_ancestor_node_modules;
 use crate::pod_quirks::{
-    lookup_expo_quirk, lookup_remote_spm_product, lookup_rn_quirk_with_packages,
+    apply_cocoapods_version_requirement, lookup_expo_quirk, lookup_remote_spm_product,
+    lookup_rn_quirk_with_packages,
 };
 
 /// Resolution strategy chosen for an autolinked iOS native package.
@@ -514,10 +515,12 @@ fn remote_clause_identity(clause: &str) -> String {
 
 fn remote_clause_priority(clause: &str) -> u8 {
     if clause.starts_with(".package(path:") {
-        4
+        5
     } else if clause.contains(", exact:") {
-        3
+        4
     } else if clause.contains(", revision:") {
+        3
+    } else if clause.contains(", .upToNextMinor(") || clause.contains("..<\"") {
         2
     } else {
         u8::from(clause.contains(", from:"))
@@ -4524,11 +4527,16 @@ fn collect_podspec_remote_deps(
 ) -> Result<Vec<String>, XdevError> {
     let extra_pods = read_extra_pod_remotes(ctx.project_ios_dir);
     let mut clauses = Vec::new();
-    for dep_name in spec
+    let dep_pairs = spec
         .dependencies
         .iter()
-        .chain(active_subspecs(spec).flat_map(|sub| sub.dependencies.iter()))
-    {
+        .map(|dep_name| (dep_name, spec.dependency_requirements.get(dep_name)))
+        .chain(active_subspecs(spec).flat_map(|sub| {
+            sub.dependencies
+                .iter()
+                .map(move |dep_name| (dep_name, sub.dependency_requirements.get(dep_name)))
+        }));
+    for (dep_name, dep_reqs) in dep_pairs {
         let pod_base = dep_name.split('/').next().unwrap_or(dep_name).trim();
         if let Some((pkg_clause, prod_clause)) = extra_pods.get(pod_base) {
             out.remote_packages.insert(pkg_clause.clone());
@@ -4537,7 +4545,11 @@ fn collect_podspec_remote_deps(
             && let Some(remote) =
                 lookup_remote_spm_product(dep_name).or_else(|| lookup_remote_spm_product(pod_base))
         {
-            out.remote_packages.insert(remote.package_clause.to_owned());
+            let pkg_clause = dep_reqs.map_or_else(
+                || remote.package_clause.to_owned(),
+                |reqs| apply_cocoapods_version_requirement(remote.package_clause, reqs),
+            );
+            out.remote_packages.insert(pkg_clause);
             push_unique_clause(&mut clauses, remote.product_clause);
         }
     }
@@ -10549,5 +10561,32 @@ let package = Package(
             ),
             "import Foundation\nimport UIKit\ninternal import React\nimport ExpoModulesCore\n"
         );
+    }
+
+    #[test]
+    fn collect_podspec_remote_deps_respects_bitdrift_version_requirements() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let spec_base = h.project_dir.as_path();
+        let ctx = h.ctx();
+
+        for version in ["0.17.26", "0.53.0"] {
+            let mut dep_reqs = BTreeMap::new();
+            dep_reqs.insert("BitdriftCapture".to_owned(), vec![version.to_owned()]);
+            let podspec = PodSpec {
+                name: "BdReactNative".to_owned(),
+                dependencies: vec!["BitdriftCapture".to_owned()],
+                dependency_requirements: dep_reqs,
+                ..Default::default()
+            };
+            let mut out = GeneratedTargetSet::default();
+            let clauses = collect_podspec_remote_deps(&ctx, spec_base, &podspec, &mut out).unwrap();
+            assert_eq!(
+                clauses,
+                vec![".product(name: \"Capture\", package: \"capture-ios\")"]
+            );
+            assert!(out.remote_packages.contains(&format!(
+                ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: {version:?})"
+            )));
+        }
     }
 }

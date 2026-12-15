@@ -41,6 +41,7 @@ use crate::build_common::{
     reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
     resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
     run_checked_cmd, run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
+    write_app_package_swift_and_invalidate_resolved,
 };
 use crate::darwin_tools::build_swift_tool_path;
 use crate::expo_targets::{
@@ -1300,7 +1301,7 @@ fn write_bare_rn_manifests(
         &swift_flags,
         &linker_flags,
     );
-    app_root.write_if_changed(&app_root.path().join("Package.swift"), pkg.as_bytes())?;
+    write_app_package_swift_and_invalidate_resolved(app_root, &pkg)?;
     let yml = render_xtool_yml(bundle_id, Some("Info.plist"), None, resources);
     app_root.write_if_changed(&app_root.path().join("xtool.yml"), yml.as_bytes())?;
     Ok(())
