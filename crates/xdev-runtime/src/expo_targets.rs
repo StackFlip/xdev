@@ -29,8 +29,9 @@ use xdev_core::podspec::{
     PodspecSpmRequirement, plan_targets_from_podspec, resolve_podspec,
 };
 use xdev_core::spm_config::{
-    SPM_CONFIG_BYTES_MAX, SpmFileMapping, SpmManifestPatch, SpmPackageDep, SpmProduct, SpmResource,
-    SpmTarget, apply_spm_manifest_patches, read_spm_config, resolve_compiler_flags,
+    PackageSwiftTargetLayout, SPM_CONFIG_BYTES_MAX, SpmFileMapping, SpmManifestPatch,
+    SpmPackageDep, SpmProduct, SpmResource, SpmTarget, apply_spm_manifest_patches,
+    read_package_swift_layouts, read_spm_config, resolve_compiler_flags,
 };
 
 use crate::artifacts::extract_tar_gz_safely;
@@ -1105,7 +1106,10 @@ fn render_expo_bootstrap_snippets(
     let mut swift_flags = base_swift_cc_flags(ctx, headers_dir);
     swift_flags.extend(ctx.macro_plugin_flags.iter().cloned());
 
-    let core_deps = core_framework_names(ctx.core_frameworks);
+    let mut core_deps = core_framework_names(ctx.core_frameworks);
+    if !core_deps.iter().any(|d| d == "ExpoModulesCore") {
+        core_deps.push("ExpoModulesCore".to_owned());
+    }
     let mut expo_swift_deps = core_deps.clone();
     expo_swift_deps.push("Expo_ObjC".to_owned());
     expo_swift_deps.push("ReactAppDependencyProvider".to_owned());
@@ -1236,10 +1240,10 @@ fn emit_expo_modules_core_companions(
     }
     let cfg = read_spm_config(&spm_path)?;
     for prod in cfg.products {
-        let (should_emit, swift_v6) = if prod.name == "ExpoModulesWorklets" {
-            (ctx.core_frameworks.expo_worklets.is_none(), true)
-        } else {
-            (prod.source_only, false)
+        let (should_emit, swift_v6) = match prod.name.as_str() {
+            "ExpoModulesCore" => (ctx.core_frameworks.expo_core.is_none(), true),
+            "ExpoModulesWorklets" => (ctx.core_frameworks.expo_worklets.is_none(), true),
+            _ => (prod.source_only, false),
         };
         if should_emit
             && emit_spm_product_targets(
@@ -1252,9 +1256,37 @@ fn emit_expo_modules_core_companions(
                 out,
             )?
         {
+            if prod.name == "ExpoModulesCore" {
+                stage_expo_core_interop_headers(ctx, &pkg_root)?;
+            }
             out.app_dependencies.push(prod.name);
         }
     }
+    Ok(())
+}
+
+fn stage_expo_core_interop_headers(
+    ctx: &BuildContext<'_>,
+    pkg_root: &Path,
+) -> Result<(), XdevError> {
+    let headers_dir = ctx.app_root.path().join("Headers");
+    let swift_h = pkg_root.join("ios/ExpoModulesCore/Swift.h");
+    if swift_h.is_file() {
+        let _core_dir = ctx
+            .app_root
+            .open_subdir(Path::new("Headers/ExpoModulesCore"))?;
+        #[cfg(unix)]
+        ctx.app_root
+            .link_readonly(&swift_h, &headers_dir.join("ExpoModulesCore/Swift.h"))?;
+    }
+    let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
+    write_swift_interop_headers(
+        ctx.app_root,
+        &headers_dir.join("SwiftInterop"),
+        &derived.join("ExpoModulesCore-Swift.h"),
+        &["ExpoModulesCore/ExpoModulesCore-Swift.h".to_owned()],
+        false,
+    )?;
     Ok(())
 }
 
@@ -1403,29 +1435,7 @@ fn emit_spm_product_targets(
     {
         return Ok(false);
     }
-    let mut spm_pkg_map: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for pkg in &product.spm_packages {
-        if pkg.autolink_when.as_ref().is_none_or(|w| {
-            w.is_enabled_in(
-                &podfile_props,
-                ctx.installed_pod_names,
-                ctx.installed_rn_packages,
-            )
-            .unwrap_or(false)
-        }) {
-            let identity = spm_package_identity(pkg);
-            let (variant, patches) = pkg.active_manifest_patches(&podfile_props)?;
-            let clause = if patches.is_empty() {
-                render_spm_package_clause(pkg)
-            } else {
-                ensure_patched_spm_package(ctx.app_root, pkg, &identity, variant, patches)?
-            };
-            out.remote_packages.insert(clause);
-            spm_pkg_map.insert(pkg.product_name.clone(), Some(identity));
-        } else {
-            spm_pkg_map.insert(pkg.product_name.clone(), None);
-        }
-    }
+    let spm_pkg_map = collect_product_spm_pkg_map(ctx, product, &podfile_props, out)?;
 
     let vars = BTreeMap::from([
         ("PACKAGE_VERSION".to_owned(), pkg_version.to_owned()),
@@ -1438,6 +1448,12 @@ fn emit_spm_product_targets(
     let shared_header_dirs = collect_shared_pod_header_dirs(pkg_root)?;
     link_codegen_name_if_needed(ctx.app_root, pkg_root, product, &headers_dir)?;
 
+    let effective_swift_v6 = swift_v6
+        || product
+            .swift_language_versions
+            .iter()
+            .any(|ver| ver.trim().starts_with('6'));
+    let pkg_layouts = read_package_swift_layouts(pkg_root)?;
     let active_targets: Vec<&SpmTarget> = product
         .targets
         .iter()
@@ -1451,17 +1467,51 @@ fn emit_spm_product_targets(
             pkg_root,
             &product.name,
             target,
+            pkg_layouts.get(&target.name),
+            &product.exclude_from_umbrella,
             &local_names,
             &spm_pkg_map,
             &vars,
             &headers_dir,
             &shared_header_dirs,
             is_expo_module,
-            swift_v6,
+            effective_swift_v6,
             out,
         )?;
     }
     Ok(true)
+}
+
+fn collect_product_spm_pkg_map(
+    ctx: &BuildContext<'_>,
+    product: &SpmProduct,
+    podfile_props: &BTreeMap<String, String>,
+    out: &mut GeneratedTargetSet,
+) -> Result<BTreeMap<String, Option<String>>, XdevError> {
+    let mut spm_pkg_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for pkg in &product.spm_packages {
+        if pkg.autolink_when.as_ref().is_none_or(|w| {
+            w.is_enabled_in(
+                podfile_props,
+                ctx.installed_pod_names,
+                ctx.installed_rn_packages,
+            )
+            .unwrap_or(false)
+        }) {
+            let identity = spm_package_identity(pkg);
+            let (variant, patches) = pkg.active_manifest_patches(podfile_props)?;
+            let clause = if patches.is_empty() {
+                render_spm_package_clause(pkg)
+            } else {
+                ensure_patched_spm_package(ctx.app_root, pkg, &identity, variant, patches)?
+            };
+            out.remote_packages.insert(clause);
+            spm_pkg_map.insert(pkg.product_name.clone(), Some(identity));
+        } else {
+            spm_pkg_map.insert(pkg.product_name.clone(), None);
+        }
+    }
+    Ok(spm_pkg_map)
 }
 
 fn link_codegen_name_if_needed(
@@ -1523,6 +1573,8 @@ fn emit_single_spm_target(
     pkg_root: &Path,
     product_name: &str,
     target: &SpmTarget,
+    layout: Option<&PackageSwiftTargetLayout>,
+    exclude_from_umbrella: &[String],
     local_names: &BTreeSet<&str>,
     spm_pkg_map: &BTreeMap<String, Option<String>>,
     vars: &BTreeMap<String, String>,
@@ -1532,18 +1584,8 @@ fn emit_single_spm_target(
     swift_v6: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
-    let roots: Vec<PathBuf> = target.paths.as_ref().map_or_else(
-        || vec![pkg_root.join(target.path.as_deref().unwrap_or("ios"))],
-        |list| list.iter().map(|rel| pkg_root.join(rel)).collect(),
-    );
-    let files = collect_filtered_target_files(&roots, &target.exclude)?;
-    apply_file_mappings(
-        ctx.app_root,
-        headers_dir,
-        &roots,
-        &files,
-        &target.file_mapping,
-    )?;
+    let (default_root_rel, roots, files) =
+        collect_target_roots_and_files(ctx.app_root, pkg_root, headers_dir, target, layout)?;
 
     if target.kind == "asm" {
         return emit_asm_spm_target(ctx.app_root, pkg_root, &roots, target, &files, out);
@@ -1564,12 +1606,17 @@ fn emit_single_spm_target(
         .filter(|prod| !matches!(spm_pkg_map.get(prod.as_str()), Some(None)))
         .cloned()
         .collect();
-    let flags = resolve_compiler_flags(
+    let mut flags = resolve_compiler_flags(
         &target.name,
         target.compiler_flags.as_ref(),
         ctx.configuration,
         vars,
     )?;
+    if let Some(l) = layout {
+        append_unique_flags(&mut flags.c, &l.c_defines);
+        append_unique_flags(&mut flags.cxx, &l.c_defines);
+    }
+    let effective_resources = resolve_effective_spm_resources(target, layout, default_root_rel)?;
     if target.kind == "swift" {
         return emit_swift_spm_target(
             ctx,
@@ -1577,6 +1624,7 @@ fn emit_single_spm_target(
             &roots,
             target,
             &files,
+            &effective_resources,
             &deps,
             &local_deps,
             &enabled_products,
@@ -1595,7 +1643,10 @@ fn emit_single_spm_target(
         product_name,
         &roots,
         target,
+        layout.and_then(|l| l.public_headers_path.as_deref()),
+        exclude_from_umbrella,
         &files,
+        &effective_resources,
         &deps,
         &flags,
         headers_dir,
@@ -1603,6 +1654,144 @@ fn emit_single_spm_target(
         is_expo_module,
         out,
     )
+}
+
+fn collect_target_roots_and_files<'a>(
+    app_root: &SafeOutputRoot,
+    pkg_root: &Path,
+    headers_dir: &Path,
+    target: &'a SpmTarget,
+    layout: Option<&'a PackageSwiftTargetLayout>,
+) -> Result<(&'a str, Vec<PathBuf>, Vec<PathBuf>), XdevError> {
+    let default_root_rel = target
+        .path
+        .as_deref()
+        .or_else(|| layout.and_then(|l| l.path.as_deref()))
+        .unwrap_or("ios");
+    let roots: Vec<PathBuf> = target.paths.as_ref().map_or_else(
+        || vec![pkg_root.join(default_root_rel)],
+        |list| list.iter().map(|rel| pkg_root.join(rel)).collect(),
+    );
+    let excludes = merged_target_excludes(target, layout);
+    let raw_files = collect_filtered_target_files(&roots, &excludes)?;
+    let files = filter_files_by_package_swift_sources(
+        &roots,
+        raw_files,
+        layout.map_or(&[][..], |l| l.sources.as_slice()),
+    );
+    apply_file_mappings(app_root, headers_dir, &roots, &files, &target.file_mapping)?;
+    Ok((default_root_rel, roots, files))
+}
+
+fn merged_target_excludes(
+    target: &SpmTarget,
+    layout: Option<&PackageSwiftTargetLayout>,
+) -> Vec<String> {
+    let mut excludes = target.exclude.clone();
+    if let Some(l) = layout {
+        excludes.extend(l.exclude.iter().cloned());
+    }
+    excludes
+}
+
+fn append_unique_flags(dest: &mut Vec<String>, extra: &[String]) {
+    for flag in extra {
+        if !dest.contains(flag) {
+            dest.push(flag.clone());
+        }
+    }
+}
+
+fn filter_files_by_package_swift_sources(
+    roots: &[PathBuf],
+    files: Vec<PathBuf>,
+    sources: &[String],
+) -> Vec<PathBuf> {
+    if sources.is_empty() {
+        return files;
+    }
+    let clean_sources: Vec<String> = sources
+        .iter()
+        .filter_map(|raw| {
+            let norm = raw.replace('\\', "/");
+            let trimmed = norm.trim_start_matches("./").trim_end_matches('/');
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })
+        .collect();
+    if clean_sources.is_empty() {
+        return files;
+    }
+    files
+        .into_iter()
+        .filter(|file| {
+            if has_ext(file, "h") || has_ext(file, "hpp") {
+                return true;
+            }
+            let root = root_of_file(roots, file);
+            let rel = file
+                .strip_prefix(root)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            clean_sources.iter().any(|src| {
+                rel == *src
+                    || rel
+                        .strip_prefix(src.as_str())
+                        .is_some_and(|tail| tail.starts_with('/'))
+            })
+        })
+        .collect()
+}
+
+fn resolve_effective_spm_resources(
+    target: &SpmTarget,
+    layout: Option<&PackageSwiftTargetLayout>,
+    default_root_rel: &str,
+) -> Result<Vec<SpmResource>, XdevError> {
+    if !target.resources.is_empty() {
+        return Ok(target.resources.clone());
+    }
+    let Some(l) = layout else {
+        return Ok(Vec::new());
+    };
+    let mut resolved = Vec::with_capacity(l.resources.len());
+    for res in &l.resources {
+        let norm_path = normalize_pkg_relative_resource(default_root_rel, &res.path)?;
+        resolved.push(SpmResource {
+            path: norm_path,
+            rule: res.rule.clone(),
+        });
+    }
+    Ok(resolved)
+}
+
+fn normalize_pkg_relative_resource(base_rel: &str, res_rel: &str) -> Result<String, XdevError> {
+    let mut segments: Vec<&str> = base_rel
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for seg in res_rel.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if segments.pop().is_none() {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    format!("SwiftPM resource path escapes package root: {res_rel:?}"),
+                ));
+            }
+        } else {
+            segments.push(seg);
+        }
+    }
+    if segments.is_empty() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("empty SwiftPM resource path resolved from {res_rel:?}"),
+        ));
+    }
+    Ok(segments.join("/"))
 }
 
 fn collect_filtered_target_files(
@@ -1708,6 +1897,7 @@ fn emit_swift_spm_target(
     roots: &[PathBuf],
     target: &SpmTarget,
     files: &[PathBuf],
+    resources: &[SpmResource],
     deps: &[String],
     local_deps: &[String],
     enabled_products: &[String],
@@ -1736,6 +1926,7 @@ fn emit_swift_spm_target(
         None => (None, None),
     };
     let prefix = build_spm_swift_import_prefix(
+        &target.name,
         is_expo_module,
         local_deps,
         enabled_products,
@@ -1758,7 +1949,7 @@ fn emit_swift_spm_target(
     }
 
     let resources_clause =
-        stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, &target.resources)?;
+        stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, resources)?;
     let mode = if swift_v6 { ".v6" } else { ".v5" };
     let deps_clause = render_dependency_list(deps, remote_clauses);
     out.swift_target_deps
@@ -1776,20 +1967,20 @@ fn emit_swift_spm_target(
 }
 
 fn build_spm_swift_import_prefix(
+    target_name: &str,
     is_expo_module: bool,
     local_deps: &[String],
     enabled_products: &[String],
     bridge: Option<&str>,
 ) -> String {
-    let mut imports = vec![
-        "Foundation".to_owned(),
-        "UIKit".to_owned(),
-        if is_expo_module {
-            "ExpoModulesCore".to_owned()
-        } else {
-            "React".to_owned()
-        },
-    ];
+    let mut imports = vec!["Foundation".to_owned(), "UIKit".to_owned()];
+    if is_expo_module {
+        if target_name != "ExpoModulesCore" {
+            imports.push("ExpoModulesCore".to_owned());
+        }
+    } else {
+        imports.push("React".to_owned());
+    }
     for local in local_deps {
         if !imports.contains(local) {
             imports.push(local.clone());
@@ -1899,7 +2090,10 @@ fn emit_c_family_spm_target(
     product_name: &str,
     roots: &[PathBuf],
     target: &SpmTarget,
+    public_headers_path: Option<&str>,
+    exclude_from_umbrella: &[String],
     files: &[PathBuf],
+    resources: &[SpmResource],
     deps: &[String],
     flags: &xdev_core::spm_config::ResolvedCompilerFlags,
     headers_dir: &Path,
@@ -1922,11 +2116,12 @@ fn emit_c_family_spm_target(
         )?;
     }
 
-    let (header_dirs, staged_headers) = stage_c_family_spm_files(
+    let staged = stage_c_family_spm_files(
         ctx.app_root,
         pkg_root,
         roots,
         target,
+        public_headers_path,
         files,
         &source_target,
         &include_dir,
@@ -1938,16 +2133,26 @@ fn emit_c_family_spm_target(
         &target.extra_sources,
     )?;
     let resources_clause =
-        stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, &target.resources)?;
-    let requires_cplusplus = c_target_requires_cplusplus(&target.kind, &staged_headers);
-    write_c_family_modulemap(ctx.app_root, &include_dir, &target.name, requires_cplusplus)?;
+        stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, resources)?;
+    let requires_cplusplus = c_target_requires_cplusplus(&target.kind, &staged.public_sources);
+    write_c_family_modulemap(
+        ctx.app_root,
+        &include_dir,
+        &target.name,
+        requires_cplusplus,
+        exclude_from_umbrella,
+        &staged.modulemap_rels,
+    )?;
     if is_expo_module {
-        #[cfg(unix)]
-        ctx.app_root
-            .link_readonly(&include_dir, &headers_dir.join(product_name))?;
+        link_expo_product_headers(
+            ctx.app_root,
+            headers_dir,
+            product_name,
+            &staged.include_links,
+        )?;
     }
 
-    let target_flags = assemble_c_target_flags(
+    let mut c_flags = assemble_c_target_flags(
         ctx,
         pkg_root,
         roots,
@@ -1955,23 +2160,39 @@ fn emit_c_family_spm_target(
         &source_target,
         headers_dir,
         shared_header_dirs,
-        &header_dirs,
+        &staged.header_dirs,
     );
-    let mut c_flags = target_flags.clone();
-    c_flags.extend(flags.c.iter().cloned());
-    let mut cxx_flags = target_flags;
+    push_c_family_target_snippet(target, &resources_clause, deps, &mut c_flags, flags, out);
+    Ok(())
+}
+
+fn push_c_family_target_snippet(
+    target: &SpmTarget,
+    resources_clause: &str,
+    deps: &[String],
+    base_flags: &mut Vec<String>,
+    flags: &xdev_core::spm_config::ResolvedCompilerFlags,
+    out: &mut GeneratedTargetSet,
+) {
+    let mut cxx_flags = base_flags.clone();
+    base_flags.extend(flags.c.iter().cloned());
     cxx_flags.push("-std=c++20".to_owned());
     cxx_flags.extend(flags.cxx.iter().cloned());
-
     out.targets.push(format!(
         ".target(name: {:?}, dependencies: {}, sources: [\"native\"], {resources_clause}publicHeadersPath: \"include\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: {})",
         target.name,
         json_array(deps),
-        json_array(&c_flags),
+        json_array(base_flags),
         json_array(&cxx_flags),
         render_linker_settings(&target.linked_frameworks, &target.linked_libraries, true),
     ));
-    Ok(())
+}
+
+struct StagedCFamilyFiles<'a> {
+    header_dirs: BTreeSet<PathBuf>,
+    public_sources: Vec<&'a Path>,
+    include_links: Vec<(PathBuf, PathBuf)>,
+    modulemap_rels: BTreeSet<String>,
 }
 
 fn c_target_requires_cplusplus(kind: &str, staged_headers: &[&Path]) -> bool {
@@ -1982,25 +2203,48 @@ fn c_target_requires_cplusplus(kind: &str, staged_headers: &[&Path]) -> bool {
                 .any(|hdr| header_requires_cplusplus(hdr)))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages C/ObjC/C++ sources and public headers inside SafeOutputRoot"
+)]
 fn stage_c_family_spm_files<'a>(
     app_root: &SafeOutputRoot,
     pkg_root: &Path,
     roots: &[PathBuf],
     target: &SpmTarget,
+    public_headers_path: Option<&str>,
     files: &'a [PathBuf],
     source_target: &Path,
     include_dir: &Path,
-) -> Result<(BTreeSet<PathBuf>, Vec<&'a Path>), XdevError> {
-    let mut header_dirs = BTreeSet::new();
-    let mut staged_headers = Vec::new();
+) -> Result<StagedCFamilyFiles<'a>, XdevError> {
+    let pub_prefix = public_headers_path
+        .map(|s| s.trim_matches('/').replace('\\', "/"))
+        .filter(|s| !s.is_empty() && s != ".");
+    let mut staged = StagedCFamilyFiles {
+        header_dirs: BTreeSet::new(),
+        public_sources: Vec::new(),
+        include_links: Vec::new(),
+        modulemap_rels: BTreeSet::new(),
+    };
     for path in files {
         let rel = relative_target_name(pkg_root, roots, target.paths.is_some(), path);
         if has_ext(path, "h") || has_ext(path, "hpp") {
             if let Some(parent) = path.parent() {
-                header_dirs.insert(parent.to_path_buf());
+                staged.header_dirs.insert(parent.to_path_buf());
             }
-            staged_headers.push(path.as_path());
-            link_header_with_flat_alias(app_root, path, source_target, include_dir, &rel)?;
+            #[cfg(unix)]
+            app_root.link_readonly(path, &source_target.join("native").join(&rel))?;
+            if let Some(pub_rel) = public_header_rel(&rel, pub_prefix.as_deref()) {
+                staged.public_sources.push(path.as_path());
+                stage_public_header_links(
+                    app_root,
+                    path,
+                    include_dir,
+                    &pub_rel,
+                    &mut staged.include_links,
+                    &mut staged.modulemap_rels,
+                )?;
+            }
         } else if is_c_family_source(path)
             && matches_target_pattern(roots, path, target.pattern.as_deref())
         {
@@ -2008,7 +2252,78 @@ fn stage_c_family_spm_files<'a>(
             app_root.write_if_changed(&source_target.join("native").join(&rel), &raw)?;
         }
     }
-    Ok((header_dirs, staged_headers))
+    Ok(staged)
+}
+
+fn public_header_rel(rel: &Path, pub_prefix: Option<&str>) -> Option<PathBuf> {
+    let Some(pub_dir) = pub_prefix else {
+        return Some(rel.to_path_buf());
+    };
+    let rel_str = rel.to_string_lossy().replace('\\', "/");
+    rel_str
+        .strip_prefix(pub_dir)
+        .and_then(|tail| tail.strip_prefix('/'))
+        .filter(|tail| !tail.is_empty())
+        .map(PathBuf::from)
+}
+
+fn stage_public_header_links(
+    app_root: &SafeOutputRoot,
+    src_path: &Path,
+    include_dir: &Path,
+    pub_rel: &Path,
+    include_links: &mut Vec<(PathBuf, PathBuf)>,
+    modulemap_rels: &mut BTreeSet<String>,
+) -> Result<(), XdevError> {
+    include_links.push((src_path.to_path_buf(), pub_rel.to_path_buf()));
+    modulemap_rels.insert(pub_rel.to_string_lossy().replace('\\', "/"));
+    #[cfg(unix)]
+    {
+        app_root.link_readonly(src_path, &include_dir.join(pub_rel))?;
+        if let Some(base) = src_path.file_name() {
+            let flat = include_dir.join(base);
+            if pub_rel != Path::new(base) && !flat.exists() {
+                app_root.link_readonly(src_path, &flat)?;
+                modulemap_rels.insert(base.to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (app_root, include_dir);
+    Ok(())
+}
+
+fn link_expo_product_headers(
+    app_root: &SafeOutputRoot,
+    headers_dir: &Path,
+    product_name: &str,
+    include_links: &[(PathBuf, PathBuf)],
+) -> Result<(), XdevError> {
+    if include_links.is_empty() {
+        return Ok(());
+    }
+    let product_headers_dir = headers_dir.join(product_name);
+    if fs::symlink_metadata(&product_headers_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::remove_file(&product_headers_dir)
+            .map_err(|err| XdevError::io(&product_headers_dir, &err))?;
+    }
+    app_root.open_subdir(&Path::new("Headers").join(product_name))?;
+    #[cfg(unix)]
+    for (src_path, pub_rel) in include_links {
+        let pub_str = pub_rel.to_string_lossy().replace('\\', "/");
+        let stripped = pub_str
+            .strip_prefix(&format!("{product_name}/"))
+            .unwrap_or(pub_str.as_str());
+        let dest_rel = Path::new(stripped);
+        app_root.link_readonly(src_path, &product_headers_dir.join(dest_rel))?;
+        if let Some(base) = src_path.file_name()
+            && dest_rel != Path::new(base)
+            && !product_headers_dir.join(base).exists()
+        {
+            app_root.link_readonly(src_path, &product_headers_dir.join(base))?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_extra_c_sources(
@@ -2045,6 +2360,43 @@ const CXX_HEADER_MARKERS: [&str; 14] = [
     "#include <folly/",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CppGuardFrame {
+    CppOnly(bool),
+    Other,
+}
+
+fn is_cpp_guard_condition(cond: &str) -> bool {
+    let code = cond.split("//").next().unwrap_or("").trim();
+    !code.contains('!')
+        && (code == "defined(__cplusplus)"
+            || code == "defined __cplusplus"
+            || code.starts_with("defined(__cplusplus) &&")
+            || code.starts_with("defined __cplusplus &&"))
+}
+
+fn is_ifdef_cplusplus(after_hash: &str) -> bool {
+    let Some(rest) = after_hash.strip_prefix("ifdef") else {
+        return false;
+    };
+    if !rest.chars().next().is_some_and(char::is_whitespace) {
+        return false;
+    }
+    let ident = rest
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    ident == "__cplusplus"
+}
+
+fn is_if_cplusplus(after_hash: &str) -> bool {
+    after_hash
+        .strip_prefix("if")
+        .filter(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+        .is_some_and(is_cpp_guard_condition)
+}
+
 fn header_requires_cplusplus(path: &Path) -> bool {
     if has_ext(path, "hpp") || has_ext(path, "hh") || has_ext(path, "hxx") {
         return true;
@@ -2052,9 +2404,46 @@ fn header_requires_cplusplus(path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    CXX_HEADER_MARKERS
-        .iter()
-        .any(|marker| text.contains(marker))
+    let mut stack: Vec<CppGuardFrame> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(after_hash) = trimmed.strip_prefix('#').map(str::trim_start) {
+            if is_ifdef_cplusplus(after_hash) || is_if_cplusplus(after_hash) {
+                stack.push(CppGuardFrame::CppOnly(true));
+                continue;
+            }
+            if after_hash.starts_with("if") {
+                stack.push(CppGuardFrame::Other);
+                continue;
+            }
+            if after_hash.starts_with("else") {
+                if let Some(CppGuardFrame::CppOnly(active)) = stack.last_mut() {
+                    *active = !*active;
+                }
+                continue;
+            }
+            if let Some(cond) = after_hash.strip_prefix("elif") {
+                if let Some(CppGuardFrame::CppOnly(active)) = stack.last_mut() {
+                    *active = is_cpp_guard_condition(cond);
+                }
+                continue;
+            }
+            if after_hash.starts_with("endif") {
+                stack.pop();
+                continue;
+            }
+        }
+        if stack.contains(&CppGuardFrame::CppOnly(true)) {
+            continue;
+        }
+        if CXX_HEADER_MARKERS
+            .iter()
+            .any(|marker| line.contains(marker))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn write_c_family_modulemap(
@@ -2062,6 +2451,8 @@ fn write_c_family_modulemap(
     include_dir: &Path,
     target_name: &str,
     requires_cplusplus: bool,
+    exclude_from_umbrella: &[String],
+    modulemap_rels: &BTreeSet<String>,
 ) -> Result<(), XdevError> {
     let mod_name = sanitize_module_ident(target_name);
     let umbrella = if include_dir.join(format!("{target_name}.h")).exists() {
@@ -2069,10 +2460,26 @@ fn write_c_family_modulemap(
     } else {
         "umbrella \".\"".to_owned()
     };
+    let mut excluded_entries = Vec::new();
+    for rel in modulemap_rels {
+        let base = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel.as_str());
+        let matches = exclude_from_umbrella
+            .iter()
+            .any(|pat| pat == base || pat == rel || matches_glob(rel, pat));
+        if matches {
+            excluded_entries.push(format!("  exclude header {rel:?}\n"));
+        }
+    }
+    let excluded_lines = excluded_entries.concat();
     let body = if requires_cplusplus {
-        format!("module {mod_name} {{\n  requires cplusplus\n  {umbrella}\n  export *\n}}\n")
+        format!(
+            "module {mod_name} {{\n  requires cplusplus\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
+        )
     } else {
-        format!("module {mod_name} {{\n  {umbrella}\n  export *\n}}\n")
+        format!("module {mod_name} {{\n  {umbrella}\n{excluded_lines}  export *\n}}\n")
     };
     app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?;
     Ok(())
@@ -3911,7 +4318,14 @@ fn write_pod_cxx_modulemap(
             &cfg.target.headers,
         )?)
     {
-        write_c_family_modulemap(app_root, include_dir, &cfg.target.name, false)?;
+        write_c_family_modulemap(
+            app_root,
+            include_dir,
+            &cfg.target.name,
+            false,
+            &[],
+            &BTreeSet::new(),
+        )?;
     }
     let alias_dst = cfg.headers_dir.join(header_alias);
     if !alias_dst.exists() || (!cfg.target.headers.is_empty() && alias_dst.is_symlink()) {
@@ -4686,7 +5100,17 @@ fn is_excluded(root: &Path, path: &Path, excludes: &[String]) -> bool {
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/");
-    excludes.iter().any(|pattern| matches_glob(&rel, pattern))
+    excludes.iter().any(|pattern| {
+        if matches_glob(&rel, pattern) {
+            return true;
+        }
+        let norm = pattern.trim_matches('/').replace('\\', "/");
+        !norm.is_empty()
+            && (rel == norm
+                || rel
+                    .strip_prefix(norm.as_str())
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
 }
 
 fn has_ext(path: &Path, ext: &str) -> bool {
@@ -7369,6 +7793,198 @@ mod tests {
                 r#".package(url: "https://github.com/airbnb/lottie-spm.git", from: "4.5.0")"#
                     .to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn is_excluded_matches_globs_and_directory_prefixes() {
+        let root = Path::new("/pkg/ios");
+        let excludes = vec!["Tests".to_owned(), "*.podspec".to_owned()];
+        assert!(is_excluded(root, &root.join("Tests/Foo.swift"), &excludes));
+        assert!(is_excluded(root, &root.join("ExpoFoo.podspec"), &excludes));
+        assert!(!is_excluded(
+            root,
+            &root.join("TestsHelper.swift"),
+            &excludes
+        ));
+        assert!(!is_excluded(root, &root.join("Main.swift"), &excludes));
+    }
+
+    #[test]
+    fn header_requires_cplusplus_ignores_guarded_cplusplus_blocks() {
+        let dir = TempDir::new().unwrap();
+        let guarded = dir.path().join("Guarded.h");
+        fs::write(
+            &guarded,
+            "#pragma once\n#ifdef __cplusplus\n#include <react/renderer/core/Props.h>\nnamespace expo {}\n#endif\nvoid objc_api(void);\n",
+        )
+        .unwrap();
+        assert!(!header_requires_cplusplus(&guarded));
+
+        let unguarded = dir.path().join("Unguarded.h");
+        fs::write(&unguarded, "namespace expo { struct X {}; }\n").unwrap();
+        assert!(header_requires_cplusplus(&unguarded));
+
+        let hpp = dir.path().join("Native.hpp");
+        fs::write(&hpp, "void c_only_decl(void);\n").unwrap();
+        assert!(header_requires_cplusplus(&hpp));
+    }
+
+    fn write_source_expo_core_files(pkg: &Path) {
+        for rel in [
+            "common/cpp/fabric",
+            "common/cpp/include/ExpoModulesCore",
+            "ios/ExpoModulesCoreObjC/include/ExpoModulesCore",
+            "ios/ExpoModulesCore",
+        ] {
+            fs::create_dir_all(pkg.join(rel)).unwrap();
+        }
+        for (rel, body) in [
+            ("package.json", r#"{"name":"expo-modules-core"}"#),
+            ("common/cpp/EventEmitter.cpp", "int skipped_cpp = 1;\n"),
+            ("common/cpp/PrivateHeader.h", "namespace priv {}\n"),
+            ("common/cpp/fabric/ViewProps.cpp", "int fabric_cpp = 1;\n"),
+            (
+                "common/cpp/include/ExpoModulesCore/ExpoViewProps.h",
+                "#ifdef __cplusplus\nnamespace expo { class ExpoViewProps {}; }\n#endif\n",
+            ),
+            (
+                "ios/ExpoModulesCoreObjC/Helper.mm",
+                "int objc_helper = 1;\n",
+            ),
+            ("ios/ExpoModulesCoreObjC/PrivateObjC.h", "// private\n"),
+            (
+                "ios/ExpoModulesCoreObjC/include/ExpoModulesCore/EXDefines.h",
+                "#define EX_EXPORT 1\n",
+            ),
+            (
+                "ios/ExpoModulesCoreObjC/include/ExpoModulesCore/EXModuleRegistryAdapter.h",
+                "@protocol RCTBridgeModule;\n",
+            ),
+            (
+                "ios/ExpoModulesCoreObjC/include/ExpoModulesCore/SwiftUIViewProps.h",
+                "#ifdef __cplusplus\n#include <ExpoModulesCore/ExpoViewProps.h>\n#endif\n",
+            ),
+            (
+                "ios/ExpoModulesCore/AppContext.swift",
+                "public final class AppContext {}\n",
+            ),
+            ("ios/ExpoModulesCore/Swift.h", "// swift interop\n"),
+        ] {
+            fs::write(pkg.join(rel), body).unwrap();
+        }
+    }
+
+    fn setup_source_expo_core_fixture(root: &Path) -> (PathBuf, ExpoAutolinkingManifest) {
+        let pkg = root.join("proj/node_modules/expo-modules-core");
+        write_source_expo_core_files(&pkg);
+        fs::write(
+            pkg.join("Package.swift"),
+            r#"// swift-tools-version: 6.2
+import PackageDescription
+let package = Package(name: "expo-modules-core", targets: [
+  .target(name: "ExpoModulesCore_common_cpp", path: "common/cpp", sources: ["fabric"], publicHeadersPath: "include"),
+  .target(name: "ExpoModulesCoreObjC", path: "ios/ExpoModulesCoreObjC", publicHeadersPath: "include"),
+  .target(name: "ExpoModulesCore", path: "ios/ExpoModulesCore")
+])"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("spm.config.json"),
+            r#"{ "products": [{
+                "name": "ExpoModulesCore",
+                "swiftLanguageVersions": ["6.0"],
+                "excludeFromUmbrella": ["EXModuleRegistryAdapter.h"],
+                "targets": [
+                  { "type": "cpp", "name": "ExpoModulesCore_common_cpp", "dependencies": [] },
+                  { "type": "cpp", "name": "ExpoModulesCoreObjC", "dependencies": ["ExpoModulesCore_common_cpp"] },
+                  { "type": "swift", "name": "ExpoModulesCore", "dependencies": ["ExpoModulesCore_common_cpp", "ExpoModulesCoreObjC"] }
+                ]
+            }]}"#,
+        )
+        .unwrap();
+        let manifest = ExpoAutolinkingManifest {
+            modules: vec![ExpoModuleEntry {
+                package_name: "expo-modules-core".to_owned(),
+                package_version: "58.1.0".to_owned(),
+                pods: vec![xdev_core::autolinking::ExpoPodEntry {
+                    pod_name: "ExpoModulesCore".to_owned(),
+                    podspec_dir: pkg.clone(),
+                }],
+                swift_module_names: Vec::new(),
+                debug_only: false,
+                modules: Vec::new(),
+                app_delegate_subscribers: Vec::new(),
+                react_delegate_handlers: Vec::new(),
+            }],
+        };
+        (pkg, manifest)
+    }
+
+    #[test]
+    fn emits_source_expo_modules_core_with_package_swift_layouts() {
+        let mut h = PodFallbackHarness::new(&[], &[]);
+        h.core_fw.expo_core = None;
+        let (_pkg, manifest) = setup_source_expo_core_fixture(h.dir.path());
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_expo_modules_core_companions(&ctx, &manifest.modules[0], &mut out).unwrap();
+
+        assert_eq!(out.app_dependencies, vec!["ExpoModulesCore"]);
+        let joined = out.targets.join("\n");
+        for name in [
+            "ExpoModulesCore_common_cpp",
+            "ExpoModulesCoreObjC",
+            "ExpoModulesCore",
+        ] {
+            assert!(joined.contains(&format!("name: {name:?}")));
+        }
+        let app = h.app_root.path();
+        assert!(
+            app.join("Sources/ExpoModulesCore_common_cpp/native/fabric/ViewProps.cpp")
+                .is_file()
+        );
+        assert!(
+            !app.join("Sources/ExpoModulesCore_common_cpp/native/EventEmitter.cpp")
+                .exists()
+        );
+        assert!(
+            !app.join("Sources/ExpoModulesCore_common_cpp/include/PrivateHeader.h")
+                .exists()
+        );
+        assert!(
+            !app.join("Sources/ExpoModulesCoreObjC/include/PrivateObjC.h")
+                .exists()
+        );
+        assert!(
+            app.join("Headers/ExpoModulesCore/ExpoViewProps.h")
+                .is_file()
+        );
+        assert!(app.join("Headers/ExpoModulesCore/EXDefines.h").is_file());
+        assert!(app.join("Headers/ExpoModulesCore/Swift.h").is_file());
+        assert!(
+            app.join("Headers/SwiftInterop/ExpoModulesCore/ExpoModulesCore-Swift.h")
+                .is_file()
+        );
+
+        let mmap =
+            fs::read_to_string(app.join("Sources/ExpoModulesCoreObjC/include/module.modulemap"))
+                .unwrap();
+        assert!(mmap.contains("exclude header \"ExpoModulesCore/EXModuleRegistryAdapter.h\""));
+        assert!(!mmap.contains("requires cplusplus"));
+        let app_swift =
+            fs::read_to_string(app.join("Sources/ExpoModulesCore/AppContext.swift")).unwrap();
+        assert!(
+            !app_swift
+                .lines()
+                .any(|line| line == "import ExpoModulesCore")
+        );
+
+        let bootstrap = render_expo_bootstrap_snippets(&ctx, &app.join("Headers"))
+            .targets
+            .join("\n");
+        assert!(
+            bootstrap.contains("name: \"Expo_ObjC\"") && bootstrap.contains("\"ExpoModulesCore\"")
         );
     }
 }

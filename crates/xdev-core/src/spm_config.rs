@@ -24,7 +24,7 @@ pub struct SpmConfig {
 }
 
 /// Product entry inside `spm.config.json`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpmProduct {
     /// SwiftPM product / framework name.
@@ -38,12 +38,37 @@ pub struct SpmProduct {
     /// When `true`, the product is always compiled from source rather than shipped as a prebuilt XCFramework.
     #[serde(default)]
     pub source_only: bool,
+    /// Swift language versions declared by the product (e.g. `["6.0"]`).
+    #[serde(default)]
+    pub swift_language_versions: Vec<String>,
+    /// Header names or globs to exclude from the product's generated Clang modulemap umbrella.
+    #[serde(default)]
+    pub exclude_from_umbrella: Vec<String>,
     /// SwiftPM targets composing this product.
     #[serde(default)]
     pub targets: Vec<SpmTarget>,
     /// Optional remote Swift package dependencies referenced by targets.
     #[serde(default)]
     pub spm_packages: Vec<SpmPackageDep>,
+}
+
+/// Target layout metadata extracted from a sibling checked-in SwiftPM `Package.swift`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackageSwiftTargetLayout {
+    /// SwiftPM target name declared in `.target(name: ...)`.
+    pub name: String,
+    /// Optional target root directory relative to the package root.
+    pub path: Option<String>,
+    /// Optional explicit `sources:` entries relative to the target root.
+    pub sources: Vec<String>,
+    /// Optional `exclude:` entries relative to the target root.
+    pub exclude: Vec<String>,
+    /// Optional `publicHeadersPath:` directory relative to the target root.
+    pub public_headers_path: Option<String>,
+    /// Optional `resources:` entries declared on the SwiftPM target.
+    pub resources: Vec<SpmResource>,
+    /// Simple `-D` compiler defines parsed from `cSettings: [.define(...)]`.
+    pub c_defines: Vec<String>,
 }
 
 /// Autolinking gate condition matching Expo's SwiftPM `autolinkWhen` contract.
@@ -435,20 +460,14 @@ pub struct SpmTarget {
     pub resources: Vec<SpmResource>,
 }
 
-/// Reads and parses an `spm.config.json` file with a strict [`SPM_CONFIG_BYTES_MAX`] cap.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] when reading fails, the file exceeds [`SPM_CONFIG_BYTES_MAX`],
-/// or the JSON is invalid.
-pub fn read_spm_config(path: &Path) -> Result<SpmConfig, XdevError> {
+fn read_capped_bytes(path: &Path, label: &str) -> Result<Vec<u8>, XdevError> {
     let file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
     let meta = file.metadata().map_err(|err| XdevError::io(path, &err))?;
     if meta.len() > SPM_CONFIG_BYTES_MAX {
         return Err(XdevError::new(
             ErrorCode::ManifestTooLarge,
             format!(
-                "spm.config.json exceeds {SPM_CONFIG_BYTES_MAX} bytes: {}",
+                "{label} exceeds {SPM_CONFIG_BYTES_MAX} bytes: {}",
                 path.display()
             ),
         ));
@@ -460,15 +479,367 @@ pub fn read_spm_config(path: &Path) -> Result<SpmConfig, XdevError> {
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SPM_CONFIG_BYTES_MAX {
         return Err(XdevError::new(
             ErrorCode::ManifestTooLarge,
-            format!("spm.config.json exceeded {SPM_CONFIG_BYTES_MAX} bytes while reading"),
+            format!("{label} exceeded {SPM_CONFIG_BYTES_MAX} bytes while reading"),
         ));
     }
+    Ok(bytes)
+}
+
+/// Reads and parses an `spm.config.json` file with a strict [`SPM_CONFIG_BYTES_MAX`] cap.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when reading fails, the file exceeds [`SPM_CONFIG_BYTES_MAX`],
+/// or the JSON is invalid.
+pub fn read_spm_config(path: &Path) -> Result<SpmConfig, XdevError> {
+    let bytes = read_capped_bytes(path, "spm.config.json")?;
     serde_json::from_slice(&bytes).map_err(|err| {
         XdevError::new(
             ErrorCode::InvalidManifest,
             format!("invalid JSON in {}: {err}", path.display()),
         )
     })
+}
+
+/// Reads `.target(...)` layout metadata from `<pkg_root>/Package.swift` when present.
+///
+/// Expo SDK 58+/59+ packages omit `path`, `sources`, `exclude`, `publicHeadersPath`,
+/// `resources`, and simple defines from `spm.config.json` when a checked-in `Package.swift`
+/// acts as the authoritative target layout.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when reading `Package.swift` fails or exceeds [`SPM_CONFIG_BYTES_MAX`].
+pub fn read_package_swift_layouts(
+    pkg_root: &Path,
+) -> Result<BTreeMap<String, PackageSwiftTargetLayout>, XdevError> {
+    let manifest_path = pkg_root.join("Package.swift");
+    if !manifest_path.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = read_capped_bytes(&manifest_path, "Package.swift")?;
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "non-UTF-8 Package.swift in {}: {err}",
+                manifest_path.display()
+            ),
+        )
+    })?;
+    Ok(parse_package_swift_layouts(&raw))
+}
+
+fn parse_package_swift_layouts(raw: &str) -> BTreeMap<String, PackageSwiftTargetLayout> {
+    let stripped = strip_swift_comments(raw);
+    let bytes = stripped.as_bytes();
+    let mut layouts = BTreeMap::new();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if let Some((body, next_idx)) = match_dot_target_call(&stripped, i) {
+            if let Some(layout) = parse_swift_target_body(body) {
+                layouts.insert(layout.name.clone(), layout);
+            }
+            i = next_idx;
+            continue;
+        }
+        i += 1;
+    }
+    layouts
+}
+
+fn strip_swift_comments(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_string = true;
+            out.push(b);
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' {
+                    break;
+                }
+                i += 1;
+            }
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i + 2);
+            out.push(b' ');
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 1usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            depth += 1;
+            i += 2;
+        } else if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn match_dot_target_call(src: &str, dot_idx: usize) -> Option<(&str, usize)> {
+    let rest = src.get(dot_idx..)?.strip_prefix(".target")?;
+    let prev = dot_idx
+        .checked_sub(1)
+        .and_then(|idx| src.as_bytes().get(idx).copied());
+    if prev.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let after_kw = src.len() - rest.len();
+    let trimmed = rest.trim_start();
+    let open_idx = after_kw + (rest.len() - trimmed.len());
+    if !trimmed.starts_with('(') {
+        return None;
+    }
+    extract_balanced_delimited(src, open_idx, b'(', b')')
+}
+
+fn extract_balanced_delimited(
+    src: &str,
+    open_idx: usize,
+    open: u8,
+    close: u8,
+) -> Option<(&str, usize)> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_idx) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                let inner = src.get(open_idx + 1..i)?;
+                return Some((inner, i + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn push_trimmed_chunk<'a>(parts: &mut Vec<&'a str>, chunk: Option<&'a str>) {
+    if let Some(trimmed) = chunk.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(trimmed);
+    }
+}
+
+fn split_top_level_comma(src: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, b) in src.bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 && brace == 0 => {
+                push_trimmed_chunk(&mut parts, src.get(start..idx));
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    push_trimmed_chunk(&mut parts, src.get(start..));
+    parts
+}
+
+fn parse_swift_target_body(body: &str) -> Option<PackageSwiftTargetLayout> {
+    let mut layout = PackageSwiftTargetLayout::default();
+    for arg in split_top_level_comma(body) {
+        let Some((key, val)) = arg.split_once(':') else {
+            continue;
+        };
+        let value = val.trim();
+        match key.trim() {
+            "name" => {
+                if let Some(parsed) = parse_swift_string(value) {
+                    layout.name = parsed;
+                }
+            }
+            "path" => layout.path = parse_swift_string(value),
+            "publicHeadersPath" => layout.public_headers_path = parse_swift_string(value),
+            "sources" => layout.sources = parse_swift_string_array(value),
+            "exclude" => layout.exclude = parse_swift_string_array(value),
+            "resources" => layout.resources = parse_swift_resources(value),
+            "cSettings" => layout.c_defines = parse_swift_c_defines(value),
+            _ => {}
+        }
+    }
+    (!layout.name.is_empty()).then_some(layout)
+}
+
+fn parse_swift_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next()? {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn parse_swift_string_array(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let Some((inner, _)) = extract_balanced_delimited(trimmed, 0, b'[', b']') else {
+        return Vec::new();
+    };
+    split_top_level_comma(inner)
+        .into_iter()
+        .filter_map(parse_swift_string)
+        .collect()
+}
+
+fn parse_swift_resources(raw: &str) -> Vec<SpmResource> {
+    let trimmed = raw.trim();
+    let Some((inner, _)) = extract_balanced_delimited(trimmed, 0, b'[', b']') else {
+        return Vec::new();
+    };
+    let mut resources = Vec::new();
+    for item in split_top_level_comma(inner) {
+        let (rule, rest) = if let Some(r) = item.strip_prefix(".copy") {
+            ("copy", r)
+        } else if let Some(r) = item.strip_prefix(".process") {
+            ("process", r)
+        } else {
+            continue;
+        };
+        let rest_trim = rest.trim_start();
+        if let Some((args, _)) = extract_balanced_delimited(rest_trim, 0, b'(', b')')
+            && let Some(first) = split_top_level_comma(args).into_iter().next()
+            && let Some(path) = parse_swift_string(first)
+        {
+            resources.push(SpmResource {
+                path,
+                rule: Some(rule.to_owned()),
+            });
+        }
+    }
+    resources
+}
+
+fn parse_swift_c_defines(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let Some((inner, _)) = extract_balanced_delimited(trimmed, 0, b'[', b']') else {
+        return Vec::new();
+    };
+    let mut defines = Vec::new();
+    for item in split_top_level_comma(inner) {
+        let Some(rest) = item.strip_prefix(".define") else {
+            continue;
+        };
+        let rest_trim = rest.trim_start();
+        let Some((args_str, _)) = extract_balanced_delimited(rest_trim, 0, b'(', b')') else {
+            continue;
+        };
+        let args = split_top_level_comma(args_str);
+        let Some(key) = args.first().and_then(|s| parse_swift_string(s)) else {
+            continue;
+        };
+        let value = args
+            .get(1)
+            .and_then(|second| second.split_once(':'))
+            .filter(|(label, _)| label.trim() == "to")
+            .and_then(|(_, rhs)| parse_swift_string(rhs));
+        match value {
+            Some(val) => defines.push(format!("-D{key}={val}")),
+            None => defines.push(format!("-D{key}")),
+        }
+    }
+    defines
 }
 
 /// Resolves and expands `${VAR}` placeholders in a target's compiler flags.
@@ -786,5 +1157,75 @@ mod tests {
         let missing =
             apply_spm_manifest_patches("unchanged", def_patches, "libavif-Xcode").unwrap_err();
         assert_eq!(missing.code(), ErrorCode::InvalidManifest);
+    }
+
+    #[test]
+    fn reads_package_swift_layouts_and_product_metadata() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("Package.swift"),
+            r#"// swift-tools-version: 6.2
+import PackageDescription
+
+/* block comment mentioning .target(name: "Ignored", path: "nope") */
+let package = Package(
+  name: "expo-demo",
+  targets: [
+    // line comment .target(name: "AlsoIgnored")
+    .target(
+      name: "ExpoDemo_cpp",
+      path: "common/cpp",
+      sources: ["fabric", "Extra.cpp"],
+      exclude: ["Deprecated/**"],
+      publicHeadersPath: "include",
+      cSettings: [.define("NDEBUG"), .define("FOO", to: "1")]
+    ),
+    .target(
+      name: "ExpoDemo",
+      path: "ios/ExpoDemo",
+      resources: [.copy("../PrivacyInfo.xcprivacy"), .process("Assets.xcassets")]
+    ),
+    .testTarget(
+      name: "ExpoDemoTests",
+      path: "ios/Tests"
+    )
+  ]
+)
+"#,
+        )
+        .unwrap();
+        let layouts = read_package_swift_layouts(dir.path()).unwrap();
+        assert_eq!(layouts.len(), 2);
+        assert!(!layouts.contains_key("ExpoDemoTests"));
+        assert!(!layouts.contains_key("Ignored"));
+        let cpp = &layouts["ExpoDemo_cpp"];
+        assert_eq!(cpp.path.as_deref(), Some("common/cpp"));
+        assert_eq!(cpp.sources, vec!["fabric", "Extra.cpp"]);
+        assert_eq!(cpp.exclude, vec!["Deprecated/**"]);
+        assert_eq!(cpp.public_headers_path.as_deref(), Some("include"));
+        assert_eq!(cpp.c_defines, vec!["-DNDEBUG", "-DFOO=1"]);
+
+        let swift = &layouts["ExpoDemo"];
+        assert_eq!(swift.resources.len(), 2);
+        assert_eq!(swift.resources[0].path, "../PrivacyInfo.xcprivacy");
+        assert_eq!(swift.resources[0].rule.as_deref(), Some("copy"));
+        assert_eq!(swift.resources[1].path, "Assets.xcassets");
+        assert_eq!(swift.resources[1].rule.as_deref(), Some("process"));
+
+        let cfg: SpmConfig = serde_json::from_str(
+            r#"{
+                "products": [{
+                    "name": "ExpoDemo",
+                    "swiftLanguageVersions": ["6.0"],
+                    "excludeFromUmbrella": ["EXAdapter.h", "EXHolder.h"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.products[0].swift_language_versions, vec!["6.0"]);
+        assert_eq!(
+            cfg.products[0].exclude_from_umbrella,
+            vec!["EXAdapter.h", "EXHolder.h"]
+        );
     }
 }

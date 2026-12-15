@@ -57,6 +57,8 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             codegen_name: None,
             autolink_when: None,
             source_only: false,
+            swift_language_versions: Vec::new(),
+            exclude_from_umbrella: Vec::new(),
             spm_packages: Vec::new(),
             targets: vec![
                 target_objc("EXConstants_ObjC", "ios/EXConstantsObjC", Some("**/*.m")),
@@ -71,6 +73,8 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             codegen_name: None,
             autolink_when: None,
             source_only: false,
+            swift_language_versions: Vec::new(),
+            exclude_from_umbrella: Vec::new(),
             spm_packages: Vec::new(),
             targets: vec![
                 target_objc("EXConstants_ObjC", "ios", Some("**/*.m")),
@@ -85,6 +89,8 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             codegen_name: None,
             autolink_when: None,
             source_only: false,
+            swift_language_versions: Vec::new(),
+            exclude_from_umbrella: Vec::new(),
             spm_packages: Vec::new(),
             targets: vec![target_swift(pod_name, "ios", Some("**/*.swift"))],
         }),
@@ -93,6 +99,8 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             codegen_name: None,
             autolink_when: None,
             source_only: false,
+            swift_language_versions: Vec::new(),
+            exclude_from_umbrella: Vec::new(),
             spm_packages: Vec::new(),
             targets: vec![SpmTarget {
                 dependencies: vec!["RNScreens".to_owned()],
@@ -135,6 +143,8 @@ pub fn lookup_rn_quirk_with_packages(
             codegen_name: None,
             autolink_when: None,
             source_only: false,
+            swift_language_versions: Vec::new(),
+            exclude_from_umbrella: Vec::new(),
             spm_packages: Vec::new(),
             targets: vec![SpmTarget {
                 linked_frameworks: vec![
@@ -161,6 +171,8 @@ fn expo_updates_quirk(pod_name: &str) -> SpmProduct {
         codegen_name: None,
         autolink_when: None,
         source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -190,6 +202,8 @@ fn rn_mmkv_v3_quirk() -> SpmProduct {
         codegen_name: None,
         autolink_when: None,
         source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -238,6 +252,8 @@ fn rn_gesture_handler_quirk(has_worklets: bool) -> SpmProduct {
         codegen_name: None,
         autolink_when: None,
         source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
         spm_packages: Vec::new(),
         targets: vec![SpmTarget {
             name: "RNGestureHandler".to_owned(),
@@ -256,6 +272,8 @@ fn rn_uitextview_quirk() -> SpmProduct {
         codegen_name: None,
         autolink_when: None,
         source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -276,6 +294,8 @@ fn rn_keyboard_controller_quirk() -> SpmProduct {
         codegen_name: None,
         autolink_when: None,
         source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -321,6 +341,8 @@ fn rn_pager_view_quirk() -> SpmProduct {
         codegen_name: None,
         autolink_when: None,
         source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
         spm_packages: Vec::new(),
         targets: vec![
             SpmTarget {
@@ -348,6 +370,8 @@ fn simple_objc_product(name: &str, path: &str) -> SpmProduct {
         codegen_name: None,
         autolink_when: None,
         source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
         spm_packages: Vec::new(),
         targets: vec![target_objc(name, path, None)],
     }

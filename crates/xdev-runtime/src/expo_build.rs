@@ -1201,7 +1201,9 @@ fn build_and_verify_expo_core(
     )?;
 
     let Ok(jsi_pkg) =
-        resolve_node_package_root(tc.node_bin, expo_root, "expo-modules-jsi/package.json")
+        resolve_node_package_root(tc.node_bin, &core_pkg, "expo-modules-jsi/package.json").or_else(
+            |_| resolve_node_package_root(tc.node_bin, expo_root, "expo-modules-jsi/package.json"),
+        )
     else {
         return Ok(ExpoCoreArtifacts {
             jsi_xcfw: None,
