@@ -153,7 +153,7 @@ fn build_clean_env(ctx: &NitroShimRunContext<'_>) -> EnvSnapshot {
     clean
 }
 
-fn resolve_abs_path(path: &Path) -> PathBuf {
+pub(crate) fn resolve_abs_path(path: &Path) -> PathBuf {
     std::path::absolute(path).map_or_else(
         |_| path.to_path_buf(),
         |abs| fs::canonicalize(&abs).unwrap_or(abs),
@@ -481,7 +481,7 @@ fn run_xcrun_simctl_shim(
     }
 }
 
-fn exec_simctl_backend(
+pub(crate) fn exec_simctl_backend(
     backend: &SimctlBackend,
     simctl_args: &[String],
     clean_env: &EnvSnapshot,
@@ -1465,7 +1465,7 @@ fn write_usb_install_marker(
     Ok(())
 }
 
-fn forward_process_output(
+pub(crate) fn forward_process_output(
     out: &std::process::Output,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,

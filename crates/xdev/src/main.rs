@@ -33,6 +33,7 @@ use xdev_runtime::build_common::{
 use xdev_runtime::darwin_tools::run_darwin_tool_with_stdin;
 use xdev_runtime::debug::DebugEnvConfig;
 use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
+use xdev_runtime::expo_shim::{ExpoShimEnv, ExpoShimRunContext, run_expo_shim};
 use xdev_runtime::metro::{
     ManagedDevServer, ensure_dev_server_ready_before_launch, run_dev_client_fast_path,
     run_linux_start,
@@ -59,6 +60,7 @@ struct ProcessInputs {
     debug_env: DebugEnvConfig,
     remote_env: RemoteCacheEnv,
     nitro_shim_env: NitroShimEnv,
+    expo_shim_env: ExpoShimEnv,
 }
 
 #[expect(
@@ -89,6 +91,7 @@ fn collect_process_inputs() -> ProcessInputs {
         xdev_rpc_socket: std::env::var_os("XDEV_RPC_SOCKET").map(PathBuf::from),
     };
     let nitro_shim_env = collect_nitro_shim_env();
+    let expo_shim_env = collect_expo_shim_env();
     ProcessInputs {
         args,
         cwd,
@@ -97,6 +100,7 @@ fn collect_process_inputs() -> ProcessInputs {
         debug_env,
         remote_env,
         nitro_shim_env,
+        expo_shim_env,
     }
 }
 
@@ -114,6 +118,21 @@ fn collect_nitro_shim_env() -> NitroShimEnv {
         build_root: std::env::var_os("XDEV_NITRO_SHIM_BUILD_ROOT").map(PathBuf::from),
         device_hint: std::env::var("XDEV_NITRO_SHIM_DEVICE").ok(),
         advertise_host: std::env::var("XDEV_NITRO_SHIM_ADVERTISE_HOST").ok(),
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "helper called exclusively from collect_process_inputs at binary entry point boundary"
+)]
+fn collect_expo_shim_env() -> ExpoShimEnv {
+    ExpoShimEnv {
+        project_dir: std::env::var_os("XDEV_EXPO_SHIM_PROJECT_DIR").map(PathBuf::from),
+        port: std::env::var("XDEV_EXPO_SHIM_PORT")
+            .ok()
+            .and_then(|raw| raw.parse::<u16>().ok()),
+        device_hint: std::env::var("XDEV_EXPO_SHIM_DEVICE").ok(),
+        advertise_host: std::env::var("XDEV_EXPO_SHIM_ADVERTISE_HOST").ok(),
     }
 }
 
@@ -169,6 +188,21 @@ fn try_dispatch_internal_shim(
         };
         return Some(ExitCode::from(run_nitro_shim(
             tool, shim_args, &shim_ctx, stdout, stderr,
+        )));
+    }
+    if first == "__expo-shim" {
+        let Some(subcmd) = inputs.args.get(1) else {
+            drop(writeln!(stderr, "xdev __expo-shim: missing subcommand"));
+            return Some(ExitCode::from(EXIT_ERROR));
+        };
+        let shim_args = inputs.args.get(2..).unwrap_or_default();
+        let shim_ctx = ExpoShimRunContext {
+            cwd: &inputs.cwd,
+            env: &inputs.env,
+            shim_env: &inputs.expo_shim_env,
+        };
+        return Some(ExitCode::from(run_expo_shim(
+            subcmd, shim_args, &shim_ctx, stdout, stderr,
         )));
     }
     if first == "__darwin-tool" {

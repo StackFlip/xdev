@@ -522,8 +522,9 @@ pub fn ensure_dev_server_ready_before_launch(
 
     let start_opts = start_options_from_run_ios(options, has_expo_dev_client);
     let mut plan = build_linux_start_plan(kind, &start_opts, probe, env, stderr)?;
-    let device_hint = nitro_device_hint_from_run_ios(options);
+    let device_hint = dev_shim_device_hint_from_run_ios(options);
     attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
+    attach_expo_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
     drop(writeln!(
         stderr,
@@ -604,6 +605,7 @@ pub fn run_linux_start(
 ) -> Result<u8, XdevError> {
     let mut plan = build_linux_start_plan(kind, options, probe, env, stderr)?;
     attach_nitro_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
+    attach_expo_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
     let (_bonjour, _) = spawn_bonjour_advertiser(
         kind,
@@ -617,7 +619,7 @@ pub fn run_linux_start(
     spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
 }
 
-fn nitro_device_hint_from_run_ios(options: &RunIosOptions) -> String {
+fn dev_shim_device_hint_from_run_ios(options: &RunIosOptions) -> String {
     if options.simulator || options.sim_os.is_some() || options.sim_arch.is_some() {
         return "simulator".to_owned();
     }
@@ -625,6 +627,49 @@ fn nitro_device_hint_from_run_ios(options: &RunIosOptions) -> String {
         xdev_core::model::DeviceSelector::Named(name) => name.clone(),
         xdev_core::model::DeviceSelector::Auto
         | xdev_core::model::DeviceSelector::GenericBuildOnly => "auto".to_owned(),
+    }
+}
+
+fn attach_expo_dev_shims(
+    plan: &mut DevServerPlan,
+    kind: ProjectKind,
+    device_hint: &str,
+    xdev_exe: Option<&Path>,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) {
+    if kind != ProjectKind::Expo || probe.host != HostPlatform::Linux {
+        return;
+    }
+    let Some(exe) = xdev_exe else {
+        return;
+    };
+    match crate::expo_shim::prepare_expo_dev_shims(
+        &plan.cwd,
+        plan.port,
+        device_hint,
+        &plan.advertise_host,
+        exe,
+        env,
+    ) {
+        Ok(prepared) => {
+            plan.args.splice(
+                0..0,
+                [
+                    "-r".to_owned(),
+                    prepared.preload_script.to_string_lossy().into_owned(),
+                ],
+            );
+            plan.env_overrides.extend(prepared.env_overrides);
+        }
+        Err(err) => {
+            drop(writeln!(
+                stderr,
+                "warning: failed preparing Expo iOS terminal shim: {}",
+                err.message()
+            ));
+        }
     }
 }
 
@@ -1953,5 +1998,82 @@ mod tests {
         );
         assert_eq!(nitro_plan.env_overrides["XDEV_NITRO_SHIM_PORT"], "8081");
         assert!(shim_dir.join("xcrun").is_file() && shim_dir.join("plutil").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_expo_dev_shims_prepends_require_and_env_for_expo_linux_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("expo-app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let build_root = dir.path().join("build");
+        let xdev = dir.path().join("xdev-bin");
+        let env = EnvSnapshot {
+            path: "/usr/bin".to_owned(),
+            xdev_build_dir: Some(build_root.clone()),
+            ..EnvSnapshot::default()
+        };
+        let linux_probe = test_probe_with_socket(dir.path().join("absent.sock"));
+
+        let base_plan = DevServerPlan {
+            program: PathBuf::from("/usr/bin/node"),
+            args: args(&["node_modules/expo/bin/cli", "start", "--port", "8081"]),
+            cwd: proj,
+            env_overrides: BTreeMap::new(),
+            advertise_host: "192.168.10.210".to_owned(),
+            port: 8081,
+        };
+
+        let mut expo_linux = base_plan.clone();
+        attach_expo_dev_shims(
+            &mut expo_linux,
+            ProjectKind::Expo,
+            "simulator",
+            Some(&xdev),
+            &linux_probe,
+            &env,
+            &mut Vec::new(),
+        );
+        let expected_bridge = build_root.join("shims/expo-dev/expo-ios-bridge.cjs");
+        assert!(expected_bridge.is_file());
+        assert_eq!(expo_linux.args.first().map(String::as_str), Some("-r"));
+        assert_eq!(
+            expo_linux.args.get(1).map(String::as_str),
+            expected_bridge.to_str()
+        );
+        assert_eq!(
+            expo_linux.args.get(2).map(String::as_str),
+            Some("node_modules/expo/bin/cli")
+        );
+        assert_eq!(
+            expo_linux.env_overrides["XDEV_EXPO_SHIM_BIN"],
+            xdev.to_string_lossy()
+        );
+        assert_eq!(
+            expo_linux.env_overrides["XDEV_EXPO_SHIM_DEVICE"],
+            "simulator"
+        );
+        assert_eq!(expo_linux.env_overrides["XDEV_EXPO_SHIM_PORT"], "8081");
+
+        let mut mac_probe = linux_probe.clone();
+        mac_probe.host = HostPlatform::MacOs;
+        for (kind, probe) in [
+            (ProjectKind::NitroUi, &linux_probe),
+            (ProjectKind::BareReactNative, &linux_probe),
+            (ProjectKind::Expo, &mac_probe),
+        ] {
+            let mut plan = base_plan.clone();
+            attach_expo_dev_shims(
+                &mut plan,
+                kind,
+                "auto",
+                Some(&xdev),
+                probe,
+                &env,
+                &mut Vec::new(),
+            );
+            assert_eq!(plan.args, base_plan.args, "{kind:?}");
+            assert!(plan.env_overrides.is_empty(), "{kind:?}");
+        }
     }
 }

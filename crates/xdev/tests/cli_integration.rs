@@ -1174,3 +1174,50 @@ fn cli_raises_low_nofile_soft_limit_for_child_processes() {
     );
     assert_eq!(observed, expected_target);
 }
+
+#[cfg(unix)]
+#[test]
+fn expo_shim_cli_lists_devices_and_rejects_invalid_subcommand() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let bin_dir = root.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let mock_simctl = bin_dir.join("simctl");
+    fs::write(
+        &mock_simctl,
+        "#!/bin/sh\necho '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-5\":[{\"name\":\"iPhone 17\",\"udid\":\"SIM-EXPO-1\",\"state\":\"Booted\",\"isAvailable\":true}]}}'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mock_simctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let list_out = isolated(root)
+        .env("XTOOLBOX_SIMCTL", &mock_simctl)
+        .env("XDEV_EXPO_SHIM_DEVICE", "simulator")
+        .args(["__expo-shim", "list-devices"])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(
+        parsed["devices"]["com.apple.CoreSimulator.SimRuntime.iOS-26-5"][0]["udid"],
+        "SIM-EXPO-1"
+    );
+    assert_eq!(parsed["defaultUdid"], "SIM-EXPO-1");
+
+    let missing_out = isolated(root).args(["__expo-shim"]).output().unwrap();
+    assert!(!missing_out.status.success());
+    assert!(String::from_utf8_lossy(&missing_out.stderr).contains("missing subcommand"));
+
+    let unknown_out = isolated(root)
+        .args(["__expo-shim", "bogus-cmd"])
+        .output()
+        .unwrap();
+    assert!(!unknown_out.status.success());
+    assert!(String::from_utf8_lossy(&unknown_out.stderr).contains("unknown subcommand"));
+}
