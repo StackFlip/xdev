@@ -1360,6 +1360,61 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
         .unwrap_or_else(|| fallback.to_owned())
 }
 
+fn parse_xtool_signing_identity_prefix(stdout: &str) -> Option<String> {
+    let raw_value = stdout.lines().find_map(|raw_line| {
+        let trimmed = raw_line.trim();
+        trimmed
+            .strip_prefix("- Team ID:")
+            .or_else(|| trimmed.strip_prefix("- Issuer ID:"))
+    })?;
+    let segment = raw_value.trim().split('-').next()?.trim();
+    if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(segment.to_ascii_uppercase())
+}
+
+fn query_xtool_signing_identity_prefix(xtool_bin: &Path, swift_path: &str) -> Option<String> {
+    let output = Command::new(xtool_bin)
+        .args(["auth", "status"])
+        .env("PATH", swift_path)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_xtool_signing_identity_prefix(&stdout)
+}
+
+fn apply_xtool_bundle_id_prefix(base_bundle_id: &str, identity_prefix: Option<&str>) -> String {
+    if base_bundle_id.starts_with("XTL-") {
+        return base_bundle_id.to_owned();
+    }
+    match identity_prefix {
+        Some(prefix) if !prefix.is_empty() => format!("XTL-{prefix}.{base_bundle_id}"),
+        _ => base_bundle_id.to_owned(),
+    }
+}
+
+/// Resolves the `XTL-`-prefixed bundle identifier assigned when `xtool` provisions and signs an
+/// app bundle.
+///
+/// When `base_bundle_id` already carries an `XTL-` prefix it is returned unchanged; otherwise the
+/// leading segment of `Team ID` or `Issuer ID` from `xtool auth status` is prepended.
+pub(crate) fn resolve_xtool_bundle_identifier(
+    xtool_bin: &Path,
+    base_bundle_id: &str,
+    swift_path: &str,
+) -> String {
+    if base_bundle_id.starts_with("XTL-") {
+        return base_bundle_id.to_owned();
+    }
+    let identity_prefix = query_xtool_signing_identity_prefix(xtool_bin, swift_path);
+    apply_xtool_bundle_id_prefix(base_bundle_id, identity_prefix.as_deref())
+}
+
 fn stage_unsigned_app_for_xtool_install(
     artifact_path: &Path,
 ) -> Result<(PathBuf, Option<StagingDir>), XdevError> {
@@ -1406,9 +1461,10 @@ fn launch_installed_usb_app_quiet_with_id(
 /// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and attempts to launch
 /// `bundle_identifier`.
 ///
-/// Unsigned `.app` bundles are staged in a temporary sibling directory before `xtool install`
-/// signs in place so cached `.app` artifacts are never mutated, and the post-install
-/// `CFBundleIdentifier` is forwarded to `before_launch` and `xtool launch`.
+/// Unsigned `.app` bundles are staged in a temporary sibling directory before `xtool install` so
+/// cached `.app` artifacts are never mutated; when `xtool install` signs inside its own staging
+/// directory without modifying the staged bundle, the signed `XTL-` prefix is derived from
+/// `xtool auth status` and forwarded to `before_launch` and `xtool launch`.
 ///
 /// Expected USB launch restrictions emit a clean note to stderr while unexpected `xtool launch`
 /// failures emit a warning; returns `Ok(())` once installation succeeds so the build cache and live
@@ -1434,8 +1490,10 @@ pub fn install_and_launch_app_with_hook(
         let (install_path, _stage_guard) = stage_unsigned_app_for_xtool_install(artifact_path)?;
         match run_xtool_install(xtool_bin, &install_path, device, swift_path) {
             Ok(()) => {
-                let launch_bundle_id =
+                let plist_bundle_id =
                     resolve_launch_bundle_identifier(&install_path, bundle_identifier);
+                let launch_bundle_id =
+                    resolve_xtool_bundle_identifier(xtool_bin, &plist_bundle_id, swift_path);
                 if let Some(hook) = before_launch {
                     hook(Some(&launch_bundle_id))?;
                 }
@@ -2399,9 +2457,10 @@ mod tests {
         assert!(hook_ran);
         let logged = fs::read_to_string(&log_path).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
         assert!(lines[0].starts_with("install "));
-        assert!(lines[1].starts_with("launch "));
+        assert_eq!(lines[1], "auth status");
+        assert!(lines[2].starts_with("launch "));
     }
 
     #[test]
@@ -2696,6 +2755,101 @@ mod tests {
         assert_eq!(
             lines[1],
             "launch -- XTL-TEAM999.com.example.Demo --initialUrl http://192.168.10.210:8081"
+        );
+    }
+
+    #[test]
+    fn parse_xtool_signing_identity_prefix_handles_xcode_and_asc_outputs() {
+        let xcode = "Logged in.\n- Apple ID: user@example.com\n- Team ID: 67y3dwny2b\n";
+        assert_eq!(
+            parse_xtool_signing_identity_prefix(xcode).as_deref(),
+            Some("67Y3DWNY2B")
+        );
+
+        let asc =
+            "Logged in.\n- ASC key ID: ABC123\n- Issuer ID: 1a2b3c4d-5678-90ab-cdef-1234567890ab\n";
+        assert_eq!(
+            parse_xtool_signing_identity_prefix(asc).as_deref(),
+            Some("1A2B3C4D")
+        );
+
+        assert_eq!(parse_xtool_signing_identity_prefix("Logged out\n"), None);
+        assert_eq!(parse_xtool_signing_identity_prefix("- Team ID:   \n"), None);
+        assert_eq!(
+            parse_xtool_signing_identity_prefix("- Team ID: bad!id\n"),
+            None
+        );
+
+        assert_eq!(
+            apply_xtool_bundle_id_prefix("com.example.Demo", Some("67Y3DWNY2B")),
+            "XTL-67Y3DWNY2B.com.example.Demo"
+        );
+        assert_eq!(
+            apply_xtool_bundle_id_prefix("XTL-EXISTING.com.example.Demo", Some("67Y3DWNY2B")),
+            "XTL-EXISTING.com.example.Demo"
+        );
+        assert_eq!(
+            apply_xtool_bundle_id_prefix("com.example.Demo", None),
+            "com.example.Demo"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_launch_derives_xtl_bundle_id_from_xtool_auth_status() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>\n",
+        )
+        .unwrap();
+
+        let mock_xtool = dir.path().join("xtool");
+        let log_path = dir.path().join("xtool.log");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"auth\" ] && [ \"${{2:-}}\" = \"status\" ]; then\n  printf 'Logged in.\\n- Apple ID: dev@example.com\\n- Team ID: 67Y3DWNY2B\\n'\nfi\n",
+            log_path.to_string_lossy().replace('\'', "'\\''")
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut hook_bundle_id: Option<String> = None;
+        let mut hook = |bundle_id: Option<&str>| {
+            hook_bundle_id = bundle_id.map(str::to_owned);
+            Ok(())
+        };
+        install_and_launch_app_with_hook(
+            &mock_xtool,
+            &app_dir,
+            "com.example.Demo",
+            &DeviceSelector::Auto,
+            "",
+            &["--initialUrl", "http://192.168.10.210:8081"],
+            Some(&mut hook),
+        )
+        .unwrap();
+
+        assert_eq!(
+            hook_bundle_id.as_deref(),
+            Some("XTL-67Y3DWNY2B.com.example.Demo")
+        );
+        let original_plist = fs::read_to_string(app_dir.join("Info.plist")).unwrap();
+        assert!(original_plist.contains("<string>com.example.Demo</string>"));
+        assert!(!original_plist.contains("67Y3DWNY2B"));
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("install "));
+        assert_ne!(lines[0], format!("install {}", app_dir.display()));
+        assert_eq!(lines[1], "auth status");
+        assert_eq!(
+            lines[2],
+            "launch -- XTL-67Y3DWNY2B.com.example.Demo --initialUrl http://192.168.10.210:8081"
         );
     }
 }

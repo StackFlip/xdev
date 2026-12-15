@@ -24,8 +24,8 @@ use xdev_core::simctl::{
 };
 
 use crate::build_common::{
-    UsbLaunchOutcome, prepend_swift_path, probe_usb_devices_best_effort, run_xtool_install,
-    try_xtool_launch_quiet, validate_app_name,
+    UsbLaunchOutcome, prepend_swift_path, probe_usb_devices_best_effort,
+    resolve_xtool_bundle_identifier, run_xtool_install, try_xtool_launch_quiet, validate_app_name,
 };
 use crate::nitro_ui::{shell_single_quote, write_executable_shim};
 use crate::simctl::SimctlBackend;
@@ -1124,16 +1124,17 @@ fn attempt_usb_xtool_launch(
         || clean_env.path.clone(),
         |swift| prepend_swift_path(swift, &clean_env.path),
     );
+    let launch_bundle_id = resolve_xtool_bundle_identifier(xtool_bin, bundle_id, &swift_path);
     let arg_refs: Vec<&str> = launch_args.iter().map(String::as_str).collect();
     match try_xtool_launch_quiet(
         xtool_bin,
-        bundle_id,
+        &launch_bundle_id,
         &DeviceSelector::Named(real_udid.to_owned()),
         &swift_path,
         &arg_refs,
     ) {
         UsbLaunchOutcome::Launched => {
-            format!("[xdev] launched {bundle_id} on USB device {real_udid}.\n")
+            format!("[xdev] launched {launch_bundle_id} on USB device {real_udid}.\n")
         }
         UsbLaunchOutcome::UnavailableExpected => {
             format!(
