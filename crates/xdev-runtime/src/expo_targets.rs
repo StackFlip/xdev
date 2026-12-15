@@ -3176,7 +3176,7 @@ fn emit_podspec_fallback_targets(
 
     let headers_dir = ctx.app_root.path().join("Headers");
     let shared_dirs = collect_shared_pod_header_dirs(pkg_root)?;
-    let xcconfig_flags = extract_xcconfig_c_flags(&spec);
+    let xcconfig_flags = extract_xcconfig_c_flags(&spec, ctx.configuration);
     let emit_ctx = PodspecEmitContext {
         spec_base,
         spec: &spec,
@@ -3422,7 +3422,64 @@ fn iter_xcconfig_values<'a>(spec: &'a PodSpec, key: &'a str) -> impl Iterator<It
         )
 }
 
-fn extract_xcconfig_c_flags(spec: &PodSpec) -> Vec<String> {
+fn append_xcconfig_compiler_flags(raw: &str, out: &mut Vec<String>) {
+    let mut iter = split_quoted_tokens(raw).into_iter();
+    while let Some(tok) = iter.next() {
+        if matches!(
+            tok.as_str(),
+            "-include"
+                | "-imacros"
+                | "-isystem"
+                | "-iquote"
+                | "-idirafter"
+                | "-iframework"
+                | "-I"
+                | "-F"
+                | "-Xclang"
+        ) {
+            let Some(arg) = iter.next() else {
+                break;
+            };
+            if !arg.is_empty() && !arg.contains("$(") && !arg.contains("${") {
+                out.push(tok);
+                out.push(arg);
+            }
+            continue;
+        }
+        if tok.is_empty()
+            || tok.contains("$(")
+            || tok.contains("${")
+            || tok.starts_with("-l")
+            || tok.starts_with("-Wl,")
+        {
+            continue;
+        }
+        if !out.contains(&tok) {
+            out.push(tok);
+        }
+    }
+}
+
+fn collect_xcconfig_config_flags(
+    spec: &PodSpec,
+    base_key: &str,
+    debug_key: &str,
+    release_key: &str,
+    configuration: BuildConfiguration,
+    out: &mut Vec<String>,
+) {
+    let config_key = match configuration {
+        BuildConfiguration::Debug => debug_key,
+        BuildConfiguration::Release => release_key,
+    };
+    for key in [base_key, config_key] {
+        for raw in iter_xcconfig_values(spec, key) {
+            append_xcconfig_compiler_flags(raw, out);
+        }
+    }
+}
+
+fn extract_xcconfig_c_flags(spec: &PodSpec, configuration: BuildConfiguration) -> Vec<String> {
     let mut flags = Vec::new();
     for defs in iter_xcconfig_values(spec, "GCC_PREPROCESSOR_DEFINITIONS") {
         for tok in split_quoted_tokens(defs) {
@@ -3434,6 +3491,27 @@ fn extract_xcconfig_c_flags(spec: &PodSpec) -> Vec<String> {
             }
         }
     }
+    collect_xcconfig_config_flags(
+        spec,
+        "OTHER_CFLAGS",
+        "OTHER_CFLAGS[config=*Debug*]",
+        "OTHER_CFLAGS[config=*Release*]",
+        configuration,
+        &mut flags,
+    );
+    flags
+}
+
+fn extract_xcconfig_cxx_flags(spec: &PodSpec, configuration: BuildConfiguration) -> Vec<String> {
+    let mut flags = Vec::new();
+    collect_xcconfig_config_flags(
+        spec,
+        "OTHER_CPLUSPLUSFLAGS",
+        "OTHER_CPLUSPLUSFLAGS[config=*Debug*]",
+        "OTHER_CPLUSPLUSFLAGS[config=*Release*]",
+        configuration,
+        &mut flags,
+    );
     flags
 }
 
@@ -4841,6 +4919,7 @@ fn assemble_objc_podspec_flags(
     );
     c_flags.extend(cfg.extra_flags.iter().cloned());
     let mut cxx_flags = c_flags.clone();
+    cxx_flags.extend(extract_xcconfig_cxx_flags(cfg.spec, ctx.configuration));
     if let Some(c_std) = extract_xcconfig_c_standard(cfg.spec) {
         c_flags.push(format!("-std={c_std}"));
     }
@@ -5243,7 +5322,7 @@ fn write_swift_bridge_if_needed(
         bridge_flags.push("-Xcc".to_owned());
         bridge_flags.push(format!("-I{}", dir.display()));
     }
-    for flag in extract_xcconfig_c_flags(spec) {
+    for flag in extract_xcconfig_c_flags(spec, ctx.configuration) {
         bridge_flags.push("-Xcc".to_owned());
         bridge_flags.push(flag);
     }
@@ -9465,6 +9544,53 @@ let package = Package(
                 "-Xcc",
                 "-DSQLITE_ENABLE_SESSION=1",
             ]
+        );
+    }
+
+    #[test]
+    fn extract_xcconfig_c_and_cxx_flags_handle_other_cflags_and_skip_variables() {
+        let mut spec = PodSpec::default();
+        spec.pod_target_xcconfig.insert(
+            "GCC_PREPROCESSOR_DEFINITIONS".to_owned(),
+            "$(inherited) FOO=1".to_owned(),
+        );
+        spec.pod_target_xcconfig.insert(
+            "OTHER_CFLAGS".to_owned(),
+            "$(inherited) -DSQLITE_ENABLE_SESSION=1 -DSQLITE_ENABLE_PREUPDATE_HOOK=1 -include \"$(UNEXPANDED)\" -include /abs/ok.h".to_owned(),
+        );
+        spec.pod_target_xcconfig.insert(
+            "OTHER_CFLAGS[config=*Debug*]".to_owned(),
+            "-DDEBUG_ONLY=1".to_owned(),
+        );
+        spec.pod_target_xcconfig.insert(
+            "OTHER_CFLAGS[config=*Release*]".to_owned(),
+            "-DRELEASE_ONLY=1".to_owned(),
+        );
+        spec.pod_target_xcconfig.insert(
+            "OTHER_CPLUSPLUSFLAGS".to_owned(),
+            "$(inherited) -fexceptions".to_owned(),
+        );
+
+        let dbg_c = extract_xcconfig_c_flags(&spec, BuildConfiguration::Debug);
+        assert_eq!(
+            dbg_c,
+            vec![
+                "-DFOO=1",
+                "-DSQLITE_ENABLE_SESSION=1",
+                "-DSQLITE_ENABLE_PREUPDATE_HOOK=1",
+                "-include",
+                "/abs/ok.h",
+                "-DDEBUG_ONLY=1",
+            ]
+        );
+
+        let rel_c = extract_xcconfig_c_flags(&spec, BuildConfiguration::Release);
+        assert!(rel_c.contains(&"-DRELEASE_ONLY=1".to_owned()));
+        assert!(!rel_c.contains(&"-DDEBUG_ONLY=1".to_owned()));
+
+        assert_eq!(
+            extract_xcconfig_cxx_flags(&spec, BuildConfiguration::Debug),
+            vec!["-fexceptions"]
         );
     }
 
