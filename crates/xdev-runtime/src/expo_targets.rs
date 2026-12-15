@@ -3563,6 +3563,22 @@ fn attach_xcconfig_xcframeworks(
     }
 }
 
+fn is_inside_binary_target_xcframework(
+    path: &Path,
+    binary_targets: &BTreeMap<String, PathBuf>,
+) -> bool {
+    let canonical = fs::canonicalize(path).ok();
+    binary_targets.values().any(|xcfw| {
+        if path.starts_with(xcfw) {
+            return true;
+        }
+        match (&canonical, fs::canonicalize(xcfw).ok()) {
+            (Some(c_path), Some(c_xcfw)) => c_path.starts_with(c_xcfw),
+            _ => false,
+        }
+    })
+}
+
 fn collect_xcconfig_force_load_flags(
     ctx: &BuildContext<'_>,
     spec: &PodSpec,
@@ -3577,10 +3593,12 @@ fn collect_xcconfig_force_load_flags(
             let Some(path_str) = iter.next() else {
                 break;
             };
+            let candidate = Path::new(&path_str);
             if path_str.is_empty()
                 || path_str.contains("$(")
                 || path_str.contains("${")
-                || !Path::new(&path_str).is_file()
+                || !candidate.is_file()
+                || is_inside_binary_target_xcframework(candidate, &out.binary_targets)
             {
                 continue;
             }
@@ -10215,8 +10233,11 @@ let package = Package(
             fs::create_dir_all(dir).unwrap();
         }
         let (dev_bin, sim_bin) = (dev_fw.join("Sentry"), sim_fw.join("Sentry"));
+        let (dev_extra_a, sim_extra_a) = (cache.join("libExtraDev.a"), cache.join("libExtraSim.a"));
         fs::write(&dev_bin, b"arm64").unwrap();
         fs::write(&sim_bin, b"sim").unwrap();
+        fs::write(&dev_extra_a, b"extra-arm64").unwrap();
+        fs::write(&sim_extra_a, b"extra-sim").unwrap();
         fs::write(cache.join("Sentry.xcframework/Info.plist"), "<plist/>").unwrap();
         fs::write(cache.join("OtherMac.xcframework/Info.plist"), "<plist/>").unwrap();
 
@@ -10229,8 +10250,8 @@ let package = Package(
                 "FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]": format!("$(inherited) \"{}\"", xcfw_root.join("ios-arm64_arm64e").display()),
                 "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]": format!("$(inherited) \"{}\"", xcfw_root.join("ios-arm64_x86_64-simulator").display()),
                 "FRAMEWORK_SEARCH_PATHS[sdk=macosx*]": format!("$(inherited) \"{}\"", cache.join("OtherMac.xcframework/macos-arm64").display()),
-                "OTHER_LDFLAGS[sdk=iphoneos*]": format!("$(inherited) -force_load \"{}\" -force_load \"/nonexistent/lib\"", dev_bin.display()),
-                "OTHER_LDFLAGS[sdk=iphonesimulator*]": format!("$(inherited) -force_load \"{}\"", sim_bin.display())
+                "OTHER_LDFLAGS[sdk=iphoneos*]": format!("$(inherited) -force_load \"{}\" -force_load \"{}\" -force_load \"/nonexistent/lib\"", dev_bin.display(), dev_extra_a.display()),
+                "OTHER_LDFLAGS[sdk=iphonesimulator*]": format!("$(inherited) -force_load \"{}\" -force_load \"{}\"", sim_bin.display(), sim_extra_a.display())
             }
         });
         let podspec = pkg.join("RNSentry.podspec");
@@ -10240,13 +10261,13 @@ let package = Package(
             serde_json::to_vec(&spec_json).unwrap(),
         )
         .unwrap();
-        (pkg, podspec, dev_bin, sim_bin)
+        (pkg, podspec, dev_extra_a, sim_extra_a)
     }
 
     #[test]
     fn podspec_xcconfig_discovers_sdk_matched_xcframeworks_and_force_load_flags() {
         let h = PodFallbackHarness::new(&[], &[]);
-        let (pkg, podspec, dev_bin, sim_bin) = seed_sentry_xcframework_fixture(&h);
+        let (pkg, podspec, dev_extra_a, sim_extra_a) = seed_sentry_xcframework_fixture(&h);
 
         let ctx = h.ctx();
         let mut out_dev = GeneratedTargetSet::default();
@@ -10255,13 +10276,19 @@ let package = Package(
         assert!(out_dev.binary_targets.contains_key("Sentry"));
         assert!(!out_dev.binary_targets.contains_key("OtherMac"));
         assert!(dev_deps.contains(&"Sentry".to_owned()));
+        assert!(
+            !out_dev
+                .app_linker_flags
+                .iter()
+                .any(|f| f.contains("Sentry.framework"))
+        );
         assert_eq!(
             out_dev.app_linker_flags,
             vec![
                 "-Xlinker",
                 "-force_load",
                 "-Xlinker",
-                dev_bin.to_str().unwrap()
+                dev_extra_a.to_str().unwrap()
             ]
         );
 
@@ -10269,13 +10296,19 @@ let package = Package(
         sim_ctx.platform_dir_suffix = "iphonesimulator";
         let mut out_sim = GeneratedTargetSet::default();
         emit_podspec_fallback_targets(&sim_ctx, &pkg, &podspec, false, &mut out_sim).unwrap();
+        assert!(
+            !out_sim
+                .app_linker_flags
+                .iter()
+                .any(|f| f.contains("Sentry.framework"))
+        );
         assert_eq!(
             out_sim.app_linker_flags,
             vec![
                 "-Xlinker",
                 "-force_load",
                 "-Xlinker",
-                sim_bin.to_str().unwrap()
+                sim_extra_a.to_str().unwrap()
             ]
         );
     }
