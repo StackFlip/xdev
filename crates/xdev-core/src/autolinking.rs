@@ -42,7 +42,9 @@ const scannerPath = join(autolinking, 'build', 'platforms/apple/moduleScanner.js
     const roots = scanner.collectPackageRoots(searchResults);
     const output = await scanner.scanExpoModulesAsync(macros, roots);
     if (!output) throw new Error('The @ExpoModule scan failed.');
-    extraOutput.scannedModules = scanner.groupScannedModules(output, roots, 'ios');
+    extraOutput.scannedModules = typeof scanner.groupScannedPackageClasses === 'function'
+      ? scanner.groupScannedPackageClasses(output, roots, 'ios')
+      : scanner.groupScannedModules(output, roots, 'ios');
   }
   const include = new Set(packages);
   const modules = [];
@@ -260,5 +262,7 @@ mod tests {
     fn provider_script_probes_module_scanner_before_loading() {
         assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("existsSync(scannerPath)"));
         assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("platforms/apple/moduleScanner.js"));
+        assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("groupScannedPackageClasses"));
+        assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("groupScannedModules"));
     }
 }

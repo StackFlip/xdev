@@ -2658,4 +2658,135 @@ exit 0\n",
         );
         assert!(locate_expo_core_slice_binary(dir.path(), LinuxBuildTarget::DeviceArm64).is_none());
     }
+
+    #[cfg(target_os = "linux")]
+    fn find_real_node_for_test() -> Option<PathBuf> {
+        let out = std::process::Command::new("node")
+            .args(["-e", "process.stdout.write(process.execPath)"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!raw.is_empty()).then(|| PathBuf::from(raw))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_apple_scanner_impls(apple_dir: &Path, grouped_mode: bool) {
+        let scanner_js = if grouped_mode {
+            r"exports.loadModulesScanner = () => ({ scan: true });
+exports.collectPackageRoots = (sr) => Object.fromEntries(Object.entries(sr).map(([k, v]) => [k, v.path]));
+exports.scanExpoModulesAsync = async () => ({ modules: [{ name: 'DemoModule' }] });
+exports.groupScannedModules = () => { throw new Error('legacy groupScannedModules should not be called'); };
+exports.groupScannedPackageClasses = () => ({
+  modules: { 'demo-mod': [{ name: 'DemoModule' }] },
+  sharedObjects: { 'demo-mod': [{ name: 'DemoShared' }] },
+  views: { 'demo-mod': [{ name: 'DemoView' }] },
+});
+"
+        } else {
+            r"exports.loadModulesScanner = () => ({ scan: true });
+exports.collectPackageRoots = (sr) => Object.fromEntries(Object.entries(sr).map(([k, v]) => [k, v.path]));
+exports.scanExpoModulesAsync = async () => ({ modules: [{ name: 'LegacyDemoModule' }] });
+exports.groupScannedModules = () => ({ 'demo-mod': [{ name: 'LegacyDemoModule' }] });
+"
+        };
+        let apple_js = if grouped_mode {
+            r"exports.resolveModuleAsync = async (pkg, _rev, extraOutput) => {
+  const mods = extraOutput.scannedModules.modules[pkg] ?? [];
+  const shared = extraOutput.scannedModules.sharedObjects[pkg] ?? [];
+  const views = extraOutput.scannedModules.views[pkg] ?? [];
+  return { packageName: pkg, expoModules: mods.map((m) => m.name), expoSharedObjects: shared.map((s) => s.name), expoViews: views.map((v) => v.name) };
+};
+"
+        } else {
+            r"exports.resolveModuleAsync = async (pkg, _rev, extraOutput) => {
+  const mods = extraOutput.scannedModules[pkg] ?? [];
+  return { packageName: pkg, modules: mods.map((m) => m.name) };
+};
+"
+        };
+        fs::write(apple_dir.join("moduleScanner.js"), scanner_js).unwrap();
+        fs::write(apple_dir.join("apple.js"), apple_js).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_autolinking_scanner_fixture(project_root: &Path, grouped_mode: bool) {
+        let nm = project_root.join("node_modules");
+        let autolinking_build = nm.join("expo-modules-autolinking/build");
+        let apple_dir = autolinking_build.join("platforms/apple");
+        fs::create_dir_all(nm.join("expo")).unwrap();
+        fs::create_dir_all(nm.join("expo-modules-core")).unwrap();
+        fs::create_dir_all(autolinking_build.join("commands")).unwrap();
+        fs::create_dir_all(autolinking_build.join("autolinking")).unwrap();
+        fs::create_dir_all(&apple_dir).unwrap();
+        fs::write(
+            nm.join("expo/package.json"),
+            r#"{"name":"expo","version":"58.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            nm.join("expo-modules-autolinking/package.json"),
+            r#"{"name":"expo-modules-autolinking","version":"58.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            autolinking_build.join("commands/autolinkingOptions.js"),
+            "exports.createAutolinkingOptionsLoader = () => ({ getPlatformOptions: async () => ({ flags: {} }) });\n",
+        )
+        .unwrap();
+        fs::write(
+            autolinking_build.join("autolinking/findModules.js"),
+            r"const path = require('path');
+exports.findModulesAsync = async ({ appRoot }) => ({
+  'expo-modules-core': { path: path.join(appRoot, 'node_modules/expo-modules-core'), version: '58.0.0' },
+  'demo-mod': { path: path.join(appRoot, 'node_modules/demo-mod'), version: '1.0.0' },
+});
+",
+        )
+        .unwrap();
+        fs::write(
+            autolinking_build.join("autolinking/generatePackageList.js"),
+            "const fs = require('fs');\nexports.generateModulesProviderAsync = async (modules, opts) => { fs.writeFileSync(opts.targetPath, JSON.stringify(modules)); };\n",
+        )
+        .unwrap();
+        write_apple_scanner_impls(&apple_dir, grouped_mode);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expo_provider_script_supports_grouped_and_legacy_module_scanners() {
+        let Some(node_bin) = find_real_node_for_test() else {
+            return;
+        };
+        let manifest = ExpoAutolinkingManifest {
+            modules: vec![xdev_core::autolinking::ExpoModuleEntry {
+                package_name: "demo-mod".to_owned(),
+                package_version: "1.0.0".to_owned(),
+                pods: Vec::new(),
+                swift_module_names: Vec::new(),
+                debug_only: false,
+                modules: Vec::new(),
+                app_delegate_subscribers: Vec::new(),
+                react_delegate_handlers: Vec::new(),
+            }],
+        };
+
+        let dir = TempDir::new().unwrap();
+        for (name, grouped_mode, expected_token) in [
+            ("legacy-58", false, "LegacyDemoModule"),
+            ("grouped-58-plus", true, "DemoShared"),
+        ] {
+            let proj = dir.path().join(name);
+            let codegen_dir = dir.path().join(format!("{name}-out"));
+            fs::create_dir_all(&proj).unwrap();
+            fs::create_dir_all(&codegen_dir).unwrap();
+            write_autolinking_scanner_fixture(&proj, grouped_mode);
+            run_linux_expo_provider_gen(&node_bin, &proj, &codegen_dir, &manifest).unwrap();
+            let written =
+                fs::read_to_string(codegen_dir.join("ExpoModulesProvider.swift")).unwrap();
+            assert!(written.contains(expected_token), "{name}: {written}");
+        }
+    }
 }
