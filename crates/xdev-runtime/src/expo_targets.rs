@@ -2457,11 +2457,18 @@ fn emit_c_family_spm_target(
     let resources_clause =
         stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, resources)?;
     let requires_cplusplus = c_target_requires_cplusplus(&target.kind, &staged.public_sources);
+    let mode = if requires_cplusplus {
+        CModuleMapMode::Cxx
+    } else if target.kind == "c" {
+        CModuleMapMode::PlainC
+    } else {
+        CModuleMapMode::ObjC
+    };
     write_c_family_modulemap(
         ctx.app_root,
         &include_dir,
         &target.name,
-        requires_cplusplus,
+        mode,
         exclude_from_umbrella,
         &staged.modulemap_rels,
     )?;
@@ -2768,11 +2775,20 @@ fn header_requires_cplusplus(path: &Path) -> bool {
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CModuleMapMode {
+    PlainC,
+    ObjC,
+    Cxx,
+}
+
+const OBJC_MODULE_PREFIX_HEADER: &str = "_XdevObjCPrefix.h";
+
 fn write_c_family_modulemap(
     app_root: &SafeOutputRoot,
     include_dir: &Path,
     target_name: &str,
-    requires_cplusplus: bool,
+    mode: CModuleMapMode,
     exclude_from_umbrella: &[String],
     modulemap_rels: &BTreeSet<String>,
 ) -> Result<(), XdevError> {
@@ -2796,12 +2812,29 @@ fn write_c_family_modulemap(
         }
     }
     let excluded_lines = excluded_entries.concat();
-    let body = if requires_cplusplus {
-        format!(
+    let body = match mode {
+        CModuleMapMode::ObjC => {
+            let prefix_body = concat!(
+                "#pragma once\n",
+                "#ifdef __OBJC__\n",
+                "#import <Foundation/Foundation.h>\n",
+                "#import <UIKit/UIKit.h>\n",
+                "#endif\n",
+            );
+            app_root.write_if_changed(
+                &include_dir.join(OBJC_MODULE_PREFIX_HEADER),
+                prefix_body.as_bytes(),
+            )?;
+            format!(
+                "module {mod_name} {{\n  header {OBJC_MODULE_PREFIX_HEADER:?}\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
+            )
+        }
+        CModuleMapMode::Cxx => format!(
             "module {mod_name} {{\n  requires cplusplus\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
-        )
-    } else {
-        format!("module {mod_name} {{\n  {umbrella}\n{excluded_lines}  export *\n}}\n")
+        ),
+        CModuleMapMode::PlainC => {
+            format!("module {mod_name} {{\n  {umbrella}\n{excluded_lines}  export *\n}}\n")
+        }
     };
     app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?;
     Ok(())
@@ -4590,7 +4623,14 @@ fn write_objc_umbrella_modulemap(
         return Ok(false);
     }
     let umbrella_name = format!("{mod_name}_Umbrella.h");
-    let mut header_body = "#pragma once\n#import <Foundation/Foundation.h>\n".to_owned();
+    let mut header_body = concat!(
+        "#pragma once\n",
+        "#ifdef __OBJC__\n",
+        "#import <Foundation/Foundation.h>\n",
+        "#import <UIKit/UIKit.h>\n",
+        "#endif\n",
+    )
+    .to_owned();
     for rel in &importable_rels {
         let quoted = serde_json::to_string(rel).unwrap_or_else(|_| format!("{rel:?}"));
         header_body.push_str("#import ");
@@ -4644,7 +4684,7 @@ fn write_pod_cxx_modulemap(
             app_root,
             include_dir,
             &cfg.target.name,
-            false,
+            CModuleMapMode::ObjC,
             &[],
             &BTreeSet::new(),
         )?;
@@ -6512,6 +6552,7 @@ mod tests {
         )
         .unwrap();
         assert!(umbrella.contains("#import <Foundation/Foundation.h>"));
+        assert!(umbrella.contains("#import <UIKit/UIKit.h>"));
         assert!(umbrella.contains("#import \"AppStartup/AppLoadTimeProvider.h\""));
         assert!(umbrella.contains("#import \"EXReactMarker.h\""));
         let swift_src =
@@ -8929,5 +8970,66 @@ let package = Package(
             !app.join("Sources/ExpoRegistration/EXAppDefinesLoader.m")
                 .exists()
         );
+    }
+
+    #[test]
+    fn write_c_family_modulemap_prefixes_objc_modules_only() {
+        let dir = TempDir::new().unwrap();
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+
+        let objc_inc = app_root.path().join("Sources/ExpoTaskManagerObjC/include");
+        let excludes = vec!["ExcludedHeader.h".to_owned()];
+        let rels = BTreeSet::from(["ExcludedHeader.h".to_owned(), "Keep.h".to_owned()]);
+        write_c_family_modulemap(
+            &app_root,
+            &objc_inc,
+            "ExpoTaskManagerObjC",
+            CModuleMapMode::ObjC,
+            &excludes,
+            &rels,
+        )
+        .unwrap();
+
+        let prefix = fs::read_to_string(objc_inc.join("_XdevObjCPrefix.h")).unwrap();
+        assert!(prefix.contains("#ifdef __OBJC__"));
+        assert!(prefix.contains("#import <Foundation/Foundation.h>"));
+        assert!(prefix.contains("#import <UIKit/UIKit.h>"));
+
+        let objc_mm = fs::read_to_string(objc_inc.join("module.modulemap")).unwrap();
+        let prefix_pos = objc_mm.find("header \"_XdevObjCPrefix.h\"").unwrap();
+        let umbrella_pos = objc_mm.find("umbrella \".\"").unwrap();
+        assert!(prefix_pos < umbrella_pos);
+        assert!(objc_mm.contains("exclude header \"ExcludedHeader.h\""));
+        assert!(!objc_mm.contains("requires cplusplus"));
+
+        let c_inc = app_root.path().join("Sources/PlainCLib/include");
+        write_c_family_modulemap(
+            &app_root,
+            &c_inc,
+            "PlainCLib",
+            CModuleMapMode::PlainC,
+            &[],
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(!c_inc.join("_XdevObjCPrefix.h").exists());
+        let c_mm = fs::read_to_string(c_inc.join("module.modulemap")).unwrap();
+        assert!(!c_mm.contains("_XdevObjCPrefix.h"));
+        assert!(!c_mm.contains("requires cplusplus"));
+
+        let cxx_inc = app_root.path().join("Sources/CxxLib/include");
+        write_c_family_modulemap(
+            &app_root,
+            &cxx_inc,
+            "CxxLib",
+            CModuleMapMode::Cxx,
+            &[],
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(!cxx_inc.join("_XdevObjCPrefix.h").exists());
+        let cxx_mm = fs::read_to_string(cxx_inc.join("module.modulemap")).unwrap();
+        assert!(cxx_mm.contains("requires cplusplus"));
+        assert!(!cxx_mm.contains("_XdevObjCPrefix.h"));
     }
 }
