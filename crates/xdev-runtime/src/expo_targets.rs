@@ -283,7 +283,7 @@ fn classify_expo_with_root(
             list_prebuilt_spm_deps(pkg_root, flavor),
         );
     }
-    if let Ok(Some(prod)) = load_expo_spm_or_quirk(pkg_name, pod_name, pkg_root) {
+    if let Ok(Some((prod, _))) = load_expo_spm_or_quirk(pkg_name, pod_name, pkg_root) {
         collect_product_remotes(&prod, podfile_props, remotes);
         let is_spm = pkg_root.join("spm.config.json").is_file()
             && read_spm_config(&pkg_root.join("spm.config.json"))
@@ -330,7 +330,9 @@ pub fn classify_rn_dependency(
         .and_then(|s| s.to_str())
         .unwrap_or(pkg_name)
         .to_owned();
-    if let Ok(Some(prod)) = load_rn_spm_or_quirk(pkg_name, &dep.root, al_root, installed_packages) {
+    if let Ok(Some((prod, _))) =
+        load_rn_spm_or_quirk(pkg_name, &dep.root, al_root, installed_packages)
+    {
         collect_product_remotes(&prod, podfile_props, remotes);
         let strategy = if has_spm_config_for_rn(pkg_name, &dep.root, al_root) {
             ModuleResolutionStrategy::SpmConfig
@@ -1172,75 +1174,85 @@ pub fn prepare_expo_module_targets(
     };
 
     for module in &manifest.modules {
-        if module.package_name == "expo-modules-core" {
-            emit_expo_modules_core_companions(ctx, module, &mut out)?;
-            continue;
-        }
-        if matches!(module.package_name.as_str(), "expo" | "expo-modules-jsi") {
-            continue;
-        }
-        let Some(pod) = module.pods.first() else {
-            continue;
-        };
-        let Some(pkg_root) = locate_package_root(&pod.podspec_dir) else {
-            continue;
-        };
-
-        let prebuilt_archive = pkg_root
-            .join("prebuilds/output")
-            .join(flavor)
-            .join("xcframeworks")
-            .join(format!("{}.tar.gz", pod.pod_name));
-        if prebuilt_archive.is_file() {
-            ingest_prebuilt_expo_module(
-                ctx,
-                &pkg_root,
-                &pod.pod_name,
-                &module.package_version,
-                flavor,
-                &prebuilt_archive,
-                &mut out,
-            )?;
-            continue;
-        }
-
-        let podspec_path = {
-            let primary = pod.podspec_dir.join(format!("{}.podspec", pod.pod_name));
-            if primary.is_file() {
-                primary
-            } else {
-                pod.podspec_dir
-                    .join(format!("{}.podspec.json", pod.pod_name))
-            }
-        };
-        let swift_v6 = detect_podspec_swift_v6(&podspec_path);
-
-        if let Some(prod) = load_expo_spm_or_quirk(&module.package_name, &pod.pod_name, &pkg_root)?
-        {
-            if emit_spm_product_targets(
-                ctx,
-                &pkg_root,
-                &module.package_version,
-                &prod,
-                true,
-                swift_v6,
-                &mut out,
-            )? {
-                out.app_dependencies.push(pod.pod_name.clone());
-            }
-            continue;
-        }
-
-        if podspec_path.is_file() {
-            let added =
-                emit_podspec_fallback_targets(ctx, &pkg_root, &podspec_path, true, &mut out)?;
-            out.app_dependencies.extend(added);
-        } else {
-            out.pending_packages.push(module.package_name.clone());
-        }
+        emit_single_expo_module(ctx, module, flavor, &mut out)?;
     }
 
     Ok(out)
+}
+
+fn emit_single_expo_module(
+    ctx: &BuildContext<'_>,
+    module: &ExpoModuleEntry,
+    flavor: &str,
+    out: &mut GeneratedTargetSet,
+) -> Result<(), XdevError> {
+    if module.package_name == "expo-modules-core" {
+        return emit_expo_modules_core_companions(ctx, module, out);
+    }
+    if matches!(module.package_name.as_str(), "expo" | "expo-modules-jsi") {
+        return Ok(());
+    }
+    let Some(pod) = module.pods.first() else {
+        return Ok(());
+    };
+    let Some(pkg_root) = locate_package_root(&pod.podspec_dir) else {
+        return Ok(());
+    };
+
+    let prebuilt_archive = pkg_root
+        .join("prebuilds/output")
+        .join(flavor)
+        .join("xcframeworks")
+        .join(format!("{}.tar.gz", pod.pod_name));
+    if prebuilt_archive.is_file() {
+        return ingest_prebuilt_expo_module(
+            ctx,
+            &pkg_root,
+            &pod.pod_name,
+            &module.package_version,
+            flavor,
+            &prebuilt_archive,
+            out,
+        );
+    }
+
+    let primary = pod.podspec_dir.join(format!("{}.podspec", pod.pod_name));
+    let podspec_path = if primary.is_file() {
+        primary
+    } else {
+        pod.podspec_dir
+            .join(format!("{}.podspec.json", pod.pod_name))
+    };
+    let swift_v6 = detect_podspec_swift_v6(&podspec_path);
+
+    if let Some((prod, use_sibling_package_swift)) =
+        load_expo_spm_or_quirk(&module.package_name, &pod.pod_name, &pkg_root)?
+    {
+        let opts = SpmEmitOptions {
+            is_expo_module: true,
+            swift_v6,
+            use_sibling_package_swift,
+        };
+        if emit_spm_product_targets_with_options(
+            ctx,
+            &pkg_root,
+            &module.package_version,
+            &prod,
+            opts,
+            out,
+        )? {
+            out.app_dependencies.push(pod.pod_name.clone());
+        }
+        return Ok(());
+    }
+
+    if podspec_path.is_file() {
+        let added = emit_podspec_fallback_targets(ctx, &pkg_root, &podspec_path, true, out)?;
+        out.app_dependencies.extend(added);
+    } else {
+        out.pending_packages.push(module.package_name.clone());
+    }
+    Ok(())
 }
 
 fn emit_expo_modules_core_companions(
@@ -1266,13 +1278,16 @@ fn emit_expo_modules_core_companions(
             _ => (prod.source_only, false),
         };
         if should_emit
-            && emit_spm_product_targets(
+            && emit_spm_product_targets_with_options(
                 ctx,
                 &pkg_root,
                 &module.package_version,
                 &prod,
-                true,
-                swift_v6,
+                SpmEmitOptions {
+                    is_expo_module: true,
+                    swift_v6,
+                    use_sibling_package_swift: true,
+                },
                 out,
             )?
         {
@@ -1314,15 +1329,15 @@ fn load_expo_spm_or_quirk(
     pkg_name: &str,
     pod_name: &str,
     pkg_root: &Path,
-) -> Result<Option<SpmProduct>, XdevError> {
+) -> Result<Option<(SpmProduct, bool)>, XdevError> {
     let spm_path = pkg_root.join("spm.config.json");
     if spm_path.is_file() {
         let cfg = read_spm_config(&spm_path)?;
         if let Some(prod) = cfg.products.into_iter().find(|p| p.name == pod_name) {
-            return Ok(Some(prod));
+            return Ok(Some((prod, true)));
         }
     }
-    Ok(lookup_expo_quirk(pkg_name, pod_name, pkg_root))
+    Ok(lookup_expo_quirk(pkg_name, pod_name, pkg_root).map(|prod| (prod, false)))
 }
 
 /// Prepares all React Native autolinked libraries (`external-configs/ios/<pkg>/spm.config.json`
@@ -1343,13 +1358,24 @@ pub fn prepare_rn_library_targets(
             continue;
         }
         let version = read_pkg_version(&dep.root).unwrap_or_else(|| "0.0.0".to_owned());
-        if let Some(prod) = load_rn_spm_or_quirk(
+        if let Some((prod, use_sibling_package_swift)) = load_rn_spm_or_quirk(
             pkg_name,
             &dep.root,
             autolinking_pkg_root,
             ctx.installed_rn_packages,
         )? {
-            if emit_spm_product_targets(ctx, &dep.root, &version, &prod, false, false, &mut out)? {
+            if emit_spm_product_targets_with_options(
+                ctx,
+                &dep.root,
+                &version,
+                &prod,
+                SpmEmitOptions {
+                    is_expo_module: false,
+                    swift_v6: false,
+                    use_sibling_package_swift,
+                },
+                &mut out,
+            )? {
                 append_non_codegen_names(&prod.targets, &mut out.app_dependencies);
             }
             continue;
@@ -1373,28 +1399,33 @@ fn load_rn_spm_or_quirk(
     pkg_root: &Path,
     autolinking_pkg_root: Option<&Path>,
     installed_packages: &BTreeSet<String>,
-) -> Result<Option<SpmProduct>, XdevError> {
-    let external_spm = autolinking_pkg_root.map(|root| {
-        root.join("external-configs/ios")
-            .join(pkg_name)
-            .join("spm.config.json")
-    });
+) -> Result<Option<(SpmProduct, bool)>, XdevError> {
+    let external_spm = autolinking_pkg_root
+        .map(|root| {
+            root.join("external-configs/ios")
+                .join(pkg_name)
+                .join("spm.config.json")
+        })
+        .filter(|p| p.is_file());
     let local_spm = pkg_root.join("spm.config.json");
-    let chosen_spm = external_spm
-        .filter(|p| p.is_file())
-        .or_else(|| local_spm.is_file().then_some(local_spm));
+    let (chosen_spm, use_sibling_package_swift) = if let Some(ext) = external_spm {
+        (Some(ext), false)
+    } else if local_spm.is_file() {
+        (Some(local_spm), true)
+    } else {
+        (None, false)
+    };
 
     if let Some(spm_path) = chosen_spm {
         let cfg = read_spm_config(&spm_path)?;
         if let Some(prod) = cfg.products.into_iter().next() {
-            return Ok(Some(prod));
+            return Ok(Some((prod, use_sibling_package_swift)));
         }
     }
-    Ok(lookup_rn_quirk_with_packages(
-        pkg_name,
-        pkg_root,
-        installed_packages,
-    ))
+    Ok(
+        lookup_rn_quirk_with_packages(pkg_name, pkg_root, installed_packages)
+            .map(|prod| (prod, false)),
+    )
 }
 
 fn ingest_prebuilt_expo_module(
@@ -1436,6 +1467,14 @@ fn ingest_prebuilt_expo_module(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpmEmitOptions {
+    is_expo_module: bool,
+    swift_v6: bool,
+    use_sibling_package_swift: bool,
+}
+
+#[cfg(test)]
 fn emit_spm_product_targets(
     ctx: &BuildContext<'_>,
     pkg_root: &Path,
@@ -1443,6 +1482,28 @@ fn emit_spm_product_targets(
     product: &SpmProduct,
     is_expo_module: bool,
     swift_v6: bool,
+    out: &mut GeneratedTargetSet,
+) -> Result<bool, XdevError> {
+    emit_spm_product_targets_with_options(
+        ctx,
+        pkg_root,
+        pkg_version,
+        product,
+        SpmEmitOptions {
+            is_expo_module,
+            swift_v6,
+            use_sibling_package_swift: pkg_root.join("spm.config.json").is_file(),
+        },
+        out,
+    )
+}
+
+fn emit_spm_product_targets_with_options(
+    ctx: &BuildContext<'_>,
+    pkg_root: &Path,
+    pkg_version: &str,
+    product: &SpmProduct,
+    opts: SpmEmitOptions,
     out: &mut GeneratedTargetSet,
 ) -> Result<bool, XdevError> {
     let podfile_props = read_podfile_properties(ctx.project_ios_dir);
@@ -1468,12 +1529,16 @@ fn emit_spm_product_targets(
     let shared_header_dirs = collect_shared_pod_header_dirs(pkg_root)?;
     link_codegen_name_if_needed(ctx.app_root, pkg_root, product, &headers_dir)?;
 
-    let effective_swift_v6 = swift_v6
+    let effective_swift_v6 = opts.swift_v6
         || product
             .swift_language_versions
             .iter()
             .any(|ver| ver.trim().starts_with('6'));
-    let pkg_layouts = read_package_swift_layouts(pkg_root)?;
+    let pkg_layouts = if opts.use_sibling_package_swift {
+        read_package_swift_layouts(pkg_root)?
+    } else {
+        BTreeMap::new()
+    };
     let active_targets: Vec<&SpmTarget> = product
         .targets
         .iter()
@@ -1494,7 +1559,7 @@ fn emit_spm_product_targets(
             &vars,
             &headers_dir,
             &shared_header_dirs,
-            is_expo_module,
+            opts.is_expo_module,
             effective_swift_v6,
             out,
         )?;
@@ -1810,10 +1875,9 @@ fn collect_target_roots_and_files<'a>(
     target: &'a SpmTarget,
     layout: Option<&'a PackageSwiftTargetLayout>,
 ) -> Result<(&'a str, Vec<PathBuf>, Vec<PathBuf>), XdevError> {
-    let default_root_rel = target
-        .path
-        .as_deref()
-        .or_else(|| layout.and_then(|l| l.path.as_deref()))
+    let default_root_rel = layout
+        .and_then(|l| l.path.as_deref())
+        .or(target.path.as_deref())
         .unwrap_or("ios");
     let roots: Vec<PathBuf> = target.paths.as_ref().map_or_else(
         || vec![pkg_root.join(default_root_rel)],
@@ -8343,5 +8407,138 @@ let package = Package(name: "expo-modules-core", targets: [
             let flag = format!("-I{}", excluded.display());
             assert!(!flags.contains(&flag));
         }
+    }
+
+    #[test]
+    fn sibling_package_swift_path_overrides_spm_config_path_for_public_headers() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg_root = h.project_dir.join("packages/unimodules-app-loader");
+        fs::create_dir_all(pkg_root.join("ios/UMAppLoader/include/UMAppLoader")).unwrap();
+        fs::write(
+            pkg_root.join("ios/UMAppLoader/UMAppLoaderProvider.m"),
+            "#import <UMAppLoader/UMAppLoaderProvider.h>\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/UMAppLoader/include/UMAppLoader/UMAppLoaderProvider.h"),
+            "@interface UMAppLoaderProvider : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Package.swift"),
+            r#"
+import PackageDescription
+let package = Package(
+  name: "unimodules-app-loader",
+  targets: [
+    .target(name: "UMAppLoader", path: "ios/UMAppLoader", publicHeadersPath: "include")
+  ]
+)
+"#,
+        )
+        .unwrap();
+        let prod: SpmProduct = serde_json::from_str(
+            r#"{
+                "name": "UMAppLoader",
+                "targets": [{ "type": "objc", "name": "UMAppLoader", "path": "ios" }]
+            }"#,
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_spm_product_targets_with_options(
+            &ctx,
+            &pkg_root,
+            "1.0.0",
+            &prod,
+            SpmEmitOptions {
+                is_expo_module: true,
+                swift_v6: false,
+                use_sibling_package_swift: true,
+            },
+            &mut out,
+        )
+        .unwrap();
+
+        let app = h.app_root.path();
+        assert!(
+            app.join("Sources/UMAppLoader/native/UMAppLoaderProvider.m")
+                .is_file()
+        );
+        assert!(
+            !app.join("Sources/UMAppLoader/native/UMAppLoader/UMAppLoaderProvider.m")
+                .exists()
+        );
+        assert!(
+            app.join("Sources/UMAppLoader/include/UMAppLoader/UMAppLoaderProvider.h")
+                .exists()
+        );
+        assert!(
+            app.join("Headers/UMAppLoader/UMAppLoaderProvider.h")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn external_spm_config_ignores_third_party_package_swift_layout() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg_root = h.project_dir.join("node_modules/react-native-svg");
+        fs::create_dir_all(pkg_root.join("apple")).unwrap();
+        fs::write(
+            pkg_root.join("apple/RNSVGView.h"),
+            "@interface RNSVGView\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("apple/RNSVGView.mm"),
+            "#import \"RNSVGView.h\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Package.swift"),
+            r#"
+import PackageDescription
+let package = Package(
+  name: "RNSVG",
+  targets: [
+    .target(name: "RNSVG", path: ".", sources: ["apple", "common/cpp"], publicHeadersPath: "apple")
+  ]
+)
+"#,
+        )
+        .unwrap();
+        let prod: SpmProduct = serde_json::from_str(
+            r#"{
+                "name": "RNSVG",
+                "targets": [{
+                    "type": "objc",
+                    "name": "RNSVG",
+                    "path": "apple",
+                    "pattern": "**/*.mm"
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_spm_product_targets_with_options(
+            &ctx,
+            &pkg_root,
+            "1.0.0",
+            &prod,
+            SpmEmitOptions {
+                is_expo_module: false,
+                swift_v6: false,
+                use_sibling_package_swift: false,
+            },
+            &mut out,
+        )
+        .unwrap();
+
+        let app = h.app_root.path();
+        assert!(app.join("Sources/RNSVG/native/RNSVGView.mm").is_file());
+        assert!(app.join("Sources/RNSVG/include/RNSVGView.h").exists());
     }
 }
