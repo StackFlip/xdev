@@ -40,6 +40,18 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             package_clause: ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
             product_clause: ".product(name: \"Lottie\", package: \"lottie-spm\")",
         }),
+        "Mantis" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")",
+            product_clause: ".product(name: \"Mantis\", package: \"Mantis\")",
+        }),
+        "BitdriftCapture" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", from: \"0.17.26\")",
+            product_clause: ".product(name: \"Capture\", package: \"capture-ios\")",
+        }),
+        "MCEmojiPicker" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
+            product_clause: ".product(name: \"MCEmojiPicker\", package: \"MCEmojiPicker\")",
+        }),
         _ => None,
     }
 }
@@ -452,6 +464,35 @@ mod tests {
             lottie
                 .product_clause
                 .contains("\"Lottie\", package: \"lottie-spm\"")
+        );
+        let mantis = lookup_remote_spm_product("Mantis").unwrap();
+        assert!(mantis.package_clause.contains("guoyingtao/Mantis.git"));
+        assert!(
+            mantis
+                .product_clause
+                .contains("\"Mantis\", package: \"Mantis\"")
+        );
+        let bitdrift = lookup_remote_spm_product("BitdriftCapture").unwrap();
+        assert!(
+            bitdrift
+                .package_clause
+                .contains("bitdriftlabs/capture-ios.git")
+        );
+        assert!(
+            bitdrift
+                .product_clause
+                .contains("\"Capture\", package: \"capture-ios\"")
+        );
+        let emoji = lookup_remote_spm_product("MCEmojiPicker").unwrap();
+        assert!(
+            emoji
+                .package_clause
+                .contains("bluesky-social/MCEmojiPicker.git")
+        );
+        assert!(
+            emoji
+                .product_clause
+                .contains("\"MCEmojiPicker\", package: \"MCEmojiPicker\"")
         );
         assert!(lookup_remote_spm_product("Unknown").is_none());
 

@@ -4011,6 +4011,7 @@ fn append_unique_deps(deps: &mut Vec<String>, extra: &[String]) {
 }
 
 fn collect_podspec_local_pod_deps(ctx: &BuildContext<'_>, spec: &PodSpec) -> Vec<String> {
+    let extra_pods = read_extra_pod_remotes(ctx.project_ios_dir);
     let mut local_deps = Vec::new();
     for dep_name in spec
         .dependencies
@@ -4018,7 +4019,12 @@ fn collect_podspec_local_pod_deps(ctx: &BuildContext<'_>, spec: &PodSpec) -> Vec
         .chain(active_subspecs(spec).flat_map(|sub| sub.dependencies.iter()))
     {
         let pod = dep_name.split('/').next().unwrap_or(dep_name).trim();
-        if pod.is_empty() || pod == spec.name || lookup_remote_spm_product(dep_name).is_some() {
+        if pod.is_empty()
+            || pod == spec.name
+            || extra_pods.contains_key(pod)
+            || (!ctx.installed_pod_names.contains(pod)
+                && lookup_remote_spm_product(dep_name).is_some())
+        {
             continue;
         }
         if pod == "RNWorklets" && !ctx.installed_rn_packages.contains("react-native-worklets") {
@@ -4199,7 +4205,7 @@ fn emit_standard_podspec_targets(
     planned: &[DerivedPodTarget],
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
-    let remote_clauses = collect_podspec_remote_deps(emit.spec_base, emit.spec, out)?;
+    let remote_clauses = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
     let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
     let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
@@ -4307,7 +4313,7 @@ fn emit_nitro_three_stage_podspec_targets(
     let swift_name = emit.spec.name.clone();
     let reg_name = format!("{}Registration", emit.spec.name);
     let base_deps = prepare_nitro_base_deps(ctx, emit)?;
-    let remote_clauses = collect_podspec_remote_deps(emit.spec_base, emit.spec, out)?;
+    let remote_clauses = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
     let pub_headers = resolve_cxx_interop_public_headers(emit.spec, &objc_t.headers);
     let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
@@ -4368,14 +4374,105 @@ fn active_subspecs(spec: &PodSpec) -> impl Iterator<Item = &PodSpec> {
     })
 }
 
+const EXTRA_PODS_MAX: usize = 64;
+
+fn is_safe_extra_pod_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.chars().any(char::is_control)
+        && !name.chars().any(char::is_whitespace)
+        && !name.contains(['"', '\\', '/'])
+}
+
+fn is_safe_extra_pod_ref(val: &str) -> bool {
+    !val.is_empty() && !val.chars().any(char::is_control) && !val.contains(['"', '\\'])
+}
+
+fn format_extra_pod_package_clause(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    git: &str,
+) -> String {
+    let clean = |k: &str| {
+        obj.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| is_safe_extra_pod_ref(v))
+    };
+    if let Some(rev) = clean("commit").or_else(|| clean("tag")) {
+        format!(".package(url: {git:?}, revision: {rev:?})")
+    } else if let Some(branch) = clean("branch") {
+        format!(".package(url: {git:?}, branch: {branch:?})")
+    } else if let Some(ver) = clean("version") {
+        format!(".package(url: {git:?}, from: {ver:?})")
+    } else {
+        format!(".package(url: {git:?}, branch: \"main\")")
+    }
+}
+
+fn read_extra_pod_remotes(project_ios_dir: Option<&Path>) -> BTreeMap<String, (String, String)> {
+    let props = read_podfile_properties(project_ios_dir);
+    let Some(raw_json) = props.get("apple.extraPods") else {
+        return BTreeMap::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_json)
+    else {
+        return BTreeMap::new();
+    };
+    let mut out = BTreeMap::new();
+    for item in items.iter().take(EXTRA_PODS_MAX) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| is_safe_extra_pod_name(s))
+        else {
+            continue;
+        };
+        let Some(git) = obj
+            .get("git")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|g| g.starts_with("https://") && !g.contains('"'))
+        else {
+            continue;
+        };
+        if validate_podspec_spm_url(git).is_err() {
+            continue;
+        }
+        let slug = spm_package_slug(git);
+        if !is_safe_extra_pod_name(&slug) {
+            continue;
+        }
+        let pkg_clause = format_extra_pod_package_clause(obj, git);
+        let prod_clause = format!(".product(name: {name:?}, package: {slug:?})");
+        out.insert(name.to_owned(), (pkg_clause, prod_clause));
+    }
+    out
+}
+
 fn collect_podspec_remote_deps(
+    ctx: &BuildContext<'_>,
     spec_base: &Path,
     spec: &PodSpec,
     out: &mut GeneratedTargetSet,
 ) -> Result<Vec<String>, XdevError> {
+    let extra_pods = read_extra_pod_remotes(ctx.project_ios_dir);
     let mut clauses = Vec::new();
-    for dep_name in &spec.dependencies {
-        if let Some(remote) = lookup_remote_spm_product(dep_name) {
+    for dep_name in spec
+        .dependencies
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.dependencies.iter()))
+    {
+        let pod_base = dep_name.split('/').next().unwrap_or(dep_name).trim();
+        if let Some((pkg_clause, prod_clause)) = extra_pods.get(pod_base) {
+            out.remote_packages.insert(pkg_clause.clone());
+            push_unique_clause(&mut clauses, prod_clause);
+        } else if !ctx.installed_pod_names.contains(pod_base)
+            && let Some(remote) =
+                lookup_remote_spm_product(dep_name).or_else(|| lookup_remote_spm_product(pod_base))
+        {
             out.remote_packages.insert(remote.package_clause.to_owned());
             push_unique_clause(&mut clauses, remote.product_clause);
         }
@@ -9962,6 +10059,63 @@ let package = Package(
                 "-Xlinker",
                 sim_bin.to_str().unwrap()
             ]
+        );
+    }
+
+    #[test]
+    fn podfile_properties_extra_pods_overrides_remote_packages_and_rejects_unsafe_urls() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = h.project_dir.join("node_modules/emoji-picker");
+        fs::create_dir_all(pkg.join("ios")).unwrap();
+        fs::write(pkg.join("ios/Emoji.swift"), "import MCEmojiPicker\n").unwrap();
+        let podspec = pkg.join("EmojiPickerModule.podspec");
+        fs::write(
+            &podspec,
+            r#"{"name":"EmojiPickerModule","version":"1.0.0","dependencies":{"MCEmojiPicker":[],"Mantis":[],"UntrustedPod":[]},"source_files":"ios/**/*.swift"}"#,
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("EmojiPickerModule.podspec.json"),
+            fs::read(&podspec).unwrap(),
+        )
+        .unwrap();
+
+        let extra_json = serde_json::json!([
+            {
+                "name": "MCEmojiPicker",
+                "git": "https://github.com/custom-fork/MCEmojiPicker.git",
+                "branch": "custom-branch"
+            },
+            {
+                "name": "UntrustedPod",
+                "git": "http://insecure.example.com/evil.git",
+                "branch": "main"
+            }
+        ])
+        .to_string();
+        let ios_dir = h.project_dir.join("ios");
+        fs::create_dir_all(&ios_dir).unwrap();
+        fs::write(
+            ios_dir.join("Podfile.properties.json"),
+            serde_json::to_vec(&serde_json::json!({ "apple.extraPods": extra_json })).unwrap(),
+        )
+        .unwrap();
+
+        let mut ctx = h.ctx();
+        ctx.project_ios_dir = Some(&ios_dir);
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(&ctx, &pkg, &podspec, true, &mut out).unwrap();
+        assert!(
+            out.remote_packages
+                .contains(".package(url: \"https://github.com/custom-fork/MCEmojiPicker.git\", branch: \"custom-branch\")")
+        );
+        assert!(out.remote_packages.contains(
+            ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")"
+        ));
+        assert!(
+            !out.remote_packages
+                .iter()
+                .any(|p| p.contains("evil.git") || p.contains("UntrustedPod"))
         );
     }
 }
