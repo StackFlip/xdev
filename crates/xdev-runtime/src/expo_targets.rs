@@ -1013,6 +1013,8 @@ module ReactCodegen {
     Ok(out)
 }
 
+const EXPO_OBJC_PREFIX_HEADER: &str = "_XdevExpoObjCPrefix.h";
+
 /// Prepares `Expo_ObjC`, `Expo`, and `ExpoRegistration` bootstrap targets from installed `expo/ios`.
 ///
 /// # Errors
@@ -1052,19 +1054,13 @@ pub fn prepare_expo_bootstrap_targets(
         &swift_dir.join("Exports.swift"),
         b"@_exported import Expo_ObjC\n@_exported import React_RCTAppDelegate\n",
     )?);
-    objc_headers.sort();
-    let header_lines: Vec<String> = objc_headers
-        .iter()
-        .map(|h| format!("  header {h:?}"))
-        .collect();
-    let modulemap = format!(
-        "module Expo_ObjC {{\n{}\n  export *\n}}\n",
-        header_lines.join("\n")
-    );
-    expected_files.insert(
-        ctx.app_root
-            .write_if_changed(&objc_inc.join("module.modulemap"), modulemap.as_bytes())?,
-    );
+    write_expo_objc_modulemap(
+        ctx.app_root,
+        &objc_inc,
+        &mut objc_headers,
+        ctx.core_frameworks.expo_core.is_none(),
+        &mut expected_files,
+    )?;
     prune_stale_bootstrap_files(ctx.app_root, &objc_dir, &expected_files)?;
     prune_stale_bootstrap_files(ctx.app_root, &swift_dir, &expected_files)?;
     prune_stale_bootstrap_files(ctx.app_root, &reg_dir, &expected_files)?;
@@ -1073,6 +1069,43 @@ pub fn prepare_expo_bootstrap_targets(
         .link_readonly(&objc_inc, &headers_dir.join("Expo"))?;
 
     Ok(render_expo_bootstrap_snippets(ctx, &headers_dir))
+}
+
+fn write_expo_objc_modulemap(
+    app_root: &SafeOutputRoot,
+    objc_inc: &Path,
+    objc_headers: &mut [String],
+    source_expo_core: bool,
+    expected_files: &mut BTreeSet<PathBuf>,
+) -> Result<(), XdevError> {
+    objc_headers.sort();
+    let mut header_lines: Vec<String> = objc_headers
+        .iter()
+        .map(|h| format!("  header {h:?}"))
+        .collect();
+    if source_expo_core {
+        let prefix_body = concat!(
+            "#pragma once\n",
+            "#ifdef __OBJC__\n",
+            "@import Foundation;\n",
+            "@import UIKit;\n",
+            "@import ExpoModulesCore;\n",
+            "#endif\n",
+        );
+        expected_files.insert(app_root.write_if_changed(
+            &objc_inc.join(EXPO_OBJC_PREFIX_HEADER),
+            prefix_body.as_bytes(),
+        )?);
+        header_lines.insert(0, format!("  header {EXPO_OBJC_PREFIX_HEADER:?}"));
+    }
+    let modulemap = format!(
+        "module Expo_ObjC {{\n{}\n  export *\n}}\n",
+        header_lines.join("\n")
+    );
+    expected_files.insert(
+        app_root.write_if_changed(&objc_inc.join("module.modulemap"), modulemap.as_bytes())?,
+    );
+    Ok(())
 }
 
 struct ExpoBootstrapDirs<'a> {
@@ -1289,8 +1322,20 @@ fn render_expo_bootstrap_snippets(
     let mut cxx_flags = c_flags.clone();
     cxx_flags.push("-std=c++20".to_owned());
 
+    let mut out = GeneratedTargetSet::default();
     let mut swift_flags = base_swift_cc_flags(ctx, headers_dir);
     swift_flags.extend(ctx.macro_plugin_flags.iter().cloned());
+    if ctx.core_frameworks.expo_core.is_none() {
+        let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
+        let core_mm = format!(
+            "-fmodule-map-file={}",
+            derived.join("ExpoModulesCore.modulemap").display()
+        );
+        swift_flags.push("-Xcc".to_owned());
+        swift_flags.push(core_mm.clone());
+        out.app_swift_flags.push("-Xcc".to_owned());
+        out.app_swift_flags.push(core_mm);
+    }
 
     let mut core_deps = core_framework_names(ctx.core_frameworks);
     if !core_deps.iter().any(|d| d == "ExpoModulesCore") {
@@ -1304,7 +1349,6 @@ fn render_expo_bootstrap_snippets(
     expo_reg_deps.push("Expo".to_owned());
     expo_reg_deps.push("Expo_ObjC".to_owned());
 
-    let mut out = GeneratedTargetSet::default();
     out.targets.push(format!(
         ".target(name: \"Expo_ObjC\", dependencies: {}, publicHeadersPath: \"include\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: [.linkedFramework(\"Foundation\"), .linkedLibrary(\"c++\")])",
         json_array(&core_deps),
@@ -9382,6 +9426,57 @@ let package = Package(
         assert!(
             fs::symlink_metadata(app.join("Sources/ExpoSQLite_ObjC/include/ExpoSQLiteC.h"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn prepare_expo_bootstrap_links_source_expo_core_modulemap_when_no_xcframework() {
+        let mut h = PodFallbackHarness::new(&[], &[]);
+        let expo_pkg = setup_sdk59_expo_bootstrap_fixture(&h.project_dir);
+        fs::write(
+            expo_pkg.join("ios/ExpoObjC/include/Expo/EXReactRootViewFactory.h"),
+            "@class EXReactDelegate;\n",
+        )
+        .unwrap();
+
+        h.core_fw.expo_core = None;
+        let gen_source = prepare_expo_bootstrap_targets(&h.ctx(), &expo_pkg).unwrap();
+        let objc_inc = h.app_root.path().join("Sources/Expo_ObjC/include");
+        let prefix = fs::read_to_string(objc_inc.join("_XdevExpoObjCPrefix.h")).unwrap();
+        assert!(prefix.contains("@import ExpoModulesCore;"));
+        let mm = fs::read_to_string(objc_inc.join("module.modulemap")).unwrap();
+        let prefix_pos = mm.find("header \"_XdevExpoObjCPrefix.h\"").unwrap();
+        let factory_pos = mm.find("header \"EXReactRootViewFactory.h\"").unwrap();
+        assert!(prefix_pos < factory_pos);
+        let expo_snippet = gen_source
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"Expo\""))
+            .unwrap();
+        assert!(expo_snippet.contains("GeneratedModuleMaps-iphoneos/ExpoModulesCore.modulemap"));
+        assert!(
+            gen_source
+                .app_swift_flags
+                .iter()
+                .any(|f| f.contains("GeneratedModuleMaps-iphoneos/ExpoModulesCore.modulemap"))
+        );
+
+        h.core_fw.expo_core = Some(h.dir.path().join("ExpoModulesCore.xcframework"));
+        let gen_xcfw = prepare_expo_bootstrap_targets(&h.ctx(), &expo_pkg).unwrap();
+        assert!(!objc_inc.join("_XdevExpoObjCPrefix.h").exists());
+        let mm_xcfw = fs::read_to_string(objc_inc.join("module.modulemap")).unwrap();
+        assert!(!mm_xcfw.contains("_XdevExpoObjCPrefix.h"));
+        let expo_xcfw = gen_xcfw
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"Expo\""))
+            .unwrap();
+        assert!(!expo_xcfw.contains("ExpoModulesCore.modulemap"));
+        assert!(
+            !gen_xcfw
+                .app_swift_flags
+                .iter()
+                .any(|f| f.contains("ExpoModulesCore.modulemap"))
         );
     }
 }
