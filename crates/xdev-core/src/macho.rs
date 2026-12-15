@@ -14,6 +14,7 @@ use crate::error::{ErrorCode, XdevError};
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const FAT_MAGIC_BE: u32 = 0xcafe_babe;
 const FAT_CIGAM_LE: u32 = 0xbeba_feca;
+const AR_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 pub const CPU_TYPE_X86_64: u32 = 0x0100_0007;
 pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 
@@ -387,6 +388,65 @@ pub fn extract_registered_fabric_classes(source: &str) -> Vec<String> {
         rest = after.get(end + 1..).unwrap_or("");
     }
     classes
+}
+
+/// Returns `true` when `path` is a static `ar` archive (either a direct `!<arch>\n` archive or
+/// a universal/fat binary whose architecture slices are `ar` archives rather than `Mach-O` images).
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `path` cannot be opened or read.
+pub fn is_static_archive_binary(path: &Path) -> Result<bool, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| XdevError::io(path, &err))?
+        .len();
+    if file_len < 8 {
+        return Ok(false);
+    }
+    let mut head = [0u8; 8];
+    file.read_exact(&mut head)
+        .map_err(|err| XdevError::io(path, &err))?;
+    if &head == AR_ARCHIVE_MAGIC {
+        return Ok(true);
+    }
+    let le_magic = read_le_u32(&head, 0)?;
+    let be_magic = read_be_u32(&head, 0)?;
+    if be_magic != FAT_MAGIC_BE && le_magic != FAT_CIGAM_LE {
+        return Ok(false);
+    }
+    let arch_count = usize::try_from(read_be_u32(&head, 4)?).unwrap_or(0);
+    if arch_count == 0
+        || arch_count > FAT_ARCHS_MAX
+        || file_len < 8u64.saturating_add(u64::try_from(arch_count).unwrap_or(0).saturating_mul(20))
+    {
+        return Ok(false);
+    }
+    let mut offsets = Vec::with_capacity(arch_count);
+    for _ in 0..arch_count {
+        let mut entry = [0u8; 20];
+        file.read_exact(&mut entry)
+            .map_err(|err| XdevError::io(path, &err))?;
+        let offset = u64::from(read_be_u32(&entry, 8)?);
+        if offset.saturating_add(8) <= file_len {
+            offsets.push(offset);
+        }
+    }
+    if offsets.is_empty() {
+        return Ok(false);
+    }
+    for offset in offsets {
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|err| XdevError::io(path, &err))?;
+        let mut slice_head = [0u8; 8];
+        file.read_exact(&mut slice_head)
+            .map_err(|err| XdevError::io(path, &err))?;
+        if &slice_head != AR_ARCHIVE_MAGIC {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn locate_slice_offset(
@@ -1224,5 +1284,60 @@ mod tests {
                 .as_deref(),
             Some("26.2.1")
         );
+    }
+
+    fn build_universal_test_binary(slices: &[(u32, &[u8])]) -> Vec<u8> {
+        let header_len = 8usize + slices.len() * 20usize;
+        let mut body = Vec::new();
+        let mut entries = Vec::new();
+        for (cpu, payload) in slices {
+            let offset = u32::try_from(header_len + body.len()).unwrap();
+            let size = u32::try_from(payload.len()).unwrap();
+            entries.extend_from_slice(&cpu.to_be_bytes());
+            entries.extend_from_slice(&0u32.to_be_bytes());
+            entries.extend_from_slice(&offset.to_be_bytes());
+            entries.extend_from_slice(&size.to_be_bytes());
+            entries.extend_from_slice(&0u32.to_be_bytes());
+            body.extend_from_slice(payload);
+        }
+        let mut out = Vec::with_capacity(header_len + body.len());
+        out.extend_from_slice(&FAT_MAGIC_BE.to_be_bytes());
+        out.extend_from_slice(&u32::try_from(slices.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(&entries);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn detects_direct_and_universal_static_archives() {
+        let dir = TempDir::new().unwrap();
+        let ar_bytes = b"!<arch>\n/               0           0     0     0       4         `\n\x00\x00\x00\x00";
+        let direct_ar = dir.path().join("libStatic.a");
+        fs::write(&direct_ar, ar_bytes).unwrap();
+        assert!(is_static_archive_binary(&direct_ar).unwrap());
+
+        let fat_ar = dir.path().join("Sentry");
+        fs::write(
+            &fat_ar,
+            build_universal_test_binary(&[(CPU_TYPE_ARM64, ar_bytes), (CPU_TYPE_ARM64, ar_bytes)]),
+        )
+        .unwrap();
+        assert!(is_static_archive_binary(&fat_ar).unwrap());
+
+        let macho_bytes = build_synthetic_macho(&[], &[], &[]);
+        let thin_macho = dir.path().join("ThinDylib");
+        fs::write(&thin_macho, &macho_bytes).unwrap();
+        assert!(!is_static_archive_binary(&thin_macho).unwrap());
+
+        let fat_macho = dir.path().join("FatDylib");
+        fs::write(
+            &fat_macho,
+            build_universal_test_binary(&[
+                (CPU_TYPE_ARM64, &macho_bytes),
+                (CPU_TYPE_X86_64, &macho_bytes),
+            ]),
+        )
+        .unwrap();
+        assert!(!is_static_archive_binary(&fat_macho).unwrap());
     }
 }

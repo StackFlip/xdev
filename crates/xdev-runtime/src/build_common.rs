@@ -17,7 +17,8 @@ use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
 use xdev_core::macho::{
-    CPU_TYPE_ARM64, CPU_TYPE_X86_64, RpathAuditReport, verify_app_rpath_for_cpu,
+    CPU_TYPE_ARM64, CPU_TYPE_X86_64, RpathAuditReport, is_static_archive_binary,
+    verify_app_rpath_for_cpu,
 };
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
@@ -509,12 +510,42 @@ pub(crate) fn cache_matches_target(
     })
 }
 
-/// Prepares a simulator `.app` bundle by optionally stripping stale `main.jsbundle`, patching
-/// `Info.plist` for `iphonesimulator`, and applying ad-hoc Mach-O code signatures.
+fn prune_static_frameworks_in_app_bundle(root: &SafeOutputRoot) -> Result<(), XdevError> {
+    let fws_dir = root.path().join("Frameworks");
+    if !non_symlink_dir(&fws_dir) {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&fws_dir).map_err(|err| XdevError::io(&fws_dir, &err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| XdevError::io(&fws_dir, &err))?;
+        let fw_path = entry.path();
+        if !non_symlink_dir(&fw_path) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".framework") else {
+            continue;
+        };
+        if stem.is_empty() || Path::new(stem).file_name() != Some(OsStr::new(stem)) {
+            continue;
+        }
+        let fw_bin = fw_path.join(stem);
+        if is_regular_non_symlink_file(&fw_bin, u64::MAX) && is_static_archive_binary(&fw_bin)? {
+            let contained = root.assert_contained(&Path::new("Frameworks").join(&name))?;
+            fs::remove_dir_all(&contained).map_err(|err| XdevError::io(&contained, &err))?;
+        }
+    }
+    Ok(())
+}
+
+/// Prepares a simulator `.app` bundle by pruning statically linked `.framework` archives,
+/// optionally stripping stale `main.jsbundle`, patching `Info.plist` for `iphonesimulator`, and
+/// applying ad-hoc Mach-O code signatures.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if `Info.plist` cannot be read/patched or ad-hoc signing fails.
+/// Returns [`XdevError`] if `Info.plist` cannot be read/patched, static framework pruning fails, or
+/// ad-hoc signing fails.
 pub fn prepare_simulator_app_bundle(
     app_bundle_path: &Path,
     app_name: &str,
@@ -523,6 +554,7 @@ pub fn prepare_simulator_app_bundle(
 ) -> Result<(), XdevError> {
     validate_app_name(app_name)?;
     let root = SafeOutputRoot::open_or_create(app_bundle_path)?;
+    prune_static_frameworks_in_app_bundle(&root)?;
     let plist_path = root.assert_contained(Path::new("Info.plist"))?;
     if strip_dev_jsbundle {
         reset_generated(&root, "main.jsbundle")?;
@@ -539,14 +571,16 @@ pub fn prepare_simulator_app_bundle(
 }
 
 /// Converts an assembled `.app` bundle's `Info.plist` into binary plist (`bplist00`) format
-/// inside `app_bundle_path`, matching Xcode's `INFOPLIST_OUTPUT_FORMAT = binary`.
+/// inside `app_bundle_path`, matching Xcode's `INFOPLIST_OUTPUT_FORMAT = binary`, and prunes
+/// any statically linked `.framework` archives from `Frameworks/`.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if `Info.plist` escapes the bundle root, exceeds size limits, or fails
-/// plist parsing/serialization.
+/// Returns [`XdevError`] if `Info.plist` escapes the bundle root, exceeds size limits, fails
+/// plist parsing/serialization, or pruning fails.
 pub fn finalize_app_bundle_info_plist(app_bundle_path: &Path) -> Result<(), XdevError> {
     let root = SafeOutputRoot::open_or_create(app_bundle_path)?;
+    prune_static_frameworks_in_app_bundle(&root)?;
     let plist_path = root.assert_contained(Path::new("Info.plist"))?;
     let raw_plist = read_bounded_bytes(&plist_path, MAX_CACHE_INFO_PLIST_BYTES)
         .map_err(|err| XdevError::io(&plist_path, &err))?;
@@ -3109,6 +3143,73 @@ mod tests {
                     .is_symlink()
             );
             assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+        }
+    }
+
+    #[test]
+    fn finalize_app_bundle_prunes_static_frameworks_and_keeps_dynamic() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        let fws_dir = app_dir.join("Frameworks");
+        fs::create_dir_all(&fws_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.expo.Demo</string>
+  <key>CFBundleExecutable</key><string>Demo</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let ar_bytes = b"!<arch>\n/               0           0     0     0       4         `\n\x00\x00\x00\x00";
+        let static_thin = fws_dir.join("StaticThin.framework");
+        fs::create_dir_all(&static_thin).unwrap();
+        fs::write(static_thin.join("StaticThin"), ar_bytes).unwrap();
+
+        let static_fat = fws_dir.join("Sentry.framework");
+        fs::create_dir_all(&static_fat).unwrap();
+        let mut fat_bytes = Vec::new();
+        fat_bytes.extend_from_slice(&0xcafe_babeu32.to_be_bytes());
+        fat_bytes.extend_from_slice(&1u32.to_be_bytes());
+        fat_bytes.extend_from_slice(&CPU_TYPE_ARM64.to_be_bytes());
+        fat_bytes.extend_from_slice(&0u32.to_be_bytes());
+        fat_bytes.extend_from_slice(&28u32.to_be_bytes());
+        fat_bytes.extend_from_slice(&u32::try_from(ar_bytes.len()).unwrap().to_be_bytes());
+        fat_bytes.extend_from_slice(&0u32.to_be_bytes());
+        fat_bytes.extend_from_slice(ar_bytes);
+        fs::write(static_fat.join("Sentry"), &fat_bytes).unwrap();
+
+        let dynamic_fw = fws_dir.join("ExpoImage.framework");
+        fs::create_dir_all(&dynamic_fw).unwrap();
+        let mut dylib_hdr = [0u8; 32];
+        dylib_hdr[..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        fs::write(dynamic_fw.join("ExpoImage"), dylib_hdr).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside_fw = dir.path().join("Outside.framework");
+            fs::create_dir_all(&outside_fw).unwrap();
+            fs::write(outside_fw.join("Outside"), ar_bytes).unwrap();
+            std::os::unix::fs::symlink(&outside_fw, fws_dir.join("Outside.framework")).unwrap();
+        }
+
+        finalize_app_bundle_info_plist(&app_dir).unwrap();
+        assert!(!static_thin.exists());
+        assert!(!static_fat.exists());
+        assert!(dynamic_fw.is_dir());
+        assert!(has_binary_info_plist(&app_dir));
+        #[cfg(unix)]
+        {
+            assert!(
+                fws_dir
+                    .join("Outside.framework")
+                    .symlink_metadata()
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(dir.path().join("Outside.framework/Outside").is_file());
         }
     }
 }
