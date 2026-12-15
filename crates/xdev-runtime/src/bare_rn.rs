@@ -563,6 +563,7 @@ fn merge_bare_rn_targets(
     merged.binary_targets.extend(rn_targets.binary_targets);
     merged.remote_packages.extend(rn_targets.remote_packages);
     merged.app_swift_flags.extend(rn_targets.app_swift_flags);
+    merged.app_linker_flags.extend(rn_targets.app_linker_flags);
     merged.pending_packages.extend(rn_targets.pending_packages);
     merged
         .pod_resource_bundles
@@ -1282,11 +1283,12 @@ fn write_bare_rn_manifests(
     ];
     swift_flags.extend(merged.app_swift_flags);
 
-    let linker_flags = if target.is_simulator() {
+    let mut linker_flags = if target.is_simulator() {
         vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
     } else {
         Vec::new()
     };
+    linker_flags.extend(merged.app_linker_flags);
     let remote_pkgs = deduplicate_remote_package_clauses(&merged.remote_packages);
     let pkg = render_app_package_swift_with_linker_flags(
         app_name,

@@ -129,6 +129,8 @@ pub struct GeneratedTargetSet {
     pub remote_packages: BTreeSet<String>,
     /// Extra Swift flags required by the app target.
     pub app_swift_flags: Vec<String>,
+    /// Extra linker flags required by the app target (for example `-Xlinker -force_load -Xlinker <path>`).
+    pub app_linker_flags: Vec<String>,
     /// Packages skipped or lacking native iOS targets.
     pub pending_packages: Vec<String>,
     /// CocoaPods `s.resource_bundles` staged into `<App>/Resources/<Bundle>.bundle`.
@@ -3157,7 +3159,9 @@ fn emit_podspec_fallback_targets(
     };
     let spec = resolve_podspec(podspec_path, &resolve_ctx)?;
     let spec_base = podspec_path.parent().unwrap_or(pkg_root);
-    let vendored_deps = attach_vendored_frameworks(spec_base, &spec, out);
+    let mut vendored_deps = attach_vendored_frameworks(spec_base, &spec, out);
+    attach_xcconfig_xcframeworks(ctx, &spec, out, &mut vendored_deps);
+    collect_xcconfig_force_load_flags(ctx, &spec, out);
     let mut app_deps = vendored_deps.clone();
     let abs_files = walk_package_files(spec_base)?;
     let rel_files: Vec<String> = abs_files
@@ -3409,6 +3413,124 @@ fn attach_vendored_frameworks(
         }
     }
     added
+}
+
+fn xcconfig_key_matches_sdk(key: &str, base: &str, platform_dir_suffix: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed.eq_ignore_ascii_case(base) {
+        return true;
+    }
+    let Some(prefix) = trimmed.get(..base.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(base) {
+        return false;
+    }
+    let Some(rest) = trimmed.get(base.len()..).map(str::trim) else {
+        return false;
+    };
+    let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    let Some(sdk_pat) = inner.trim().strip_prefix("sdk=") else {
+        return false;
+    };
+    sdk_pat
+        .trim()
+        .trim_end_matches('*')
+        .eq_ignore_ascii_case(platform_dir_suffix)
+}
+
+fn iter_sdk_xcconfig_values<'a>(
+    spec: &'a PodSpec,
+    base: &'a str,
+    platform_dir_suffix: &'a str,
+) -> Vec<&'a str> {
+    spec.pod_target_xcconfig
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.pod_target_xcconfig.iter()))
+        .filter(|(k, _)| xcconfig_key_matches_sdk(k, base, platform_dir_suffix))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+fn find_xcframework_dir(path: &Path) -> Option<PathBuf> {
+    let candidate = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("xcframework"))
+    {
+        Some(path)
+    } else {
+        path.parent().filter(|parent| {
+            parent
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("xcframework"))
+        })
+    }?;
+    (candidate.is_dir() && candidate.join("Info.plist").is_file()).then(|| candidate.to_path_buf())
+}
+
+fn attach_xcconfig_xcframeworks(
+    ctx: &BuildContext<'_>,
+    spec: &PodSpec,
+    out: &mut GeneratedTargetSet,
+    added: &mut Vec<String>,
+) {
+    for raw in iter_sdk_xcconfig_values(spec, "FRAMEWORK_SEARCH_PATHS", ctx.platform_dir_suffix) {
+        for tok in split_quoted_tokens(raw) {
+            if tok.is_empty() || tok.contains("$(") || tok.contains("${") {
+                continue;
+            }
+            let Some(xcfw) = find_xcframework_dir(Path::new(&tok)) else {
+                continue;
+            };
+            let Some(name) = xcfw.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            if name.is_empty() || name.contains('/') || name.contains('\\') {
+                continue;
+            }
+            push_unique_dep(added, &name);
+            out.binary_targets.insert(name, xcfw);
+        }
+    }
+}
+
+fn collect_xcconfig_force_load_flags(
+    ctx: &BuildContext<'_>,
+    spec: &PodSpec,
+    out: &mut GeneratedTargetSet,
+) {
+    for raw in iter_sdk_xcconfig_values(spec, "OTHER_LDFLAGS", ctx.platform_dir_suffix) {
+        let mut iter = split_quoted_tokens(raw).into_iter();
+        while let Some(tok) = iter.next() {
+            if tok != "-force_load" {
+                continue;
+            }
+            let Some(path_str) = iter.next() else {
+                break;
+            };
+            if path_str.is_empty()
+                || path_str.contains("$(")
+                || path_str.contains("${")
+                || !Path::new(&path_str).is_file()
+            {
+                continue;
+            }
+            let already = out.app_linker_flags.windows(4).any(|w| {
+                w.first().map(String::as_str) == Some("-Xlinker")
+                    && w.get(1).map(String::as_str) == Some("-force_load")
+                    && w.get(2).map(String::as_str) == Some("-Xlinker")
+                    && w.get(3).map(String::as_str) == Some(path_str.as_str())
+            });
+            if !already {
+                out.app_linker_flags.push("-Xlinker".to_owned());
+                out.app_linker_flags.push("-force_load".to_owned());
+                out.app_linker_flags.push("-Xlinker".to_owned());
+                out.app_linker_flags.push(path_str);
+            }
+        }
+    }
 }
 
 fn iter_xcconfig_values<'a>(spec: &'a PodSpec, key: &'a str) -> impl Iterator<Item = &'a str> {
@@ -9760,6 +9882,86 @@ let package = Package(
                 .app_swift_flags
                 .iter()
                 .any(|f| f.contains("ExpoModulesCore.modulemap"))
+        );
+    }
+
+    fn seed_sentry_xcframework_fixture(
+        h: &PodFallbackHarness,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let pkg = h.project_dir.join("node_modules/@sentry/react-native");
+        fs::create_dir_all(pkg.join("ios")).unwrap();
+        fs::write(pkg.join("ios/RNSentry.m"), "// objc\n").unwrap();
+
+        let cache = h.dir.path().join("sentry-cache/9.28.0");
+        let dev_fw = cache.join("Sentry.xcframework/ios-arm64_arm64e/Sentry.framework");
+        let sim_fw = cache.join("Sentry.xcframework/ios-arm64_x86_64-simulator/Sentry.framework");
+        let mac_fw = cache.join("OtherMac.xcframework/macos-arm64/OtherMac.framework");
+        for dir in [&dev_fw, &sim_fw, &mac_fw] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let (dev_bin, sim_bin) = (dev_fw.join("Sentry"), sim_fw.join("Sentry"));
+        fs::write(&dev_bin, b"arm64").unwrap();
+        fs::write(&sim_bin, b"sim").unwrap();
+        fs::write(cache.join("Sentry.xcframework/Info.plist"), "<plist/>").unwrap();
+        fs::write(cache.join("OtherMac.xcframework/Info.plist"), "<plist/>").unwrap();
+
+        let xcfw_root = cache.join("Sentry.xcframework");
+        let spec_json = serde_json::json!({
+            "name": "RNSentry",
+            "version": "8.18.0",
+            "source_files": "ios/**/*.{h,m}",
+            "pod_target_xcconfig": {
+                "FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]": format!("$(inherited) \"{}\"", xcfw_root.join("ios-arm64_arm64e").display()),
+                "FRAMEWORK_SEARCH_PATHS[sdk=iphonesimulator*]": format!("$(inherited) \"{}\"", xcfw_root.join("ios-arm64_x86_64-simulator").display()),
+                "FRAMEWORK_SEARCH_PATHS[sdk=macosx*]": format!("$(inherited) \"{}\"", cache.join("OtherMac.xcframework/macos-arm64").display()),
+                "OTHER_LDFLAGS[sdk=iphoneos*]": format!("$(inherited) -force_load \"{}\" -force_load \"/nonexistent/lib\"", dev_bin.display()),
+                "OTHER_LDFLAGS[sdk=iphonesimulator*]": format!("$(inherited) -force_load \"{}\"", sim_bin.display())
+            }
+        });
+        let podspec = pkg.join("RNSentry.podspec");
+        fs::write(&podspec, "// stub\n").unwrap();
+        fs::write(
+            pkg.join("RNSentry.podspec.json"),
+            serde_json::to_vec(&spec_json).unwrap(),
+        )
+        .unwrap();
+        (pkg, podspec, dev_bin, sim_bin)
+    }
+
+    #[test]
+    fn podspec_xcconfig_discovers_sdk_matched_xcframeworks_and_force_load_flags() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let (pkg, podspec, dev_bin, sim_bin) = seed_sentry_xcframework_fixture(&h);
+
+        let ctx = h.ctx();
+        let mut out_dev = GeneratedTargetSet::default();
+        let dev_deps =
+            emit_podspec_fallback_targets(&ctx, &pkg, &podspec, false, &mut out_dev).unwrap();
+        assert!(out_dev.binary_targets.contains_key("Sentry"));
+        assert!(!out_dev.binary_targets.contains_key("OtherMac"));
+        assert!(dev_deps.contains(&"Sentry".to_owned()));
+        assert_eq!(
+            out_dev.app_linker_flags,
+            vec![
+                "-Xlinker",
+                "-force_load",
+                "-Xlinker",
+                dev_bin.to_str().unwrap()
+            ]
+        );
+
+        let mut sim_ctx = h.ctx();
+        sim_ctx.platform_dir_suffix = "iphonesimulator";
+        let mut out_sim = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(&sim_ctx, &pkg, &podspec, false, &mut out_sim).unwrap();
+        assert_eq!(
+            out_sim.app_linker_flags,
+            vec![
+                "-Xlinker",
+                "-force_load",
+                "-Xlinker",
+                sim_bin.to_str().unwrap()
+            ]
         );
     }
 }

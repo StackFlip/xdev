@@ -25,8 +25,8 @@ pub const PODSPEC_JSON_BYTES_MAX: usize = 2 * 1024 * 1024;
 const PODSPEC_CACHE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 /// Maximum byte output captured from Ruby stderr on failure (64 KiB).
 const PODSPEC_STDERR_BYTES_MAX: usize = 64 * 1024;
-/// Wall-clock deadline for Ruby `.podspec` evaluation.
-const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Wall-clock deadline for Ruby `.podspec` evaluation (allows binary xcframework downloads).
+const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Schema version mixed into `.xdev/podspecs.lock.json` companion hashes.
 const PODSPEC_LOCK_SCHEMA: u32 = 2;
 
@@ -659,7 +659,8 @@ pub fn resolve_podspec(
             "install system ruby, commit .xdev/podspecs.lock.json, or add a .podspec.json",
         ));
     };
-    let evaluated = evaluate_podspec_with_ruby(ruby_bin, podspec_path, ctx.ios_dir)?;
+    let evaluated =
+        evaluate_podspec_with_ruby_with_cache(ruby_bin, podspec_path, ctx.ios_dir, ctx.cache_dir)?;
     store_podspec_lock_in_ctx(ctx, &key, &spec_hash, &comp_hash, &evaluated)?;
     Ok(evaluated)
 }
@@ -1483,6 +1484,15 @@ pub fn evaluate_podspec_with_ruby(
     podspec_path: &Path,
     ios_dir: Option<&Path>,
 ) -> Result<PodSpec, XdevError> {
+    evaluate_podspec_with_ruby_with_cache(ruby_bin, podspec_path, ios_dir, None)
+}
+
+fn evaluate_podspec_with_ruby_with_cache(
+    ruby_bin: &Path,
+    podspec_path: &Path,
+    ios_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<PodSpec, XdevError> {
     if !podspec_path.is_file() {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
@@ -1500,6 +1510,12 @@ pub fn evaluate_podspec_with_ruby(
         .stderr(Stdio::piped());
     if let Some(root) = ios_dir {
         cmd.env("XDEV_POD_ROOT", root);
+    }
+    if let Some(cache) = cache_dir {
+        cmd.env(
+            "SENTRY_XCFRAMEWORK_CACHE_DIR",
+            cache.join("sentry-xcframeworks"),
+        );
     }
     #[cfg(unix)]
     cmd.process_group(0);
@@ -2141,5 +2157,45 @@ end
             .unwrap();
         assert_eq!(objc.sources, vec!["sqlite3.c"]);
         assert_eq!(objc.headers, vec!["sqlite3.h"]);
+    }
+
+    #[test]
+    fn ruby_podspec_eval_isolates_sentry_xcframework_cache_under_cache_dir() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let cache = dir.path().join("build_cache");
+        let pod_dir = proj.join("node_modules/@sentry/react-native");
+        fs::create_dir_all(&pod_dir).unwrap();
+        let podspec = pod_dir.join("RNSentry.podspec");
+        fs::write(
+            &podspec,
+            r"Pod::Spec.new do |s|
+  s.name = 'RNSentry'
+  s.version = '1.0.0'
+  cache_dir = ENV['SENTRY_XCFRAMEWORK_CACHE_DIR'] || ''
+  s.pod_target_xcconfig = { 'FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]' => cache_dir }
+end
+",
+        )
+        .unwrap();
+
+        let evaled = resolve_podspec(
+            &podspec,
+            &PodspecResolveContext {
+                cache_dir: Some(&cache),
+                project_dir: Some(&proj),
+                ios_dir: None,
+                ruby_bin: Some(Path::new("ruby")),
+                env_fingerprint: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            evaled
+                .pod_target_xcconfig
+                .get("FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]")
+                .map(String::as_str),
+            Some(cache.join("sentry-xcframeworks").to_string_lossy().as_ref())
+        );
     }
 }

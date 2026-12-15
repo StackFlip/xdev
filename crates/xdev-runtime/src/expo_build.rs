@@ -57,8 +57,9 @@ use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, PodAliasDiscoveryContext,
     append_staged_pod_resource_bundles, collect_header_dirs, deduplicate_remote_package_clauses,
-    discover_podspec_target_aliases, prepare_codegen_targets, prepare_expo_bootstrap_targets,
-    prepare_expo_module_targets, prepare_rn_library_targets, propagate_swift_bridge_flags,
+    discover_podspec_target_aliases, locate_package_root, prepare_codegen_targets,
+    prepare_expo_bootstrap_targets, prepare_expo_module_targets, prepare_rn_library_targets,
+    propagate_swift_bridge_flags,
 };
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
@@ -759,7 +760,7 @@ fn build_merged_expo_targets(
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
     let installed_rn_packages: BTreeSet<String> =
         js_stage.rn_manifest.dependencies.keys().cloned().collect();
-    let installed_pod_names = collect_installed_pod_names(js_stage);
+    let installed_pod_names = collect_installed_pod_names(js_stage, configuration);
     let alias_ctx = PodAliasDiscoveryContext {
         project_dir,
         app_root: app_root.path(),
@@ -841,7 +842,10 @@ fn check_no_pending_packages(pending: &[String]) -> Result<(), XdevError> {
     ))
 }
 
-fn collect_installed_pod_names(js_stage: &PreparedJsAndCodegen) -> BTreeSet<String> {
+fn collect_installed_pod_names(
+    js_stage: &PreparedJsAndCodegen,
+    configuration: BuildConfiguration,
+) -> BTreeSet<String> {
     let mut pods: BTreeSet<String> = js_stage
         .rn_manifest
         .dependencies
@@ -851,16 +855,45 @@ fn collect_installed_pod_names(js_stage: &PreparedJsAndCodegen) -> BTreeSet<Stri
         .filter_map(|stem| stem.to_str())
         .map(str::to_owned)
         .collect();
-    pods.extend(
-        js_stage
-            .expo_manifest
-            .modules
-            .iter()
-            .flat_map(|module| module.pods.iter())
-            .map(|pod| pod.pod_name.clone()),
-    );
+    let flavor = match configuration {
+        BuildConfiguration::Debug => "debug",
+        BuildConfiguration::Release => "release",
+    };
+    for module in &js_stage.expo_manifest.modules {
+        for pod in &module.pods {
+            pods.insert(pod.pod_name.clone());
+            let Some(pkg_root) = locate_package_root(&pod.podspec_dir) else {
+                continue;
+            };
+            let archive = pkg_root
+                .join("prebuilds/output")
+                .join(flavor)
+                .join("xcframeworks")
+                .join(format!("{}.tar.gz", pod.pod_name));
+            if archive.is_file() {
+                collect_prebuilt_spm_dep_pod_names(&pkg_root, flavor, &mut pods);
+            }
+        }
+    }
     pods.insert("ReactAppDependencyProvider".to_owned());
     pods
+}
+
+fn collect_prebuilt_spm_dep_pod_names(pkg_root: &Path, flavor: &str, pods: &mut BTreeSet<String>) {
+    let spm_deps_dir = pkg_root.join("prebuilds/spm-deps");
+    let Ok(entries) = fs::read_dir(&spm_deps_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dep_name = entry.file_name().to_string_lossy().into_owned();
+        let dep_xcfw = entry
+            .path()
+            .join(flavor)
+            .join(format!("{dep_name}.xcframework/Info.plist"));
+        if dep_xcfw.is_file() {
+            pods.insert(dep_name);
+        }
+    }
 }
 
 fn collect_app_binary_map(
@@ -959,11 +992,12 @@ fn write_app_manifests(
     }
     app_swift_flags.extend(merged.app_swift_flags);
 
-    let linker_flags: Vec<String> = if target.is_simulator() {
+    let mut linker_flags: Vec<String> = if target.is_simulator() {
         vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
     } else {
         Vec::new()
     };
+    linker_flags.extend(merged.app_linker_flags);
     let remote_pkgs = deduplicate_remote_package_clauses(&merged.remote_packages);
     let pkg_swift = render_app_package_swift_with_linker_flags(
         app_name,
@@ -2254,6 +2288,7 @@ fn merge_targets(dest: &mut GeneratedTargetSet, part: GeneratedTargetSet) {
     dest.binary_targets.extend(part.binary_targets);
     dest.remote_packages.extend(part.remote_packages);
     dest.app_swift_flags.extend(part.app_swift_flags);
+    dest.app_linker_flags.extend(part.app_linker_flags);
     dest.pending_packages.extend(part.pending_packages);
     dest.pod_resource_bundles.extend(part.pod_resource_bundles);
     dest.swift_bridge_flags.extend(part.swift_bridge_flags);
