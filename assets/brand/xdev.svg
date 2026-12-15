@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img">
+  <title>xdev · A2 · Mallet</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#1a1d20"/><stop offset="1" stop-color="#111315"/></linearGradient>
+    <radialGradient id="glow" cx="512" cy="600" r="420" gradientUnits="userSpaceOnUse"><stop stop-color="#29abff" stop-opacity=".20"/><stop offset="1" stop-color="#ff453a" stop-opacity="0"/></radialGradient>
+    <linearGradient id="sky" x1=".24" y1="0" x2=".7" y2="1"><stop offset="0" stop-color="#99eeff"/><stop offset="0.5" stop-color="#36b9ff"/><stop offset="1" stop-color="#1973ee"/></linearGradient>
+    <linearGradient id="silver" x1=".24" y1="0" x2=".7" y2="1"><stop offset="0" stop-color="#fff9e9"/><stop offset="0.5" stop-color="#deedff"/><stop offset="1" stop-color="#96bada"/></linearGradient>
+    <linearGradient id="deep" x1=".24" y1="0" x2=".7" y2="1"><stop offset="0" stop-color="#49bcff"/><stop offset="0.5" stop-color="#1c83ef"/><stop offset="1" stop-color="#1751b8"/></linearGradient>
+  </defs>
+  <g id="tile">
+    <rect width="1024" height="1024" rx="230" fill="url(#bg)"/>
+    <rect width="1024" height="1024" rx="230" fill="url(#glow)"/>
+    <rect x="2" y="2" width="1020" height="1020" rx="228" fill="none" stroke="#fff" stroke-opacity=".07" stroke-width="4"/>
+  </g>
+  <style>@media (max-width:32px) { .fine { display:none } }</style>
+  <g id="mark" transform="scale(4)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="111" y="93" width="34" height="116" rx="16" fill="url(#silver)"/>
+    <rect x="107" y="141" width="42" height="70" rx="17" fill="url(#deep)"/>
+    <rect x="110" y="140" width="36" height="9" rx="4" fill="#b8f5ff"/>
+    <path d="M116 156V185" stroke="#fff" stroke-width="4" opacity=".60" class="fine"/>
+    <path d="M65 75L68 39Q69 33 76 37L107 57H149L180 37Q187 33 188 40L191 75Z" fill="url(#sky)"/>
+    <rect x="43" y="55" width="170" height="78" rx="23" fill="url(#sky)"/>
+    <rect x="40" y="53" width="24" height="82" rx="11" fill="url(#deep)"/>
+    <rect x="192" y="53" width="24" height="82" rx="11" fill="url(#deep)"/>
+    <path d="M74 65H109" stroke="#fff" stroke-width="4" opacity=".60" class="fine"/>
+    <g transform="translate(128 94) scale(0.86)">
+      <circle cx="-35" cy="-7" r="10" fill="#101d32"/>
+      <circle cx="35" cy="-7" r="10" fill="#101d32"/>
+      <path d="M-17 6C-17 18 0 18 0 7C0 18 17 18 17 6" stroke="#101d32" stroke-width="6.5"/>
+      <path d="M-61 5L-46 8M-59 18L-46 15M61 5L46 8M59 18L46 15" stroke="#101d32" stroke-width="5" class="fine"/>
+    </g>
+    <path d="M49 68V102M201 68V102" stroke="#b8f5ff" stroke-width="3.5" class="fine"/>
+  </g>
+</svg>
