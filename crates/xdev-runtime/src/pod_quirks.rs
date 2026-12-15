@@ -327,19 +327,24 @@ fn rn_keyboard_controller_quirk() -> SpmProduct {
                 ..empty_target()
             },
             SpmTarget {
-                exclude: vec!["KeyboardControllerNative/**".to_owned()],
+                exclude: vec![
+                    "KeyboardControllerNative/**".to_owned(),
+                    "KeyboardControllerSwift.h".to_owned(),
+                    "KeyboardControllerSwiftInterop.h".to_owned(),
+                ],
                 bridging_header: Some("ios/KeyboardController-Bridging-Header.h".to_owned()),
+                bridge_module_name: Some("KeyboardControllerObjC".to_owned()),
                 swift_flags: vec!["-DKEYBOARD_CONTROLLER_NEW_ARCH_ENABLED".to_owned()],
-                ..target_swift("RNKeyboardControllerSwift", "ios", None)
+                ..target_swift("react_native_keyboard_controller", "ios", None)
             },
             SpmTarget {
                 exclude: vec!["KeyboardControllerNative/**".to_owned()],
                 dependencies: vec![
-                    "RNKeyboardControllerSwift".to_owned(),
+                    "react_native_keyboard_controller".to_owned(),
                     "RNKeyboardController_common".to_owned(),
                 ],
                 swift_header: Some(SpmSwiftHeader {
-                    target: "RNKeyboardControllerSwift".to_owned(),
+                    target: "react_native_keyboard_controller".to_owned(),
                     names: vec![
                         "react_native_keyboard_controller-Swift.h".to_owned(),
                         "react_native_keyboard_controller/react_native_keyboard_controller-Swift.h"
@@ -364,6 +369,7 @@ fn rn_pager_view_quirk() -> SpmProduct {
         targets: vec![
             SpmTarget {
                 products: vec!["SwiftUIIntrospect".to_owned()],
+                bridge_module_name: Some("react_native_pager_view".to_owned()),
                 ..target_swift("RNCPagerViewSwift", "ios", None)
             },
             SpmTarget {
@@ -431,6 +437,7 @@ fn empty_target() -> SpmTarget {
         linked_frameworks: Vec::new(),
         linked_libraries: Vec::new(),
         bridging_header: None,
+        bridge_module_name: None,
         swift_header: None,
         products: Vec::new(),
         extra_sources: Vec::new(),
@@ -506,6 +513,28 @@ mod tests {
                 .unwrap();
         assert_eq!(rngh_wl.targets[0].dependencies, vec!["RNWorklets"]);
         assert!(rngh_wl.targets[0].compiler_flags.is_some());
+    }
+
+    #[test]
+    fn rn_keyboard_controller_and_pager_view_quirks_bridge_modules() {
+        let dir = TempDir::new().unwrap();
+        let rnk = lookup_rn_quirk("react-native-keyboard-controller", dir.path()).unwrap();
+        assert_eq!(rnk.targets[1].name, "react_native_keyboard_controller");
+        assert_eq!(
+            rnk.targets[1].bridge_module_name.as_deref(),
+            Some("KeyboardControllerObjC")
+        );
+        assert!(
+            rnk.targets[2]
+                .dependencies
+                .contains(&"react_native_keyboard_controller".to_owned())
+        );
+
+        let rnp = lookup_rn_quirk("react-native-pager-view", dir.path()).unwrap();
+        assert_eq!(
+            rnp.targets[0].bridge_module_name.as_deref(),
+            Some("react_native_pager_view")
+        );
     }
 
     #[test]

@@ -451,6 +451,10 @@ pub struct SpmTarget {
     /// Optional Objective-C bridging header relative to package root (for Swift targets).
     #[serde(default)]
     pub bridging_header: Option<String>,
+    /// Optional Clang module name for the generated Objective-C bridging modulemap
+    /// (defaults to `<target>_Bridge` when omitted).
+    #[serde(default)]
+    pub bridge_module_name: Option<String>,
     /// Optional Swift generated header aliases exposed to Objective-C targets.
     #[serde(default)]
     pub swift_header: Option<SpmSwiftHeader>,

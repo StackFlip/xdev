@@ -2395,10 +2395,22 @@ fn emit_swift_spm_target(
     swift_flags.extend(target.swift_flags.iter().cloned());
     append_spm_swift_compiler_flags(&mut swift_flags, compiler_flags);
 
+    let bridge_inputs = SpmBridgeInputs {
+        pkg_root,
+        roots,
+        target,
+        files,
+    };
     let bridge_info = if is_expo_module {
         None
     } else {
-        write_spm_swift_bridge(ctx, pkg_root, roots, target, files, deps, &mut swift_flags)?
+        write_spm_swift_bridge(
+            ctx,
+            &bridge_inputs,
+            deps,
+            &out.binary_targets,
+            &mut swift_flags,
+        )?
     };
     let (bridge, bridge_flags) = match bridge_info {
         Some((name, flags)) => (Some(name), Some(flags)),
@@ -2507,27 +2519,38 @@ fn append_spm_swift_compiler_flags(swift_flags: &mut Vec<String>, compiler_flags
     }
 }
 
+struct SpmBridgeInputs<'a> {
+    pkg_root: &'a Path,
+    roots: &'a [PathBuf],
+    target: &'a SpmTarget,
+    files: &'a [PathBuf],
+}
+
+fn is_self_swift_prologue_header(text: &str, target_name: &str) -> bool {
+    text.contains(&format!("{target_name}-Swift.h")) || text.contains("swift/objc-prologue.h")
+}
+
 fn write_spm_swift_bridge(
     ctx: &BuildContext<'_>,
-    pkg_root: &Path,
-    roots: &[PathBuf],
-    target: &SpmTarget,
-    files: &[PathBuf],
+    inputs: &SpmBridgeInputs<'_>,
     deps: &[String],
+    binary_targets: &BTreeMap<String, PathBuf>,
     swift_flags: &mut Vec<String>,
 ) -> Result<Option<(String, Vec<String>)>, XdevError> {
     let mut header_specs: Vec<(PathBuf, String)> = Vec::new();
-    if let Some(bridging) = &target.bridging_header {
-        let abs = pkg_root.join(bridging);
+    if let Some(bridging) = &inputs.target.bridging_header {
+        let abs = inputs.pkg_root.join(bridging);
         if abs.is_file()
             && let Ok(text) = fs::read_to_string(&abs)
+            && !is_self_swift_prologue_header(&text, &inputs.target.name)
         {
             header_specs.push((abs, text));
         }
     }
-    for path in files {
+    for path in inputs.files {
         if has_ext(path, "h")
             && let Ok(text) = fs::read_to_string(path)
+            && !is_self_swift_prologue_header(&text, &inputs.target.name)
             && is_swift_importable_objc_header(&text)
             && !header_specs.iter().any(|(existing, _)| existing == path)
         {
@@ -2537,7 +2560,10 @@ fn write_spm_swift_bridge(
     if header_specs.is_empty() {
         return Ok(None);
     }
-    let bridge = format!("{}_Bridge", sanitize_module_ident(&target.name));
+    let bridge = inputs.target.bridge_module_name.as_deref().map_or_else(
+        || format!("{}_Bridge", sanitize_module_ident(&inputs.target.name)),
+        sanitize_module_ident,
+    );
     let headers: Vec<PathBuf> = header_specs.iter().map(|(abs, _)| abs.clone()).collect();
     let header_texts: Vec<&str> = header_specs.iter().map(|(_, t)| t.as_str()).collect();
     let map_path = write_bridge_modulemap(ctx.app_root, &bridge, &headers)?;
@@ -2545,7 +2571,7 @@ fn write_spm_swift_bridge(
         "-Xcc".to_owned(),
         format!("-fmodule-map-file={}", map_path.display()),
     ];
-    for root in roots {
+    for root in inputs.roots {
         bridge_flags.push("-Xcc".to_owned());
         bridge_flags.push(format!("-I{}", root.display()));
     }
@@ -2554,6 +2580,7 @@ fn write_spm_swift_bridge(
         &derived,
         &header_texts,
         deps,
+        binary_targets,
     ));
     swift_flags.extend(bridge_flags.iter().cloned());
     Ok(Some((bridge, bridge_flags)))
@@ -4635,6 +4662,16 @@ fn emit_nitro_registration_stage(
     Ok(vec![stage.swift_name.to_owned(), reg_name.to_owned()])
 }
 
+fn split_bridge_emission(
+    info: Option<SwiftBridgeEmission>,
+) -> (Option<String>, Option<Vec<String>>) {
+    match info {
+        Some(SwiftBridgeEmission::SeparateModule { name, flags }) => (Some(name), Some(flags)),
+        Some(SwiftBridgeEmission::UnderlyingModule { flags }) => (None, Some(flags)),
+        None => (None, None),
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "emits Swift target from PodSpec fallback under 70 lines"
@@ -4661,13 +4698,15 @@ fn emit_podspec_swift_target(
     if cxx_interop {
         append_cxx_swift_cc_flags(ctx, headers_dir, spec_base, spec, &mut swift_flags)?;
     }
-    let bridge_info =
-        write_swift_bridge_if_needed(ctx, spec_base, spec, target, deps, &mut swift_flags)?;
-    let (bridge_name, bridge_flags) = match bridge_info {
-        Some(SwiftBridgeEmission::SeparateModule { name, flags }) => (Some(name), Some(flags)),
-        Some(SwiftBridgeEmission::UnderlyingModule { flags }) => (None, Some(flags)),
-        None => (None, None),
-    };
+    let (bridge_name, bridge_flags) = split_bridge_emission(write_swift_bridge_if_needed(
+        ctx,
+        spec_base,
+        spec,
+        target,
+        deps,
+        &out.binary_targets,
+        &mut swift_flags,
+    )?);
     let import_header = build_swift_import_header(
         is_expo_module,
         &target.internal_dependencies,
@@ -5295,12 +5334,14 @@ fn collect_bridge_swift_dep_modulemaps(
     derived_dir: &Path,
     header_texts: &[&str],
     deps: &[String],
+    binary_targets: &BTreeMap<String, PathBuf>,
 ) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut flags = Vec::new();
     for dep in deps {
         if !seen.insert(dep.as_str())
             || !is_valid_swift_module_ident(dep)
+            || binary_targets.contains_key(dep.as_str())
             || matches!(
                 dep.as_str(),
                 "React"
@@ -5508,6 +5549,7 @@ fn write_swift_bridge_if_needed(
     spec: &PodSpec,
     target: &DerivedPodTarget,
     deps: &[String],
+    binary_targets: &BTreeMap<String, PathBuf>,
     swift_flags: &mut Vec<String>,
 ) -> Result<Option<SwiftBridgeEmission>, XdevError> {
     let mut importable = Vec::new();
@@ -5552,6 +5594,7 @@ fn write_swift_bridge_if_needed(
         &derived,
         &header_texts,
         deps,
+        binary_targets,
     ));
     if use_underlying {
         swift_flags.push("-import-underlying-module".to_owned());
@@ -10117,5 +10160,116 @@ let package = Package(
                 .iter()
                 .any(|p| p.contains("evil.git") || p.contains("UntrustedPod"))
         );
+    }
+
+    #[test]
+    fn podspec_swift_bridge_skips_binary_xcframework_modulemap() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let (pkg, podspec, _, _) = seed_sentry_xcframework_fixture(&h);
+        fs::write(pkg.join("ios/RNSentryInternal.swift"), "import Sentry\n").unwrap();
+        fs::write(
+            pkg.join("ios/RNSentryDependency.h"),
+            "#import <Foundation/Foundation.h>\n@import Sentry;\n@interface RNDep : NSObject\n@end\n",
+        )
+        .unwrap();
+        let json_path = pkg.join("RNSentry.podspec.json");
+        let existing = fs::read_to_string(&json_path).unwrap();
+        let mut parsed: serde_json::Value = serde_json::from_str(&existing).unwrap();
+        parsed["source_files"] = serde_json::json!("ios/**/*.{h,m,swift}");
+        fs::write(&json_path, serde_json::to_vec(&parsed).unwrap()).unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(&ctx, &pkg, &podspec, false, &mut out).unwrap();
+        let swift = out
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"RNSentrySwift\""))
+            .unwrap();
+        assert!(swift.contains("RNSentrySwift_Bridge.modulemap"));
+        assert!(!swift.contains("GeneratedModuleMaps-iphoneos/Sentry.modulemap"));
+    }
+
+    fn seed_keyboard_controller_fixture(pkg: &Path) -> (PathBuf, SpmTarget, Vec<PathBuf>) {
+        let ios = pkg.join("ios");
+        fs::create_dir_all(&ios).unwrap();
+        let entries = [
+            ("SPM.swift", "@_exported import KeyboardControllerObjC\n"),
+            (
+                "Bridging.h",
+                "#import <Foundation/Foundation.h>\n@interface Safe : NSObject\n@end\n",
+            ),
+            (
+                "KeyboardControllerSwift.h",
+                "#include <swift/objc-prologue.h>\n",
+            ),
+            (
+                "KeyboardControllerSwiftInterop.h",
+                "#import \"react_native_keyboard_controller-Swift.h\"\n",
+            ),
+        ];
+        for (name, body) in entries {
+            fs::write(ios.join(name), body).unwrap();
+        }
+        let target: SpmTarget = serde_json::from_value(serde_json::json!({
+            "name": "react_native_keyboard_controller",
+            "type": "swift",
+            "path": "ios",
+            "bridgingHeader": "ios/Bridging.h",
+            "bridgeModuleName": "KeyboardControllerObjC"
+        }))
+        .unwrap();
+        let files = vec![
+            ios.join("SPM.swift"),
+            ios.join("KeyboardControllerSwift.h"),
+            ios.join("KeyboardControllerSwiftInterop.h"),
+        ];
+        (ios, target, files)
+    }
+
+    #[test]
+    fn spm_swift_bridge_uses_custom_module_name_and_skips_swift_prologue() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = h
+            .project_dir
+            .join("node_modules/react-native-keyboard-controller");
+        let (ios, target, files) = seed_keyboard_controller_fixture(&pkg);
+        let ctx = h.ctx();
+        let headers_dir = ctx.app_root.path().join("Headers");
+        let mut out = GeneratedTargetSet::default();
+        emit_swift_spm_target(
+            &ctx,
+            &pkg,
+            &[ios],
+            &target,
+            &files,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &headers_dir,
+            false,
+            false,
+            &mut out,
+        )
+        .unwrap();
+        let map = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Bridges/KeyboardControllerObjC.modulemap"),
+        )
+        .unwrap();
+        assert!(map.contains("Bridging.h"));
+        assert!(!map.contains("KeyboardControllerSwift.h"));
+        assert!(!map.contains("KeyboardControllerSwiftInterop.h"));
+        let staged = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Sources/react_native_keyboard_controller/SPM.swift"),
+        )
+        .unwrap();
+        assert!(staged.contains("import KeyboardControllerObjC"));
     }
 }
