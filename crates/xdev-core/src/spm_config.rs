@@ -407,9 +407,12 @@ pub struct SpmResource {
 pub struct SpmTarget {
     /// SwiftPM target name.
     pub name: String,
-    /// Target kind (`swift`, `objc`, `cpp`, `c`, `asm`, etc.).
+    /// Target kind (`swift`, `objc`, `cpp`, `c`, `asm`, `framework`, etc.).
     #[serde(rename = "type")]
     pub kind: String,
+    /// Optional npm package shipping a `framework` binary target (resolved relative to package root).
+    #[serde(default)]
+    pub package: Option<String>,
     /// Single source root relative to package root.
     #[serde(default)]
     pub path: Option<String>,
@@ -554,7 +557,7 @@ fn parse_package_swift_layouts(raw: &str) -> BTreeMap<String, PackageSwiftTarget
             i += 1;
             continue;
         }
-        if let Some((body, next_idx)) = match_dot_target_call(&stripped, i) {
+        if let Some((body, next_idx)) = match_dot_call(&stripped, i, ".target") {
             if let Some(layout) = parse_swift_target_body(body) {
                 layouts.insert(layout.name.clone(), layout);
             }
@@ -625,8 +628,8 @@ fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn match_dot_target_call(src: &str, dot_idx: usize) -> Option<(&str, usize)> {
-    let rest = src.get(dot_idx..)?.strip_prefix(".target")?;
+fn match_dot_call<'a>(src: &'a str, dot_idx: usize, prefix: &str) -> Option<(&'a str, usize)> {
+    let rest = src.get(dot_idx..)?.strip_prefix(prefix)?;
     let prev = dot_idx
         .checked_sub(1)
         .and_then(|idx| src.as_bytes().get(idx).copied());
@@ -640,6 +643,94 @@ fn match_dot_target_call(src: &str, dot_idx: usize) -> Option<(&str, usize)> {
         return None;
     }
     extract_balanced_delimited(src, open_idx, b'(', b')')
+}
+
+fn extract_dot_package_url(body: &str) -> Option<String> {
+    let stripped = strip_swift_comments(body);
+    for arg in split_top_level_comma(&stripped) {
+        if let Some((key, val)) = arg.split_once(':')
+            && key.trim() == "url"
+        {
+            return parse_swift_string(val);
+        }
+    }
+    None
+}
+
+fn spm_url_identity_lower(url: &str) -> String {
+    let trimmed = url.trim_end_matches('/');
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
+    last.strip_suffix(".git")
+        .unwrap_or(last)
+        .to_ascii_lowercase()
+}
+
+/// Rewrites remote `.package(url: ...)` declarations in a staged `Package.swift` to local
+/// `.package(path: ...)` references when their lowercase package identity matches an override.
+#[must_use]
+pub fn rewrite_patched_manifest_local_deps(
+    content: &str,
+    local_paths_by_identity: &BTreeMap<String, String>,
+) -> String {
+    if local_paths_by_identity.is_empty() {
+        return content.to_owned();
+    }
+    let bytes = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i = skip_line_comment(bytes, i + 2);
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_block_comment(bytes, i + 2);
+        } else if b == b'.'
+            && let Some((body, next_idx)) = match_dot_call(content, i, ".package")
+        {
+            if let Some(url) = extract_dot_package_url(body)
+                && let Some(rel_path) = local_paths_by_identity.get(&spm_url_identity_lower(&url))
+            {
+                out.push_str(content.get(last_copied..i).unwrap_or_default());
+                out.push_str(".package(path: \"");
+                for ch in rel_path.escape_debug() {
+                    out.push(ch);
+                }
+                out.push_str("\")");
+                last_copied = next_idx;
+            }
+            i = next_idx;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(content.get(last_copied..).unwrap_or_default());
+    out
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&c) = bytes.get(i) {
+        if c == b'\n' {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 fn extract_balanced_delimited(
@@ -1227,5 +1318,46 @@ let package = Package(
             cfg.products[0].exclude_from_umbrella,
             vec!["EXAdapter.h", "EXHolder.h"]
         );
+    }
+
+    #[test]
+    fn deserializes_framework_target_and_rewrites_local_package_deps() {
+        let target: SpmTarget = serde_json::from_str(
+            r#"{
+                "type": "framework",
+                "name": "libskia",
+                "package": "react-native-skia-apple-ios",
+                "path": "libs/libskia.xcframework"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(target.kind, "framework");
+        assert_eq!(target.name, "libskia");
+        assert_eq!(
+            target.package.as_deref(),
+            Some("react-native-skia-apple-ios")
+        );
+        assert_eq!(target.path.as_deref(), Some("libs/libskia.xcframework"));
+
+        let manifest = r#"
+let package = Package(
+  name: "libavif",
+  dependencies: [
+    // .package(url: "https://github.com/SDWebImage/libdav1d-Xcode.git", from: "1.2.0")
+    .package(url: "https://github.com/SDWebImage/libdav1d-Xcode.git", from: "1.2.0"),
+    .package(url: "https://github.com/example/other-dep.git", exact: "2.0.0")
+  ]
+)
+"#;
+        let overrides =
+            BTreeMap::from([("libdav1d-xcode".to_owned(), "../libdav1d-Xcode".to_owned())]);
+        let rewritten = rewrite_patched_manifest_local_deps(manifest, &overrides);
+        assert!(rewritten.contains(
+            r#"// .package(url: "https://github.com/SDWebImage/libdav1d-Xcode.git", from: "1.2.0")"#
+        ));
+        assert!(rewritten.contains(r#".package(path: "../libdav1d-Xcode"),"#));
+        assert!(rewritten.contains(
+            r#".package(url: "https://github.com/example/other-dep.git", exact: "2.0.0")"#
+        ));
     }
 }

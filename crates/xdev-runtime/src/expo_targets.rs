@@ -32,10 +32,12 @@ use xdev_core::spm_config::{
     PackageSwiftTargetLayout, SPM_CONFIG_BYTES_MAX, SpmFileMapping, SpmManifestPatch,
     SpmPackageDep, SpmProduct, SpmResource, SpmTarget, apply_spm_manifest_patches,
     read_package_swift_layouts, read_spm_config, resolve_compiler_flags,
+    rewrite_patched_manifest_local_deps,
 };
 
 use crate::artifacts::extract_tar_gz_safely;
 use crate::bare_rn::{has_nitrogen_generated_ios, is_nitrogen_registration_source};
+use crate::build_common::find_pkg_in_ancestor_node_modules;
 use crate::pod_quirks::{
     lookup_expo_quirk, lookup_remote_spm_product, lookup_rn_quirk_with_packages,
 };
@@ -541,13 +543,24 @@ fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-fn compute_patched_spm_stamp(url: &str, exact: &str, patches: &[SpmManifestPatch]) -> String {
+fn compute_patched_spm_stamp(
+    url: &str,
+    exact: &str,
+    patches: &[SpmManifestPatch],
+    local_dep_overrides: &BTreeMap<String, String>,
+) -> String {
     let mut hasher = Sha256::new();
     hash_len_prefixed(&mut hasher, url.as_bytes());
     hash_len_prefixed(&mut hasher, exact.as_bytes());
     for patch in patches {
         hash_len_prefixed(&mut hasher, patch.find.as_bytes());
         hash_len_prefixed(&mut hasher, patch.replace.as_bytes());
+    }
+    let override_count = u64::try_from(local_dep_overrides.len()).unwrap_or(u64::MAX);
+    hasher.update(override_count.to_le_bytes());
+    for (dep_id, rel_path) in local_dep_overrides {
+        hash_len_prefixed(&mut hasher, dep_id.as_bytes());
+        hash_len_prefixed(&mut hasher, rel_path.as_bytes());
     }
     format!("{:x}", hasher.finalize())
 }
@@ -642,6 +655,7 @@ fn ensure_patched_spm_package(
     identity: &str,
     variant: Option<&str>,
     patches: &[SpmManifestPatch],
+    local_dep_overrides: &BTreeMap<String, String>,
 ) -> Result<String, XdevError> {
     ensure_patched_spm_package_with_cloner(
         app_root,
@@ -649,6 +663,7 @@ fn ensure_patched_spm_package(
         identity,
         variant,
         patches,
+        local_dep_overrides,
         git_clone_spm_package,
     )
 }
@@ -659,6 +674,7 @@ fn ensure_patched_spm_package_with_cloner<F>(
     identity: &str,
     variant: Option<&str>,
     patches: &[SpmManifestPatch],
+    local_dep_overrides: &BTreeMap<String, String>,
     cloner: F,
 ) -> Result<String, XdevError>
 where
@@ -680,7 +696,7 @@ where
     let slot = variant.unwrap_or("default");
     let rel_path = format!("PatchedPackages/{slot}/{identity}");
     let target_dir = app_root.path().join(&rel_path);
-    let stamp = compute_patched_spm_stamp(&pkg.url, exact, patches);
+    let stamp = compute_patched_spm_stamp(&pkg.url, exact, patches, local_dep_overrides);
     if has_valid_patch_stamp(app_root, &target_dir, &stamp) {
         return Ok(format!(".package(path: {rel_path:?})"));
     }
@@ -691,6 +707,7 @@ where
         slot,
         exact,
         patches,
+        local_dep_overrides,
         &target_dir,
         &stamp,
         cloner,
@@ -709,6 +726,7 @@ fn stage_patched_spm_package<F>(
     slot: &str,
     exact: &str,
     patches: &[SpmManifestPatch],
+    local_dep_overrides: &BTreeMap<String, String>,
     target_dir: &Path,
     stamp: &str,
     cloner: F,
@@ -723,7 +741,9 @@ where
     cloner(&pkg.url, exact, &staging_repo)?;
     let manifest_path = staging_repo.join("Package.swift");
     let raw = read_capped_regular_manifest(&manifest_path)?;
-    let updated_manifest = apply_spm_manifest_patches(&raw, patches, identity)?;
+    let patched_manifest = apply_spm_manifest_patches(&raw, patches, identity)?;
+    let updated_manifest =
+        rewrite_patched_manifest_local_deps(&patched_manifest, local_dep_overrides);
     fs::write(&manifest_path, updated_manifest.as_bytes())
         .map_err(|err| XdevError::io(&manifest_path, &err))?;
     let stamp_path = staging_repo.join(PATCHED_SPM_STAMP_FILE);
@@ -1482,6 +1502,21 @@ fn emit_spm_product_targets(
     Ok(true)
 }
 
+fn sibling_patched_dep_overrides(
+    my_id: &str,
+    my_rel: &str,
+    patched_rel_paths: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut overrides = BTreeMap::new();
+    for (other_id, other_rel) in patched_rel_paths {
+        if other_id != my_id {
+            let rel = relative_path(Path::new(my_rel), Path::new(other_rel));
+            overrides.insert(other_id.clone(), rel.to_string_lossy().into_owned());
+        }
+    }
+    overrides
+}
+
 fn collect_product_spm_pkg_map(
     ctx: &BuildContext<'_>,
     product: &SpmProduct,
@@ -1489,27 +1524,47 @@ fn collect_product_spm_pkg_map(
     out: &mut GeneratedTargetSet,
 ) -> Result<BTreeMap<String, Option<String>>, XdevError> {
     let mut spm_pkg_map: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut patched_rel_paths: BTreeMap<String, String> = BTreeMap::new();
+    let mut enabled_entries = Vec::new();
     for pkg in &product.spm_packages {
-        if pkg.autolink_when.as_ref().is_none_or(|w| {
+        let enabled = pkg.autolink_when.as_ref().is_none_or(|w| {
             w.is_enabled_in(
                 podfile_props,
                 ctx.installed_pod_names,
                 ctx.installed_rn_packages,
             )
             .unwrap_or(false)
-        }) {
-            let identity = spm_package_identity(pkg);
-            let (variant, patches) = pkg.active_manifest_patches(podfile_props)?;
-            let clause = if patches.is_empty() {
-                render_spm_package_clause(pkg)
-            } else {
-                ensure_patched_spm_package(ctx.app_root, pkg, &identity, variant, patches)?
-            };
-            out.remote_packages.insert(clause);
-            spm_pkg_map.insert(pkg.product_name.clone(), Some(identity));
-        } else {
+        });
+        if !enabled {
             spm_pkg_map.insert(pkg.product_name.clone(), None);
+            continue;
         }
+        let identity = spm_package_identity(pkg);
+        let (variant, patches) = pkg.active_manifest_patches(podfile_props)?;
+        if !patches.is_empty() {
+            validate_patched_spm_segment("identity", &identity, false)?;
+            if let Some(var) = variant {
+                validate_patched_spm_segment("variant", var, true)?;
+            }
+            let slot = variant.unwrap_or("default");
+            patched_rel_paths.insert(
+                identity.to_ascii_lowercase(),
+                format!("PatchedPackages/{slot}/{identity}"),
+            );
+        }
+        enabled_entries.push((pkg, identity, variant, patches));
+    }
+    for (pkg, identity, variant, patches) in enabled_entries {
+        let clause = if patches.is_empty() {
+            render_spm_package_clause(pkg)
+        } else {
+            let my_id = identity.to_ascii_lowercase();
+            let my_rel = patched_rel_paths.get(&my_id).map_or("", String::as_str);
+            let overrides = sibling_patched_dep_overrides(&my_id, my_rel, &patched_rel_paths);
+            ensure_patched_spm_package(ctx.app_root, pkg, &identity, variant, patches, &overrides)?
+        };
+        out.remote_packages.insert(clause);
+        spm_pkg_map.insert(pkg.product_name.clone(), Some(identity));
     }
     Ok(spm_pkg_map)
 }
@@ -1564,6 +1619,95 @@ fn append_non_codegen_names(targets: &[SpmTarget], dest: &mut Vec<String>) {
     }
 }
 
+fn resolve_framework_base_dir(
+    ctx: &BuildContext<'_>,
+    pkg_root: &Path,
+    target: &SpmTarget,
+) -> Result<PathBuf, XdevError> {
+    let Some(npm_pkg) = target
+        .package
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(pkg_root.to_path_buf());
+    };
+    if npm_pkg.starts_with('/')
+        || npm_pkg.starts_with('\\')
+        || npm_pkg.contains("..")
+        || npm_pkg.chars().any(char::is_control)
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "framework target '{}' declares invalid npm package name {npm_pkg:?}",
+                target.name
+            ),
+        ));
+    }
+    let spec = format!("{npm_pkg}/package.json");
+    find_pkg_in_ancestor_node_modules(pkg_root, &spec)
+        .or_else(|| find_pkg_in_ancestor_node_modules(ctx.project_dir, &spec))
+        .ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::ProjectNotFound,
+                format!(
+                    "framework target '{}' requires npm package '{npm_pkg}', which was not found from {}",
+                    target.name,
+                    pkg_root.display()
+                ),
+            )
+        })
+}
+
+fn emit_framework_spm_target(
+    ctx: &BuildContext<'_>,
+    pkg_root: &Path,
+    target: &SpmTarget,
+    out: &mut GeneratedTargetSet,
+) -> Result<(), XdevError> {
+    let base_dir = resolve_framework_base_dir(ctx, pkg_root, target)?;
+    let rel_path = target
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("framework target '{}' is missing a path", target.name),
+            )
+        })?;
+    let rel = Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "framework target '{}' declares non-contained path {rel_path:?}",
+                target.name
+            ),
+        ));
+    }
+
+    let xcfw_path = base_dir.join(rel);
+    if !xcfw_path.is_dir() || !xcfw_path.join("Info.plist").is_file() {
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "framework target '{}' xcframework not found at {}",
+                target.name,
+                xcfw_path.display()
+            ),
+        ));
+    }
+    out.binary_targets.insert(target.name.clone(), xcfw_path);
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "dispatches Swift/Asm/C-family SPM target emission under 70 lines"
@@ -1584,6 +1728,9 @@ fn emit_single_spm_target(
     swift_v6: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
+    if target.kind == "framework" {
+        return emit_framework_spm_target(ctx, pkg_root, target, out);
+    }
     let (default_root_rel, roots, files) =
         collect_target_roots_and_files(ctx.app_root, pkg_root, headers_dir, target, layout)?;
 
@@ -7689,13 +7836,20 @@ mod tests {
         let h = PodFallbackHarness::new(&[], &[]);
         let pkg = sample_patched_avif_dep();
         let mut clones = 0usize;
-        let fake_manifest = r#"let p = Package(name: "libavif", dependencies: ["libaom"])"#;
+        let fake_manifest = concat!(
+            "let p = Package(name: \"libavif\", ",
+            "dependencies: [.package(url: \"https://github.com/SDWebImage/libdav1d-Xcode.git\", from: \"1.2.0\")], ",
+            "targets: [.target(name: \"libavif\", dependencies: [\"libaom\"])])",
+        );
+        let overrides =
+            BTreeMap::from([("libdav1d-xcode".to_owned(), "../libdav1d-Xcode".to_owned())]);
         let clause = ensure_patched_spm_package_with_cloner(
             &h.app_root,
             &pkg,
             "libavif-Xcode",
             None,
             &pkg.manifest_patches,
+            &overrides,
             |_url, _exact, staging| {
                 clones += 1;
                 fs::create_dir_all(staging).unwrap();
@@ -7716,6 +7870,8 @@ mod tests {
         )
         .unwrap();
         assert!(staged_manifest.contains("libdav1d"));
+        assert!(staged_manifest.contains(r#".package(path: "../libdav1d-Xcode")"#));
+        assert!(!staged_manifest.contains("https://github.com/SDWebImage/libdav1d-Xcode.git"));
 
         let cached_clause = ensure_patched_spm_package_with_cloner(
             &h.app_root,
@@ -7723,6 +7879,7 @@ mod tests {
             "libavif-Xcode",
             None,
             &pkg.manifest_patches,
+            &overrides,
             |_url, _exact, _staging| {
                 Err(XdevError::new(ErrorCode::IoError, "should use warm cache"))
             },
@@ -7732,18 +7889,51 @@ mod tests {
     }
 
     #[test]
+    fn changing_sibling_overrides_invalidates_patched_spm_stamp() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = sample_patched_avif_dep();
+        let mut clones = 0usize;
+        let fake_manifest = r#"let p = Package(name: "libavif", dependencies: ["libaom"])"#;
+        let first = BTreeMap::from([("libdav1d-xcode".to_owned(), "../libdav1d-Xcode".to_owned())]);
+        let second = BTreeMap::from([(
+            "libdav1d-xcode".to_owned(),
+            "../other-libdav1d-Xcode".to_owned(),
+        )]);
+        for overrides in [&first, &second] {
+            ensure_patched_spm_package_with_cloner(
+                &h.app_root,
+                &pkg,
+                "libavif-Xcode",
+                None,
+                &pkg.manifest_patches,
+                overrides,
+                |_url, _exact, staging| {
+                    clones += 1;
+                    fs::create_dir_all(staging).unwrap();
+                    fs::write(staging.join("Package.swift"), fake_manifest).unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(clones, 2);
+    }
+
+    #[test]
     fn stages_patched_spm_variant_and_rejects_traversal_segments() {
         let h = PodFallbackHarness::new(&[], &[]);
         let pkg = sample_patched_avif_dep();
         let fake_manifest = r#"let p = Package(name: "libavif", dependencies: ["libaom"])"#;
         let props = BTreeMap::from([("flag".to_owned(), "true".to_owned())]);
         let (variant, var_patches) = pkg.active_manifest_patches(&props).unwrap();
+        let empty_overrides = BTreeMap::new();
         let var_clause = ensure_patched_spm_package_with_cloner(
             &h.app_root,
             &pkg,
             "libavif-Xcode",
             variant,
             var_patches,
+            &empty_overrides,
             |_url, _exact, staging| {
                 fs::create_dir_all(staging).unwrap();
                 fs::write(staging.join("Package.swift"), fake_manifest).unwrap();
@@ -7763,6 +7953,7 @@ mod tests {
                 bad_id,
                 None,
                 &pkg.manifest_patches,
+                &empty_overrides,
                 |_url, _exact, _staging| Ok(()),
             )
             .unwrap_err();
@@ -7986,5 +8177,96 @@ let package = Package(name: "expo-modules-core", targets: [
         assert!(
             bootstrap.contains("name: \"Expo_ObjC\"") && bootstrap.contains("\"ExpoModulesCore\"")
         );
+    }
+
+    #[test]
+    fn emit_spm_framework_target_registers_binary_target_from_sibling_npm_package() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let nm = h.project_dir.join("node_modules");
+        let skia_pkg = nm.join("@shopify/react-native-skia");
+        fs::create_dir_all(skia_pkg.join("apple")).unwrap();
+        fs::write(
+            skia_pkg.join("apple/RNSkia.m"),
+            "#import <Foundation/Foundation.h>\n",
+        )
+        .unwrap();
+        let apple_ios_pkg = nm.join("react-native-skia-apple-ios");
+        let xcfw = apple_ios_pkg.join("libs/libskia.xcframework");
+        fs::create_dir_all(&xcfw).unwrap();
+        fs::write(apple_ios_pkg.join("package.json"), "{}\n").unwrap();
+        fs::write(xcfw.join("Info.plist"), "<plist/>\n").unwrap();
+
+        let prod: SpmProduct = serde_json::from_str(
+            r#"{
+                "name": "RNSkia",
+                "targets": [
+                    {
+                        "type": "framework",
+                        "name": "libskia",
+                        "package": "react-native-skia-apple-ios",
+                        "path": "libs/libskia.xcframework"
+                    },
+                    {
+                        "type": "objc",
+                        "name": "RNSkia",
+                        "path": "apple",
+                        "pattern": "**/*.m",
+                        "dependencies": ["libskia"]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_spm_product_targets(&ctx, &skia_pkg, "2.14.0", &prod, false, false, &mut out).unwrap();
+
+        assert_eq!(
+            out.binary_targets.get("libskia"),
+            Some(&fs::canonicalize(&xcfw).unwrap())
+        );
+        let joined = out.targets.join("\n");
+        assert!(!joined.contains(r#".target(name: "libskia""#));
+        assert!(joined.contains(r#"name: "RNSkia""#));
+        assert!(joined.contains(r#""libskia""#));
+        assert!(!h.app_root.path().join("Sources/libskia").exists());
+    }
+
+    #[test]
+    fn emit_spm_framework_target_rejects_traversal_and_missing_xcframework() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg_root = h.project_dir.join("node_modules/demo-pkg");
+        let sibling = h.project_dir.join("node_modules/demo-binaries");
+        fs::create_dir_all(&pkg_root).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(sibling.join("package.json"), "{}\n").unwrap();
+        let ctx = h.ctx();
+
+        for (pkg, path) in [
+            ("../escape", "libs/libskia.xcframework"),
+            ("demo-binaries", "../escape.xcframework"),
+        ] {
+            let target: SpmTarget = serde_json::from_str(&format!(
+                r#"{{"type":"framework","name":"libskia","package":{pkg:?},"path":{path:?}}}"#
+            ))
+            .unwrap();
+            let mut out = GeneratedTargetSet::default();
+            let err = emit_framework_spm_target(&ctx, &pkg_root, &target, &mut out).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidManifest);
+        }
+
+        for (pkg, path) in [
+            ("missing-binaries", "libs/libskia.xcframework"),
+            ("demo-binaries", "libs/missing.xcframework"),
+        ] {
+            let target: SpmTarget = serde_json::from_str(&format!(
+                r#"{{"type":"framework","name":"libskia","package":{pkg:?},"path":{path:?}}}"#
+            ))
+            .unwrap();
+            let mut out = GeneratedTargetSet::default();
+            let err = emit_framework_spm_target(&ctx, &pkg_root, &target, &mut out).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+        }
     }
 }

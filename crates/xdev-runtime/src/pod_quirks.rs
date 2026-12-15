@@ -401,6 +401,7 @@ fn empty_target() -> SpmTarget {
     SpmTarget {
         name: String::new(),
         kind: String::new(),
+        package: None,
         path: None,
         paths: None,
         pattern: None,

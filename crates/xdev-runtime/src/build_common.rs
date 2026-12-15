@@ -925,7 +925,7 @@ pub fn has_ancestor_node_modules(base_dir: &Path) -> bool {
         .any(|ancestor| ancestor.join("node_modules").is_dir())
 }
 
-fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
+pub(crate) fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
     let start = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     for ancestor in start.ancestors().take(NODE_MODULES_ANCESTOR_DEPTH_MAX) {
         let candidate = ancestor.join("node_modules").join(spec);
