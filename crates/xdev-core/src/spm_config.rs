@@ -65,6 +65,8 @@ pub struct PackageSwiftTargetLayout {
     pub exclude: Vec<String>,
     /// Optional `publicHeadersPath:` directory relative to the target root.
     pub public_headers_path: Option<String>,
+    /// Sibling target names listed as string literals in `dependencies: [...]`.
+    pub local_dependencies: Vec<String>,
     /// Optional `resources:` entries declared on the SwiftPM target.
     pub resources: Vec<SpmResource>,
     /// Simple `-D` compiler defines parsed from `cSettings: [.define(...)]`.
@@ -831,6 +833,7 @@ fn parse_swift_target_body(body: &str) -> Option<PackageSwiftTargetLayout> {
             }
             "path" => layout.path = parse_swift_string(value),
             "publicHeadersPath" => layout.public_headers_path = parse_swift_string(value),
+            "dependencies" => layout.local_dependencies = parse_swift_string_array(value),
             "sources" => layout.sources = parse_swift_string_array(value),
             "exclude" => layout.exclude = parse_swift_string_array(value),
             "resources" => layout.resources = parse_swift_resources(value),
@@ -1273,6 +1276,7 @@ let package = Package(
     ),
     .target(
       name: "ExpoDemo",
+      dependencies: ["ExpoDemo_cpp", .product(name: "CoreHeaders", package: "CoreHeaders")],
       path: "ios/ExpoDemo",
       resources: [.copy("../PrivacyInfo.xcprivacy"), .process("Assets.xcassets")]
     ),
@@ -1297,6 +1301,7 @@ let package = Package(
         assert_eq!(cpp.c_defines, vec!["-DNDEBUG", "-DFOO=1"]);
 
         let swift = &layouts["ExpoDemo"];
+        assert_eq!(swift.local_dependencies, vec!["ExpoDemo_cpp"]);
         assert_eq!(swift.resources.len(), 2);
         assert_eq!(swift.resources[0].path, "../PrivacyInfo.xcprivacy");
         assert_eq!(swift.resources[0].rule.as_deref(), Some("copy"));

@@ -1804,12 +1804,12 @@ fn emit_single_spm_target(
     }
 
     let (deps, local_deps, remote_clauses) = resolve_target_dependencies(
-        &target.dependencies,
-        &target.products,
+        target,
+        layout,
         local_names,
         spm_pkg_map,
         ctx,
-        is_expo_module,
+        is_expo_module.then_some(product_name),
         out,
     );
     let enabled_products: Vec<String> = target
@@ -4986,21 +4986,48 @@ fn header_imports_own_swift_header(text: &str, spec: &PodSpec, target_name: &str
         .any(|name| text.contains(&format!("{name}-Swift.h")))
 }
 
+fn append_remote_product_clauses(
+    products: &[String],
+    spm_pkg_map: &BTreeMap<String, Option<String>>,
+    out: &mut GeneratedTargetSet,
+    remote_clauses: &mut Vec<String>,
+) {
+    for prod in products {
+        match spm_pkg_map.get(prod) {
+            Some(Some(pkg_slug)) => {
+                let clause = format!(".product(name: {prod:?}, package: {pkg_slug:?})");
+                push_unique_clause(remote_clauses, &clause);
+            }
+            Some(None) => {}
+            None => {
+                if let Some(remote) = lookup_remote_spm_product(prod) {
+                    out.remote_packages.insert(remote.package_clause.to_owned());
+                    push_unique_clause(remote_clauses, remote.product_clause);
+                }
+            }
+        }
+    }
+}
+
 fn resolve_target_dependencies(
-    raw_deps: &[String],
-    raw_products: &[String],
+    target: &SpmTarget,
+    layout: Option<&PackageSwiftTargetLayout>,
     local_names: &BTreeSet<&str>,
     spm_pkg_map: &BTreeMap<String, Option<String>>,
     ctx: &BuildContext<'_>,
-    is_expo_module: bool,
+    expo_product: Option<&str>,
     out: &mut GeneratedTargetSet,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let mut deps: BTreeSet<String> = normalize_base_deps(ctx.core_frameworks, is_expo_module)
-        .into_iter()
-        .collect();
+    let mut deps: BTreeSet<String> =
+        normalize_base_deps(ctx.core_frameworks, expo_product.is_some())
+            .into_iter()
+            .collect();
+    if expo_product == Some("ExpoModulesCore") {
+        deps.remove("ExpoModulesCore");
+    }
     let mut local_deps = Vec::new();
     let mut remote_clauses = Vec::new();
-    for item in raw_deps {
+    for item in &target.dependencies {
         let mapped = if item == "Hermes" {
             "hermesvm"
         } else if item.contains("_codegen_") {
@@ -5019,25 +5046,17 @@ fn resolve_target_dependencies(
             continue;
         }
         if local_names.contains(mapped) {
-            local_deps.push(mapped.to_owned());
+            push_unique_dep(&mut local_deps, mapped);
         }
         deps.insert(mapped.to_owned());
     }
-    for prod in raw_products {
-        match spm_pkg_map.get(prod) {
-            Some(Some(pkg_slug)) => {
-                let clause = format!(".product(name: {prod:?}, package: {pkg_slug:?})");
-                push_unique_clause(&mut remote_clauses, &clause);
-            }
-            Some(None) => {}
-            None => {
-                if let Some(remote) = lookup_remote_spm_product(prod) {
-                    out.remote_packages.insert(remote.package_clause.to_owned());
-                    push_unique_clause(&mut remote_clauses, remote.product_clause);
-                }
-            }
+    for dep in layout.into_iter().flat_map(|l| l.local_dependencies.iter()) {
+        if local_names.contains(dep.as_str()) && dep.as_str() != target.name.as_str() {
+            deps.insert(dep.clone());
+            push_unique_dep(&mut local_deps, dep);
         }
     }
+    append_remote_product_clauses(&target.products, spm_pkg_map, out, &mut remote_clauses);
     (deps.into_iter().collect(), local_deps, remote_clauses)
 }
 
@@ -5178,7 +5197,9 @@ fn core_framework_names(fw: &CoreFrameworkPaths) -> Vec<String> {
 
 fn normalize_base_deps(fw: &CoreFrameworkPaths, is_expo_module: bool) -> Vec<String> {
     let mut deps = core_framework_names(fw);
-    if !is_expo_module {
+    if is_expo_module {
+        push_unique_dep(&mut deps, "ExpoModulesCore");
+    } else {
         deps.push("ReactCodegen".to_owned());
     }
     deps
@@ -8540,5 +8561,122 @@ let package = Package(
         let app = h.app_root.path();
         assert!(app.join("Sources/RNSVG/native/RNSVGView.mm").is_file());
         assert!(app.join("Sources/RNSVG/include/RNSVGView.h").exists());
+    }
+
+    #[test]
+    fn source_expo_core_adds_expo_modules_core_to_expo_fallback_and_quirk_targets_without_self_cycle()
+     {
+        let mut h = PodFallbackHarness::new(&[], &[]);
+        h.core_fw.expo_core = None;
+        let ctx = h.ctx();
+
+        let expo_deps = normalize_base_deps(&h.core_fw, true);
+        assert!(expo_deps.iter().any(|d| d == "ExpoModulesCore"));
+
+        let rn_deps = normalize_base_deps(&h.core_fw, false);
+        assert!(!rn_deps.iter().any(|d| d == "ExpoModulesCore"));
+        assert!(rn_deps.iter().any(|d| d == "ReactCodegen"));
+
+        let target: SpmTarget =
+            serde_json::from_str(r#"{ "type": "swift", "name": "DemoTarget", "path": "ios" }"#)
+                .unwrap();
+        let local_names = BTreeSet::new();
+        let pkg_map = BTreeMap::new();
+        let mut out = GeneratedTargetSet::default();
+
+        let (self_deps, _, _) = resolve_target_dependencies(
+            &target,
+            None,
+            &local_names,
+            &pkg_map,
+            &ctx,
+            Some("ExpoModulesCore"),
+            &mut out,
+        );
+        assert!(!self_deps.iter().any(|d| d == "ExpoModulesCore"));
+
+        let (logbox_deps, _, _) = resolve_target_dependencies(
+            &target,
+            None,
+            &local_names,
+            &pkg_map,
+            &ctx,
+            Some("ExpoLogBox"),
+            &mut out,
+        );
+        assert!(logbox_deps.iter().any(|d| d == "ExpoModulesCore"));
+    }
+
+    fn setup_insights_fixture(project_dir: &Path) -> (PathBuf, SpmProduct) {
+        let pkg_root = project_dir.join("packages/expo-insights");
+        fs::create_dir_all(pkg_root.join("ios/ExpoInsightsObjC/include/ExpoInsights")).unwrap();
+        fs::create_dir_all(pkg_root.join("ios/ExpoInsights")).unwrap();
+        fs::write(
+            pkg_root.join("ios/ExpoInsightsObjC/include/ExpoInsights/EXReactMarker.h"),
+            "#import <Foundation/Foundation.h>\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/ExpoInsightsObjC/EXReactMarker.mm"),
+            "#import \"ExpoInsights/EXReactMarker.h\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("ios/ExpoInsights/InsightsModule.swift"),
+            "import ExpoInsightsObjC\npublic struct InsightsModule {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_root.join("Package.swift"),
+            r#"
+import PackageDescription
+let package = Package(
+  name: "expo-insights",
+  targets: [
+    .target(
+      name: "ExpoInsights",
+      dependencies: ["ExpoInsightsObjC", .product(name: "ExpoModulesCoreHeaders", package: "ExpoModulesCoreHeaders")],
+      path: "ios/ExpoInsights"
+    ),
+    .target(name: "ExpoInsightsObjC", path: "ios/ExpoInsightsObjC", publicHeadersPath: "include")
+  ]
+)
+"#,
+        )
+        .unwrap();
+        let prod: SpmProduct = serde_json::from_str(
+            r#"{"name":"ExpoInsights","targets":[{"type":"cpp","name":"ExpoInsightsObjC"},{"type":"swift","name":"ExpoInsights"}]}"#,
+        )
+        .unwrap();
+        (pkg_root, prod)
+    }
+
+    #[test]
+    fn sibling_package_swift_local_dependencies_attach_objc_helper_target() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let (pkg_root, prod) = setup_insights_fixture(&h.project_dir);
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_spm_product_targets_with_options(
+            &ctx,
+            &pkg_root,
+            "1.0.0",
+            &prod,
+            SpmEmitOptions {
+                is_expo_module: true,
+                swift_v6: false,
+                use_sibling_package_swift: true,
+            },
+            &mut out,
+        )
+        .unwrap();
+
+        let swift_snippet = out
+            .targets
+            .iter()
+            .find(|t| t.contains(r#"name: "ExpoInsights""#))
+            .unwrap();
+        assert!(swift_snippet.contains(r#""ExpoInsightsObjC""#));
+        assert!(!swift_snippet.contains("ExpoModulesCoreHeaders"));
     }
 }
