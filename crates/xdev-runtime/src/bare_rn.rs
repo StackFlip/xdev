@@ -36,11 +36,11 @@ use crate::build_common::{
     cache_app_path, cache_matches_live_metro_policy, cache_matches_sdk_version,
     cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd, configured_subdir,
     copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
-    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
-    resolve_default_packager_host, resolve_linux_build_target, resolve_node_package_root,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
-    run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
+    finalize_app_bundle_info_plist, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
+    reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
+    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
+    run_checked_cmd, run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
 };
 use crate::darwin_tools::build_swift_tool_path;
 use crate::expo_targets::{
@@ -616,6 +616,8 @@ fn compile_verify_and_install_bare_rn(
             target,
             !should_embed_js_bundle(options, target),
         )?;
+    } else {
+        finalize_app_bundle_info_plist(&built_app_path)?;
     }
     let (rpath_audit, fabric_audit) =
         verify_bare_rn_gates(app_root, &built_app_path, app_name, target)?;

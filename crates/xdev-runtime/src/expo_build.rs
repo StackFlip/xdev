@@ -43,14 +43,14 @@ use crate::build_common::{
     cache_app_path, cache_matches_live_metro_policy, cache_matches_sdk_version,
     cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
     compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
-    discover_configured_target, ensure_build_nofile_limit, has_xcbuilddata_dir,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator,
-    invalidate_stale_xcbuilddata, live_metro_default_url, lock_build, prepare_simulator_app_bundle,
-    prepend_swift_path, record_xcbuilddata_stamp, require_bundle, reset_generated,
-    resolve_build_root, resolve_default_packager_host, resolve_excluded_expo_modules,
-    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple,
-    verify_rpath_for_target, xtool_configuration_flag,
+    discover_configured_target, ensure_build_nofile_limit, finalize_app_bundle_info_plist,
+    has_binary_info_plist, has_xcbuilddata_dir, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
+    lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
+    require_bundle, reset_generated, resolve_build_root, resolve_default_packager_host,
+    resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
+    run_xtool_build_for_triple, verify_rpath_for_target, xtool_configuration_flag,
 };
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
@@ -371,6 +371,7 @@ fn expo_cache_matches(
     let embed_js = should_embed_js_bundle(options, target);
     let default_url = live_metro_default_url(options, target, packager_host);
     cache_matches_target(hit, build_dir, target)
+        && has_binary_info_plist(&hit.app_bundle_path)
         && cache_matches_live_metro_policy(&hit.app_bundle_path, embed_js, default_url.as_deref())
         && cache_matches_sdk_version(
             &hit.app_bundle_path,
@@ -1010,6 +1011,8 @@ fn verify_and_install_built_app(
             target,
             !should_embed_js_bundle(options, target),
         )?;
+    } else {
+        finalize_app_bundle_info_plist(&built_app_path)?;
     }
     let (rpath_audit, fabric_audit) =
         verify_expo_gates(app_root, &built_app_path, app_name, target)?;

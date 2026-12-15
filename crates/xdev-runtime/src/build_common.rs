@@ -25,7 +25,7 @@ use xdev_core::model::{
 };
 use xdev_core::overlay::{SafeOutputRoot, StagingDir, retry_interrupted};
 use xdev_core::pbxproj::{PbxProjectMetadata, read_pbxproj};
-use xdev_core::plist_util::patch_simulator_app_info_plist;
+use xdev_core::plist_util::{convert_info_plist_to_binary, patch_simulator_app_info_plist};
 use xdev_core::simctl::{ResolvedSimDevice, SimArch, SimFullInventory, resolve_sim_device};
 
 use crate::artifacts::ArtifactFetchPolicy;
@@ -217,6 +217,19 @@ pub(crate) fn live_metro_default_url(
 }
 
 const MAX_CACHE_INFO_PLIST_BYTES: u64 = 4 * 1024 * 1024;
+
+#[must_use]
+pub(crate) fn has_binary_info_plist(app_bundle_path: &Path) -> bool {
+    let plist_path = app_bundle_path.join("Info.plist");
+    if !is_regular_non_symlink_file(&plist_path, MAX_CACHE_INFO_PLIST_BYTES) {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(&plist_path) else {
+        return false;
+    };
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok() && magic == *b"bplist00"
+}
 
 fn read_cached_plist_string(app_bundle_path: &Path, key: &str) -> Option<String> {
     let plist_path = app_bundle_path.join("Info.plist");
@@ -522,6 +535,25 @@ pub fn prepare_simulator_app_bundle(
         root.write_if_changed(&plist_path, &patched)?;
     }
     let _sign_report = adhoc_sign_app_bundle(app_bundle_path, app_name, target.cputype())?;
+    Ok(())
+}
+
+/// Converts an assembled `.app` bundle's `Info.plist` into binary plist (`bplist00`) format
+/// inside `app_bundle_path`, matching Xcode's `INFOPLIST_OUTPUT_FORMAT = binary`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `Info.plist` escapes the bundle root, exceeds size limits, or fails
+/// plist parsing/serialization.
+pub fn finalize_app_bundle_info_plist(app_bundle_path: &Path) -> Result<(), XdevError> {
+    let root = SafeOutputRoot::open_or_create(app_bundle_path)?;
+    let plist_path = root.assert_contained(Path::new("Info.plist"))?;
+    let raw_plist = read_bounded_bytes(&plist_path, MAX_CACHE_INFO_PLIST_BYTES)
+        .map_err(|err| XdevError::io(&plist_path, &err))?;
+    let binary = convert_info_plist_to_binary(&raw_plist)?;
+    if binary != raw_plist {
+        root.write_if_changed(&plist_path, &binary)?;
+    }
     Ok(())
 }
 
@@ -2952,5 +2984,29 @@ mod tests {
 
         write_macho(18 << 16);
         assert!(!matches(Some("27.0"), true));
+    }
+
+    #[test]
+    fn finalize_app_bundle_info_plist_converts_xml_to_binary_and_preserves_metadata() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.expo.Payments</string>
+  <key>CFBundleExecutable</key><string>Demo</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        assert!(!has_binary_info_plist(&app_dir));
+        finalize_app_bundle_info_plist(&app_dir).unwrap();
+        assert!(has_binary_info_plist(&app_dir));
+
+        let (name, bundle_id) = read_prebuilt_bundle_metadata(&app_dir).unwrap();
+        assert_eq!(name, "Demo");
+        assert_eq!(bundle_id, "dev.expo.Payments");
     }
 }

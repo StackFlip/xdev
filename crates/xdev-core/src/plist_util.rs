@@ -354,7 +354,23 @@ pub fn patch_simulator_app_info_plist(
     if is_x86_64 {
         strip_arm64_device_capability(dict);
     }
-    encode_xml_plist(&value)
+    encode_binary_plist(&value)
+}
+
+/// Converts an XML or binary `Info.plist` dictionary into binary plist (`bplist00`) bytes.
+///
+/// Returns existing bytes unchanged when already formatted as `bplist00`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `raw_plist` exceeds [`INFO_PLIST_BYTES_MAX`], is malformed, has a
+/// non-dictionary root, or fails binary serialization.
+pub fn convert_info_plist_to_binary(raw_plist: &[u8]) -> Result<Vec<u8>, XdevError> {
+    let value = parse_plist_dict_value(raw_plist)?;
+    if raw_plist.starts_with(b"bplist00") {
+        return Ok(raw_plist.to_vec());
+    }
+    encode_binary_plist(&value)
 }
 
 fn strip_arm64_device_capability(dict: &mut Dictionary) {
@@ -373,6 +389,22 @@ fn strip_arm64_device_capability(dict: &mut Dictionary) {
     if remove_key {
         dict.remove("UIRequiredDeviceCapabilities");
     }
+}
+
+/// Serializes a `plist::Value` as binary plist (`bplist00`) bytes.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if binary plist serialization fails.
+pub fn encode_binary_plist(value: &Value) -> Result<Vec<u8>, XdevError> {
+    let mut out = Vec::new();
+    value.to_writer_binary(&mut out).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("failed serializing binary plist: {err}"),
+        )
+    })?;
+    Ok(out)
 }
 
 /// Serializes a `plist::Value` as formatted XML plist bytes ending with a newline.
@@ -582,6 +614,7 @@ mod tests {
   <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>armv7</string></array>
 </dict></plist>"#;
         let patched = patch_simulator_app_info_plist(input, true).unwrap();
+        assert!(patched.starts_with(b"bplist00"));
         let parsed = Value::from_reader(Cursor::new(&patched)).unwrap();
         let dict = parsed.as_dictionary().unwrap();
         assert_eq!(
@@ -651,5 +684,35 @@ mod tests {
             sim_dict.get("DTSDKName").and_then(Value::as_string),
             Some("iphonesimulator27.0")
         );
+    }
+
+    #[test]
+    fn converts_xml_info_plist_to_binary_and_is_idempotent() {
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.expo.Payments</string>
+  <key>CFBundleExecutable</key><string>BareExpo</string>
+</dict></plist>"#;
+
+        let binary = convert_info_plist_to_binary(xml).unwrap();
+        assert!(binary.starts_with(b"bplist00"));
+
+        let parsed = Value::from_reader(Cursor::new(&binary)).unwrap();
+        let dict = parsed.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("CFBundleIdentifier").and_then(Value::as_string),
+            Some("dev.expo.Payments")
+        );
+        assert_eq!(
+            dict.get("CFBundleExecutable").and_then(Value::as_string),
+            Some("BareExpo")
+        );
+
+        let second = convert_info_plist_to_binary(&binary).unwrap();
+        assert_eq!(second, binary);
+
+        let non_dict = b"<plist version=\"1.0\"><array><string>bad</string></array></plist>";
+        let err = convert_info_plist_to_binary(non_dict).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidManifest);
     }
 }

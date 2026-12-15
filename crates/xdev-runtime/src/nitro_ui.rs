@@ -25,10 +25,11 @@ use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
     cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
-    configured_subdir, copy_app_bundle_to, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
-    reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
-    run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
+    configured_subdir, copy_app_bundle_to, finalize_app_bundle_info_plist,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
+    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
+    resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
+    run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 
@@ -940,6 +941,8 @@ fn compile_and_install_nitro_app(
     }
     if target.is_simulator() {
         prepare_simulator_app_bundle(&built_app_path, app_name, target, false)?;
+    } else {
+        finalize_app_bundle_info_plist(&built_app_path)?;
     }
     let rpath_audit = verify_rpath_for_target(&built_app_path, app_name, target)?;
     let app_bundle_path = cache_app_path(build_dir, fingerprint, app_name)?;
