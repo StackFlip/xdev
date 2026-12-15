@@ -633,13 +633,18 @@ fn strip_cplusplus_guarded_blocks(contents: &str) -> Option<String> {
 /// exposed through a Swift bridging modulemap.
 #[must_use]
 pub fn is_swift_importable_objc_header(contents: &str) -> bool {
-    const CXX_MARKERS: [&str; 6] = [
+    const CXX_MARKERS: [&str; 11] = [
         "namespace ",
         "<react/",
         "#include <",
         "std::",
         "__cplusplus",
         "RCTViewComponentView",
+        "Spec.h\"",
+        "Spec.h>",
+        "<RCTRequired/",
+        "<RCTTypeSafety/",
+        "<ReactCommon/",
     ];
     let Some(stripped) = strip_cplusplus_guarded_blocks(contents) else {
         return false;
@@ -951,6 +956,12 @@ mod tests {
         ));
         assert!(!is_swift_importable_objc_header(
             "#ifdef __cplusplus\n@interface Unclosed : NSObject\n@end\n"
+        ));
+        assert!(!is_swift_importable_objc_header(
+            "#import \"RNBdReactNativeSpec/RNBdReactNativeSpec.h\"\n"
+        ));
+        assert!(!is_swift_importable_objc_header(
+            "#import <RCTRequired/RCTRequired.h>\n"
         ));
 
         let cleaned = clean_swiftinterface(concat!(

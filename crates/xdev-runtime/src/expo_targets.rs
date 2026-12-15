@@ -2496,13 +2496,13 @@ fn build_spm_swift_import_prefix(
     enabled_products: &[String],
     bridge: Option<&str>,
 ) -> String {
-    let mut imports = vec!["Foundation".to_owned(), "UIKit".to_owned()];
-    if is_expo_module {
-        if target_name != "ExpoModulesCore" {
-            imports.push("ExpoModulesCore".to_owned());
-        }
-    } else {
-        imports.push("React".to_owned());
+    let mut imports = vec![
+        "Foundation".to_owned(),
+        "UIKit".to_owned(),
+        "React".to_owned(),
+    ];
+    if is_expo_module && target_name != "ExpoModulesCore" {
+        imports.push("ExpoModulesCore".to_owned());
     }
     for local in local_deps {
         if !imports.contains(local) {
@@ -4952,12 +4952,11 @@ fn build_swift_import_header(
     let mut imports = vec![
         "import Foundation".to_owned(),
         "import UIKit".to_owned(),
-        if is_expo_module {
-            "import ExpoModulesCore".to_owned()
-        } else {
-            "import React".to_owned()
-        },
+        "import React".to_owned(),
     ];
+    if is_expo_module {
+        imports.push("import ExpoModulesCore".to_owned());
+    }
     for local in internal_deps {
         imports.push(format!("import {}", sanitize_module_ident(local)));
     }
@@ -10195,6 +10194,14 @@ let package = Package(
                 .iter()
                 .any(|p| p.contains("evil.git") || p.contains("UntrustedPod"))
         );
+        let staged_emoji = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Sources/EmojiPickerModule/ios/Emoji.swift"),
+        )
+        .unwrap();
+        assert!(staged_emoji.contains("import React\n"));
+        assert!(staged_emoji.contains("import ExpoModulesCore\n"));
     }
 
     #[test]
