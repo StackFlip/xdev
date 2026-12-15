@@ -2687,6 +2687,31 @@ fn c_target_requires_cplusplus(kind: &str, staged_headers: &[&Path]) -> bool {
                 .any(|hdr| header_requires_cplusplus(hdr)))
 }
 
+fn collect_top_level_header_names(
+    pkg_root: &Path,
+    roots: &[PathBuf],
+    multi_path: bool,
+    pub_prefix: Option<&str>,
+    files: &[PathBuf],
+) -> BTreeSet<String> {
+    let mut top_level = BTreeSet::new();
+    for path in files {
+        if !(has_ext(path, "h") || has_ext(path, "hpp")) {
+            continue;
+        }
+        let rel = relative_target_name(pkg_root, roots, multi_path, path);
+        let Some(pub_rel) = public_header_rel(&rel, pub_prefix) else {
+            continue;
+        };
+        if let Some(base) = path.file_name()
+            && pub_rel == Path::new(base)
+        {
+            top_level.insert(base.to_string_lossy().into_owned());
+        }
+    }
+    top_level
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "stages C/ObjC/C++ sources and public headers inside SafeOutputRoot"
@@ -2704,6 +2729,13 @@ fn stage_c_family_spm_files<'a>(
     let pub_prefix = public_headers_path
         .map(|s| s.trim_matches('/').replace('\\', "/"))
         .filter(|s| !s.is_empty() && s != ".");
+    let mut claimed_flat = collect_top_level_header_names(
+        pkg_root,
+        roots,
+        target.paths.is_some(),
+        pub_prefix.as_deref(),
+        files,
+    );
     let mut staged = StagedCFamilyFiles {
         header_dirs: BTreeSet::new(),
         public_sources: Vec::new(),
@@ -2725,8 +2757,8 @@ fn stage_c_family_spm_files<'a>(
                     path,
                     include_dir,
                     &pub_rel,
-                    &mut staged.include_links,
-                    &mut staged.modulemap_rels,
+                    &mut staged,
+                    &mut claimed_flat,
                 )?;
             }
         } else if is_c_family_source(path)
@@ -2756,24 +2788,28 @@ fn stage_public_header_links(
     src_path: &Path,
     include_dir: &Path,
     pub_rel: &Path,
-    include_links: &mut Vec<(PathBuf, PathBuf)>,
-    modulemap_rels: &mut BTreeSet<String>,
+    staged: &mut StagedCFamilyFiles<'_>,
+    claimed_flat: &mut BTreeSet<String>,
 ) -> Result<(), XdevError> {
-    include_links.push((src_path.to_path_buf(), pub_rel.to_path_buf()));
-    modulemap_rels.insert(pub_rel.to_string_lossy().replace('\\', "/"));
+    staged
+        .include_links
+        .push((src_path.to_path_buf(), pub_rel.to_path_buf()));
+    staged
+        .modulemap_rels
+        .insert(pub_rel.to_string_lossy().replace('\\', "/"));
     #[cfg(unix)]
     {
         app_root.link_readonly(src_path, &include_dir.join(pub_rel))?;
         if let Some(base) = src_path.file_name() {
-            let flat = include_dir.join(base);
-            if pub_rel != Path::new(base) && !flat.exists() {
-                app_root.link_readonly(src_path, &flat)?;
-                modulemap_rels.insert(base.to_string_lossy().into_owned());
+            let base_str = base.to_string_lossy().into_owned();
+            if pub_rel != Path::new(base) && claimed_flat.insert(base_str.clone()) {
+                app_root.link_readonly(src_path, &include_dir.join(base))?;
+                staged.modulemap_rels.insert(base_str);
             }
         }
     }
     #[cfg(not(unix))]
-    let _ = (app_root, include_dir);
+    let _ = (app_root, include_dir, claimed_flat);
     Ok(())
 }
 
@@ -2939,6 +2975,29 @@ enum CModuleMapMode {
 
 const OBJC_MODULE_PREFIX_HEADER: &str = "_XdevObjCPrefix.h";
 
+fn umbrella_headers_fingerprint_comment(use_dir_umbrella: bool, included_rels: &[&str]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if !use_dir_umbrella || included_rels.is_empty() {
+        return String::new();
+    }
+    let mut hasher = Sha256::new();
+    for rel in included_rels {
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+    }
+    let mut comment = String::from("// xdev-umbrella-headers: ");
+    for &b in hasher.finalize().iter().take(8) {
+        if let (Some(&hi), Some(&lo)) =
+            (HEX.get(usize::from(b >> 4)), HEX.get(usize::from(b & 0x0f)))
+        {
+            comment.push(char::from(hi));
+            comment.push(char::from(lo));
+        }
+    }
+    comment.push('\n');
+    comment
+}
+
 fn write_c_family_modulemap(
     app_root: &SafeOutputRoot,
     include_dir: &Path,
@@ -2948,25 +3007,30 @@ fn write_c_family_modulemap(
     modulemap_rels: &BTreeSet<String>,
 ) -> Result<Vec<PathBuf>, XdevError> {
     let mod_name = sanitize_module_ident(target_name);
-    let umbrella = if include_dir.join(format!("{target_name}.h")).exists() {
-        format!("header \"{target_name}.h\"")
-    } else {
+    let use_dir_umbrella = !include_dir.join(format!("{target_name}.h")).exists();
+    let umbrella = if use_dir_umbrella {
         "umbrella \".\"".to_owned()
+    } else {
+        format!("header \"{target_name}.h\"")
     };
     let mut excluded_entries = Vec::new();
+    let mut included_rels = Vec::new();
     for rel in modulemap_rels {
         let base = Path::new(rel)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(rel.as_str());
-        let matches = exclude_from_umbrella
+        if exclude_from_umbrella
             .iter()
-            .any(|pat| pat == base || pat == rel || matches_glob(rel, pat));
-        if matches {
+            .any(|pat| pat == base || pat == rel || matches_glob(rel, pat))
+        {
             excluded_entries.push(format!("  exclude header {rel:?}\n"));
+        } else {
+            included_rels.push(rel.as_str());
         }
     }
     let excluded_lines = excluded_entries.concat();
+    let fp = umbrella_headers_fingerprint_comment(use_dir_umbrella, &included_rels);
     let mut written = Vec::new();
     let body = match mode {
         CModuleMapMode::ObjC => {
@@ -2982,14 +3046,14 @@ fn write_c_family_modulemap(
                 prefix_body.as_bytes(),
             )?);
             format!(
-                "module {mod_name} {{\n  header {OBJC_MODULE_PREFIX_HEADER:?}\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
+                "{fp}module {mod_name} {{\n  header {OBJC_MODULE_PREFIX_HEADER:?}\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
             )
         }
         CModuleMapMode::Cxx => format!(
-            "module {mod_name} {{\n  requires cplusplus\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
+            "{fp}module {mod_name} {{\n  requires cplusplus\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
         ),
         CModuleMapMode::PlainC => {
-            format!("module {mod_name} {{\n  {umbrella}\n{excluded_lines}  export *\n}}\n")
+            format!("{fp}module {mod_name} {{\n  {umbrella}\n{excluded_lines}  export *\n}}\n")
         }
     };
     written
@@ -4868,6 +4932,7 @@ fn write_pod_cxx_modulemap(
             &mod_name,
             &cfg.target.headers,
         )?;
+        let header_rels: BTreeSet<String> = cfg.target.headers.iter().cloned().collect();
         if written.is_empty() {
             written = write_c_family_modulemap(
                 app_root,
@@ -4875,17 +4940,18 @@ fn write_pod_cxx_modulemap(
                 &cfg.target.name,
                 CModuleMapMode::ObjC,
                 &[],
-                &BTreeSet::new(),
+                &header_rels,
             )?;
         }
     } else {
+        let header_rels: BTreeSet<String> = cfg.target.headers.iter().cloned().collect();
         written = write_c_family_modulemap(
             app_root,
             include_dir,
             &cfg.target.name,
             CModuleMapMode::ObjC,
             &[],
-            &BTreeSet::new(),
+            &header_rels,
         )?;
     }
     let alias_dst = cfg.headers_dir.join(header_alias);
@@ -9241,6 +9307,97 @@ let package = Package(
         let cxx_mm = fs::read_to_string(cxx_inc.join("module.modulemap")).unwrap();
         assert!(cxx_mm.contains("requires cplusplus"));
         assert!(!cxx_mm.contains("_XdevObjCPrefix.h"));
+    }
+
+    #[test]
+    fn write_c_family_modulemap_fingerprints_umbrella_headers_deterministically() {
+        let dir = TempDir::new().unwrap();
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let inc = app_root.path().join("Sources/EXUpdates_ObjC/include");
+        let render = |excl: &[String], rels: &BTreeSet<String>| {
+            write_c_family_modulemap(
+                &app_root,
+                &inc,
+                "EXUpdates_ObjC",
+                CModuleMapMode::ObjC,
+                excl,
+                rels,
+            )
+            .unwrap();
+            fs::read_to_string(inc.join("module.modulemap")).unwrap()
+        };
+
+        let empty_mm = render(&[], &BTreeSet::new());
+        assert!(!empty_mm.contains("// xdev-umbrella-headers:"));
+
+        let two_headers = BTreeSet::from([
+            "EXDeferredRCTRootView.h".to_owned(),
+            "EXUpdatesBSPatch.h".to_owned(),
+        ]);
+        let mm_first = render(&[], &two_headers);
+        assert!(mm_first.contains("// xdev-umbrella-headers: "));
+        assert_ne!(mm_first, empty_mm);
+        assert_eq!(render(&[], &two_headers), mm_first);
+
+        let one_header = BTreeSet::from(["EXDeferredRCTRootView.h".to_owned()]);
+        let mm_removed = render(&[], &one_header);
+        assert!(mm_removed.contains("// xdev-umbrella-headers: "));
+        assert_ne!(mm_removed, mm_first);
+
+        let mm_excluded = render(&["EXUpdatesBSPatch.h".to_owned()], &two_headers);
+        assert_eq!(mm_excluded.lines().next(), mm_removed.lines().next());
+        assert_ne!(mm_excluded, mm_first);
+    }
+
+    #[test]
+    fn stage_c_family_spm_files_preserves_flat_aliases_across_warm_runs() {
+        let dir = TempDir::new().unwrap();
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let inc = app_root.path().join("Sources/EXUpdates_ObjC/include");
+        let pkg_root = dir.path().join("pkg");
+        let root_dir = pkg_root.join("ios/EXUpdatesObjC");
+        let nested_hdr = root_dir.join("include/EXUpdates/EXDeferredRCTRootView.h");
+        fs::create_dir_all(nested_hdr.parent().unwrap()).unwrap();
+        fs::write(
+            &nested_hdr,
+            "@interface EXDeferredRCTRootView : NSObject @end\n",
+        )
+        .unwrap();
+        let target: SpmTarget = serde_json::from_str(
+            r#"{"type":"objc","name":"EXUpdates_ObjC","path":"ios/EXUpdatesObjC"}"#,
+        )
+        .unwrap();
+        let roots = vec![root_dir];
+        let files = vec![nested_hdr];
+        let src_target = app_root.path().join("Sources/EXUpdates_ObjC");
+        let run1 = stage_c_family_spm_files(
+            &app_root,
+            &pkg_root,
+            &roots,
+            &target,
+            None,
+            &files,
+            &src_target,
+            &inc,
+        )
+        .unwrap();
+        let run2 = stage_c_family_spm_files(
+            &app_root,
+            &pkg_root,
+            &roots,
+            &target,
+            None,
+            &files,
+            &src_target,
+            &inc,
+        )
+        .unwrap();
+        assert_eq!(run1.modulemap_rels, run2.modulemap_rels);
+        assert!(run1.modulemap_rels.contains("EXDeferredRCTRootView.h"));
+        assert!(
+            run1.modulemap_rels
+                .contains("include/EXUpdates/EXDeferredRCTRootView.h")
+        );
     }
 
     #[test]
