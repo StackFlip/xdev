@@ -2424,20 +2424,7 @@ fn emit_swift_spm_target(
         bridge.as_deref(),
     );
 
-    for path in files {
-        if !has_ext(path, "swift")
-            || !matches_target_pattern(roots, path, target.pattern.as_deref())
-        {
-            continue;
-        }
-        let rel = relative_target_name(pkg_root, roots, target.paths.is_some(), path);
-        let raw = fs::read_to_string(path).map_err(|err| XdevError::io(path, &err))?;
-        let adapted = adapt_swift_future_ios_availability(&raw, ctx.darwin_sdk_version);
-        ctx.app_root.write_if_changed(
-            &source_target.join(rel),
-            format!("{prefix}{adapted}").as_bytes(),
-        )?;
-    }
+    stage_spm_swift_sources(ctx, &bridge_inputs, &source_target, &prefix)?;
 
     let resources_clause =
         stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, resources)?;
@@ -2455,6 +2442,51 @@ fn emit_swift_spm_target(
         render_linker_settings(&target.linked_frameworks, &target.linked_libraries, false),
     ));
     Ok(())
+}
+
+fn is_swift_manifest_file(path: &Path) -> bool {
+    has_ext(path, "swift")
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "Package.swift" || n.starts_with("Package@swift-"))
+}
+
+fn stage_spm_swift_sources(
+    ctx: &BuildContext<'_>,
+    inputs: &SpmBridgeInputs<'_>,
+    source_target: &Path,
+    prefix: &str,
+) -> Result<(), XdevError> {
+    let mut expected_files = BTreeSet::new();
+    for path in inputs.files {
+        if !has_ext(path, "swift")
+            || is_swift_manifest_file(path)
+            || !matches_target_pattern(inputs.roots, path, inputs.target.pattern.as_deref())
+        {
+            continue;
+        }
+        let rel = relative_target_name(
+            inputs.pkg_root,
+            inputs.roots,
+            inputs.target.paths.is_some(),
+            path,
+        );
+        let raw = fs::read_to_string(path).map_err(|err| XdevError::io(path, &err))?;
+        let adapted = adapt_swift_future_ios_availability(&raw, ctx.darwin_sdk_version);
+        let written = ctx.app_root.write_if_changed(
+            &source_target.join(rel),
+            format!("{prefix}{adapted}").as_bytes(),
+        )?;
+        expected_files.insert(written);
+    }
+    prune_stale_staged_entries(
+        ctx.app_root,
+        source_target,
+        &expected_files,
+        false,
+        &["_XdevResources"],
+    )
 }
 
 fn build_spm_swift_import_prefix(
@@ -4714,6 +4746,9 @@ fn emit_podspec_swift_target(
     );
     let mut expected_files = BTreeSet::new();
     for rel in &target.sources {
+        if is_swift_manifest_file(Path::new(rel)) {
+            continue;
+        }
         let src = spec_base.join(rel);
         let raw = fs::read_to_string(&src).map_err(|err| XdevError::io(&src, &err))?;
         let adapted = adapt_swift_future_ios_availability(&raw, ctx.darwin_sdk_version);
@@ -10271,5 +10306,46 @@ let package = Package(
         )
         .unwrap();
         assert!(staged.contains("import KeyboardControllerObjC"));
+    }
+
+    #[test]
+    fn spm_swift_target_skips_package_manifests_and_prunes_stale_files() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = h.project_dir.join("node_modules/react-native-pager-view");
+        let ios = pkg.join("ios");
+        fs::create_dir_all(&ios).unwrap();
+        for (name, body) in [
+            ("PagerView.swift", "struct PagerView {}\n"),
+            ("Package.swift", "import PackageDescription\n"),
+            ("Package@swift-6.0.swift", "import PackageDescription\n"),
+        ] {
+            fs::write(ios.join(name), body).unwrap();
+        }
+        let target: SpmTarget = serde_json::from_value(serde_json::json!({
+            "name": "RNCPagerViewSwift",
+            "type": "swift",
+            "path": "ios"
+        }))
+        .unwrap();
+        let source_target = h.app_root.path().join("Sources/RNCPagerViewSwift");
+        h.app_root
+            .write_if_changed(&source_target.join("Package.swift"), b"stale")
+            .unwrap();
+        let ctx = h.ctx();
+        let files = vec![
+            ios.join("PagerView.swift"),
+            ios.join("Package.swift"),
+            ios.join("Package@swift-6.0.swift"),
+        ];
+        let inputs = SpmBridgeInputs {
+            pkg_root: &pkg,
+            roots: &[ios],
+            target: &target,
+            files: &files,
+        };
+        stage_spm_swift_sources(&ctx, &inputs, &source_target, "import Foundation\n").unwrap();
+        assert!(source_target.join("PagerView.swift").is_file());
+        assert!(!source_target.join("Package.swift").exists());
+        assert!(!source_target.join("Package@swift-6.0.swift").exists());
     }
 }
