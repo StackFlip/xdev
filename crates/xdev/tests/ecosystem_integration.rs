@@ -130,7 +130,9 @@ mod tests {
         cmds.extend_from_slice(&0x32_u32.to_le_bytes()); // LC_BUILD_VERSION
         cmds.extend_from_slice(&24_u32.to_le_bytes());
         cmds.extend_from_slice(&platform.to_le_bytes());
-        cmds.extend_from_slice(&[0u8; 12]);
+        cmds.extend_from_slice(&(15_u32 << 16).to_le_bytes()); // minos 15.0
+        cmds.extend_from_slice(&(27_u32 << 16).to_le_bytes()); // sdk 27.0
+        cmds.extend_from_slice(&0_u32.to_le_bytes()); // ntools
 
         let mut out = Vec::with_capacity(4096 + 64);
         out.extend_from_slice(&0xfeed_facf_u32.to_le_bytes());
@@ -649,8 +651,8 @@ mod tests {
             .get_mut(20..24)
             .unwrap()
             .copy_from_slice(&24_u32.to_le_bytes());
-        for word in [0x32_u32, 24, 2, 0, 0, 0] {
-            // LC_BUILD_VERSION for iOS
+        for word in [0x32_u32, 24, 2, 15 << 16, 27 << 16, 0] {
+            // LC_BUILD_VERSION for iOS (minos 15.0, sdk 27.0)
             device.extend_from_slice(&word.to_le_bytes());
         }
         fs::write(&env.macho_fixture, device).unwrap();

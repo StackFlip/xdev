@@ -49,6 +49,9 @@ pub struct MachOInspection {
     pub cputype: u32,
     /// Target platform encoded by `LC_BUILD_VERSION` (`ios_device`, `ios_simulator`, `macos`).
     pub platform: Option<String>,
+    /// SDK version encoded by `LC_BUILD_VERSION` (for example `"27.0"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<String>,
     /// True when `LC_CODE_SIGNATURE` is present with non-zero signature payload size.
     pub has_code_signature: bool,
     /// Dynamic libraries required by `LC_LOAD_DYLIB` and `LC_REEXPORT_DYLIB`.
@@ -68,6 +71,9 @@ pub struct MachOInspection {
 pub struct RpathAuditReport {
     /// Platform reported by the main app binary's `LC_BUILD_VERSION`.
     pub platform: Option<String>,
+    /// SDK version reported by the main app binary's `LC_BUILD_VERSION` (for example `"27.0"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sdk_version: Option<String>,
     /// Number of Mach-O binaries inspected (app executable + embedded frameworks).
     pub binaries_checked: usize,
     /// Missing `@rpath/...` dependencies or missing `LC_RPATH` entries that would abort in `dyld`.
@@ -155,6 +161,7 @@ pub fn verify_app_rpath_for_cpu(
     let (binaries, canonical_fws) = bundle_binaries(app_bundle_dir, executable_name)?;
     let frameworks_dir = app_bundle_dir.join("Frameworks");
     let mut platform = None;
+    let mut sdk_version = None;
     let mut main_cputype = requested_cpu;
     let mut main_has_frameworks_rpath = false;
     let mut missing = Vec::new();
@@ -183,6 +190,7 @@ pub fn verify_app_rpath_for_cpu(
         let own_usable_rpath = has_frameworks_rpath(&info.rpaths, is_main);
         if is_main {
             platform.clone_from(&info.platform);
+            sdk_version.clone_from(&info.sdk_version);
             main_cputype = Some(info.cputype);
             main_has_frameworks_rpath = own_usable_rpath;
         } else if let (Some(expected), Some(actual)) = (&platform, &info.platform)
@@ -213,6 +221,7 @@ pub fn verify_app_rpath_for_cpu(
 
     Ok(RpathAuditReport {
         platform,
+        sdk_version,
         binaries_checked: binaries.len(),
         missing_libraries: missing,
     })
@@ -566,13 +575,7 @@ fn parse_load_commands(
                 }
             }
             LC_BUILD_VERSION if cmd_slice.len() >= 12 => {
-                let plat = read_le_u32(cmd_slice, 8)?;
-                inspection.platform = Some(match plat {
-                    2 => "ios_device".to_owned(),
-                    7 => "ios_simulator".to_owned(),
-                    1 => "macos".to_owned(),
-                    other => format!("platform_{other}"),
-                });
+                parse_build_version_command(cmd_slice, inspection)?;
             }
             LC_SYMTAB if cmd_slice.len() >= 24 => {
                 *symtab_cmd = Some((
@@ -585,6 +588,37 @@ fn parse_load_commands(
             _ => {}
         }
         cursor = cursor.saturating_add(cmdsize);
+    }
+    Ok(())
+}
+
+fn format_macho_packed_version(word: u32) -> String {
+    let major = word >> 16;
+    let minor = (word >> 8) & 0xff;
+    let patch = word & 0xff;
+    if patch == 0 {
+        format!("{major}.{minor}")
+    } else {
+        format!("{major}.{minor}.{patch}")
+    }
+}
+
+fn parse_build_version_command(
+    cmd_slice: &[u8],
+    inspection: &mut MachOInspection,
+) -> Result<(), XdevError> {
+    let plat = read_le_u32(cmd_slice, 8)?;
+    inspection.platform = Some(match plat {
+        2 => "ios_device".to_owned(),
+        7 => "ios_simulator".to_owned(),
+        1 => "macos".to_owned(),
+        other => format!("platform_{other}"),
+    });
+    if cmd_slice.len() >= 20 {
+        let sdk_word = read_le_u32(cmd_slice, 16)?;
+        if sdk_word > 0 {
+            inspection.sdk_version = Some(format_macho_packed_version(sdk_word));
+        }
     }
     Ok(())
 }
@@ -1154,6 +1188,41 @@ mod tests {
         assert_eq!(
             inspect_macho_file(&bogus, false).unwrap_err().code(),
             ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn parses_lc_build_version_sdk_version() {
+        let dir = TempDir::new().unwrap();
+        let mut bytes = build_synthetic_macho_with_opts(&[], &[], &[], Some(2), None);
+        // Zero sdk slot yields `None`.
+        let p_zero = dir.path().join("zero");
+        fs::write(&p_zero, &bytes).unwrap();
+        assert_eq!(
+            inspect_macho_file(&p_zero, false).unwrap().sdk_version,
+            None
+        );
+
+        // Patch packed sdk field inside the single LC_BUILD_VERSION load command (header=32).
+        let sdk_offset = 32 + 16;
+        let sdk_27_0: u32 = 27 << 16;
+        bytes[sdk_offset..sdk_offset + 4].copy_from_slice(&sdk_27_0.to_le_bytes());
+        let p_27 = dir.path().join("sdk27");
+        fs::write(&p_27, &bytes).unwrap();
+        let info_27 = inspect_macho_file(&p_27, false).unwrap();
+        assert_eq!(info_27.platform.as_deref(), Some("ios_device"));
+        assert_eq!(info_27.sdk_version.as_deref(), Some("27.0"));
+
+        let sdk_26_2_1: u32 = (26 << 16) | (2 << 8) | 1;
+        bytes[sdk_offset..sdk_offset + 4].copy_from_slice(&sdk_26_2_1.to_le_bytes());
+        let p_26 = dir.path().join("sdk26");
+        fs::write(&p_26, &bytes).unwrap();
+        assert_eq!(
+            inspect_macho_file(&p_26, false)
+                .unwrap()
+                .sdk_version
+                .as_deref(),
+            Some("26.2.1")
         );
     }
 }

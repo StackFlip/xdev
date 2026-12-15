@@ -137,6 +137,70 @@ pub fn prepare_ios_info_plist_with_launch_storyboard(
     encode_xml_plist(&value)
 }
 
+fn parse_plist_dict_value(raw_plist: &[u8]) -> Result<Value, XdevError> {
+    if raw_plist.len() > INFO_PLIST_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("Info.plist exceeds {INFO_PLIST_BYTES_MAX} bytes"),
+        ));
+    }
+    let value = Value::from_reader(Cursor::new(raw_plist)).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("failed parsing Info.plist: {err}"),
+        )
+    })?;
+    if value.as_dictionary().is_none() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "Info.plist root must be a dictionary",
+        ));
+    }
+    Ok(value)
+}
+
+/// Stamps `DTPlatformName`, `DTPlatformVersion`, and `DTSDKName` onto an XML or binary iOS
+/// `Info.plist` when `sdk_version` is non-empty, matching Xcode's SDK metadata.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `raw_plist` exceeds [`INFO_PLIST_BYTES_MAX`] or fails plist parsing.
+pub fn stamp_ios_sdk_info_plist(
+    raw_plist: &[u8],
+    sdk_version: &str,
+    is_simulator: bool,
+) -> Result<Vec<u8>, XdevError> {
+    let trimmed = sdk_version.trim();
+    if trimmed.is_empty() {
+        return Ok(raw_plist.to_vec());
+    }
+    let mut value = parse_plist_dict_value(raw_plist)?;
+    let Some(dict) = value.as_dictionary_mut() else {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "Info.plist root must be a dictionary",
+        ));
+    };
+    let platform_name = if is_simulator {
+        "iphonesimulator"
+    } else {
+        "iphoneos"
+    };
+    dict.insert(
+        "DTPlatformName".to_owned(),
+        Value::String(platform_name.to_owned()),
+    );
+    dict.insert(
+        "DTPlatformVersion".to_owned(),
+        Value::String(trimmed.to_owned()),
+    );
+    dict.insert(
+        "DTSDKName".to_owned(),
+        Value::String(format!("{platform_name}{trimmed}")),
+    );
+    encode_xml_plist(&value)
+}
+
 /// Builds a minimal XML `Info.plist` for resource bundles (`BNDL`) or frameworks (`FMWK`).
 ///
 /// # Errors
@@ -542,5 +606,50 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(caps_arm.len(), 2);
+    }
+
+    #[test]
+    fn stamps_ios_sdk_info_plist_metadata_for_device_and_simulator() {
+        let input = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>T3Code</string>
+</dict></plist>"#;
+
+        assert_eq!(
+            stamp_ios_sdk_info_plist(input, "   ", false).unwrap(),
+            input
+        );
+
+        let dev_bytes = stamp_ios_sdk_info_plist(input, "27.0", false).unwrap();
+        let dev_doc = Value::from_reader(Cursor::new(&dev_bytes)).unwrap();
+        let dev_dict = dev_doc.as_dictionary().unwrap();
+        assert_eq!(
+            dev_dict.get("DTPlatformName").and_then(Value::as_string),
+            Some("iphoneos")
+        );
+        assert_eq!(
+            dev_dict.get("DTPlatformVersion").and_then(Value::as_string),
+            Some("27.0")
+        );
+        assert_eq!(
+            dev_dict.get("DTSDKName").and_then(Value::as_string),
+            Some("iphoneos27.0")
+        );
+
+        let sim_bytes = stamp_ios_sdk_info_plist(input, "27.0", true).unwrap();
+        let sim_doc = Value::from_reader(Cursor::new(&sim_bytes)).unwrap();
+        let sim_dict = sim_doc.as_dictionary().unwrap();
+        assert_eq!(
+            sim_dict.get("DTPlatformName").and_then(Value::as_string),
+            Some("iphonesimulator")
+        );
+        assert_eq!(
+            sim_dict.get("DTPlatformVersion").and_then(Value::as_string),
+            Some("27.0")
+        );
+        assert_eq!(
+            sim_dict.get("DTSDKName").and_then(Value::as_string),
+            Some("iphonesimulator27.0")
+        );
     }
 }

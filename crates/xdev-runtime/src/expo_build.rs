@@ -40,16 +40,17 @@ use crate::artifacts::{
 pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
-    cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
-    can_reuse_native_build_cache, capture_checked_cmd, compute_xcbuilddata_stamp,
-    configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
-    ensure_build_nofile_limit, has_xcbuilddata_dir, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
-    lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
-    require_bundle, reset_generated, resolve_build_root, resolve_default_packager_host,
-    resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
-    run_xtool_build_for_triple, verify_rpath_for_target, xtool_configuration_flag,
+    cache_app_path, cache_matches_live_metro_policy, cache_matches_sdk_version,
+    cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
+    compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
+    discover_configured_target, ensure_build_nofile_limit, has_xcbuilddata_dir,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator,
+    invalidate_stale_xcbuilddata, live_metro_default_url, lock_build, prepare_simulator_app_bundle,
+    prepend_swift_path, record_xcbuilddata_stamp, require_bundle, reset_generated,
+    resolve_build_root, resolve_default_packager_host, resolve_excluded_expo_modules,
+    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple,
+    verify_rpath_for_target, xtool_configuration_flag,
 };
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
@@ -121,6 +122,18 @@ pub fn run_linux_expo_build(
     run_linux_expo_build_with_hook(options, probe, env, None)
 }
 
+fn build_expo_toolchain(probe: &ToolchainProbe) -> Result<ExpoToolchain<'_>, XdevError> {
+    let (swift_bin, swift_cpp_inc, xtool_bin, node_bin, sdk) = require_linux_toolchain(probe)?;
+    Ok(ExpoToolchain {
+        swift_bin,
+        swift_cpp_inc,
+        xtool_bin,
+        node_bin,
+        ruby_bin: probe.ruby_bin.as_deref(),
+        sdk,
+    })
+}
+
 /// Runs the Stage 1 Linux Expo native build pipeline and invokes `before_launch` after
 /// installation completes and strictly before launching the app.
 ///
@@ -134,20 +147,12 @@ pub fn run_linux_expo_build_with_hook(
     env: &EnvSnapshot,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
-    let (swift_bin, swift_cpp_inc, xtool_bin, node_bin, sdk) = require_linux_toolchain(probe)?;
-    let tc = ExpoToolchain {
-        swift_bin,
-        swift_cpp_inc,
-        xtool_bin,
-        node_bin,
-        ruby_bin: probe.ruby_bin.as_deref(),
-        sdk,
-    };
+    let tc = build_expo_toolchain(probe)?;
     let (build_root, cache_dir, frameworks_dir, fp_cache_path) =
         open_expo_build_dirs(&options.project_dir, env)?;
     let (expo_root, rn_root, autolinking_root) =
-        resolve_expo_and_rn_roots(node_bin, &options.project_dir)?;
-    ensure_ios_prebuild(node_bin, &options.project_dir, &expo_root)?;
+        resolve_expo_and_rn_roots(tc.node_bin, &options.project_dir)?;
+    ensure_ios_prebuild(tc.node_bin, &options.project_dir, &expo_root)?;
 
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
@@ -165,6 +170,7 @@ pub fn run_linux_expo_build_with_hook(
     let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
     let need_signed_cache = should_install && !target.is_simulator();
+    let expected_sdk = tc.sdk.sdk_version.as_str();
     if can_reuse_native_build_cache(options)
         && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
         && expo_cache_matches(
@@ -173,6 +179,7 @@ pub fn run_linux_expo_build_with_hook(
             options,
             target,
             packager_host.as_deref(),
+            Some(expected_sdk),
         )
     {
         return reuse_cached_expo_build(
@@ -180,8 +187,8 @@ pub fn run_linux_expo_build_with_hook(
             hit,
             target,
             sim_install.as_ref(),
-            xtool_bin,
-            swift_bin,
+            tc.xtool_bin,
+            tc.swift_bin,
             env,
             before_launch,
         );
@@ -359,11 +366,19 @@ fn expo_cache_matches(
     options: &RunIosOptions,
     target: LinuxBuildTarget,
     packager_host: Option<&str>,
+    expected_sdk_version: Option<&str>,
 ) -> bool {
     let embed_js = should_embed_js_bundle(options, target);
     let default_url = live_metro_default_url(options, target, packager_host);
     cache_matches_target(hit, build_dir, target)
         && cache_matches_live_metro_policy(&hit.app_bundle_path, embed_js, default_url.as_deref())
+        && cache_matches_sdk_version(
+            &hit.app_bundle_path,
+            &hit.app_name,
+            target,
+            expected_sdk_version,
+            true,
+        )
 }
 
 #[expect(
@@ -583,6 +598,7 @@ fn assemble_and_compile_app(
         tc.node_bin,
         target,
         packager_host,
+        &tc.sdk.sdk_version,
     )?;
 
     let swift_path_env = compile_expo_with_xtool(
@@ -656,6 +672,7 @@ fn stage_all_expo_manifests(
     node_bin: &Path,
     target: LinuxBuildTarget,
     packager_host: Option<&str>,
+    sdk_version: &str,
 ) -> Result<(), XdevError> {
     copy_app_swift_sources(
         app_root,
@@ -684,6 +701,7 @@ fn stage_all_expo_manifests(
             packager_host,
             is_simulator: target.is_simulator(),
             embed_js_bundle: should_embed_js_bundle(options, target),
+            sdk_version: Some(sdk_version),
         },
     )?;
     append_staged_pod_resource_bundles(

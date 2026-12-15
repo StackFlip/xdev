@@ -218,6 +218,19 @@ pub(crate) fn live_metro_default_url(
 
 const MAX_CACHE_INFO_PLIST_BYTES: u64 = 4 * 1024 * 1024;
 
+fn read_cached_plist_string(app_bundle_path: &Path, key: &str) -> Option<String> {
+    let plist_path = app_bundle_path.join("Info.plist");
+    if !is_regular_non_symlink_file(&plist_path, MAX_CACHE_INFO_PLIST_BYTES) {
+        return None;
+    }
+    let bytes = read_bounded_bytes(&plist_path, MAX_CACHE_INFO_PLIST_BYTES).ok()?;
+    let val = plist::from_bytes::<Value>(&bytes).ok()?;
+    val.as_dictionary()?
+        .get(key)
+        .and_then(Value::as_string)
+        .map(str::to_owned)
+}
+
 #[must_use]
 pub(crate) fn cache_matches_live_metro_policy(
     app_bundle_path: &Path,
@@ -233,20 +246,48 @@ pub(crate) fn cache_matches_live_metro_policy(
     let Some(expected_url) = expected_default_launcher_url else {
         return true;
     };
-    let plist_path = app_bundle_path.join("Info.plist");
-    if !is_regular_non_symlink_file(&plist_path, MAX_CACHE_INFO_PLIST_BYTES) {
+    read_cached_plist_string(app_bundle_path, "DEV_CLIENT_DEFAULT_LAUNCHER_URL").as_deref()
+        == Some(expected_url)
+}
+
+fn parse_sdk_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = match parts.next() {
+        Some(m) => m.parse::<u32>().ok()?,
+        None => 0,
+    };
+    Some((major, minor))
+}
+
+#[must_use]
+pub(crate) fn cache_matches_sdk_version(
+    app_bundle_path: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+    expected_sdk_version: Option<&str>,
+    require_plist_sdk: bool,
+) -> bool {
+    let Some(expected) = expected_sdk_version.and_then(parse_sdk_major_minor) else {
+        return true;
+    };
+    let Ok(rpath) = verify_rpath_for_target(app_bundle_path, app_name, target) else {
+        return false;
+    };
+    if rpath.sdk_version.as_deref().and_then(parse_sdk_major_minor) != Some(expected) {
         return false;
     }
-    let Ok(bytes) = read_bounded_bytes(&plist_path, MAX_CACHE_INFO_PLIST_BYTES) else {
-        return false;
-    };
-    let Ok(val) = plist::from_bytes::<Value>(&bytes) else {
-        return false;
-    };
-    val.as_dictionary()
-        .and_then(|dict| dict.get("DEV_CLIENT_DEFAULT_LAUNCHER_URL"))
-        .and_then(Value::as_string)
-        == Some(expected_url)
+    if !require_plist_sdk {
+        return true;
+    }
+    read_cached_plist_string(app_bundle_path, "DTPlatformVersion")
+        .as_deref()
+        .and_then(parse_sdk_major_minor)
+        == Some(expected)
 }
 
 /// Resolves the target Apple build slice (`DeviceArm64`, `SimulatorX86_64`, or `SimulatorArm64`)
@@ -978,7 +1019,7 @@ pub(crate) fn compute_xcbuilddata_stamp(
     triple: Option<&str>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"xdev-xcbuilddata-v1\0");
+    hasher.update(b"xdev-xcbuilddata-v2\0");
     hasher.update(swift_path.as_bytes());
     hasher.update(b"\0");
     hasher.update(cfg.as_bytes());
@@ -995,7 +1036,7 @@ pub(crate) fn compute_xcbuilddata_stamp(
         }
     }
     let digest = hasher.finalize();
-    format!("v1:{digest:x}\n")
+    format!("v2:{digest:x}\n")
 }
 
 /// Returns `true` when `<pkg_dir>/.build/out/Intermediates.noindex/XCBuildData` exists as a
@@ -2851,5 +2892,65 @@ mod tests {
             lines[2],
             "launch -- XTL-67Y3DWNY2B.com.example.Demo --initialUrl http://192.168.10.210:8081"
         );
+    }
+
+    #[test]
+    fn cache_matches_sdk_version_validates_macho_sdk_and_plist() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let write_macho = |sdk_word: u32| {
+            let header: Vec<u8> = [
+                0xfeed_facf,
+                CPU_TYPE_ARM64,
+                0,
+                2,
+                1,
+                24,
+                0,
+                0,
+                0x32,
+                24,
+                2,
+                18 << 16,
+                sdk_word,
+                0,
+            ]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+            fs::write(app_dir.join("Demo"), header).unwrap();
+        };
+
+        write_macho(27 << 16);
+        let plist_path = app_dir.join("Info.plist");
+        fs::write(
+            &plist_path,
+            "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Demo</string></dict></plist>",
+        )
+        .unwrap();
+
+        let matches = |ver, require_plist| {
+            cache_matches_sdk_version(
+                &app_dir,
+                "Demo",
+                LinuxBuildTarget::DeviceArm64,
+                ver,
+                require_plist,
+            )
+        };
+        assert!(matches(None, true));
+        assert!(matches(Some("27.0"), false));
+        assert!(!matches(Some("27.0"), true));
+
+        fs::write(
+            &plist_path,
+            "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>Demo</string><key>DTPlatformVersion</key><string>27.0</string></dict></plist>",
+        )
+        .unwrap();
+        assert!(matches(Some("27.0"), true));
+
+        write_macho(18 << 16);
+        assert!(!matches(Some("27.0"), true));
     }
 }

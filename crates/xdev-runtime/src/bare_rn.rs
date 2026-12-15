@@ -25,7 +25,7 @@ use xdev_core::overlay::{
     SafeOutputRoot, prepare_react_header_bridge, relative_path,
     render_app_package_swift_with_linker_flags, render_xtool_yml, write_swift_interop_headers,
 };
-use xdev_core::plist_util::prepare_ios_info_plist;
+use xdev_core::plist_util::{prepare_ios_info_plist, stamp_ios_sdk_info_plist};
 
 use crate::artifacts::{
     fetch_maven_artifact_set, maven_artifact_urls_with_base, resolve_hermes_version,
@@ -33,13 +33,14 @@ use crate::artifacts::{
 };
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
-    cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
-    can_reuse_native_build_cache, capture_checked_cmd, configured_subdir, copy_app_bundle_to,
-    copy_root_swift_if_needed, discover_configured_target, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
-    reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
-    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
-    run_checked_cmd, run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
+    cache_app_path, cache_matches_live_metro_policy, cache_matches_sdk_version,
+    cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd, configured_subdir,
+    copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
+    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
+    resolve_default_packager_host, resolve_linux_build_target, resolve_node_package_root,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
+    run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
 };
 use crate::darwin_tools::build_swift_tool_path;
 use crate::expo_targets::{
@@ -181,6 +182,18 @@ pub fn run_linux_bare_rn_build(
     run_linux_bare_rn_build_with_hook(options, probe, env, None)
 }
 
+fn open_bare_rn_build_dirs(
+    project_dir: &Path,
+    env: &EnvSnapshot,
+) -> Result<(SafeOutputRoot, PathBuf, PathBuf, PathBuf), XdevError> {
+    let build_dir = resolve_build_root(project_dir, env);
+    let build_root = SafeOutputRoot::open_or_create(&build_dir)?;
+    let cache_dir = resolve_shared_cache_dir(env, build_root.path());
+    let frameworks_dir = resolve_shared_frameworks_dir(env, build_root.path());
+    let fp_cache_path = build_root.path().join("fingerprint-cache.json");
+    Ok((build_root, cache_dir, frameworks_dir, fp_cache_path))
+}
+
 /// Runs the Stage 3 Linux bare RN build and invokes `before_launch` right before app launch.
 ///
 /// # Errors
@@ -194,12 +207,8 @@ pub fn run_linux_bare_rn_build_with_hook(
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     let (swift_bin, swift_cpp_inc, xtool_bin, node_bin) = require_bare_rn_tools(probe)?;
-    let build_dir = resolve_build_root(&options.project_dir, env);
-    let build_root = SafeOutputRoot::open_or_create(&build_dir)?;
-    let cache_dir = resolve_shared_cache_dir(env, build_root.path());
-    let frameworks_dir = resolve_shared_frameworks_dir(env, build_root.path());
-    let fp_cache_path = build_root.path().join("fingerprint-cache.json");
-
+    let (build_root, cache_dir, frameworks_dir, fp_cache_path) =
+        open_bare_rn_build_dirs(&options.project_dir, env)?;
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
     let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
@@ -213,21 +222,20 @@ pub fn run_linux_bare_rn_build_with_hook(
     )?;
     let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
+    let sdk_root = probe.darwin_sdk.as_ref().map(|s| s.bundle_root.as_path());
+    let sdk_ver = probe.darwin_sdk.as_ref().map(|s| s.sdk_version.as_str());
     let swift_path = build_swift_tool_path(
         &build_root,
         swift_bin,
         &env.path,
         env.xdev_exe.as_deref(),
-        probe
-            .darwin_sdk
-            .as_ref()
-            .map(|sdk| sdk.bundle_root.as_path()),
+        sdk_root,
     )?;
     let need_signed_cache = should_install && !target.is_simulator();
 
     if can_reuse_native_build_cache(options)
         && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
-        && bare_rn_cache_matches(hit, build_root.path(), options, target)
+        && bare_rn_cache_matches(hit, build_root.path(), options, target, sdk_ver)
     {
         return reuse_cached_bare_rn_build(
             options,
@@ -256,10 +264,7 @@ pub fn run_linux_bare_rn_build_with_hook(
         swift_cpp_inc,
         xtool_bin,
         probe.ruby_bin.as_deref(),
-        probe
-            .darwin_sdk
-            .as_ref()
-            .map(|sdk| sdk.sdk_version.as_str()),
+        sdk_ver,
         &node_bin,
         &swift_path,
         should_install,
@@ -272,12 +277,20 @@ fn bare_rn_cache_matches(
     build_dir: &Path,
     options: &RunIosOptions,
     target: LinuxBuildTarget,
+    expected_sdk_version: Option<&str>,
 ) -> bool {
     cache_matches_target(hit, build_dir, target)
         && cache_matches_live_metro_policy(
             &hit.app_bundle_path,
             should_embed_js_bundle(options, target),
             None,
+        )
+        && cache_matches_sdk_version(
+            &hit.app_bundle_path,
+            &hit.app_name,
+            target,
+            expected_sdk_version,
+            true,
         )
 }
 
@@ -521,6 +534,8 @@ fn stage_bare_rn_package(
         embed_js,
         metro_port,
         packager_host,
+        ctx.darwin_sdk_version,
+        target.is_simulator(),
     )?;
     append_staged_pod_resource_bundles(ctx.app_root, &mut resources, &merged.pod_resource_bundles)?;
     write_bare_rn_manifests(
@@ -1129,6 +1144,8 @@ fn stage_bare_rn_resources(
     embed_js: bool,
     metro_port: u16,
     packager_host: Option<&str>,
+    darwin_sdk_version: Option<&str>,
+    is_simulator: bool,
 ) -> Result<Vec<String>, XdevError> {
     let raw_plist = fs::read(app_ios_src.join("Info.plist"))
         .map_err(|err| XdevError::io(&app_ios_src.join("Info.plist"), &err))?;
@@ -1141,7 +1158,10 @@ fn stage_bare_rn_resources(
         ("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned()),
         ("RCT_METRO_PORT".to_owned(), metro_port.to_string()),
     ]);
-    let prepared = prepare_ios_info_plist(&raw_plist, &vars, &[1])?;
+    let mut prepared = prepare_ios_info_plist(&raw_plist, &vars, &[1])?;
+    if let Some(sdk_ver) = darwin_sdk_version {
+        prepared = stamp_ios_sdk_info_plist(&prepared, sdk_ver, is_simulator)?;
+    }
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared)?;
 
     reset_generated(app_root, "Resources")?;

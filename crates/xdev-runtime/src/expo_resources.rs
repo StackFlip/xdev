@@ -15,6 +15,7 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::{
     build_bundle_info_plist, prepare_ios_info_plist_with_launch_storyboard,
+    stamp_ios_sdk_info_plist,
 };
 use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
@@ -64,6 +65,8 @@ pub struct ResourceStageRequest<'a> {
     /// simulator builds backed by a live Metro server so `RCTBundleURLProvider` never falls back to
     /// an embedded `__DEV__` file bundle).
     pub embed_js_bundle: bool,
+    /// Optional Darwin SDK version (for example `"27.0"`) stamped into `Info.plist`.
+    pub sdk_version: Option<&'a str>,
 }
 
 /// Stages `Info.plist` and all runtime bundles/assets inside `app_root/Resources/`.
@@ -116,6 +119,9 @@ pub fn stage_expo_app_resources(
     {
         let url = crate::build_common::format_dev_server_http_url(host, req.metro_port);
         inject_default_launcher_url_if_absent(&mut prepared_plist, &url)?;
+    }
+    if let Some(sdk_ver) = req.sdk_version {
+        prepared_plist = stamp_ios_sdk_info_plist(&prepared_plist, sdk_ver, req.is_simulator)?;
     }
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared_plist)?;
 
@@ -767,6 +773,7 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: true,
+            sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(
@@ -837,11 +844,15 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: false,
+            sdk_version: Some("27.0"),
         };
         stage_expo_app_resources(&out_root, &usb_req).unwrap();
         let usb_live_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(usb_live_plist.contains("<key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key>"));
         assert!(usb_live_plist.contains("<string>http://192.168.1.5:8081</string>"));
+        assert!(usb_live_plist.contains("<string>iphoneos</string>"));
+        assert!(usb_live_plist.contains("<string>27.0</string>"));
+        assert!(usb_live_plist.contains("<string>iphoneos27.0</string>"));
     }
 
     #[test]
@@ -875,6 +886,7 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: false,
+            sdk_version: None,
         };
         stage_expo_app_resources(&out_root, &req).unwrap();
         let plist_val =
@@ -924,6 +936,7 @@ mod tests {
             packager_host: None,
             is_simulator: false,
             embed_js_bundle: true,
+            sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(
@@ -1000,6 +1013,7 @@ mod tests {
             packager_host: None,
             is_simulator: true,
             embed_js_bundle: false,
+            sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(staged.entries.contains(&"Resources/Assets.car".to_owned()));

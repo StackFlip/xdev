@@ -1459,7 +1459,9 @@ fn sim_x86_64_macho_bytes() -> Vec<u8> {
     cmds.extend_from_slice(&0x32_u32.to_le_bytes()); // LC_BUILD_VERSION
     cmds.extend_from_slice(&24_u32.to_le_bytes());
     cmds.extend_from_slice(&7_u32.to_le_bytes()); // PLATFORM_IOSSIMULATOR
-    cmds.extend_from_slice(&[0u8; 12]);
+    cmds.extend_from_slice(&(16_u32 << 16).to_le_bytes()); // minos 16.0
+    cmds.extend_from_slice(&((26_u32 << 16) | (5_u32 << 8)).to_le_bytes()); // sdk 26.5
+    cmds.extend_from_slice(&0_u32.to_le_bytes()); // ntools
 
     let mut out = Vec::with_capacity(4096 + 64);
     out.extend_from_slice(&0xfeed_facf_u32.to_le_bytes());
@@ -1532,7 +1534,7 @@ fn create_linux_sim_toolchain(
     write_executable(
         &bin_dir.join("xtool"),
         &format!(
-            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"--version\" ]; then echo 'xtool 1.24.0'; exit 0; fi\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"dev\" ] && [ \"${{2:-}}\" = \"build\" ]; then\n  app=\"xtool/{app_name}.app\"\n  mkdir -p \"$app\"\n  cp \"{}\" \"$app/{app_name}\"\n  chmod 755 \"$app/{app_name}\"\n  printf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{bundle_id}</string><key>CFBundleExecutable</key><string>{app_name}</string></dict></plist>' > \"$app/Info.plist\"\n  printf 'stale' > \"$app/{stale_resource}\"\nfi\n",
+            "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"--version\" ]; then echo 'xtool 1.24.0'; exit 0; fi\nprintf '%s\\n' \"$*\" >> \"{}\"\nif [ \"${{1:-}}\" = \"dev\" ] && [ \"${{2:-}}\" = \"build\" ]; then\n  app=\"xtool/{app_name}.app\"\n  mkdir -p \"$app\"\n  cp \"{}\" \"$app/{app_name}\"\n  chmod 755 \"$app/{app_name}\"\n  if [ -f Info.plist ]; then cp Info.plist \"$app/Info.plist\"; else printf '<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>{bundle_id}</string><key>CFBundleExecutable</key><string>{app_name}</string></dict></plist>' > \"$app/Info.plist\"; fi\n  printf 'stale' > \"$app/{stale_resource}\"\nfi\n",
             xtool_log.display(),
             macho_path.display()
         ),

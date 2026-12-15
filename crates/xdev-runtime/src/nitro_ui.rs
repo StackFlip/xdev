@@ -19,16 +19,16 @@ use xdev_core::model::{
 };
 use xdev_core::overlay::{SafeOutputRoot, render_xtool_yml};
 use xdev_core::pbxproj::read_pbxproj;
-use xdev_core::plist_util::prepare_ios_info_plist;
+use xdev_core::plist_util::{prepare_ios_info_plist, stamp_ios_sdk_info_plist};
 use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
-    cache_matches_target, can_reuse_native_build_cache, configured_subdir, copy_app_bundle_to,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
-    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
-    resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
-    run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
+    cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
+    configured_subdir, copy_app_bundle_to, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
+    reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
+    run_checked_cmd, run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 
@@ -357,6 +357,7 @@ struct NitroBuildSession<'a> {
     swift_path: String,
     should_install: bool,
     dev_server_url: Option<String>,
+    darwin_sdk_version: Option<String>,
 }
 
 const fn nitro_wrapper_subdir(target: LinuxBuildTarget) -> &'static str {
@@ -417,6 +418,7 @@ fn prepare_nitro_build_session<'a>(
         )?,
         should_install,
         dev_server_url: nitro_dev_server_url(options, packager_host.as_deref()),
+        darwin_sdk_version: probe.darwin_sdk.as_ref().map(|sdk| sdk.sdk_version.clone()),
     })
 }
 
@@ -443,6 +445,13 @@ pub fn run_linux_nitro_ui_build_with_hook(
             .cache
             .lookup_valid_for(&session.fingerprint, need_signed_cache)
         && cache_matches_target(hit, &session.build_dir, session.target)
+        && cache_matches_sdk_version(
+            &hit.app_bundle_path,
+            &hit.app_name,
+            session.target,
+            session.darwin_sdk_version.as_deref(),
+            session.xcode.info_plist_rel.is_some(),
+        )
         && (session.target.is_simulator() || !hit.app_bundle_path.join("main.hbc").exists())
     {
         reuse_cached_nitro_build(
@@ -528,13 +537,14 @@ fn build_fresh_nitro_ui(
     let wrapper_root = SafeOutputRoot::open_or_create(&session.wrapper_dir)?;
     let resource_entries =
         prepare_nitro_runtime_resources(options, &wrapper_root, &session.bun_bin, env)?;
-    stage_nitro_wrapper_package(
+    stage_nitro_wrapper_package_with_sdk(
         &wrapper_root,
         &options.project_dir,
         &session.xcode,
         session.target,
         options.port,
         &resource_entries,
+        session.darwin_sdk_version.as_deref(),
     )?;
 
     let (app_bundle_path, rpath_audit, sim_out) = compile_and_install_nitro_app(
@@ -1380,6 +1390,7 @@ fn resolve_nitro_deps(project_dir: &Path) -> Result<(PathBuf, Vec<NitroLocalProd
     Ok((nitro_app_pkg, products))
 }
 
+#[cfg(test)]
 fn stage_nitro_wrapper_package(
     build_root: &SafeOutputRoot,
     project_dir: &Path,
@@ -1387,6 +1398,26 @@ fn stage_nitro_wrapper_package(
     target: LinuxBuildTarget,
     port: u16,
     resources: &[String],
+) -> Result<(), XdevError> {
+    stage_nitro_wrapper_package_with_sdk(
+        build_root,
+        project_dir,
+        xcode,
+        target,
+        port,
+        resources,
+        None,
+    )
+}
+
+fn stage_nitro_wrapper_package_with_sdk(
+    build_root: &SafeOutputRoot,
+    project_dir: &Path,
+    xcode: &NitroXcodeMetadata,
+    target: LinuxBuildTarget,
+    port: u16,
+    resources: &[String],
+    sdk_version: Option<&str>,
 ) -> Result<(), XdevError> {
     let (nitro_app_pkg, local_products) = resolve_nitro_deps(project_dir)?;
     let has_dev_pkg = local_products
@@ -1412,7 +1443,14 @@ fn stage_nitro_wrapper_package(
         xcode.info_plist_rel.as_deref(),
         has_dev_pkg,
     )?;
-    let info_path = stage_nitro_info_plist(build_root, project_dir, xcode, port)?;
+    let info_path = stage_nitro_info_plist(
+        build_root,
+        project_dir,
+        xcode,
+        port,
+        target.is_simulator(),
+        sdk_version,
+    )?;
     let mut all_resources = resources.to_vec();
     all_resources.extend(stage_nitro_storyboards(
         build_root,
@@ -1651,6 +1689,8 @@ fn stage_nitro_info_plist(
     project_dir: &Path,
     xcode: &NitroXcodeMetadata,
     port: u16,
+    is_simulator: bool,
+    sdk_version: Option<&str>,
 ) -> Result<Option<&'static str>, XdevError> {
     let Some(rel) = xcode.info_plist_rel.as_deref() else {
         return Ok(None);
@@ -1682,7 +1722,10 @@ fn stage_nitro_info_plist(
     vars.insert("PRODUCT_NAME".to_owned(), xcode.app_name.clone());
     vars.insert("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned());
     vars.insert("RCT_METRO_PORT".to_owned(), port.to_string());
-    let expanded = prepare_ios_info_plist(&raw, &vars, &[1, 2])?;
+    let mut expanded = prepare_ios_info_plist(&raw, &vars, &[1, 2])?;
+    if let Some(ver) = sdk_version {
+        expanded = stamp_ios_sdk_info_plist(&expanded, ver, is_simulator)?;
+    }
     build_root.write_if_changed(&build_root.path().join("Info.plist"), &expanded)?;
     Ok(Some("Info.plist"))
 }

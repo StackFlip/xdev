@@ -131,9 +131,73 @@ fn ensure_platform_strings_defaults(root_dict: &mut plist::Dictionary) {
     }
 }
 
+fn ios_ld_platform_token(plat_name: &str) -> Option<&'static str> {
+    match plat_name {
+        "iPhoneOS.platform" => Some("ios"),
+        "iPhoneSimulator.platform" => Some("ios-simulator"),
+        _ => None,
+    }
+}
+
+fn ensure_platform_linker_version_defaults(root_dict: &mut plist::Dictionary, plat_name: &str) {
+    let Some(ld_platform) = ios_ld_platform_token(plat_name) else {
+        return;
+    };
+    let Some(props_dict) = root_dict
+        .get_mut("DefaultProperties")
+        .and_then(plist::Value::as_dictionary_mut)
+    else {
+        return;
+    };
+    let extra_flags = [
+        "-Xlinker",
+        "-platform_version",
+        "-Xlinker",
+        ld_platform,
+        "-Xlinker",
+        "$(IPHONEOS_DEPLOYMENT_TARGET)",
+        "-Xlinker",
+        "$(SDK_VERSION)",
+    ];
+    match props_dict.get_mut("OTHER_LDFLAGS") {
+        None => {
+            let mut arr = Vec::with_capacity(1 + extra_flags.len());
+            arr.push(plist::Value::String("$(inherited)".to_owned()));
+            arr.extend(
+                extra_flags
+                    .iter()
+                    .map(|flag| plist::Value::String((*flag).to_owned())),
+            );
+            props_dict.insert("OTHER_LDFLAGS".to_owned(), plist::Value::Array(arr));
+        }
+        Some(plist::Value::Array(items)) => {
+            if !items
+                .iter()
+                .any(|item| item.as_string() == Some("-platform_version"))
+            {
+                items.extend(
+                    extra_flags
+                        .iter()
+                        .map(|flag| plist::Value::String((*flag).to_owned())),
+                );
+            }
+        }
+        Some(plist::Value::String(existing)) => {
+            if !existing.contains("-platform_version") {
+                if !existing.is_empty() {
+                    existing.push(' ');
+                }
+                existing.push_str(&extra_flags.join(" "));
+            }
+        }
+        Some(_) => {}
+    }
+}
+
 fn write_patched_platform_info_plist(
     plat_root: &SafeOutputRoot,
     src_plist: &Path,
+    plat_name: &str,
 ) -> Result<(), XdevError> {
     let meta = fs::metadata(src_plist).map_err(|err| XdevError::io(src_plist, &err))?;
     if meta.len() > MAX_PLATFORM_PLIST_BYTES {
@@ -152,6 +216,7 @@ fn write_patched_platform_info_plist(
     };
     if let Some(root_dict) = doc.as_dictionary_mut() {
         ensure_platform_strings_defaults(root_dict);
+        ensure_platform_linker_version_defaults(root_dict, plat_name);
     }
     let mut xml = Vec::new();
     plist::to_writer_xml(&mut xml, &doc).map_err(|err| {
@@ -234,7 +299,7 @@ fn materialize_platform_overlay(
     let plat_root = platforms_root.open_subdir(Path::new(plat_name))?;
     let info_plist = src_plat.join("Info.plist");
     if info_plist.is_file() {
-        write_patched_platform_info_plist(&plat_root, &info_plist)?;
+        write_patched_platform_info_plist(&plat_root, &info_plist, plat_name)?;
     }
     link_sibling_entries(&plat_root, src_plat, &["Info.plist", "Developer"])?;
 
@@ -902,6 +967,79 @@ mod tests {
                 "{}|build --triple arm64-apple-ios",
                 overlay_platforms.display()
             )
+        );
+    }
+
+    #[cfg(unix)]
+    fn read_default_ldflags(plist_path: &Path) -> Option<Vec<String>> {
+        let doc = plist::Value::from_file(plist_path).ok()?;
+        let arr = doc
+            .as_dictionary()?
+            .get("DefaultProperties")?
+            .as_dictionary()?
+            .get("OTHER_LDFLAGS")?
+            .as_array()?;
+        Some(
+            arr.iter()
+                .filter_map(|v| v.as_string().map(str::to_owned))
+                .collect(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn injects_platform_version_ldflags_into_ios_overlays_only() {
+        let dir = TempDir::new().unwrap();
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let tools_dir =
+            prepare_darwin_build_tool_shims(&build_root, Path::new("/bin/xdev")).unwrap();
+        let sdk_root = dir.path().join("darwin.artifactbundle");
+        create_fake_darwin_sdk_fixture(&sdk_root);
+
+        let sim_plat = sdk_root.join("Developer/Platforms/iPhoneSimulator.platform");
+        let sim_plist_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>DefaultProperties</key>\n\t<dict>\n\t\t<key>SDKROOT</key>\n\t\t<string>iphonesimulator</string>\n\t</dict>\n\t<key>Name</key>\n\t<string>iphonesimulator</string>\n</dict>\n</plist>\n";
+        fs::create_dir_all(sim_plat.join("Developer/usr/bin")).unwrap();
+        fs::write(sim_plat.join("Info.plist"), sim_plist_xml).unwrap();
+
+        let overlay = prepare_darwin_platform_overlay(&build_root, &sdk_root, &tools_dir, None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            read_default_ldflags(&overlay.join("iPhoneOS.platform/Info.plist")),
+            Some(vec![
+                "$(inherited)".to_owned(),
+                "-Xlinker".to_owned(),
+                "-platform_version".to_owned(),
+                "-Xlinker".to_owned(),
+                "ios".to_owned(),
+                "-Xlinker".to_owned(),
+                "$(IPHONEOS_DEPLOYMENT_TARGET)".to_owned(),
+                "-Xlinker".to_owned(),
+                "$(SDK_VERSION)".to_owned(),
+            ])
+        );
+        assert_eq!(
+            read_default_ldflags(&overlay.join("iPhoneSimulator.platform/Info.plist")),
+            Some(vec![
+                "$(inherited)".to_owned(),
+                "-Xlinker".to_owned(),
+                "-platform_version".to_owned(),
+                "-Xlinker".to_owned(),
+                "ios-simulator".to_owned(),
+                "-Xlinker".to_owned(),
+                "$(IPHONEOS_DEPLOYMENT_TARGET)".to_owned(),
+                "-Xlinker".to_owned(),
+                "$(SDK_VERSION)".to_owned(),
+            ])
+        );
+        assert_eq!(
+            read_default_ldflags(&overlay.join("MacOSX.platform/Info.plist")),
+            None
+        );
+        assert_eq!(
+            fs::read_to_string(sim_plat.join("Info.plist")).unwrap(),
+            sim_plist_xml
         );
     }
 }
