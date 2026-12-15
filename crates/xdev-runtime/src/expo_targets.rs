@@ -2422,6 +2422,7 @@ fn emit_swift_spm_target(
         local_deps,
         enabled_products,
         bridge.as_deref(),
+        detect_react_import_for_paths(bridge_inputs.files),
     );
 
     stage_spm_swift_sources(ctx, &bridge_inputs, &source_target, &prefix)?;
@@ -2495,33 +2496,37 @@ fn build_spm_swift_import_prefix(
     local_deps: &[String],
     enabled_products: &[String],
     bridge: Option<&str>,
+    react_import: Option<&str>,
 ) -> String {
-    let mut imports = vec![
-        "Foundation".to_owned(),
-        "UIKit".to_owned(),
-        "React".to_owned(),
-    ];
+    let mut lines = vec!["import Foundation".to_owned(), "import UIKit".to_owned()];
+    if let Some(react) = react_import {
+        lines.push(react.to_owned());
+    }
+    let mut imports = Vec::new();
     if is_expo_module && target_name != "ExpoModulesCore" {
         imports.push("ExpoModulesCore".to_owned());
     }
     for local in local_deps {
-        if !imports.contains(local) {
+        if local != "Foundation" && local != "UIKit" && local != "React" && !imports.contains(local)
+        {
             imports.push(local.clone());
         }
     }
     if let Some(b) = bridge {
-        imports.push(b.to_owned());
+        let b_owned = b.to_owned();
+        if !imports.contains(&b_owned) {
+            imports.push(b_owned);
+        }
     }
     for prod in enabled_products {
-        imports.push(prod.clone());
+        if prod != "React" && !imports.contains(prod) {
+            imports.push(prod.clone());
+        }
     }
-    let mut prefix = String::new();
     for item in &imports {
-        prefix.push_str("import ");
-        prefix.push_str(item);
-        prefix.push('\n');
+        lines.push(format!("import {item}"));
     }
-    prefix
+    format!("{}\n", lines.join("\n"))
 }
 
 fn append_spm_swift_compiler_flags(swift_flags: &mut Vec<String>, compiler_flags: &[String]) {
@@ -4743,6 +4748,7 @@ fn emit_podspec_swift_target(
         is_expo_module,
         &target.internal_dependencies,
         bridge_name.as_deref(),
+        detect_podspec_react_import(spec_base, target),
     );
     let mut expected_files = BTreeSet::new();
     for rel in &target.sources {
@@ -4944,24 +4950,147 @@ fn stage_target_resource_entries(
     Ok(format!("resources: [{}], ", clauses.join(", ")))
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum SwiftImportAccess {
+    Implicit,
+    Internal,
+    Package,
+    Public,
+    Scoped,
+}
+
+fn matches_swift_import_line(line: &str, module: &str) -> Option<SwiftImportAccess> {
+    let trimmed = line.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return None;
+    }
+    let no_line_comment = trimmed.split_once("//").map_or(trimmed, |(head, _)| head);
+    let code = no_line_comment
+        .split_once("/*")
+        .map_or(no_line_comment, |(head, _)| head)
+        .trim();
+    let tokens: Vec<&str> = code.split_whitespace().collect();
+    let import_idx = tokens.iter().position(|token| *token == "import")?;
+    let pre_tokens = tokens.get(..import_idx)?;
+    if !pre_tokens.iter().all(|token| {
+        token.starts_with('@')
+            || matches!(
+                *token,
+                "open" | "public" | "package" | "internal" | "fileprivate" | "private"
+            )
+    }) {
+        return None;
+    }
+    let mut after = tokens.get(import_idx + 1..)?;
+    if let Some((first, rest)) = after.split_first()
+        && matches!(
+            *first,
+            "typealias" | "struct" | "class" | "enum" | "protocol" | "let" | "var" | "func"
+        )
+    {
+        after = rest;
+    }
+    let target_module = after.first()?.split('.').next()?.trim_end_matches(';');
+    if target_module != module {
+        return None;
+    }
+    if pre_tokens
+        .iter()
+        .any(|token| matches!(*token, "private" | "fileprivate" | "@_implementationOnly"))
+    {
+        return Some(SwiftImportAccess::Scoped);
+    }
+    if pre_tokens
+        .iter()
+        .any(|token| matches!(*token, "public" | "open"))
+    {
+        return Some(SwiftImportAccess::Public);
+    }
+    if pre_tokens.contains(&"package") {
+        return Some(SwiftImportAccess::Package);
+    }
+    if pre_tokens.contains(&"internal") {
+        return Some(SwiftImportAccess::Internal);
+    }
+    Some(SwiftImportAccess::Implicit)
+}
+
+fn react_import_clause_for_sources(sources: &[&str]) -> Option<&'static str> {
+    let mut best: Option<SwiftImportAccess> = None;
+    for src in sources {
+        for line in src.lines() {
+            let Some(access) = matches_swift_import_line(line, "React") else {
+                continue;
+            };
+            best = Some(match best {
+                Some(prev) => prev.max(access),
+                None => access,
+            });
+        }
+    }
+    match best {
+        None | Some(SwiftImportAccess::Implicit) => Some("import React"),
+        Some(SwiftImportAccess::Internal) => Some("internal import React"),
+        Some(SwiftImportAccess::Package) => Some("package import React"),
+        Some(SwiftImportAccess::Public) => Some("public import React"),
+        Some(SwiftImportAccess::Scoped) => None,
+    }
+}
+
+fn detect_react_import_for_paths(paths: &[PathBuf]) -> Option<&'static str> {
+    let contents: Vec<String> = paths
+        .iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("swift"))
+        })
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .collect();
+    let refs: Vec<&str> = contents.iter().map(String::as_str).collect();
+    react_import_clause_for_sources(&refs)
+}
+
+fn detect_podspec_react_import(
+    spec_base: &Path,
+    target: &DerivedPodTarget,
+) -> Option<&'static str> {
+    let paths: Vec<PathBuf> = target
+        .sources
+        .iter()
+        .filter(|rel| !is_swift_manifest_file(Path::new(rel)))
+        .map(|rel| spec_base.join(rel))
+        .collect();
+    detect_react_import_for_paths(&paths)
+}
+
 fn build_swift_import_header(
     is_expo_module: bool,
     internal_deps: &[String],
     bridge_name: Option<&str>,
+    react_import: Option<&str>,
 ) -> String {
-    let mut imports = vec![
-        "import Foundation".to_owned(),
-        "import UIKit".to_owned(),
-        "import React".to_owned(),
-    ];
+    let mut imports = vec!["import Foundation".to_owned(), "import UIKit".to_owned()];
+    if let Some(react) = react_import {
+        imports.push(react.to_owned());
+    }
     if is_expo_module {
         imports.push("import ExpoModulesCore".to_owned());
     }
     for local in internal_deps {
-        imports.push(format!("import {}", sanitize_module_ident(local)));
+        let ident = sanitize_module_ident(local);
+        if ident == "React" {
+            continue;
+        }
+        let line = format!("import {ident}");
+        if !imports.contains(&line) {
+            imports.push(line);
+        }
     }
     if let Some(bridge) = bridge_name {
-        imports.push(format!("import {bridge}"));
+        let line = format!("import {bridge}");
+        if !imports.contains(&line) {
+            imports.push(line);
+        }
     }
     format!("{}\n", imports.join("\n"))
 }
@@ -10354,5 +10483,71 @@ let package = Package(
         assert!(source_target.join("PagerView.swift").is_file());
         assert!(!source_target.join("Package.swift").exists());
         assert!(!source_target.join("Package@swift-6.0.swift").exists());
+    }
+
+    #[test]
+    fn react_import_clause_respects_explicit_access_levels() {
+        assert_eq!(
+            react_import_clause_for_sources(&["import UIKit\n"]),
+            Some("import React")
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&["import React\n"]),
+            Some("import React")
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&["internal import React\n", "import Foundation\n"]),
+            Some("internal import React")
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&["@preconcurrency internal import React\n"]),
+            Some("internal import React")
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&["public import React\n"]),
+            Some("public import React")
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&["package import React\n"]),
+            Some("package import React")
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&["@_implementationOnly import React\n"]),
+            None
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&["private import React\n"]),
+            None
+        );
+        assert_eq!(
+            react_import_clause_for_sources(&[
+                "// internal import React\nimport React_RCTAppDelegate\n"
+            ]),
+            Some("import React")
+        );
+        assert_eq!(
+            build_swift_import_header(
+                true,
+                &["React".to_owned()],
+                None,
+                Some("internal import React"),
+            ),
+            "import Foundation\nimport UIKit\ninternal import React\nimport ExpoModulesCore\n"
+        );
+        assert_eq!(
+            build_swift_import_header(true, &[], None, None),
+            "import Foundation\nimport UIKit\nimport ExpoModulesCore\n"
+        );
+        assert_eq!(
+            build_spm_swift_import_prefix(
+                "ExpoNotifications",
+                true,
+                &["React".to_owned(), "ExpoModulesCore".to_owned()],
+                &[],
+                None,
+                Some("internal import React"),
+            ),
+            "import Foundation\nimport UIKit\ninternal import React\nimport ExpoModulesCore\n"
+        );
     }
 }
