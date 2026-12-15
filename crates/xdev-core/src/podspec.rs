@@ -1620,7 +1620,9 @@ pub fn plan_targets_from_podspec(
 
     for rel in relative_files {
         let included = all_source_globs.iter().any(|g| matches_glob(rel, g));
-        let excluded = all_exclude_globs.iter().any(|g| matches_glob(rel, g));
+        let excluded = all_exclude_globs
+            .iter()
+            .any(|g| matches_podspec_exclude(rel, g));
         if !included || excluded {
             continue;
         }
@@ -1640,6 +1642,16 @@ pub fn plan_targets_from_podspec(
         asm_sources,
         headers,
     )
+}
+
+fn matches_podspec_exclude(rel: &str, pattern: &str) -> bool {
+    let rel_norm = rel.trim_start_matches("./");
+    let pat_owned = pattern.trim().replace('\\', "/");
+    let norm = pat_owned.trim_start_matches("./").trim_end_matches('/');
+    if norm.is_empty() {
+        return false;
+    }
+    matches_glob(rel_norm, norm) || matches_glob(rel_norm, &format!("{norm}/**"))
 }
 
 fn classify_source_file(
@@ -2083,5 +2095,51 @@ end
         )
         .unwrap();
         assert_eq!(cached, evaled);
+    }
+
+    #[test]
+    fn plan_targets_excludes_bare_and_trailing_slash_directories() {
+        let spec = PodSpec {
+            name: "ExpoSQLite".to_owned(),
+            source_files: vec!["**/*.{c,h,m,swift}".to_owned()],
+            exclude_files: vec![
+                "ExpoSQLiteTests".to_owned(),
+                "ExpoSQLiteBenchmarks/".to_owned(),
+                "ExpoSQLiteC".to_owned(),
+                "Sub/Nested".to_owned(),
+            ],
+            ..Default::default()
+        };
+
+        let files = vec![
+            "ExpoSQLite/SQLiteModule.swift".to_owned(),
+            "ExpoSQLite/TestSupport.swift".to_owned(),
+            "ExpoSQLiteTests/UnitTests.swift".to_owned(),
+            "ExpoSQLiteBenchmarks/Benchmarks.swift".to_owned(),
+            "ExpoSQLiteC/ExpoSQLiteC.c".to_owned(),
+            "ExpoSQLiteC/include/ExpoSQLiteC.h".to_owned(),
+            "Sub/Nested/Skip.swift".to_owned(),
+            "sqlite3.c".to_owned(),
+            "sqlite3.h".to_owned(),
+        ];
+
+        let targets = plan_targets_from_podspec(&spec, &files);
+        let swift = targets
+            .iter()
+            .find(|t| t.kind == DerivedTargetKind::Swift)
+            .unwrap();
+        assert_eq!(
+            swift.sources,
+            vec![
+                "ExpoSQLite/SQLiteModule.swift",
+                "ExpoSQLite/TestSupport.swift"
+            ]
+        );
+        let objc = targets
+            .iter()
+            .find(|t| t.kind == DerivedTargetKind::ObjcCxx)
+            .unwrap();
+        assert_eq!(objc.sources, vec!["sqlite3.c"]);
+        assert_eq!(objc.headers, vec!["sqlite3.h"]);
     }
 }

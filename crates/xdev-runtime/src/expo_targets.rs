@@ -1145,12 +1145,41 @@ fn prune_stale_bootstrap_files(
     dir: &Path,
     expected: &BTreeSet<PathBuf>,
 ) -> Result<(), XdevError> {
-    if !dir.is_dir() {
+    prune_stale_staged_entries(app_root, dir, expected, false, &[])
+}
+
+struct PruneOptions<'a> {
+    expected: &'a BTreeSet<PathBuf>,
+    prune_symlinks: bool,
+    skip_dirs: &'a [&'a str],
+}
+
+fn prune_stale_staged_entries(
+    app_root: &SafeOutputRoot,
+    dir: &Path,
+    expected: &BTreeSet<PathBuf>,
+    prune_symlinks: bool,
+    skip_dirs: &[&str],
+) -> Result<(), XdevError> {
+    let Ok(root_meta) = fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
         return Ok(());
     }
+    let opts = PruneOptions {
+        expected,
+        prune_symlinks,
+        skip_dirs,
+    };
     let mut queue = VecDeque::from([dir.to_path_buf()]);
     let mut visited = 0usize;
     while let Some(cur) = queue.pop_front() {
+        let contained_parent = if cur == app_root.path() {
+            app_root.path().to_path_buf()
+        } else {
+            app_root.assert_contained(&cur)?
+        };
         let entries = fs::read_dir(&cur).map_err(|err| XdevError::io(&cur, &err))?;
         for entry in entries {
             visited = visited.saturating_add(1);
@@ -1164,21 +1193,51 @@ fn prune_stale_bootstrap_files(
                 ));
             }
             let entry_path = entry.map_err(|err| XdevError::io(&cur, &err))?.path();
-            let meta = fs::symlink_metadata(&entry_path)
-                .map_err(|err| XdevError::io(&entry_path, &err))?;
-            if meta.file_type().is_symlink() {
-                continue;
+            prune_or_enqueue_staged_entry(
+                app_root,
+                &contained_parent,
+                entry_path,
+                &opts,
+                &mut queue,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn prune_or_enqueue_staged_entry(
+    app_root: &SafeOutputRoot,
+    contained_parent: &Path,
+    entry_path: PathBuf,
+    opts: &PruneOptions<'_>,
+    queue: &mut VecDeque<PathBuf>,
+) -> Result<(), XdevError> {
+    let meta = fs::symlink_metadata(&entry_path).map_err(|err| XdevError::io(&entry_path, &err))?;
+    if meta.file_type().is_symlink() {
+        if opts.prune_symlinks
+            && let Some(name) = entry_path.file_name()
+        {
+            let slot = contained_parent.join(name);
+            if !opts.expected.contains(&slot) {
+                fs::remove_file(&slot).map_err(|err| XdevError::io(&slot, &err))?;
             }
-            if meta.is_dir() {
-                queue.push_back(entry_path);
-                continue;
-            }
-            if meta.is_file() {
-                let contained = app_root.assert_contained(&entry_path)?;
-                if !expected.contains(&contained) {
-                    fs::remove_file(&contained).map_err(|err| XdevError::io(&contained, &err))?;
-                }
-            }
+        }
+        return Ok(());
+    }
+    if meta.is_dir() {
+        let should_skip = entry_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| opts.skip_dirs.contains(&name));
+        if !should_skip {
+            queue.push_back(entry_path);
+        }
+        return Ok(());
+    }
+    if meta.is_file() {
+        let contained = app_root.assert_contained(&entry_path)?;
+        if !opts.expected.contains(&contained) {
+            fs::remove_file(&contained).map_err(|err| XdevError::io(&contained, &err))?;
         }
     }
     Ok(())
@@ -2516,7 +2575,7 @@ fn emit_c_family_spm_target(
     } else {
         CModuleMapMode::ObjC
     };
-    write_c_family_modulemap(
+    let _ = write_c_family_modulemap(
         ctx.app_root,
         &include_dir,
         &target.name,
@@ -2843,7 +2902,7 @@ fn write_c_family_modulemap(
     mode: CModuleMapMode,
     exclude_from_umbrella: &[String],
     modulemap_rels: &BTreeSet<String>,
-) -> Result<(), XdevError> {
+) -> Result<Vec<PathBuf>, XdevError> {
     let mod_name = sanitize_module_ident(target_name);
     let umbrella = if include_dir.join(format!("{target_name}.h")).exists() {
         format!("header \"{target_name}.h\"")
@@ -2864,6 +2923,7 @@ fn write_c_family_modulemap(
         }
     }
     let excluded_lines = excluded_entries.concat();
+    let mut written = Vec::new();
     let body = match mode {
         CModuleMapMode::ObjC => {
             let prefix_body = concat!(
@@ -2873,10 +2933,10 @@ fn write_c_family_modulemap(
                 "#import <UIKit/UIKit.h>\n",
                 "#endif\n",
             );
-            app_root.write_if_changed(
+            written.push(app_root.write_if_changed(
                 &include_dir.join(OBJC_MODULE_PREFIX_HEADER),
                 prefix_body.as_bytes(),
-            )?;
+            )?);
             format!(
                 "module {mod_name} {{\n  header {OBJC_MODULE_PREFIX_HEADER:?}\n  {umbrella}\n{excluded_lines}  export *\n}}\n"
             )
@@ -2888,8 +2948,9 @@ fn write_c_family_modulemap(
             format!("module {mod_name} {{\n  {umbrella}\n{excluded_lines}  export *\n}}\n")
         }
     };
-    app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?;
-    Ok(())
+    written
+        .push(app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?);
+    Ok(written)
 }
 
 #[expect(
@@ -2950,15 +3011,18 @@ fn link_header_with_flat_alias(
     source_target: &Path,
     include_dir: &Path,
     rel: &Path,
-) -> Result<(), XdevError> {
+) -> Result<Vec<PathBuf>, XdevError> {
+    let mut expected = Vec::new();
     #[cfg(unix)]
     {
-        app_root.link_readonly(src_path, &source_target.join("native").join(rel))?;
-        app_root.link_readonly(src_path, &include_dir.join(rel))?;
+        expected.push(app_root.link_readonly(src_path, &source_target.join("native").join(rel))?);
+        expected.push(app_root.link_readonly(src_path, &include_dir.join(rel))?);
         if let Some(base) = src_path.file_name() {
             let flat = include_dir.join(base);
             if !flat.exists() {
-                app_root.link_readonly(src_path, &flat)?;
+                expected.push(app_root.link_readonly(src_path, &flat)?);
+            } else if let Ok(inc_canon) = fs::canonicalize(include_dir) {
+                expected.push(inc_canon.join(base));
             }
         }
     }
@@ -2966,7 +3030,7 @@ fn link_header_with_flat_alias(
     {
         let _ = (app_root, src_path, source_target, include_dir, rel);
     }
-    Ok(())
+    Ok(expected)
 }
 
 fn emit_podspec_fallback_targets(
@@ -3324,7 +3388,7 @@ fn extract_xcconfig_swift_flags(spec: &PodSpec, configuration: BuildConfiguratio
         for raw in iter_xcconfig_values(spec, key) {
             for tok in split_quoted_tokens(raw) {
                 if !tok.is_empty() && !tok.contains("$(") && !tok.contains("${") {
-                    push_unique_dep(&mut flags, &tok);
+                    flags.push(tok);
                 }
             }
         }
@@ -4204,15 +4268,24 @@ fn emit_podspec_swift_target(
         &target.internal_dependencies,
         bridge_name.as_deref(),
     );
+    let mut expected_files = BTreeSet::new();
     for rel in &target.sources {
         let src = spec_base.join(rel);
         let raw = fs::read_to_string(&src).map_err(|err| XdevError::io(&src, &err))?;
         let adapted = adapt_swift_future_ios_availability(&raw, ctx.darwin_sdk_version);
-        ctx.app_root.write_if_changed(
+        let written = ctx.app_root.write_if_changed(
             &source_target.join(rel),
             format!("{import_header}{adapted}").as_bytes(),
         )?;
+        expected_files.insert(written);
     }
+    prune_stale_staged_entries(
+        ctx.app_root,
+        &source_target,
+        &expected_files,
+        false,
+        &["_XdevResources"],
+    )?;
     let resources_clause =
         stage_swift_target_resources(ctx.app_root, &source_target, resource_files)?;
     let interop = if cxx_interop {
@@ -4543,24 +4616,27 @@ fn write_objc_podspec_target(
     let source_target = ctx.app_root.path().join("Sources").join(&cfg.target.name);
     let include_dir = source_target.join("include");
     let mut header_dirs = BTreeSet::new();
+    let mut expected_files = BTreeSet::new();
     for rel in &cfg.target.headers {
         let src = cfg.spec_base.join(rel);
         if let Some(parent) = src.parent() {
             header_dirs.insert(parent.to_path_buf());
         }
-        link_header_with_flat_alias(
+        expected_files.extend(link_header_with_flat_alias(
             ctx.app_root,
             &src,
             &source_target,
             &include_dir,
             Path::new(rel),
-        )?;
+        )?);
     }
     for rel in &cfg.target.sources {
         let src = cfg.spec_base.join(rel);
         let stub = render_c_include_forwarding_stub(&src)?;
-        ctx.app_root
-            .write_if_changed(&source_target.join("native").join(rel), &stub)?;
+        expected_files.insert(
+            ctx.app_root
+                .write_if_changed(&source_target.join("native").join(rel), &stub)?,
+        );
     }
     let header_alias = cfg
         .spec
@@ -4570,7 +4646,20 @@ fn write_objc_podspec_target(
             !h.is_empty() && !h.contains('/') && !h.contains('\\') && *h != "." && *h != ".."
         })
         .unwrap_or(&cfg.spec.name);
-    write_pod_cxx_modulemap(ctx.app_root, cfg, &include_dir, header_alias)?;
+    expected_files.extend(write_pod_cxx_modulemap(
+        ctx.app_root,
+        cfg,
+        &include_dir,
+        header_alias,
+    )?);
+    prune_stale_staged_entries(
+        ctx.app_root,
+        &source_target.join("native"),
+        &expected_files,
+        true,
+        &[],
+    )?;
+    prune_stale_staged_entries(ctx.app_root, &include_dir, &expected_files, true, &[])?;
 
     let (c_flags, cxx_flags) = assemble_objc_podspec_flags(ctx, cfg, header_dirs);
     let deps_clause = render_dependency_list(cfg.deps, cfg.remote_clauses);
@@ -4657,7 +4746,7 @@ fn write_objc_umbrella_modulemap(
     include_dir: &Path,
     mod_name: &str,
     headers: &[String],
-) -> Result<bool, XdevError> {
+) -> Result<Vec<PathBuf>, XdevError> {
     let mut importable_rels = BTreeSet::new();
     for rel in headers {
         let is_c_header = Path::new(rel)
@@ -4672,7 +4761,7 @@ fn write_objc_umbrella_modulemap(
         }
     }
     if importable_rels.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let umbrella_name = format!("{mod_name}_Umbrella.h");
     let mut header_body = concat!(
@@ -4689,11 +4778,13 @@ fn write_objc_umbrella_modulemap(
         header_body.push_str(&quoted);
         header_body.push('\n');
     }
-    app_root.write_if_changed(&include_dir.join(&umbrella_name), header_body.as_bytes())?;
+    let umbrella =
+        app_root.write_if_changed(&include_dir.join(&umbrella_name), header_body.as_bytes())?;
     let modmap =
         format!("module {mod_name} {{\n  umbrella header {umbrella_name:?}\n  export *\n}}\n");
-    app_root.write_if_changed(&include_dir.join("module.modulemap"), modmap.as_bytes())?;
-    Ok(true)
+    let modulemap =
+        app_root.write_if_changed(&include_dir.join("module.modulemap"), modmap.as_bytes())?;
+    Ok(vec![umbrella, modulemap])
 }
 
 fn write_pod_cxx_modulemap(
@@ -4701,8 +4792,9 @@ fn write_pod_cxx_modulemap(
     cfg: &PodCxxTarget<'_>,
     include_dir: &Path,
     header_alias: &str,
-) -> Result<(), XdevError> {
+) -> Result<Vec<PathBuf>, XdevError> {
     let mod_name = sanitize_module_ident(&cfg.target.name);
+    let mut written = Vec::new();
     if let Some(pub_headers) = cfg.cxx_public_headers {
         let mut header_names = BTreeSet::new();
         for rel in pub_headers {
@@ -4721,18 +4813,29 @@ fn write_pod_cxx_modulemap(
             }
         }
         body.push_str("  export *\n}\n");
-        app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?;
-    } else if !(cfg.target.name.ends_with("_ObjC")
-        && !cfg.target.headers.is_empty()
-        && write_objc_umbrella_modulemap(
+        written.push(
+            app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?,
+        );
+    } else if cfg.target.name.ends_with("_ObjC") && !cfg.target.headers.is_empty() {
+        written = write_objc_umbrella_modulemap(
             app_root,
             cfg.spec_base,
             include_dir,
             &mod_name,
             &cfg.target.headers,
-        )?)
-    {
-        write_c_family_modulemap(
+        )?;
+        if written.is_empty() {
+            written = write_c_family_modulemap(
+                app_root,
+                include_dir,
+                &cfg.target.name,
+                CModuleMapMode::ObjC,
+                &[],
+                &BTreeSet::new(),
+            )?;
+        }
+    } else {
+        written = write_c_family_modulemap(
             app_root,
             include_dir,
             &cfg.target.name,
@@ -4745,7 +4848,7 @@ fn write_pod_cxx_modulemap(
     if !alias_dst.exists() || (!cfg.target.headers.is_empty() && alias_dst.is_symlink()) {
         app_root.link_readonly(include_dir, &alias_dst)?;
     }
-    Ok(())
+    Ok(written)
 }
 
 fn is_swift_bridge_header_visible(spec: &PodSpec, rel: &str) -> bool {
@@ -9142,6 +9245,143 @@ let package = Package(
                 .path()
                 .join("Sources/DemoSwift/_XdevExports.swift")
                 .exists()
+        );
+    }
+
+    #[test]
+    fn extract_xcconfig_swift_flags_preserves_repeated_xcc_pairs() {
+        let mut spec = PodSpec::default();
+        spec.pod_target_xcconfig.insert(
+            "OTHER_SWIFT_FLAGS".to_owned(),
+            "$(inherited) -Xcc -DHAVE_USLEEP=1 -Xcc -DSQLITE_ENABLE_SESSION=1".to_owned(),
+        );
+        let flags = extract_xcconfig_swift_flags(&spec, BuildConfiguration::Debug);
+        assert_eq!(
+            flags,
+            vec![
+                "-Xcc",
+                "-DHAVE_USLEEP=1",
+                "-Xcc",
+                "-DSQLITE_ENABLE_SESSION=1",
+            ]
+        );
+    }
+
+    fn setup_expo_sqlite_prune_fixture(project_dir: &Path) -> (PathBuf, PathBuf) {
+        let pkg = project_dir.join("node_modules/expo-sqlite");
+        let ios = pkg.join("ios");
+        fs::create_dir_all(ios.join("ExpoSQLite")).unwrap();
+        fs::create_dir_all(ios.join("ExpoSQLiteTests")).unwrap();
+        fs::create_dir_all(ios.join("ExpoSQLiteBenchmarks")).unwrap();
+        fs::create_dir_all(ios.join("ExpoSQLiteC/include")).unwrap();
+        fs::write(pkg.join("package.json"), r#"{"name":"expo-sqlite"}"#).unwrap();
+        fs::write(
+            ios.join("ExpoSQLite.podspec"),
+            "\nPod::Spec.new do |s|\n  s.name = 'ExpoSQLite'\n  s.version = '58.0.14'\n  s.dependency 'ExpoModulesCore'\n  s.source_files = '**/*.{c,h,m,swift}'\n  s.exclude_files = ['ExpoSQLiteTests', 'ExpoSQLiteBenchmarks', 'ExpoSQLiteC']\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("ExpoSQLite/SQLiteModule.swift"),
+            "public class SQLiteModule {}\n",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("ExpoSQLiteTests/SQLiteTests.swift"),
+            "import ExpoModulesTestCore\n",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("ExpoSQLiteBenchmarks/Benchmarks.swift"),
+            "import ExpoModulesTestCore\n",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("ExpoSQLiteC/ExpoSQLiteC.c"),
+            "#include <ExpoSQLiteConfig/ExpoSQLiteConfig.h>\n",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("ExpoSQLiteC/include/ExpoSQLiteC.h"),
+            "#include <ExpoSQLiteConfig/ExpoSQLiteConfig.h>\n",
+        )
+        .unwrap();
+        fs::write(
+            ios.join("sqlite3.c"),
+            "int xdev_sqlite3(void) { return 0; }\n",
+        )
+        .unwrap();
+        fs::write(ios.join("sqlite3.h"), "int xdev_sqlite3(void);\n").unwrap();
+        (pkg, ios)
+    }
+
+    #[test]
+    fn emit_podspec_targets_prunes_stale_excluded_sources_and_header_symlinks() {
+        let h = PodFallbackHarness::new(&["expo-sqlite"], &["ExpoSQLite"]);
+        let (pkg, ios) = setup_expo_sqlite_prune_fixture(&h.project_dir);
+
+        let app = h.app_root.path();
+        h.app_root
+            .write_if_changed(
+                Path::new("Sources/ExpoSQLite/ExpoSQLiteBenchmarks/Benchmarks.swift"),
+                b"// stale\n",
+            )
+            .unwrap();
+        h.app_root
+            .write_if_changed(
+                Path::new("Sources/ExpoSQLite/_XdevResources/PrivacyInfo.xcprivacy"),
+                b"<plist/>\n",
+            )
+            .unwrap();
+        h.app_root
+            .write_if_changed(
+                Path::new("Sources/ExpoSQLite_ObjC/native/ExpoSQLiteC/ExpoSQLiteC.c"),
+                b"// stale\n",
+            )
+            .unwrap();
+        #[cfg(unix)]
+        h.app_root
+            .link_readonly(
+                &ios.join("ExpoSQLiteC/include/ExpoSQLiteC.h"),
+                Path::new("Sources/ExpoSQLite_ObjC/include/ExpoSQLiteC.h"),
+            )
+            .unwrap();
+
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        emit_podspec_fallback_targets(&ctx, &pkg, &ios.join("ExpoSQLite.podspec"), true, &mut out)
+            .unwrap();
+
+        assert!(
+            app.join("Sources/ExpoSQLite/ExpoSQLite/SQLiteModule.swift")
+                .is_file()
+        );
+        assert!(
+            app.join("Sources/ExpoSQLite/_XdevResources/PrivacyInfo.xcprivacy")
+                .is_file()
+        );
+        assert!(
+            !app.join("Sources/ExpoSQLite/ExpoSQLiteBenchmarks/Benchmarks.swift")
+                .exists()
+        );
+        assert!(
+            !app.join("Sources/ExpoSQLite/ExpoSQLiteTests/SQLiteTests.swift")
+                .exists()
+        );
+        assert!(
+            app.join("Sources/ExpoSQLite_ObjC/native/sqlite3.c")
+                .is_file()
+        );
+        assert!(
+            app.join("Sources/ExpoSQLite_ObjC/include/sqlite3.h")
+                .exists()
+        );
+        assert!(
+            !app.join("Sources/ExpoSQLite_ObjC/native/ExpoSQLiteC/ExpoSQLiteC.c")
+                .exists()
+        );
+        assert!(
+            fs::symlink_metadata(app.join("Sources/ExpoSQLite_ObjC/include/ExpoSQLiteC.h"))
+                .is_err()
         );
     }
 }
