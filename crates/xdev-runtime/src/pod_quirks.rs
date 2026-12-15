@@ -36,6 +36,10 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             package_clause: ".package(url: \"https://github.com/Tencent/MMKV.git\", from: \"2.4.0\")",
             product_clause: ".product(name: \"MMKVCore\", package: \"MMKV\")",
         }),
+        "lottie-ios" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
+            product_clause: ".product(name: \"Lottie\", package: \"lottie-spm\")",
+        }),
         _ => None,
     }
 }
@@ -412,6 +416,13 @@ mod tests {
         assert!(introspect.package_clause.contains("swiftui-introspect"));
         let reach = lookup_remote_spm_product("Reachability").unwrap();
         assert!(reach.product_clause.contains("Reachability.swift"));
+        let lottie = lookup_remote_spm_product("lottie-ios").unwrap();
+        assert!(lottie.package_clause.contains("airbnb/lottie-spm.git"));
+        assert!(
+            lottie
+                .product_clause
+                .contains("\"Lottie\", package: \"lottie-spm\"")
+        );
         assert!(lookup_remote_spm_product("Unknown").is_none());
 
         let rngh_no_wl = lookup_rn_quirk("react-native-gesture-handler", dir.path()).unwrap();

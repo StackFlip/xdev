@@ -25,7 +25,10 @@ use crate::build_common::{
 };
 
 pub use crate::expo_targets::{ModuleResolutionStrategy, PlannedModule};
-use crate::expo_targets::{classify_expo_module, classify_rn_dependency, read_podfile_properties};
+use crate::expo_targets::{
+    classify_expo_module, classify_rn_dependency, deduplicate_remote_package_clauses,
+    read_podfile_properties,
+};
 use crate::nitro_ui::{NitroUiAppConfig, read_nitro_ui_app_config};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe};
 
@@ -329,7 +332,7 @@ fn populate_expo_plan(
         &mut remotes,
         report,
     );
-    report.remote_packages = remotes.into_iter().collect();
+    report.remote_packages = deduplicate_remote_package_clauses(&remotes);
     Ok(())
 }
 
@@ -367,7 +370,7 @@ fn populate_bare_rn_plan(
         &mut remotes,
         report,
     );
-    report.remote_packages = remotes.into_iter().collect();
+    report.remote_packages = deduplicate_remote_package_clauses(&remotes);
     Ok(())
 }
 

@@ -116,6 +116,47 @@ impl AutolinkWhen {
     }
 }
 
+/// Nested version specification inside `spmPackages[].version`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmPackageVersion {
+    /// Exact tag or semantic version string.
+    #[serde(default)]
+    pub exact: Option<String>,
+    /// Minimum semantic version constraint (`from:`).
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Git branch name.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Git commit SHA (`revision:`).
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
+/// Text replacement applied to a remote package's `Package.swift` before SwiftPM builds it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmManifestPatch {
+    /// Exact substring to match inside the upstream `Package.swift`.
+    pub find: String,
+    /// Replacement string substituted for the matched substring.
+    pub replace: String,
+}
+
+/// Conditional manifest-patch variant selected by a `Podfile.properties.json` switch.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpmPackageVariant {
+    /// Variant directory suffix name (e.g. `"core"`).
+    pub name: String,
+    /// Podfile property condition activating this variant.
+    pub when: AutolinkWhen,
+    /// Manifest patches replacing the package's default `manifestPatches` when active.
+    #[serde(default)]
+    pub manifest_patches: Vec<SpmManifestPatch>,
+}
+
 /// Remote SwiftPM package entry inside `spmPackages`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -125,15 +166,113 @@ pub struct SpmPackageDep {
     pub url: String,
     /// Product name exported by the package.
     pub product_name: String,
-    /// Optional exact version pin.
+    /// Optional SwiftPM package identity override (defaults to URL slug without `.git`).
+    #[serde(default)]
+    pub package_name: Option<String>,
+    /// Upstream Expo nested version object (`{ exact | from | branch | revision }`).
+    #[serde(default)]
+    pub version: Option<SpmPackageVersion>,
+    /// Optional legacy flat exact version pin.
     #[serde(default)]
     pub exact: Option<String>,
-    /// Optional minimum version constraint.
+    /// Optional legacy flat minimum version constraint.
     #[serde(default)]
     pub from: Option<String>,
+    /// Optional legacy flat Git branch name.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Optional legacy flat Git commit SHA.
+    #[serde(default)]
+    pub revision: Option<String>,
     /// Optional Podfile property gate.
     #[serde(default)]
     pub autolink_when: Option<AutolinkWhen>,
+    /// Optional exact-text `Package.swift` replacements staged into a local package copy.
+    #[serde(default)]
+    pub manifest_patches: Vec<SpmManifestPatch>,
+    /// Optional Podfile-gated variant patches overriding `manifest_patches`.
+    #[serde(default)]
+    pub variants: Vec<SpmPackageVariant>,
+}
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|val| !val.is_empty())
+}
+
+impl SpmPackageDep {
+    /// Returns the effective `exact` version pin from nested `version.exact` or flat `exact`.
+    #[must_use]
+    pub fn effective_exact(&self) -> Option<&str> {
+        non_empty_trimmed(self.version.as_ref().and_then(|v| v.exact.as_deref()))
+            .or_else(|| non_empty_trimmed(self.exact.as_deref()))
+    }
+
+    /// Returns the effective `from` version bound from nested `version.from` or flat `from`.
+    #[must_use]
+    pub fn effective_from(&self) -> Option<&str> {
+        non_empty_trimmed(self.version.as_ref().and_then(|v| v.from.as_deref()))
+            .or_else(|| non_empty_trimmed(self.from.as_deref()))
+    }
+
+    /// Returns the effective Git branch from nested `version.branch` or flat `branch`.
+    #[must_use]
+    pub fn effective_branch(&self) -> Option<&str> {
+        non_empty_trimmed(self.version.as_ref().and_then(|v| v.branch.as_deref()))
+            .or_else(|| non_empty_trimmed(self.branch.as_deref()))
+    }
+
+    /// Returns the effective Git revision SHA from nested `version.revision` or flat `revision`.
+    #[must_use]
+    pub fn effective_revision(&self) -> Option<&str> {
+        non_empty_trimmed(self.version.as_ref().and_then(|v| v.revision.as_deref()))
+            .or_else(|| non_empty_trimmed(self.revision.as_deref()))
+    }
+
+    /// Returns the active `(variant_name, patches)` pair for `podfile_props`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] if a variant's `autolinkWhen` specification is invalid.
+    pub fn active_manifest_patches<'a>(
+        &'a self,
+        podfile_props: &BTreeMap<String, String>,
+    ) -> Result<(Option<&'a str>, &'a [SpmManifestPatch]), XdevError> {
+        for variant in &self.variants {
+            if variant.when.is_enabled(podfile_props)? {
+                return Ok((
+                    Some(variant.name.as_str()),
+                    variant.manifest_patches.as_slice(),
+                ));
+            }
+        }
+        Ok((None, self.manifest_patches.as_slice()))
+    }
+}
+
+/// Applies exact substring replacements to a remote package's `Package.swift`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] with [`ErrorCode::InvalidManifest`] if any `find` pattern is absent.
+pub fn apply_spm_manifest_patches(
+    content: &str,
+    patches: &[SpmManifestPatch],
+    package_identity: &str,
+) -> Result<String, XdevError> {
+    let mut updated = content.to_owned();
+    for patch in patches {
+        if !updated.contains(&patch.find) {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!(
+                    "cannot patch Package.swift for '{package_identity}': pattern {:?} not found",
+                    patch.find
+                ),
+            ));
+        }
+        updated = updated.replacen(&patch.find, &patch.replace, 1);
+    }
+    Ok(updated)
 }
 
 // These URLs are copied into generated manifests and the JSON build plan.
@@ -574,5 +713,78 @@ mod tests {
         assert_eq!(targets[0].resources[0].rule.as_deref(), Some("copy"));
         assert_eq!(targets[0].resources[1].rule.as_deref(), Some("process"));
         assert_eq!(targets[1].resources.len(), 0);
+    }
+
+    #[test]
+    fn parses_nested_spm_versions_package_name_patches_and_variants() {
+        let cfg: SpmConfig = serde_json::from_str(
+            r#"{
+                "products": [{
+                    "name": "ExpoImage",
+                    "spmPackages": [
+                        {
+                            "url": "https://github.com/SDWebImage/libavif-Xcode.git",
+                            "productName": "libavif",
+                            "version": { "exact": "1.0.0" },
+                            "manifestPatches": [
+                                { "find": "libaom", "replace": "libdav1d" }
+                            ],
+                            "variants": [{
+                                "name": "core",
+                                "when": { "podfileProperty": "expo-image.disable-libdav1d", "equals": "true" },
+                                "manifestPatches": [
+                                    { "find": "dependencies: [\"libaom\"]", "replace": "dependencies: []" }
+                                ]
+                            }]
+                        },
+                        {
+                            "url": "https://github.com/zxingify/zxingify-objc.git",
+                            "productName": "ZXingObjC",
+                            "packageName": "CustomZXing",
+                            "version": { "revision": "510db5f6ed293bf2f9e1905d3b8268c502f3fb55" }
+                        },
+                        {
+                            "url": "https://github.com/example/ranged.git",
+                            "productName": "Ranged",
+                            "version": { "from": "2.0.0" }
+                        },
+                        {
+                            "url": "https://github.com/example/branched.git",
+                            "productName": "Branched",
+                            "version": { "branch": "develop" }
+                        }
+                    ]
+                }]
+            }"#,
+        )
+        .unwrap();
+        let deps = &cfg.products[0].spm_packages;
+        assert_eq!(deps[0].effective_exact(), Some("1.0.0"));
+        assert_eq!(deps[1].package_name.as_deref(), Some("CustomZXing"));
+        assert_eq!(
+            deps[1].effective_revision(),
+            Some("510db5f6ed293bf2f9e1905d3b8268c502f3fb55")
+        );
+        assert_eq!(deps[2].effective_from(), Some("2.0.0"));
+        assert_eq!(deps[3].effective_branch(), Some("develop"));
+
+        let empty = BTreeMap::new();
+        let (var_none, def_patches) = deps[0].active_manifest_patches(&empty).unwrap();
+        assert_eq!(var_none, None);
+        assert_eq!(def_patches.len(), 1);
+        assert_eq!(def_patches[0].replace, "libdav1d");
+
+        let with_core =
+            BTreeMap::from([("expo-image.disable-libdav1d".to_owned(), "true".to_owned())]);
+        let (var_core, core_patches) = deps[0].active_manifest_patches(&with_core).unwrap();
+        assert_eq!(var_core, Some("core"));
+        assert_eq!(core_patches[0].replace, "dependencies: []");
+
+        let ok =
+            apply_spm_manifest_patches("deps: [\"libaom\"]", def_patches, "libavif-Xcode").unwrap();
+        assert_eq!(ok, "deps: [\"libdav1d\"]");
+        let missing =
+            apply_spm_manifest_patches("unchanged", def_patches, "libavif-Xcode").unwrap_err();
+        assert_eq!(missing.code(), ErrorCode::InvalidManifest);
     }
 }

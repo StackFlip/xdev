@@ -56,9 +56,9 @@ use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, PodAliasDiscoveryContext,
-    append_staged_pod_resource_bundles, collect_header_dirs, discover_podspec_target_aliases,
-    prepare_codegen_targets, prepare_expo_bootstrap_targets, prepare_expo_module_targets,
-    prepare_rn_library_targets, propagate_swift_bridge_flags,
+    append_staged_pod_resource_bundles, collect_header_dirs, deduplicate_remote_package_clauses,
+    discover_podspec_target_aliases, prepare_codegen_targets, prepare_expo_bootstrap_targets,
+    prepare_expo_module_targets, prepare_rn_library_targets, propagate_swift_bridge_flags,
 };
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
@@ -963,7 +963,7 @@ fn write_app_manifests(
     } else {
         Vec::new()
     };
-    let remote_pkgs: Vec<String> = merged.remote_packages.into_iter().collect();
+    let remote_pkgs = deduplicate_remote_package_clauses(&merged.remote_packages);
     let pkg_swift = render_app_package_swift_with_linker_flags(
         app_name,
         deployment_target,

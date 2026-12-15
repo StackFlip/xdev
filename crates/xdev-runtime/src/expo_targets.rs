@@ -7,7 +7,11 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
 
 use xdev_core::autolinking::{
     ExpoAutolinkingManifest, ExpoModuleEntry, RnAutolinkingManifest, RnDependencyEntry,
@@ -16,7 +20,7 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::glob::matches_glob;
 use xdev_core::model::BuildConfiguration;
 use xdev_core::overlay::{
-    ReactHeaderBridge, SafeOutputRoot, is_swift_importable_objc_header, relative_path,
+    ReactHeaderBridge, SafeOutputRoot, StagingDir, is_swift_importable_objc_header, relative_path,
     write_swift_interop_headers,
 };
 use xdev_core::plist_util::build_bundle_info_plist;
@@ -25,8 +29,8 @@ use xdev_core::podspec::{
     PodspecSpmRequirement, plan_targets_from_podspec, resolve_podspec,
 };
 use xdev_core::spm_config::{
-    SpmFileMapping, SpmPackageDep, SpmProduct, SpmResource, SpmTarget, read_spm_config,
-    resolve_compiler_flags,
+    SPM_CONFIG_BYTES_MAX, SpmFileMapping, SpmManifestPatch, SpmPackageDep, SpmProduct, SpmResource,
+    SpmTarget, apply_spm_manifest_patches, read_spm_config, resolve_compiler_flags,
 };
 
 use crate::artifacts::extract_tar_gz_safely;
@@ -430,14 +434,306 @@ fn collect_product_remotes(
     }
 }
 
+const PATCHED_SPM_STAMP_FILE: &str = ".xdev-patched-stamp";
+
+fn spm_package_identity(pkg: &SpmPackageDep) -> String {
+    pkg.package_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(|| spm_package_slug(&pkg.url), str::to_owned)
+}
+
 fn render_spm_package_clause(pkg: &SpmPackageDep) -> String {
-    if let Some(exact) = &pkg.exact {
+    if let Some(exact) = pkg.effective_exact() {
         format!(".package(url: {:?}, exact: {exact:?})", pkg.url)
-    } else if let Some(from) = &pkg.from {
+    } else if let Some(from) = pkg.effective_from() {
         format!(".package(url: {:?}, from: {from:?})", pkg.url)
+    } else if let Some(revision) = pkg.effective_revision() {
+        format!(".package(url: {:?}, revision: {revision:?})", pkg.url)
+    } else if let Some(branch) = pkg.effective_branch() {
+        format!(".package(url: {:?}, branch: {branch:?})", pkg.url)
     } else {
         format!(".package(url: {:?}, branch: \"main\")", pkg.url)
     }
+}
+
+/// Deduplicates rendered SwiftPM `.package(...)` clauses by case-insensitive package identity.
+///
+/// Prefers patched local `.package(path: ...)` overrides over `exact:`, `revision:`, `from:`,
+/// and `branch:` clauses, emitting a deterministically sorted list.
+#[must_use]
+pub fn deduplicate_remote_package_clauses(clauses: &BTreeSet<String>) -> Vec<String> {
+    let mut best_by_id: BTreeMap<String, (u8, &str)> = BTreeMap::new();
+    for clause in clauses {
+        let id = remote_clause_identity(clause);
+        let rank = remote_clause_priority(clause);
+        match best_by_id.get_mut(&id) {
+            Some((best_rank, best_clause)) if rank > *best_rank => {
+                *best_rank = rank;
+                *best_clause = clause.as_str();
+            }
+            Some(_) => {}
+            None => {
+                best_by_id.insert(id, (rank, clause.as_str()));
+            }
+        }
+    }
+    let mut result: Vec<String> = best_by_id
+        .into_values()
+        .map(|(_, clause)| clause.to_owned())
+        .collect();
+    result.sort();
+    result
+}
+
+fn extract_clause_quoted_value<'a>(clause: &'a str, prefix: &str) -> Option<&'a str> {
+    let (_, after_prefix) = clause.split_once(prefix)?;
+    let (value, _) = after_prefix.split_once('"')?;
+    Some(value)
+}
+
+fn remote_clause_identity(clause: &str) -> String {
+    if let Some(rel) = extract_clause_quoted_value(clause, "path: \"") {
+        let trimmed = rel.trim_end_matches('/');
+        let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        return base.to_ascii_lowercase();
+    }
+    if let Some(url) = extract_clause_quoted_value(clause, "url: \"") {
+        return spm_package_slug(url).to_ascii_lowercase();
+    }
+    clause.to_owned()
+}
+
+fn remote_clause_priority(clause: &str) -> u8 {
+    if clause.starts_with(".package(path:") {
+        4
+    } else if clause.contains(", exact:") {
+        3
+    } else if clause.contains(", revision:") {
+        2
+    } else {
+        u8::from(clause.contains(", from:"))
+    }
+}
+
+fn validate_patched_spm_segment(
+    label: &str,
+    value: &str,
+    allow_plus: bool,
+) -> Result<(), XdevError> {
+    let valid_chars = value.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') || (allow_plus && b == b'+')
+    });
+    if value.is_empty() || value == "." || value == ".." || value.contains("..") || !valid_chars {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid SwiftPM patched package {label} segment: {value:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn compute_patched_spm_stamp(url: &str, exact: &str, patches: &[SpmManifestPatch]) -> String {
+    let mut hasher = Sha256::new();
+    hash_len_prefixed(&mut hasher, url.as_bytes());
+    hash_len_prefixed(&mut hasher, exact.as_bytes());
+    for patch in patches {
+        hash_len_prefixed(&mut hasher, patch.find.as_bytes());
+        hash_len_prefixed(&mut hasher, patch.replace.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn has_valid_patch_stamp(
+    app_root: &SafeOutputRoot,
+    target_dir: &Path,
+    expected_stamp: &str,
+) -> bool {
+    let manifest = target_dir.join("Package.swift");
+    let stamp_path = target_dir.join(PATCHED_SPM_STAMP_FILE);
+    if !target_dir.exists()
+        || app_root.assert_contained(target_dir).is_err()
+        || app_root.assert_contained(&manifest).is_err()
+        || app_root.assert_contained(&stamp_path).is_err()
+    {
+        return false;
+    }
+    let Ok(manifest_meta) = fs::symlink_metadata(&manifest) else {
+        return false;
+    };
+    let Ok(stamp_meta) = fs::symlink_metadata(&stamp_path) else {
+        return false;
+    };
+    if !manifest_meta.file_type().is_file() || !stamp_meta.file_type().is_file() {
+        return false;
+    }
+    fs::read_to_string(&stamp_path).is_ok_and(|got| got == expected_stamp)
+}
+
+fn read_capped_regular_manifest(path: &Path) -> Result<String, XdevError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| XdevError::io(path, &err))?;
+    if !meta.file_type().is_file() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("expected regular Package.swift at {}", path.display()),
+        ));
+    }
+    let file = fs::File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let mut bytes = Vec::new();
+    file.take(SPM_CONFIG_BYTES_MAX.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| XdevError::io(path, &err))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > SPM_CONFIG_BYTES_MAX {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("patched Package.swift exceeds {SPM_CONFIG_BYTES_MAX} bytes"),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("non-UTF-8 Package.swift in {}: {err}", path.display()),
+        )
+    })
+}
+
+fn git_clone_spm_package(url: &str, exact: &str, staging: &Path) -> Result<(), XdevError> {
+    if exact.is_empty() || exact.starts_with('-') || exact.chars().any(char::is_control) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("invalid exact SwiftPM tag '{exact}' for '{url}'"),
+        ));
+    }
+    let output = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("clone")
+        .arg("--depth")
+        .arg("1")
+        .arg("--branch")
+        .arg(exact)
+        .arg("--recurse-submodules")
+        .arg("--shallow-submodules")
+        .arg("--")
+        .arg(url)
+        .arg(staging)
+        .output()
+        .map_err(|err| XdevError::io(staging, &err))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            format!("git clone '{url}'@{exact} failed: {stderr}"),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_patched_spm_package(
+    app_root: &SafeOutputRoot,
+    pkg: &SpmPackageDep,
+    identity: &str,
+    variant: Option<&str>,
+    patches: &[SpmManifestPatch],
+) -> Result<String, XdevError> {
+    ensure_patched_spm_package_with_cloner(
+        app_root,
+        pkg,
+        identity,
+        variant,
+        patches,
+        git_clone_spm_package,
+    )
+}
+
+fn ensure_patched_spm_package_with_cloner<F>(
+    app_root: &SafeOutputRoot,
+    pkg: &SpmPackageDep,
+    identity: &str,
+    variant: Option<&str>,
+    patches: &[SpmManifestPatch],
+    cloner: F,
+) -> Result<String, XdevError>
+where
+    F: FnOnce(&str, &str, &Path) -> Result<(), XdevError>,
+{
+    let Some(exact) = pkg.effective_exact() else {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "patched SwiftPM dependency '{identity}' ({}) must pin an exact version",
+                pkg.url
+            ),
+        ));
+    };
+    validate_patched_spm_segment("identity", identity, false)?;
+    if let Some(var) = variant {
+        validate_patched_spm_segment("variant", var, true)?;
+    }
+    let slot = variant.unwrap_or("default");
+    let rel_path = format!("PatchedPackages/{slot}/{identity}");
+    let target_dir = app_root.path().join(&rel_path);
+    let stamp = compute_patched_spm_stamp(&pkg.url, exact, patches);
+    if has_valid_patch_stamp(app_root, &target_dir, &stamp) {
+        return Ok(format!(".package(path: {rel_path:?})"));
+    }
+    stage_patched_spm_package(
+        app_root,
+        pkg,
+        identity,
+        slot,
+        exact,
+        patches,
+        &target_dir,
+        &stamp,
+        cloner,
+    )?;
+    Ok(format!(".package(path: {rel_path:?})"))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stages cloned and manifest-patched SPM copy inside SafeOutputRoot"
+)]
+fn stage_patched_spm_package<F>(
+    app_root: &SafeOutputRoot,
+    pkg: &SpmPackageDep,
+    identity: &str,
+    slot: &str,
+    exact: &str,
+    patches: &[SpmManifestPatch],
+    target_dir: &Path,
+    stamp: &str,
+    cloner: F,
+) -> Result<(), XdevError>
+where
+    F: FnOnce(&str, &str, &Path) -> Result<(), XdevError>,
+{
+    let patched_root = app_root.open_subdir(Path::new("PatchedPackages"))?;
+    let slot_root = patched_root.open_subdir(Path::new(slot))?;
+    let stage = StagingDir::create(patched_root.path())?;
+    let staging_repo = stage.path().join(identity);
+    cloner(&pkg.url, exact, &staging_repo)?;
+    let manifest_path = staging_repo.join("Package.swift");
+    let raw = read_capped_regular_manifest(&manifest_path)?;
+    let updated_manifest = apply_spm_manifest_patches(&raw, patches, identity)?;
+    fs::write(&manifest_path, updated_manifest.as_bytes())
+        .map_err(|err| XdevError::io(&manifest_path, &err))?;
+    let stamp_path = staging_repo.join(PATCHED_SPM_STAMP_FILE);
+    fs::write(&stamp_path, stamp.as_bytes()).map_err(|err| XdevError::io(&stamp_path, &err))?;
+    let dest = slot_root.assert_contained(Path::new(identity))?;
+    if fs::symlink_metadata(&dest).is_ok() {
+        fs::remove_dir_all(&dest).map_err(|err| XdevError::io(&dest, &err))?;
+    }
+    fs::rename(&staging_repo, &dest).map_err(|err| XdevError::io(&dest, &err))?;
+    let _ = target_dir;
+    Ok(())
 }
 
 fn spm_package_slug(url: &str) -> String {
@@ -1117,8 +1413,15 @@ fn emit_spm_product_targets(
             )
             .unwrap_or(false)
         }) {
-            out.remote_packages.insert(render_spm_package_clause(pkg));
-            spm_pkg_map.insert(pkg.product_name.clone(), Some(spm_package_slug(&pkg.url)));
+            let identity = spm_package_identity(pkg);
+            let (variant, patches) = pkg.active_manifest_patches(&podfile_props)?;
+            let clause = if patches.is_empty() {
+                render_spm_package_clause(pkg)
+            } else {
+                ensure_patched_spm_package(ctx.app_root, pkg, &identity, variant, patches)?
+            };
+            out.remote_packages.insert(clause);
+            spm_pkg_map.insert(pkg.product_name.clone(), Some(identity));
         } else {
             spm_pkg_map.insert(pkg.product_name.clone(), None);
         }
@@ -4071,6 +4374,7 @@ fn resolve_target_dependencies(
         .into_iter()
         .collect();
     let mut local_deps = Vec::new();
+    let mut remote_clauses = Vec::new();
     for item in raw_deps {
         let mapped = if item == "Hermes" {
             "hermesvm"
@@ -4079,6 +4383,13 @@ fn resolve_target_dependencies(
         } else {
             item.rsplit('/').next().unwrap_or(item)
         };
+        if let Some(pkg_opt) = spm_pkg_map.get(mapped) {
+            if let Some(pkg_identity) = pkg_opt {
+                let clause = format!(".product(name: {mapped:?}, package: {pkg_identity:?})");
+                push_unique_clause(&mut remote_clauses, &clause);
+            }
+            continue;
+        }
         if mapped == "RNWorklets" && !ctx.installed_rn_packages.contains("react-native-worklets") {
             continue;
         }
@@ -4087,17 +4398,17 @@ fn resolve_target_dependencies(
         }
         deps.insert(mapped.to_owned());
     }
-    let mut remote_clauses = Vec::new();
     for prod in raw_products {
         match spm_pkg_map.get(prod) {
             Some(Some(pkg_slug)) => {
-                remote_clauses.push(format!(".product(name: {prod:?}, package: {pkg_slug:?})"));
+                let clause = format!(".product(name: {prod:?}, package: {pkg_slug:?})");
+                push_unique_clause(&mut remote_clauses, &clause);
             }
             Some(None) => {}
             None => {
                 if let Some(remote) = lookup_remote_spm_product(prod) {
                     out.remote_packages.insert(remote.package_clause.to_owned());
-                    remote_clauses.push(remote.product_clause.to_owned());
+                    push_unique_clause(&mut remote_clauses, remote.product_clause);
                 }
             }
         }
@@ -6829,5 +7140,235 @@ mod tests {
         let aliases =
             collect_podspec_alias_candidates(&disc_ctx, &expo_manifest, &rn_manifest).unwrap();
         assert_eq!(aliases, Vec::new());
+    }
+
+    #[test]
+    fn renders_spm_package_clauses_across_requirement_forms() {
+        let cases = [
+            (
+                r#"{"url":"https://github.com/a/b.git","productName":"B","version":{"exact":"1.2.3"}}"#,
+                r#".package(url: "https://github.com/a/b.git", exact: "1.2.3")"#,
+            ),
+            (
+                r#"{"url":"https://github.com/a/b.git","productName":"B","version":{"from":"2.0.0"}}"#,
+                r#".package(url: "https://github.com/a/b.git", from: "2.0.0")"#,
+            ),
+            (
+                r#"{"url":"https://github.com/a/b.git","productName":"B","version":{"revision":"deadbeef"}}"#,
+                r#".package(url: "https://github.com/a/b.git", revision: "deadbeef")"#,
+            ),
+            (
+                r#"{"url":"https://github.com/a/b.git","productName":"B","version":{"branch":"release"}}"#,
+                r#".package(url: "https://github.com/a/b.git", branch: "release")"#,
+            ),
+            (
+                r#"{"url":"https://github.com/a/b.git","productName":"B","exact":"0.9.0"}"#,
+                r#".package(url: "https://github.com/a/b.git", exact: "0.9.0")"#,
+            ),
+            (
+                r#"{"url":"https://github.com/a/b.git","productName":"B","from":"0.8.0"}"#,
+                r#".package(url: "https://github.com/a/b.git", from: "0.8.0")"#,
+            ),
+        ];
+        for (json, expected) in cases {
+            let pkg: SpmPackageDep = serde_json::from_str(json).unwrap();
+            assert_eq!(render_spm_package_clause(&pkg), expected);
+        }
+    }
+
+    #[test]
+    fn emits_spm_target_dependencies_as_product_clauses_with_gate_and_package_name() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg_root = h.project_dir.join("node_modules/expo-image-mock");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::write(
+            pkg_root.join("ios/MockImage.swift"),
+            "internal import SDWebImage\npublic struct MockImage {}\n",
+        )
+        .unwrap();
+        let product: SpmProduct = serde_json::from_str(
+            r#"{
+                "name": "MockImage",
+                "spmPackages": [
+                    {
+                        "url": "https://github.com/SDWebImage/SDWebImage.git",
+                        "productName": "SDWebImage",
+                        "version": { "exact": "5.21.6" }
+                    },
+                    {
+                        "url": "https://github.com/SDWebImage/libavif-Xcode.git",
+                        "productName": "libavif",
+                        "packageName": "CustomAvifPkg",
+                        "version": { "exact": "1.0.0" }
+                    },
+                    {
+                        "url": "https://github.com/SDWebImage/libdav1d-Xcode.git",
+                        "productName": "libdav1d",
+                        "version": { "exact": "1.2.0" },
+                        "autolinkWhen": { "podfileProperty": "mock.disable-dav1d", "disabledValue": "true" }
+                    }
+                ],
+                "targets": [{
+                    "type": "swift",
+                    "name": "MockImage",
+                    "path": "ios",
+                    "dependencies": ["ExpoModulesCore", "SDWebImage", "libavif", "libdav1d"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        fs::create_dir_all(h.project_dir.join("ios")).unwrap();
+        fs::write(
+            h.project_dir.join("ios/Podfile.properties.json"),
+            r#"{"mock.disable-dav1d":"true"}"#,
+        )
+        .unwrap();
+        let mut ctx = h.ctx();
+        let ios_dir = h.project_dir.join("ios");
+        ctx.project_ios_dir = Some(&ios_dir);
+        let mut out = GeneratedTargetSet::default();
+        emit_spm_product_targets(&ctx, &pkg_root, "1.0.0", &product, true, true, &mut out).unwrap();
+        let target = out.targets.join("\n");
+        assert!(target.contains(r#".product(name: "SDWebImage", package: "SDWebImage")"#));
+        assert!(target.contains(r#".product(name: "libavif", package: "CustomAvifPkg")"#));
+        assert!(!target.contains("libdav1d"));
+        let rendered_swift =
+            fs::read_to_string(h.app_root.path().join("Sources/MockImage/MockImage.swift"))
+                .unwrap();
+        assert!(
+            !rendered_swift
+                .lines()
+                .any(|line| line == "import SDWebImage")
+        );
+        assert!(rendered_swift.contains("internal import SDWebImage"));
+    }
+
+    fn sample_patched_avif_dep() -> SpmPackageDep {
+        serde_json::from_str(
+            r#"{
+                "url": "https://github.com/SDWebImage/libavif-Xcode.git",
+                "productName": "libavif",
+                "version": { "exact": "1.0.0" },
+                "manifestPatches": [{ "find": "libaom", "replace": "libdav1d" }],
+                "variants": [{
+                    "name": "core",
+                    "when": { "podfileProperty": "flag", "equals": "true" },
+                    "manifestPatches": [{ "find": "dependencies: [\"libaom\"]", "replace": "dependencies: []" }]
+                }]
+            }"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stages_patched_spm_package_offline_and_uses_warm_cache() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = sample_patched_avif_dep();
+        let mut clones = 0usize;
+        let fake_manifest = r#"let p = Package(name: "libavif", dependencies: ["libaom"])"#;
+        let clause = ensure_patched_spm_package_with_cloner(
+            &h.app_root,
+            &pkg,
+            "libavif-Xcode",
+            None,
+            &pkg.manifest_patches,
+            |_url, _exact, staging| {
+                clones += 1;
+                fs::create_dir_all(staging).unwrap();
+                fs::write(staging.join("Package.swift"), fake_manifest).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            clause,
+            r#".package(path: "PatchedPackages/default/libavif-Xcode")"#
+        );
+        assert_eq!(clones, 1);
+        let staged_manifest = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("PatchedPackages/default/libavif-Xcode/Package.swift"),
+        )
+        .unwrap();
+        assert!(staged_manifest.contains("libdav1d"));
+
+        let cached_clause = ensure_patched_spm_package_with_cloner(
+            &h.app_root,
+            &pkg,
+            "libavif-Xcode",
+            None,
+            &pkg.manifest_patches,
+            |_url, _exact, _staging| {
+                Err(XdevError::new(ErrorCode::IoError, "should use warm cache"))
+            },
+        )
+        .unwrap();
+        assert_eq!(cached_clause, clause);
+    }
+
+    #[test]
+    fn stages_patched_spm_variant_and_rejects_traversal_segments() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = sample_patched_avif_dep();
+        let fake_manifest = r#"let p = Package(name: "libavif", dependencies: ["libaom"])"#;
+        let props = BTreeMap::from([("flag".to_owned(), "true".to_owned())]);
+        let (variant, var_patches) = pkg.active_manifest_patches(&props).unwrap();
+        let var_clause = ensure_patched_spm_package_with_cloner(
+            &h.app_root,
+            &pkg,
+            "libavif-Xcode",
+            variant,
+            var_patches,
+            |_url, _exact, staging| {
+                fs::create_dir_all(staging).unwrap();
+                fs::write(staging.join("Package.swift"), fake_manifest).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            var_clause,
+            r#".package(path: "PatchedPackages/core/libavif-Xcode")"#
+        );
+
+        for bad_id in ["..", "a/b", ""] {
+            let err = ensure_patched_spm_package_with_cloner(
+                &h.app_root,
+                &pkg,
+                bad_id,
+                None,
+                &pkg.manifest_patches,
+                |_url, _exact, _staging| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidManifest);
+        }
+    }
+
+    #[test]
+    fn deduplicates_remote_package_clauses_with_path_and_exact_priority() {
+        let clauses = BTreeSet::from([
+            r#".package(url: "https://github.com/SDWebImage/libavif-Xcode.git", exact: "1.0.0")"#
+                .to_owned(),
+            r#".package(path: "PatchedPackages/default/libavif-Xcode")"#.to_owned(),
+            r#".package(url: "https://github.com/SDWebImage/SDWebImage.git", from: "5.21.0")"#
+                .to_owned(),
+            r#".package(url: "https://github.com/SDWebImage/sdwebimage.git", exact: "5.21.6")"#
+                .to_owned(),
+            r#".package(url: "https://github.com/airbnb/lottie-spm.git", from: "4.5.0")"#
+                .to_owned(),
+        ]);
+        let deduped = deduplicate_remote_package_clauses(&clauses);
+        assert_eq!(
+            deduped,
+            vec![
+                r#".package(path: "PatchedPackages/default/libavif-Xcode")"#.to_owned(),
+                r#".package(url: "https://github.com/SDWebImage/sdwebimage.git", exact: "5.21.6")"#
+                    .to_owned(),
+                r#".package(url: "https://github.com/airbnb/lottie-spm.git", from: "4.5.0")"#
+                    .to_owned(),
+            ]
+        );
     }
 }

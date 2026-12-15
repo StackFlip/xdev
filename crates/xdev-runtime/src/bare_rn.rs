@@ -45,8 +45,8 @@ use crate::build_common::{
 use crate::darwin_tools::build_swift_tool_path;
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, append_staged_pod_resource_bundles,
-    collect_header_dirs, prepare_codegen_targets, prepare_rn_library_targets,
-    propagate_swift_bridge_flags,
+    collect_header_dirs, deduplicate_remote_package_clauses, prepare_codegen_targets,
+    prepare_rn_library_targets, propagate_swift_bridge_flags,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
@@ -1285,7 +1285,7 @@ fn write_bare_rn_manifests(
     } else {
         Vec::new()
     };
-    let remote_pkgs: Vec<String> = merged.remote_packages.into_iter().collect();
+    let remote_pkgs = deduplicate_remote_package_clauses(&merged.remote_packages);
     let pkg = render_app_package_swift_with_linker_flags(
         app_name,
         deployment_target,
