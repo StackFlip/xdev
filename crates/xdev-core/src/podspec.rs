@@ -10,6 +10,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,7 @@ const PODSPEC_CACHE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 /// Maximum byte output captured from Ruby stderr on failure (64 KiB).
 const PODSPEC_STDERR_BYTES_MAX: usize = 64 * 1024;
 /// Wall-clock deadline for Ruby `.podspec` evaluation (allows binary xcframework downloads).
-const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(180);
+const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Schema version mixed into `.xdev/podspecs.lock.json` companion hashes.
 const PODSPEC_LOCK_SCHEMA: u32 = 2;
 
@@ -1487,6 +1488,25 @@ pub fn evaluate_podspec_with_ruby(
     evaluate_podspec_with_ruby_with_cache(ruby_bin, podspec_path, ios_dir, None)
 }
 
+struct ScopedTempDir(PathBuf);
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        drop(fs::remove_dir_all(&self.0));
+    }
+}
+
+fn create_ruby_temp_dir(cache: &Path) -> Option<ScopedTempDir> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = cache.join(format!(
+        ".ruby-tmp-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).ok()?;
+    Some(ScopedTempDir(dir))
+}
+
 fn evaluate_podspec_with_ruby_with_cache(
     ruby_bin: &Path,
     podspec_path: &Path,
@@ -1516,6 +1536,10 @@ fn evaluate_podspec_with_ruby_with_cache(
             "SENTRY_XCFRAMEWORK_CACHE_DIR",
             cache.join("sentry-xcframeworks"),
         );
+    }
+    let ruby_tmp = cache_dir.and_then(create_ruby_temp_dir);
+    if let Some(ref tmp) = ruby_tmp {
+        cmd.env("TMPDIR", &tmp.0);
     }
     #[cfg(unix)]
     cmd.process_group(0);
@@ -2173,7 +2197,11 @@ end
   s.name = 'RNSentry'
   s.version = '1.0.0'
   cache_dir = ENV['SENTRY_XCFRAMEWORK_CACHE_DIR'] || ''
-  s.pod_target_xcconfig = { 'FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]' => cache_dir }
+  tmpdir = ENV['TMPDIR'] || ''
+  s.pod_target_xcconfig = {
+    'FRAMEWORK_SEARCH_PATHS[sdk=iphoneos*]' => cache_dir,
+    'XDEV_TEST_TMPDIR' => tmpdir
+  }
 end
 ",
         )
@@ -2197,5 +2225,17 @@ end
                 .map(String::as_str),
             Some(cache.join("sentry-xcframeworks").to_string_lossy().as_ref())
         );
+        let tmp_prefix = cache.join(".ruby-tmp-").to_string_lossy().into_owned();
+        assert!(
+            evaled
+                .pod_target_xcconfig
+                .get("XDEV_TEST_TMPDIR")
+                .is_some_and(|v| v.starts_with(&tmp_prefix))
+        );
+        let leftover = fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".ruby-tmp-"));
+        assert!(!leftover, "scoped Ruby TMPDIR must be cleaned up");
     }
 }
