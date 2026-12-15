@@ -1030,42 +1030,28 @@ pub fn prepare_expo_bootstrap_targets(
     let headers_dir = ctx.app_root.path().join("Headers");
 
     let mut objc_headers = Vec::new();
+    let mut expected_files = BTreeSet::new();
+    let targets = ExpoBootstrapDirs {
+        installed_ios: &installed_ios,
+        objc_dir: &objc_dir,
+        objc_inc: &objc_inc,
+        swift_dir: &swift_dir,
+        reg_dir: &reg_dir,
+    };
     for file_path in walk_package_files(&installed_ios)? {
-        let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if has_ext(&file_path, "swift") {
-            let rel = file_path.strip_prefix(&installed_ios).unwrap_or(&file_path);
-            let raw =
-                fs::read_to_string(&file_path).map_err(|err| XdevError::io(&file_path, &err))?;
-            let prefixed = format!(
-                "import Expo_ObjC\nimport React_RCTAppDelegate\nimport ExpoModulesCore\n{raw}"
-            );
-            ctx.app_root
-                .write_if_changed(&swift_dir.join(rel), prefixed.as_bytes())?;
-        } else if has_ext(&file_path, "h") {
-            let raw = fs::read(&file_path).map_err(|err| XdevError::io(&file_path, &err))?;
-            ctx.app_root
-                .write_if_changed(&objc_inc.join(file_name), &raw)?;
-            if file_name != "Swift.h" {
-                objc_headers.push(file_name.to_owned());
-            }
-        } else if has_ext(&file_path, "m") || has_ext(&file_path, "mm") {
-            let raw = fs::read(&file_path).map_err(|err| XdevError::io(&file_path, &err))?;
-            let target_dir = if file_name == "EXAppDelegatesLoader.m" {
-                &reg_dir
-            } else {
-                &objc_dir
-            };
-            ctx.app_root
-                .write_if_changed(&target_dir.join(file_name), &raw)?;
-        }
+        stage_expo_bootstrap_entry(
+            ctx,
+            &targets,
+            &file_path,
+            &mut objc_headers,
+            &mut expected_files,
+        )?;
     }
 
-    ctx.app_root.write_if_changed(
+    expected_files.insert(ctx.app_root.write_if_changed(
         &swift_dir.join("Exports.swift"),
         b"@_exported import Expo_ObjC\n@_exported import React_RCTAppDelegate\n",
-    )?;
+    )?);
     objc_headers.sort();
     let header_lines: Vec<String> = objc_headers
         .iter()
@@ -1075,8 +1061,13 @@ pub fn prepare_expo_bootstrap_targets(
         "module Expo_ObjC {{\n{}\n  export *\n}}\n",
         header_lines.join("\n")
     );
-    ctx.app_root
-        .write_if_changed(&objc_inc.join("module.modulemap"), modulemap.as_bytes())?;
+    expected_files.insert(
+        ctx.app_root
+            .write_if_changed(&objc_inc.join("module.modulemap"), modulemap.as_bytes())?,
+    );
+    prune_stale_bootstrap_files(ctx.app_root, &objc_dir, &expected_files)?;
+    prune_stale_bootstrap_files(ctx.app_root, &swift_dir, &expected_files)?;
+    prune_stale_bootstrap_files(ctx.app_root, &reg_dir, &expected_files)?;
     #[cfg(unix)]
     ctx.app_root
         .link_readonly(&objc_inc, &headers_dir.join("Expo"))?;
@@ -1084,15 +1075,121 @@ pub fn prepare_expo_bootstrap_targets(
     Ok(render_expo_bootstrap_snippets(ctx, &headers_dir))
 }
 
-fn render_expo_bootstrap_snippets(
+struct ExpoBootstrapDirs<'a> {
+    installed_ios: &'a Path,
+    objc_dir: &'a Path,
+    objc_inc: &'a Path,
+    swift_dir: &'a Path,
+    reg_dir: &'a Path,
+}
+
+fn stage_expo_bootstrap_entry(
     ctx: &BuildContext<'_>,
-    headers_dir: &Path,
-) -> GeneratedTargetSet {
+    dirs: &ExpoBootstrapDirs<'_>,
+    file_path: &Path,
+    objc_headers: &mut Vec<String>,
+    expected_files: &mut BTreeSet<PathBuf>,
+) -> Result<(), XdevError> {
+    let Some(file_name) = file_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    let rel = file_path
+        .strip_prefix(dirs.installed_ios)
+        .unwrap_or(file_path);
+    if has_ext(file_path, "swift") {
+        let raw = fs::read_to_string(file_path).map_err(|err| XdevError::io(file_path, &err))?;
+        let prefixed =
+            format!("import Expo_ObjC\nimport React_RCTAppDelegate\nimport ExpoModulesCore\n{raw}");
+        let written = ctx
+            .app_root
+            .write_if_changed(&dirs.swift_dir.join(rel), prefixed.as_bytes())?;
+        expected_files.insert(written);
+    } else if has_ext(file_path, "h") {
+        let raw = fs::read(file_path).map_err(|err| XdevError::io(file_path, &err))?;
+        let written = ctx
+            .app_root
+            .write_if_changed(&dirs.objc_inc.join(file_name), &raw)?;
+        expected_files.insert(written);
+        if file_name != "Swift.h" {
+            objc_headers.push(file_name.to_owned());
+        }
+    } else if has_ext(file_path, "m") || has_ext(file_path, "mm") {
+        let raw = fs::read(file_path).map_err(|err| XdevError::io(file_path, &err))?;
+        let target_dir = if is_expo_registration_objc_source(rel, file_name, &raw) {
+            dirs.reg_dir
+        } else {
+            dirs.objc_dir
+        };
+        let written = ctx
+            .app_root
+            .write_if_changed(&target_dir.join(file_name), &raw)?;
+        expected_files.insert(written);
+    }
+    Ok(())
+}
+
+fn is_expo_registration_objc_source(rel: &Path, file_name: &str, source_bytes: &[u8]) -> bool {
+    if file_name == "EXAppDelegatesLoader.m"
+        || rel
+            .components()
+            .any(|component| component.as_os_str() == "ExpoLoader")
+    {
+        return true;
+    }
+    std::str::from_utf8(source_bytes)
+        .is_ok_and(|src| src.contains("Expo-Swift.h") || src.contains("@import Expo;"))
+}
+
+fn prune_stale_bootstrap_files(
+    app_root: &SafeOutputRoot,
+    dir: &Path,
+    expected: &BTreeSet<PathBuf>,
+) -> Result<(), XdevError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut queue = VecDeque::from([dir.to_path_buf()]);
+    let mut visited = 0usize;
+    while let Some(cur) = queue.pop_front() {
+        let entries = fs::read_dir(&cur).map_err(|err| XdevError::io(&cur, &err))?;
+        for entry in entries {
+            visited = visited.saturating_add(1);
+            if visited > PACKAGE_FILES_MAX {
+                return Err(XdevError::new(
+                    ErrorCode::IoError,
+                    format!(
+                        "exceeded {PACKAGE_FILES_MAX} entries pruning {}",
+                        dir.display()
+                    ),
+                ));
+            }
+            let entry_path = entry.map_err(|err| XdevError::io(&cur, &err))?.path();
+            let meta = fs::symlink_metadata(&entry_path)
+                .map_err(|err| XdevError::io(&entry_path, &err))?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                queue.push_back(entry_path);
+                continue;
+            }
+            if meta.is_file() {
+                let contained = app_root.assert_contained(&entry_path)?;
+                if !expected.contains(&contained) {
+                    fs::remove_file(&contained).map_err(|err| XdevError::io(&contained, &err))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn expo_bootstrap_c_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<String> {
     let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
     let hermes_inc = hermes_headers_dir(&ctx.core_frameworks.hermes);
     let prefix = ctx.app_root.path().join("ExpoPrefix.h");
 
-    let c_flags = vec![
+    vec![
         "-include".to_owned(),
         prefix.to_string_lossy().into_owned(),
         "-ivfsoverlay".to_owned(),
@@ -1109,6 +1206,7 @@ fn render_expo_bootstrap_snippets(
                 .display()
         ),
         format!("-I{}", headers_dir.display()),
+        format!("-I{}", headers_dir.join("SwiftInterop").display()),
         format!("-I{}", derived.display()),
         "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
         format!("-I{}", hermes_inc.display()),
@@ -1121,7 +1219,14 @@ fn render_expo_bootstrap_snippets(
             "-fmodule-map-file={}",
             ctx.header_bridge.app_delegate_modulemap_path.display()
         ),
-    ];
+    ]
+}
+
+fn render_expo_bootstrap_snippets(
+    ctx: &BuildContext<'_>,
+    headers_dir: &Path,
+) -> GeneratedTargetSet {
+    let c_flags = expo_bootstrap_c_flags(ctx, headers_dir);
     let mut cxx_flags = c_flags.clone();
     cxx_flags.push("-std=c++20".to_owned());
 
@@ -1136,6 +1241,10 @@ fn render_expo_bootstrap_snippets(
     expo_swift_deps.push("Expo_ObjC".to_owned());
     expo_swift_deps.push("ReactAppDependencyProvider".to_owned());
 
+    let mut expo_reg_deps = core_deps.clone();
+    expo_reg_deps.push("Expo".to_owned());
+    expo_reg_deps.push("Expo_ObjC".to_owned());
+
     let mut out = GeneratedTargetSet::default();
     out.targets.push(format!(
         ".target(name: \"Expo_ObjC\", dependencies: {}, publicHeadersPath: \"include\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: [.linkedFramework(\"Foundation\"), .linkedLibrary(\"c++\")])",
@@ -1149,8 +1258,10 @@ fn render_expo_bootstrap_snippets(
         json_array(&swift_flags),
     ));
     out.targets.push(format!(
-        ".target(name: \"ExpoRegistration\", dependencies: [\"Expo\", \"Expo_ObjC\"], publicHeadersPath: \".\", cSettings: [.unsafeFlags({})], linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])",
+        ".target(name: \"ExpoRegistration\", dependencies: {}, publicHeadersPath: \".\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])",
+        json_array(&expo_reg_deps),
         json_array(&c_flags),
+        json_array(&cxx_flags),
     ));
     out.app_dependencies.push("Expo".to_owned());
     out.app_dependencies.push("ExpoRegistration".to_owned());
@@ -8678,5 +8789,145 @@ let package = Package(
             .unwrap();
         assert!(swift_snippet.contains(r#""ExpoInsightsObjC""#));
         assert!(!swift_snippet.contains("ExpoModulesCoreHeaders"));
+    }
+
+    fn setup_sdk59_expo_bootstrap_fixture(project_dir: &Path) -> PathBuf {
+        let expo_pkg = project_dir.join("node_modules/expo");
+        fs::create_dir_all(expo_pkg.join("ios/Expo")).unwrap();
+        fs::create_dir_all(expo_pkg.join("ios/ExpoObjC/include/Expo")).unwrap();
+        fs::create_dir_all(expo_pkg.join("ios/ExpoLoader/include/Expo")).unwrap();
+        fs::create_dir_all(expo_pkg.join("ios/Tests")).unwrap();
+
+        fs::write(
+            expo_pkg.join("ios/Expo/ExpoAppDelegate.swift"),
+            "public final class ExpoAppDelegate {}\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/ExpoObjC/EXAppDefinesLoader.m"),
+            "@import ExpoModulesCore;\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/ExpoObjC/include/Expo/Expo.h"),
+            "#import <Foundation/Foundation.h>\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/ExpoLoader/EXAppDelegatesLoader.m"),
+            "#import <Expo/EXAppDelegatesLoader.h>\n@import Expo;\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/ExpoLoader/EXDevLoadingView.m"),
+            "#import <React/RCTDevLoadingView.h>\n@import Expo;\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/ExpoLoader/include/Expo/EXAppDelegatesLoader.h"),
+            "@interface EXAppDelegatesLoader : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/Tests/ExpoAppDelegateTests.swift"),
+            "import XCTest\n",
+        )
+        .unwrap();
+        expo_pkg
+    }
+
+    #[test]
+    fn prepare_expo_bootstrap_routes_expo_loader_and_prunes_stale_objc() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let expo_pkg = setup_sdk59_expo_bootstrap_fixture(&h.project_dir);
+
+        h.app_root
+            .write_if_changed(
+                Path::new("Sources/Expo_ObjC/EXDevLoadingView.m"),
+                b"// stale\n",
+            )
+            .unwrap();
+
+        let ctx = h.ctx();
+        let generated = prepare_expo_bootstrap_targets(&ctx, &expo_pkg).unwrap();
+        let app = h.app_root.path();
+
+        assert!(
+            app.join("Sources/ExpoRegistration/EXAppDelegatesLoader.m")
+                .is_file()
+        );
+        assert!(
+            app.join("Sources/ExpoRegistration/EXDevLoadingView.m")
+                .is_file()
+        );
+        assert!(!app.join("Sources/Expo_ObjC/EXDevLoadingView.m").exists());
+        assert!(app.join("Sources/Expo_ObjC/EXAppDefinesLoader.m").is_file());
+        assert!(
+            !app.join("Sources/Expo/Tests/ExpoAppDelegateTests.swift")
+                .exists()
+        );
+
+        let objc_snippet = generated
+            .targets
+            .iter()
+            .find(|t| t.contains(r#"name: "Expo_ObjC""#))
+            .unwrap();
+        assert!(objc_snippet.contains("SwiftInterop"));
+
+        let reg_snippet = generated
+            .targets
+            .iter()
+            .find(|t| t.contains(r#"name: "ExpoRegistration""#))
+            .unwrap();
+        assert!(reg_snippet.contains(r#""Expo""#));
+        assert!(reg_snippet.contains(r#""Expo_ObjC""#));
+        assert!(reg_snippet.contains(r#""ExpoModulesCore""#));
+        assert!(reg_snippet.contains(r#""React""#));
+        assert!(reg_snippet.contains("SwiftInterop"));
+        assert!(reg_snippet.contains("cxxSettings"));
+        assert!(reg_snippet.contains("\"-ObjC\""));
+    }
+
+    #[test]
+    fn prepare_expo_bootstrap_routes_flat_layout_swift_importers_to_registration() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let expo_pkg = h.project_dir.join("node_modules/expo");
+        fs::create_dir_all(expo_pkg.join("ios")).unwrap();
+
+        fs::write(expo_pkg.join("ios/EXAppDelegatesLoader.m"), "// loader\n").unwrap();
+        fs::write(
+            expo_pkg.join("ios/EXCustomBridge.m"),
+            "#import \"Expo-Swift.h\"\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/EXAppDefinesLoader.m"),
+            "#import \"Expo.h\"\n",
+        )
+        .unwrap();
+        fs::write(
+            expo_pkg.join("ios/Expo.h"),
+            "#import <Foundation/Foundation.h>\n",
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        prepare_expo_bootstrap_targets(&ctx, &expo_pkg).unwrap();
+        let app = h.app_root.path();
+
+        assert!(
+            app.join("Sources/ExpoRegistration/EXAppDelegatesLoader.m")
+                .is_file()
+        );
+        assert!(
+            app.join("Sources/ExpoRegistration/EXCustomBridge.m")
+                .is_file()
+        );
+        assert!(!app.join("Sources/Expo_ObjC/EXCustomBridge.m").exists());
+        assert!(app.join("Sources/Expo_ObjC/EXAppDefinesLoader.m").is_file());
+        assert!(
+            !app.join("Sources/ExpoRegistration/EXAppDefinesLoader.m")
+                .exists()
+        );
     }
 }
