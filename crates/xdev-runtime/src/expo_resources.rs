@@ -377,6 +377,28 @@ fn compile_and_copy_catalogs(
     merge_partial_info_plist(&partial_path, prepared_plist)
 }
 
+fn merge_partial_plist_dict(
+    main_dict: &mut plist::Dictionary,
+    partial_dict: plist::Dictionary,
+    overwrite_scalars: bool,
+) {
+    for (k, v) in partial_dict {
+        let child_overwrite = overwrite_scalars || k == "CFBundlePrimaryIcon";
+        match (main_dict.get_mut(&k), v) {
+            (Some(plist::Value::Dictionary(existing)), plist::Value::Dictionary(incoming)) => {
+                merge_partial_plist_dict(existing, incoming, child_overwrite);
+            }
+            (Some(slot), incoming) if overwrite_scalars => {
+                *slot = incoming;
+            }
+            (Some(_), _) => {}
+            (None, incoming) => {
+                main_dict.insert(k, incoming);
+            }
+        }
+    }
+}
+
 fn merge_partial_info_plist(
     partial_path: &Path,
     prepared_plist: &mut Vec<u8>,
@@ -401,11 +423,7 @@ fn merge_partial_info_plist(
         )
     })?;
     if let Some(main_dict) = main_val.as_dictionary_mut() {
-        for (k, v) in partial_dict {
-            if !main_dict.contains_key(&k) {
-                main_dict.insert(k, v);
-            }
-        }
+        merge_partial_plist_dict(main_dict, partial_dict, false);
     }
     let mut encoded = Vec::new();
     main_val.to_writer_xml(&mut encoded).map_err(|e| {
@@ -1413,5 +1431,115 @@ mod tests {
         assert!(staged.entries.contains(&"Resources/Custom.otf".to_owned()));
         assert!(!staged.entries.contains(&"Resources/Ignored.ttf".to_owned()));
         assert!(!out_root.path().join("Resources/Ignored.ttf").exists());
+    }
+
+    fn assert_merged_bundle_icons_family(
+        root: &plist::Dictionary,
+        key: &str,
+        expected_files: &[&str],
+        expect_prerendered: Option<bool>,
+    ) {
+        let icons = root.get(key).unwrap().as_dictionary().unwrap();
+        let primary = icons
+            .get("CFBundlePrimaryIcon")
+            .unwrap()
+            .as_dictionary()
+            .unwrap();
+        assert_eq!(
+            primary
+                .get("CFBundleIconName")
+                .and_then(plist::Value::as_string),
+            Some("AppIcon")
+        );
+        assert_eq!(
+            primary
+                .get("UIPrerenderedIcon")
+                .and_then(plist::Value::as_boolean),
+            expect_prerendered
+        );
+        let files: Vec<&str> = primary
+            .get("CFBundleIconFiles")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(plist::Value::as_string)
+            .collect();
+        assert_eq!(files, expected_files);
+        assert!(
+            icons
+                .get("CFBundleAlternateIcons")
+                .and_then(plist::Value::as_dictionary)
+                .is_some_and(|alt| alt.contains_key("core_aurora"))
+        );
+    }
+
+    #[test]
+    fn merges_actool_primary_icon_into_existing_bundle_icons_preserving_alternates() {
+        let dir = TempDir::new().unwrap();
+        let partial_path = dir.path().join("partial.plist");
+        fs::write(
+            &partial_path,
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>NSAccentColorName</key><string>Brand</string>
+  <key>CFBundleIcons</key><dict>
+    <key>CFBundlePrimaryIcon</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIcon60x60</string></array>
+      <key>CFBundleIconName</key><string>AppIcon</string>
+    </dict>
+  </dict>
+  <key>CFBundleIcons~ipad</key><dict>
+    <key>CFBundlePrimaryIcon</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIcon60x60</string><string>AppIcon76x76</string></array>
+      <key>CFBundleIconName</key><string>AppIcon</string>
+    </dict>
+  </dict>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let mut prepared = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>NSAccentColorName</key><string>UserAccent</string>
+  <key>CFBundleIcons</key><dict>
+    <key>CFBundlePrimaryIcon</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIcon</string></array>
+      <key>UIPrerenderedIcon</key><true/>
+    </dict>
+    <key>CFBundleAlternateIcons</key><dict>
+      <key>core_aurora</key><dict>
+        <key>CFBundleIconFiles</key><array><string>core_aurora-Icon-60x60</string></array>
+      </dict>
+    </dict>
+  </dict>
+  <key>CFBundleIcons~ipad</key><dict>
+    <key>CFBundlePrimaryIcon</key><dict>
+      <key>CFBundleIconFiles</key><array><string>AppIcon</string></array>
+    </dict>
+    <key>CFBundleAlternateIcons</key><dict>
+      <key>core_aurora</key><dict>
+        <key>CFBundleIconFiles</key><array><string>core_aurora-Icon-60x60</string></array>
+      </dict>
+    </dict>
+  </dict>
+</dict></plist>"#
+            .to_vec();
+
+        merge_partial_info_plist(&partial_path, &mut prepared).unwrap();
+        let parsed = plist::from_bytes::<plist::Value>(&prepared).unwrap();
+        let root = parsed.as_dictionary().unwrap();
+        assert_eq!(
+            root.get("NSAccentColorName")
+                .and_then(plist::Value::as_string),
+            Some("UserAccent")
+        );
+        assert_merged_bundle_icons_family(root, "CFBundleIcons", &["AppIcon60x60"], Some(true));
+        assert_merged_bundle_icons_family(
+            root,
+            "CFBundleIcons~ipad",
+            &["AppIcon60x60", "AppIcon76x76"],
+            None,
+        );
     }
 }

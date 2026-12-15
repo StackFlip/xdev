@@ -467,7 +467,9 @@ fn resolve_file_ref_rel_path(
         if !matches!(grp_tree, "<group>" | "SOURCE_ROOT" | "PROJECT_DIR") {
             return None;
         }
-        if let Some(raw_path) = group.path.as_deref() {
+        if let Some(raw_path) = group.path.as_deref()
+            && !raw_path.trim().is_empty()
+        {
             segments.push(clean_pbx_rel_segment(raw_path)?);
         }
         if matches!(grp_tree, "SOURCE_ROOT" | "PROJECT_DIR") {
@@ -1083,6 +1085,35 @@ mod tests {
                 "BareExpo/notification.wav".to_owned(),
                 "Extra/root.json".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn skips_empty_group_path_when_resolving_resources() {
+        let raw = r#"// !$*UTF8*$!
+{
+  objects = {
+    BF_ICON = { isa = PBXBuildFile; fileRef = REF_ICON; };
+    REF_ICON = { isa = "PBXFileReference"; name = "default_light-Icon-60x60@2x.png"; path = "Bluesky/DynamicAppIcons/default_light-Icon-60x60@2x.png"; sourceTree = "<group>"; };
+    GRP_ALT = { isa = "PBXGroup"; children = (REF_ICON); name = DynamicAppIcons; path = ""; sourceTree = "<group>"; };
+    GRP_MAIN = { isa = PBXGroup; children = (GRP_ALT); sourceTree = "<group>"; };
+    RES_APP = { isa = PBXResourcesBuildPhase; files = (BF_ICON); };
+    APP = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = ALIST;
+      buildPhases = (RES_APP);
+      name = Bluesky;
+      productType = "com.apple.product-type.application";
+    };
+    ALIST = { isa = XCConfigurationList; buildConfigurations = (ADBG); };
+    ADBG = { isa = XCBuildConfiguration; buildSettings = { INFOPLIST_FILE = "Bluesky/Info.plist"; }; name = Debug; };
+  };
+}"#;
+        let meta = parse_pbxproj(raw).unwrap();
+        assert_eq!(meta.app_targets.len(), 1);
+        assert_eq!(
+            meta.app_targets[0].resource_files,
+            vec!["Bluesky/DynamicAppIcons/default_light-Icon-60x60@2x.png".to_owned()]
         );
     }
 }
