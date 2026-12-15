@@ -398,6 +398,34 @@ pub fn prepare_darwin_platform_overlay_for_build(
     prepare_darwin_platform_overlay(build_root, darwin_sdk_root, &tools_dir, Some(exe))
 }
 
+/// POSIX shell preamble that mirrors `<pkg>/Package.resolved` into `<pkg>/xtool/.xtool-tmp/`
+/// before `swift` / `swift-build` runs with `--disable-automatic-resolution`. Upstream `xtool`
+/// creates `xtool/.xtool-tmp/Package.swift` without copying `Package.resolved`, which causes
+/// `SwiftPM` to reject branch-based dependencies (for example `branch: "main"`).
+const XTOOL_SYNC_RESOLVED_SH: &str = "\
+xdev_sync_resolved() {\n\
+  _pkg=\"$PWD\"\n\
+  _next=0\n\
+  for _a in \"$@\"; do\n\
+    if [ \"$_next\" = \"1\" ]; then _pkg=\"$_a\"; _next=0; continue; fi\n\
+    case \"$_a\" in\n\
+      --package-path) _next=1 ;;\n\
+      --package-path=*) _pkg=\"${_a#--package-path=}\" ;;\n\
+    esac\n\
+  done\n\
+  _pkg=\"${_pkg%/}\"\n\
+  case \"$_pkg\" in\n\
+    xtool/.xtool-tmp|*/xtool/.xtool-tmp)\n\
+      _root=\"${_pkg%/xtool/.xtool-tmp}\"\n\
+      [ -n \"$_root\" ] || _root=\".\"\n\
+      if [ -d \"$_pkg\" ] && [ ! -L \"$_pkg\" ] && [ ! -L \"$_root/xtool\" ] && [ -f \"$_pkg/Package.swift\" ] && [ -f \"$_root/Package.resolved\" ] && [ ! -L \"$_root/Package.resolved\" ] && [ ! -L \"$_pkg/Package.resolved\" ]; then\n\
+        cmp -s \"$_root/Package.resolved\" \"$_pkg/Package.resolved\" 2>/dev/null || cp -f \"$_root/Package.resolved\" \"$_pkg/Package.resolved\" 2>/dev/null || true\n\
+      fi\n\
+      ;;\n\
+  esac\n\
+}\n\
+xdev_sync_resolved \"$@\"\n";
+
 fn write_swift_wrapper_shims(
     build_root: &SafeOutputRoot,
     base_path: &str,
@@ -421,18 +449,18 @@ fn write_swift_wrapper_shims(
 
     let swift_shim = match injected_flags.as_deref() {
         Some(injected) => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}if [ \"${{1:-}}\" = \"build\" ]; then\n  shift\n  exec {quoted_swift} build {injected} \"$@\"\nfi\nexec {quoted_swift} \"$@\"\n"
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}if [ \"${{1:-}}\" = \"build\" ]; then\n  shift\n  exec {quoted_swift} build {injected} \"$@\"\nfi\nexec {quoted_swift} \"$@\"\n"
         ),
         None => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}exec {quoted_swift} \"$@\"\n"
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}exec {quoted_swift} \"$@\"\n"
         ),
     };
     let swift_build_shim = match injected_flags.as_deref() {
         Some(injected) => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}exec {quoted_swift} build {injected} \"$@\"\n"
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}exec {quoted_swift} build {injected} \"$@\"\n"
         ),
         None => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}exec {quoted_swift} build \"$@\"\n"
+            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}exec {quoted_swift} build \"$@\"\n"
         ),
     };
     write_executable_shim(&wrapper_root, "swift", &swift_shim)?;
@@ -1041,5 +1069,88 @@ mod tests {
             fs::read_to_string(sim_plat.join("Info.plist")).unwrap(),
             sim_plist_xml
         );
+    }
+
+    #[cfg(unix)]
+    fn seed_xtool_tmp_fixture(root: &Path) -> PathBuf {
+        let xtmp = root.join("xtool/.xtool-tmp");
+        fs::create_dir_all(&xtmp).unwrap();
+        fs::write(xtmp.join("Package.swift"), "// swift-tools-version: 6.0\n").unwrap();
+        fs::write(root.join("Package.resolved"), r#"{"version":3}"#).unwrap();
+        xtmp
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_wrapper_syncs_package_resolved_into_xtool_tmp_safely() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::process::Command;
+
+        let dir = TempDir::new().unwrap();
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let mock_swift = dir.path().join("mock-swift");
+        let log_file = dir.path().join("swift-args.log");
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n",
+            shell_single_quote(&log_file.to_string_lossy())
+        );
+        fs::write(&mock_swift, body).unwrap();
+        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = SwiftToolPathOptions {
+            swift_bin: &mock_swift,
+            existing_path: "/usr/bin",
+            xdev_exe: None,
+            darwin_sdk_root: None,
+            swift_cpp_include: None,
+            wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
+        };
+        let wrapper_dir = write_swift_wrapper_shims(&build_root, "/usr/bin", &opts, None).unwrap();
+
+        let xtmp1 = seed_xtool_tmp_fixture(&dir.path().join("app1"));
+        assert!(
+            Command::new(wrapper_dir.join("swift"))
+                .args(["build", "--package-path"])
+                .arg(&xtmp1)
+                .arg("--disable-automatic-resolution")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            fs::read_to_string(xtmp1.join("Package.resolved")).unwrap(),
+            r#"{"version":3}"#
+        );
+
+        let xtmp2 = seed_xtool_tmp_fixture(&dir.path().join("app2"));
+        assert!(
+            Command::new(wrapper_dir.join("swift-build"))
+                .current_dir(&xtmp2)
+                .arg("--disable-automatic-resolution")
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            fs::read_to_string(xtmp2.join("Package.resolved")).unwrap(),
+            r#"{"version":3}"#
+        );
+
+        let xtmp3 = seed_xtool_tmp_fixture(&dir.path().join("app3"));
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, "keep-me").unwrap();
+        symlink(&outside, xtmp3.join("Package.resolved")).unwrap();
+        assert!(
+            Command::new(wrapper_dir.join("swift"))
+                .args(["build", "--package-path"])
+                .arg(&xtmp3)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("--disable-automatic-resolution"));
+        assert!(logged.contains(&format!("build --package-path {}", xtmp1.display())));
     }
 }
