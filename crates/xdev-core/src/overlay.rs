@@ -688,13 +688,27 @@ pub fn write_swift_interop_headers(
 pub fn transform_expo_jsi_java_script_error(source: &str) -> Result<String, XdevError> {
     const NEEDLE: &str = "extension expo.CppError: Error {\n  public var message: String";
     const REPLACEMENT: &str = "extension expo.CppError: Error {\n  internal var message: String";
+    const DESC_MARKER: &str = "extension expo.CppError: CustomStringConvertible";
+    const DESC_NEEDLE: &str = "extension expo.CppError: CustomStringConvertible {\n  public var description: String {\n    return message\n  }\n}";
+    const DESC_REPLACEMENT: &str = "internal protocol _XdevCppErrorDescribable: CustomStringConvertible {\n  var message: String { get }\n}\n\nextension _XdevCppErrorDescribable {\n  public var description: String {\n    return message\n  }\n}\n\nextension expo.CppError: _XdevCppErrorDescribable {}";
+
     if !source.contains(NEEDLE) {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
             "ExpoModulesJSI JavaScriptError.swift changed; review Swift 6.4 CppError transform",
         ));
     }
-    Ok(source.replacen(NEEDLE, REPLACEMENT, 1))
+    let rewritten = source.replacen(NEEDLE, REPLACEMENT, 1);
+    if !rewritten.contains(DESC_MARKER) {
+        return Ok(rewritten);
+    }
+    if !rewritten.contains(DESC_NEEDLE) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "ExpoModulesJSI JavaScriptError.swift CustomStringConvertible extension changed; review Swift 6.4 CppError transform",
+        ));
+    }
+    Ok(rewritten.replacen(DESC_NEEDLE, DESC_REPLACEMENT, 1))
 }
 
 /// Cleans emitted `.swiftinterface` files for `ExpoModulesJSI` matching Expo's prebuild script.
@@ -702,7 +716,7 @@ pub fn transform_expo_jsi_java_script_error(source: &str) -> Result<String, Xdev
 pub fn clean_swiftinterface(source: &str) -> String {
     let mut out = String::with_capacity(source.len());
     let mut skipping_objc_ext = false;
-    let mut skip_next_usable = false;
+    let mut pending_attr: Option<&str> = None;
 
     for line in source.lines() {
         if skipping_objc_ext {
@@ -711,23 +725,33 @@ pub fn clean_swiftinterface(source: &str) -> String {
             }
             continue;
         }
-        if line.starts_with("extension __ObjC.") {
-            skipping_objc_ext = true;
+        if line.starts_with("extension __ObjC.") || line.starts_with("extension __ObjC::") {
+            pending_attr = None;
+            if !(line.contains('{') && line.trim_end().ends_with('}')) {
+                skipping_objc_ext = true;
+            }
             continue;
         }
-        if line == "@usableFromInline" {
-            skip_next_usable = true;
+        if line == "@usableFromInline" || line == "@available(*, unavailable)" {
+            if let Some(prev) = pending_attr.replace(line) {
+                out.push_str(prev);
+                out.push('\n');
+            }
             continue;
         }
         if line.contains("_ConstraintThatIsNotPartOfTheAPIOfThisLibrary") {
-            skip_next_usable = false;
+            pending_attr = None;
             continue;
         }
-        if skip_next_usable {
-            out.push_str("@usableFromInline\n");
-            skip_next_usable = false;
+        if let Some(attr) = pending_attr.take() {
+            out.push_str(attr);
+            out.push('\n');
         }
         out.push_str(line);
+        out.push('\n');
+    }
+    if let Some(attr) = pending_attr {
+        out.push_str(attr);
         out.push('\n');
     }
 
@@ -929,10 +953,28 @@ mod tests {
             "#ifdef __cplusplus\n@interface Unclosed : NSObject\n@end\n"
         ));
 
-        let cleaned = clean_swiftinterface(
-            "public struct A {}\nextension __ObjC.Foo {\n  var x: Int\n}\n@usableFromInline\ninternal func _ConstraintThatIsNotPartOfTheAPIOfThisLibrary()\npublic struct B {}\n",
-        );
+        let cleaned = clean_swiftinterface(concat!(
+            "public struct A {}\n",
+            "extension __ObjC.Foo {\n",
+            "  var x: Int\n",
+            "}\n",
+            "extension __ObjC::Bar {\n",
+            "  var y: Int\n",
+            "}\n",
+            "@available(*, unavailable)\n",
+            "extension __ObjC::expo.__ObjC::CppError : Swift::CustomStringConvertible {}\n",
+            "public struct KeptAfterSingleLine {}\n",
+            "@usableFromInline\n",
+            "internal func _ConstraintThatIsNotPartOfTheAPIOfThisLibrary()\n",
+            "@available(*, unavailable)\n",
+            "extension Swift::Optional where Wrapped : _ConstraintThatIsNotPartOfTheAPIOfThisLibrary {}\n",
+            "@available(*, unavailable)\n",
+            "public func kept()\n",
+            "public struct B {}\n",
+        ));
         assert!(cleaned.contains("public struct A {}"));
+        assert!(cleaned.contains("public struct KeptAfterSingleLine {}"));
+        assert!(cleaned.contains("@available(*, unavailable)\npublic func kept()\n"));
         assert!(cleaned.contains("public struct B {}"));
         assert!(!cleaned.contains("__ObjC"));
         assert!(!cleaned.contains("_ConstraintThatIsNotPartOfTheAPIOfThisLibrary"));
@@ -940,9 +982,48 @@ mod tests {
 
     #[test]
     fn transforms_expo_jsi_error_helper_and_generates_nitro_interop_header() {
-        let src = "extension expo.CppError: Error {\n  public var message: String { \"\" }\n}\n";
-        let transformed = transform_expo_jsi_java_script_error(src).unwrap();
-        assert!(transformed.contains("internal var message: String"));
+        let legacy_src =
+            "extension expo.CppError: Error {\n  public var message: String { \"\" }\n}\n";
+        let legacy_transformed = transform_expo_jsi_java_script_error(legacy_src).unwrap();
+        assert!(legacy_transformed.contains("internal var message: String"));
+        assert!(!legacy_transformed.contains("_XdevCppErrorDescribable"));
+
+        let newer_src = concat!(
+            "extension expo.CppError: Error {\n",
+            "  public var message: String {\n",
+            "    return String(_getMessage())\n",
+            "  }\n",
+            "}\n",
+            "extension expo.CppError: CustomStringConvertible {\n",
+            "  public var description: String {\n",
+            "    return message\n",
+            "  }\n",
+            "}\n",
+        );
+        let newer_transformed = transform_expo_jsi_java_script_error(newer_src).unwrap();
+        assert!(newer_transformed.contains("internal var message: String"));
+        assert!(!newer_transformed.contains("extension expo.CppError: CustomStringConvertible"));
+        assert!(
+            newer_transformed
+                .contains("internal protocol _XdevCppErrorDescribable: CustomStringConvertible")
+        );
+        assert!(newer_transformed.contains("extension _XdevCppErrorDescribable"));
+        assert!(newer_transformed.contains("extension expo.CppError: _XdevCppErrorDescribable {}"));
+
+        let changed_desc_src = concat!(
+            "extension expo.CppError: Error {\n",
+            "  public var message: String { \"\" }\n",
+            "}\n",
+            "extension expo.CppError: CustomStringConvertible {\n",
+            "  public var description: String { \"custom\" }\n",
+            "}\n",
+        );
+        assert_eq!(
+            transform_expo_jsi_java_script_error(changed_desc_src)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidManifest
+        );
 
         let dir = TempDir::new().unwrap();
         let root = SafeOutputRoot::open_or_create(dir.path()).unwrap();
