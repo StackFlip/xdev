@@ -174,3 +174,12 @@ Executed via `scripts/corpus-gates-2-3.sh --xdev-bin ./target/debug/xdev`:
 Consistent with workspace safety and repository isolation boundaries:
 - **Live `xsim` container & GPU execution** (`Podman`/Darling/`xtoolbox simctl` against booted simulator runtimes) remains owned by `xsim` / `xtoolbox` and was **not** invoked during Stage 6 (`scripts/corpus-gates-2-3.sh` and `simctl_integration` validate the complete Apple CLI contract against mock CLI fixtures).
 - **Live macOS hardware passthrough** (`HostPlatform::MacOs`) and **live USB / `iOS 27` `Tailnet` device runs** remain **parked** pending macOS and physical device CI hardware attachment.
+
+---
+
+## 6. Upstream & Hardware Follow-Up Checkups
+
+Items surfaced during live hardware testing that sit outside `xdev` itself, tracked here for periodic upstream and hardware re-checks:
+
+- **`xtool` `1.24.0` USB `Info.plist` XML rewrite (`xtool-org/xtool` `Sources/XKit/Signer/AutoSigner.swift:67-76`):** `xdev` converts assembled `.app/Info.plist` files to binary `bplist00` (`5af8862`, matching Xcode's `INFOPLIST_OUTPUT_FORMAT = binary` for `--device generic`, Simulator, and archive builds). During physical USB installation via `xtool install`, however, `xtool`'s `AutoSigner` rewrites `Info.plist` to stamp the provisioned `XTL-*` bundle identifier using `NSDictionary.write(to:atomically:)`, which emits XML on Linux `swift-corelibs-foundation`. Re-check when upstream `xtool` switches to `PropertyListSerialization.data(fromPropertyList:format:.binary,options:0)` (or prepare an upstream patch) so `C03` `Fetch.ts` (`Local file should fetch ios app info.plist as binary`) passes over USB as well.
+- **`C03` (`BareExpo`) live USB iPad verification summary:** Live USB hardware run verified after commits `2b92e25`–`1459859` (`SQLite`, `Font` via `icomoon.ttf`, `FileSystem` via `PrivacyInfo.xcprivacy`, `ExpoUI`, `GLView`, `Image`, `ImageManipulator`, `Contacts`, `Crypto`, `AppMetrics`, `Linking`, and core suites). Remaining non-`xdev` failures tracked for upstream/environment checkups: the `xtool` `AutoSigner` XML rewrite above, auto-provisioned `XTL-*` profiles lacking Push / Keychain Access Group entitlements, upstream `ExpoModulesJSI` Debug `JavaScriptActor.checkIsolated()` assertion during the `Worklets` test, and external test endpoints (`httpbin.io/post` HTTP 400, retired Vercel linking URL).
