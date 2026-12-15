@@ -9,6 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+const PBX_RESOURCE_FILE_BYTES_MAX: u64 = 64 * 1024 * 1024;
+const PBX_RESOURCES_STAGED_MAX: usize = 512;
+const FONT_SEARCH_FILES_MAX: usize = 4_096;
+
 use xdev_core::actool::run_actool;
 use xdev_core::autolinking::RnAutolinkingManifest;
 use xdev_core::error::{ErrorCode, XdevError};
@@ -126,7 +130,14 @@ pub fn stage_expo_app_resources(
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared_plist)?;
 
     stage_core_bundle_files(app_root, &res_dir, req)?;
-    stage_ui_app_fonts(app_root, &res_dir, req.project_dir, &prepared_plist)?;
+    stage_pbxproj_app_resources(app_root, &res_dir, req)?;
+    stage_ui_app_fonts(
+        app_root,
+        &res_dir,
+        req.project_dir,
+        req.app_ios_src,
+        &prepared_plist,
+    )?;
     stage_ex_constants_bundle(app_root, &res_dir, req.expo_public_config)?;
     stage_ex_updates_bundle(app_root, &res_dir, req)?;
     stage_rnsvg_filters_bundle(app_root, &res_dir, req.rn_manifest, req.is_simulator)?;
@@ -466,10 +477,197 @@ fn stage_core_bundle_files(
     Ok(())
 }
 
+fn is_safe_plain_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn should_skip_pbxproj_resource(rel: &str) -> bool {
+    let Some(file_name) = Path::new(rel).file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    if file_name.eq_ignore_ascii_case("info.plist") || file_name.eq_ignore_ascii_case("expo.plist")
+    {
+        return true;
+    }
+    let Some(ext) = Path::new(file_name).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "xcassets"
+            | "storyboard"
+            | "xib"
+            | "xcstrings"
+            | "entitlements"
+            | "xcconfig"
+            | "swift"
+            | "m"
+            | "mm"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hpp"
+            | "pch"
+            | "modulemap"
+            | "framework"
+            | "xcframework"
+            | "a"
+            | "dylib"
+            | "xcodeproj"
+            | "xcworkspace"
+            | "podspec"
+    )
+}
+
+fn stage_one_pbxproj_resource(
+    app_root: &SafeOutputRoot,
+    res_dir: &Path,
+    app_ios_src: &Path,
+    srcroot: &Path,
+    project_canon: &Path,
+    rel: &str,
+) -> Result<bool, XdevError> {
+    if rel.contains('\\') || should_skip_pbxproj_resource(rel) {
+        return Ok(false);
+    }
+    let Some(file_name) = Path::new(rel).file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    if !is_safe_plain_filename(file_name) || res_dir.join(file_name).exists() {
+        return Ok(false);
+    }
+    let direct = srcroot.join(rel);
+    let candidate = if direct.exists() || rel.contains("..") {
+        direct
+    } else {
+        app_ios_src.join(rel)
+    };
+    let Ok(src_canon) = fs::canonicalize(&candidate) else {
+        return Ok(false);
+    };
+    if !src_canon.starts_with(project_canon) {
+        return Ok(false);
+    }
+    let Ok(meta) = fs::metadata(&src_canon) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() > PBX_RESOURCE_FILE_BYTES_MAX {
+        return Ok(false);
+    }
+    let bytes = fs::read(&src_canon).map_err(|err| XdevError::io(&src_canon, &err))?;
+    app_root.write_if_changed(&res_dir.join(file_name), &bytes)?;
+    Ok(true)
+}
+
+fn stage_pbxproj_app_resources(
+    app_root: &SafeOutputRoot,
+    res_dir: &Path,
+    req: &ResourceStageRequest<'_>,
+) -> Result<(), XdevError> {
+    let project_ios = req.project_dir.join("ios");
+    let Some((pbx_path, meta)) =
+        crate::build_common::find_ios_pbxproj(&project_ios, Some(req.app_name))?
+    else {
+        return Ok(());
+    };
+    let Some(target) = meta
+        .primary_ios_app_target(Some(req.app_name))
+        .or_else(|| meta.primary_ios_app_target(None))
+    else {
+        return Ok(());
+    };
+    if target.resource_files.is_empty() {
+        return Ok(());
+    }
+    let Some(srcroot) = pbx_path.parent().and_then(Path::parent) else {
+        return Ok(());
+    };
+    let Ok(project_canon) = fs::canonicalize(req.project_dir) else {
+        return Ok(());
+    };
+    let mut staged_count: usize = 0;
+    for rel in &target.resource_files {
+        if staged_count >= PBX_RESOURCES_STAGED_MAX {
+            break;
+        }
+        if stage_one_pbxproj_resource(
+            app_root,
+            res_dir,
+            req.app_ios_src,
+            srcroot,
+            &project_canon,
+            rel,
+        )? {
+            staged_count = staged_count.saturating_add(1);
+        }
+    }
+    Ok(())
+}
+
+fn should_skip_font_search_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(name, "Pods" | "build" | "DerivedData" | "node_modules")
+        || name.ends_with(".xcodeproj")
+        || name.ends_with(".xcworkspace")
+        || name.ends_with(".xcassets")
+        || name.ends_with(".framework")
+        || name.ends_with(".xcframework")
+        || name.ends_with(".bundle")
+}
+
+fn walk_font_candidates(
+    root: &Path,
+    project_canon: &Path,
+    limit: usize,
+) -> Result<Vec<PathBuf>, XdevError> {
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut out = Vec::new();
+    while let Some(dir) = stack.pop() {
+        if out.len() >= limit {
+            break;
+        }
+        let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| XdevError::io(&dir, &err))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|err| XdevError::io(&path, &err))?;
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                if !should_skip_font_search_dir(&name.to_string_lossy()) {
+                    stack.push(path);
+                }
+            } else if file_type.is_file()
+                && let Ok(canon) = fs::canonicalize(&path)
+                && canon.starts_with(project_canon)
+            {
+                out.push(canon);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 fn stage_ui_app_fonts(
     app_root: &SafeOutputRoot,
     res_dir: &Path,
     project_dir: &Path,
+    app_ios_src: &Path,
     prepared_plist_xml: &[u8],
 ) -> Result<(), XdevError> {
     let Ok(val) = plist::from_bytes::<plist::Value>(prepared_plist_xml) else {
@@ -482,17 +680,38 @@ fn stage_ui_app_fonts(
     else {
         return Ok(());
     };
-    let font_files = walk_files_under(&project_dir.join("assets/fonts"))?;
-    for font_val in fonts {
-        let Some(name) = font_val.as_string() else {
-            continue;
-        };
-        if let Some(found) = font_files
-            .iter()
-            .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name))
+    let mut remaining: BTreeSet<String> = fonts
+        .iter()
+        .filter_map(plist::Value::as_string)
+        .filter(|name| is_safe_plain_filename(name) && !res_dir.join(name).exists())
+        .map(str::to_owned)
+        .collect();
+    if remaining.is_empty() {
+        return Ok(());
+    }
+    let Ok(project_canon) = fs::canonicalize(project_dir) else {
+        return Ok(());
+    };
+    let search_roots = [
+        project_dir.join("assets/fonts"),
+        project_dir.join("assets"),
+        app_ios_src.to_path_buf(),
+        project_dir.join("ios"),
+    ];
+    for search_root in search_roots {
+        if remaining.is_empty() {
+            break;
+        }
+        for candidate in walk_font_candidates(&search_root, &project_canon, FONT_SEARCH_FILES_MAX)?
         {
-            let bytes = fs::read(found).map_err(|err| XdevError::io(found, &err))?;
-            app_root.write_if_changed(&res_dir.join(name), &bytes)?;
+            let Some(file_name) = candidate.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !remaining.remove(file_name) {
+                continue;
+            }
+            let bytes = fs::read(&candidate).map_err(|err| XdevError::io(&candidate, &err))?;
+            app_root.write_if_changed(&res_dir.join(file_name), &bytes)?;
         }
     }
     Ok(())
@@ -1037,5 +1256,162 @@ mod tests {
         let staged_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(staged_plist.contains("<key>CFBundleIcons</key>"));
         assert!(staged_plist.contains("<key>NSAccentColorName</key>"));
+    }
+
+    const SAMPLE_RESOURCES_PBXPROJ: &str = r#"// !$*UTF8*$!
+{
+  objects = {
+    BF_PRIV = { isa = PBXBuildFile; fileRef = REF_PRIV; };
+    BF_FONT = { isa = PBXBuildFile; fileRef = REF_FONT; };
+    BF_SND = { isa = PBXBuildFile; fileRef = REF_SND; };
+    BF_XC = { isa = PBXBuildFile; fileRef = REF_XC; };
+    BF_SB = { isa = PBXBuildFile; fileRef = REF_SB; };
+    BF_EXPO = { isa = PBXBuildFile; fileRef = REF_EXPO; };
+    BF_OUT = { isa = PBXBuildFile; fileRef = REF_OUT; };
+    BF_TEST = { isa = PBXBuildFile; fileRef = REF_TEST; };
+
+    REF_PRIV = { isa = PBXFileReference; path = DemoApp/PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+    REF_FONT = { isa = PBXFileReference; path = ../assets/icomoon.ttf; sourceTree = "<group>"; };
+    REF_SND = { isa = PBXFileReference; path = DemoApp/notification.wav; sourceTree = "<group>"; };
+    REF_XC = { isa = PBXFileReference; path = DemoApp/Images.xcassets; sourceTree = "<group>"; };
+    REF_SB = { isa = PBXFileReference; path = DemoApp/SplashScreen.storyboard; sourceTree = "<group>"; };
+    REF_EXPO = { isa = PBXFileReference; path = DemoApp/Supporting/Expo.plist; sourceTree = "<group>"; };
+    REF_OUT = { isa = PBXFileReference; path = ../../outside.txt; sourceTree = "<group>"; };
+    REF_TEST = { isa = PBXFileReference; path = DemoAppTests/test_only.txt; sourceTree = "<group>"; };
+
+    RES_APP = { isa = PBXResourcesBuildPhase; files = (BF_PRIV, BF_FONT, BF_SND, BF_XC, BF_SB, BF_EXPO, BF_OUT); };
+    RES_TEST = { isa = PBXResourcesBuildPhase; files = (BF_TEST); };
+    APP = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = ALIST;
+      buildPhases = (RES_APP);
+      name = DemoApp;
+      productType = "com.apple.product-type.application";
+    };
+    TESTS = {
+      isa = PBXNativeTarget;
+      buildConfigurationList = TLIST;
+      buildPhases = (RES_TEST);
+      name = DemoAppTests;
+      productType = "com.apple.product-type.bundle.unit-test";
+    };
+    ALIST = { isa = XCConfigurationList; buildConfigurations = (ADBG); };
+    TLIST = { isa = XCConfigurationList; buildConfigurations = (TDBG); };
+    ADBG = { isa = XCBuildConfiguration; buildSettings = { INFOPLIST_FILE = "DemoApp/Info.plist"; }; name = Debug; };
+    TDBG = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = "dev.stackflip.tests"; }; name = Debug; };
+  };
+}"#;
+
+    #[test]
+    fn stages_pbxproj_app_resources_and_skips_test_targets_and_escapes() {
+        let dir = TempDir::new().unwrap();
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+        fs::write(app_ios.join("PrivacyInfo.xcprivacy"), b"<privacy/>").unwrap();
+        fs::write(app_ios.join("notification.wav"), b"RIFFWAVE").unwrap();
+        fs::write(proj.join("assets/icomoon.ttf"), b"icomoon").unwrap();
+        fs::write(dir.path().join("outside.txt"), b"secret").unwrap();
+        fs::create_dir_all(proj.join("ios/DemoAppTests")).unwrap();
+        fs::write(proj.join("ios/DemoAppTests/test_only.txt"), b"testonly").unwrap();
+        fs::create_dir_all(app_ios.join("Images.xcassets")).unwrap();
+        fs::write(
+            app_ios.join("SplashScreen.storyboard"),
+            r#"<document initialViewController="s"><scenes><scene><objects><viewController id="s"><view key="view" id="v"/></viewController></objects></scene></scenes></document>"#,
+        )
+        .unwrap();
+
+        let pbx_dir = proj.join("ios/DemoApp.xcodeproj");
+        fs::create_dir_all(&pbx_dir).unwrap();
+        fs::write(pbx_dir.join("project.pbxproj"), SAMPLE_RESOURCES_PBXPROJ).unwrap();
+
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let req = ResourceStageRequest {
+            project_dir: &proj,
+            app_ios_src: &app_ios,
+            app_name: "DemoApp",
+            bundle_id: "dev.stackflip.demo",
+            js_bundle_path: &js_bundle,
+            bundle_assets_dir: &dir.path().join("bundle-assets"),
+            js_entry_path: None,
+            expo_updates_root: None,
+            expo_public_config: None,
+            rn_manifest: &rn_manifest,
+            node_bin: Path::new("node"),
+            metro_port: 8081,
+            packager_host: None,
+            is_simulator: false,
+            embed_js_bundle: true,
+            sdk_version: None,
+        };
+        let staged = stage_expo_app_resources(&out_root, &req).unwrap();
+        assert!(
+            staged
+                .entries
+                .contains(&"Resources/PrivacyInfo.xcprivacy".to_owned())
+        );
+        assert!(staged.entries.contains(&"Resources/icomoon.ttf".to_owned()));
+        assert!(
+            staged
+                .entries
+                .contains(&"Resources/notification.wav".to_owned())
+        );
+        assert!(!out_root.path().join("Resources/outside.txt").exists());
+        assert!(!out_root.path().join("Resources/test_only.txt").exists());
+        assert!(!out_root.path().join("Resources/Images.xcassets").exists());
+        assert!(
+            !out_root
+                .path()
+                .join("Resources/SplashScreen.storyboard")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn stages_ui_app_fonts_from_assets_root_and_ios_fallback() {
+        let dir = TempDir::new().unwrap();
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+        fs::write(proj.join("assets/icomoon.ttf"), b"icomoon").unwrap();
+        fs::write(app_ios.join("Custom.otf"), b"custom-otf").unwrap();
+        fs::create_dir_all(proj.join("ios/Pods")).unwrap();
+        fs::write(proj.join("ios/Pods/Ignored.ttf"), b"pods-ignored").unwrap();
+        fs::write(
+            app_ios.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>UIAppFonts</key><array>
+    <string>Inter.ttf</string>
+    <string>icomoon.ttf</string>
+    <string>Custom.otf</string>
+    <string>Ignored.ttf</string>
+  </array>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let req = ResourceStageRequest {
+            project_dir: &proj,
+            app_ios_src: &app_ios,
+            app_name: "DemoApp",
+            bundle_id: "dev.stackflip.demo",
+            js_bundle_path: &js_bundle,
+            bundle_assets_dir: &dir.path().join("bundle-assets"),
+            js_entry_path: None,
+            expo_updates_root: None,
+            expo_public_config: None,
+            rn_manifest: &rn_manifest,
+            node_bin: Path::new("node"),
+            metro_port: 8081,
+            packager_host: None,
+            is_simulator: false,
+            embed_js_bundle: true,
+            sdk_version: None,
+        };
+        let staged = stage_expo_app_resources(&out_root, &req).unwrap();
+        assert!(staged.entries.contains(&"Resources/Inter.ttf".to_owned()));
+        assert!(staged.entries.contains(&"Resources/icomoon.ttf".to_owned()));
+        assert!(staged.entries.contains(&"Resources/Custom.otf".to_owned()));
+        assert!(!staged.entries.contains(&"Resources/Ignored.ttf".to_owned()));
+        assert!(!out_root.path().join("Resources/Ignored.ttf").exists());
     }
 }
