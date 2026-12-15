@@ -5025,6 +5025,31 @@ fn base_swift_cc_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<String
     ]
 }
 
+fn dir_contains_c_header(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.file_type().is_ok_and(|ft| ft.is_file()) && has_ext(&entry.path(), "h"))
+}
+
+fn collect_codegen_spec_header_dirs(codegen_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(codegen_dir) else {
+        return Vec::new();
+    };
+    let mut dirs = BTreeSet::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) && entry.file_name() != "react" {
+            let path = entry.path();
+            if dir_contains_c_header(&path) {
+                dirs.insert(path);
+            }
+        }
+    }
+    dirs.into_iter().collect()
+}
+
 fn base_native_c_flags(
     ctx: &BuildContext<'_>,
     headers_dir: &Path,
@@ -5056,6 +5081,11 @@ fn base_native_c_flags(
         format!("-I{}", headers_dir.display()),
         format!("-I{}", headers_dir.join("SwiftInterop").display()),
         format!("-I{}", codegen_dir.display()),
+    ]);
+    for spec_dir in collect_codegen_spec_header_dirs(codegen_dir) {
+        flags.push(format!("-I{}", spec_dir.display()));
+    }
+    flags.extend([
         format!("-I{}", derived.display()),
         "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
         format!("-DREACT_NATIVE_MINOR_VERSION={}", ctx.rn_minor),
@@ -8267,6 +8297,51 @@ let package = Package(name: "expo-modules-core", targets: [
             let mut out = GeneratedTargetSet::default();
             let err = emit_framework_spm_target(&ctx, &pkg_root, &target, &mut out).unwrap_err();
             assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+        }
+    }
+
+    #[test]
+    fn base_native_c_flags_includes_codegen_spec_subdirs_but_not_react_components() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let headers_dir = h.app_root.path().join("Headers");
+        let codegen_dir = h.app_root.path().join("Sources/ReactCodegen");
+        fs::create_dir_all(codegen_dir.join("RNCNetInfoSpec")).unwrap();
+        fs::write(
+            codegen_dir.join("RNCNetInfoSpec/RNCNetInfoSpec.h"),
+            "// spec\n",
+        )
+        .unwrap();
+        fs::create_dir_all(codegen_dir.join("RNCWebViewSpec")).unwrap();
+        fs::write(
+            codegen_dir.join("RNCWebViewSpec/RNCWebViewSpec.h"),
+            "// spec\n",
+        )
+        .unwrap();
+        fs::create_dir_all(codegen_dir.join("EmptyDir")).unwrap();
+        fs::create_dir_all(codegen_dir.join("react/renderer/components/RNCSlider")).unwrap();
+        fs::write(
+            codegen_dir.join("react/renderer/components/RNCSlider/Props.h"),
+            "// fabric\n",
+        )
+        .unwrap();
+
+        let ctx = h.ctx();
+        let flags = base_native_c_flags(&ctx, &headers_dir, &codegen_dir);
+        let root_flag = format!("-I{}", codegen_dir.display());
+        let netinfo_flag = format!("-I{}", codegen_dir.join("RNCNetInfoSpec").display());
+        let webview_flag = format!("-I{}", codegen_dir.join("RNCWebViewSpec").display());
+        assert!(flags.contains(&root_flag));
+        let netinfo_pos = flags.iter().position(|f| f == &netinfo_flag).unwrap();
+        let webview_pos = flags.iter().position(|f| f == &webview_flag).unwrap();
+        assert!(netinfo_pos < webview_pos);
+
+        for excluded in [
+            codegen_dir.join("react"),
+            codegen_dir.join("react/renderer/components/RNCSlider"),
+            codegen_dir.join("EmptyDir"),
+        ] {
+            let flag = format!("-I{}", excluded.display());
+            assert!(!flags.contains(&flag));
         }
     }
 }
