@@ -247,17 +247,96 @@ impl BomStoreBuilder {
         u32::try_from(self.blocks.len() - 1).map_err(|_| "BOM block count overflow".to_owned())
     }
 
+    fn resolve_fixed_key_size(&self, entries: &[(u32, u32)], mode: u8) -> Result<u32, String> {
+        if mode != 0 || entries.is_empty() {
+            return Ok(0);
+        }
+        let mut first_len: Option<u32> = None;
+        for &(_, key_blk) in entries {
+            let idx =
+                usize::try_from(key_blk).map_err(|_| "BOM key block index overflow".to_owned())?;
+            let &(_, len) = self
+                .blocks
+                .get(idx)
+                .ok_or_else(|| format!("BOM key block index {key_blk} out of bounds"))?;
+            if len == 0 {
+                return Ok(u32::MAX);
+            }
+            match first_len {
+                None => first_len = Some(len),
+                Some(expected) if expected != len => return Ok(u32::MAX),
+                Some(_) => {}
+            }
+        }
+        Ok(first_len.unwrap_or(0))
+    }
+
+    fn write_inline_fixed_keys(
+        &self,
+        node: &mut [u8],
+        entries: &[(u32, u32)],
+        key_len: usize,
+    ) -> Result<(), String> {
+        let inline_start = 12usize
+            .checked_add(
+                entries
+                    .len()
+                    .checked_mul(8)
+                    .ok_or_else(|| "BOM tree index overflow".to_owned())?,
+            )
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| "BOM inline key offset overflow".to_owned())?;
+        for (idx, &(_, key_blk)) in entries.iter().enumerate() {
+            let blk_idx =
+                usize::try_from(key_blk).map_err(|_| "BOM key block index overflow".to_owned())?;
+            let &(off, len) = self
+                .blocks
+                .get(blk_idx)
+                .ok_or_else(|| format!("BOM key block index {key_blk} out of bounds"))?;
+            if usize::try_from(len).ok() != Some(key_len) {
+                return Err(format!("BOM fixed key length mismatch for block {key_blk}"));
+            }
+            let off_usize =
+                usize::try_from(off).map_err(|_| "BOM key offset overflow".to_owned())?;
+            let src = self
+                .data
+                .get(off_usize..off_usize + key_len)
+                .ok_or_else(|| "BOM key block slice out of bounds".to_owned())?;
+            let dst_start = inline_start + idx * key_len;
+            let dst = node
+                .get_mut(dst_start..dst_start + key_len)
+                .ok_or_else(|| "BOM inline key slot out of bounds".to_owned())?;
+            dst.copy_from_slice(src);
+        }
+        Ok(())
+    }
+
     fn alloc_tree(
         &mut self,
         var_name: &str,
         entries: &[(u32, u32)],
         block_size: usize,
         mode: u8,
-        fixed_key_size: u32,
     ) -> Result<(), String> {
-        let required = 12usize.saturating_add(entries.len().saturating_mul(8));
+        let fixed_key_size = self.resolve_fixed_key_size(entries, mode)?;
+        let required = 12usize
+            .saturating_add(entries.len().saturating_mul(8))
+            .saturating_add(4);
         let actual_bsz = block_size.max(required.div_ceil(block_size).max(1) * block_size);
-        let mut node = vec![0u8; actual_bsz];
+        let inline_key_len = (mode == 0 && fixed_key_size > 0 && fixed_key_size != u32::MAX)
+            .then(|| {
+                usize::try_from(fixed_key_size).map_err(|_| "BOM key size overflow".to_owned())
+            })
+            .transpose()?;
+        let total_node_len = match inline_key_len {
+            Some(klen) => entries
+                .len()
+                .checked_mul(klen)
+                .and_then(|tail| actual_bsz.checked_add(tail))
+                .ok_or_else(|| "BOM tree node size overflow".to_owned())?,
+            None => actual_bsz,
+        };
+        let mut node = vec![0u8; total_node_len];
         write_bytes_at(&mut node, 0, &1u16.to_be_bytes());
         let count_u16 = u16::try_from(entries.len())
             .map_err(|_| "BOM tree exceeds 65535 entries".to_owned())?;
@@ -266,6 +345,9 @@ impl BomStoreBuilder {
             let base = 12 + idx * 8;
             write_bytes_at(&mut node, base, &val_blk.to_be_bytes());
             write_bytes_at(&mut node, base + 4, &key_or_blk.to_be_bytes());
+        }
+        if let Some(klen) = inline_key_len {
+            self.write_inline_fixed_keys(&mut node, entries, klen)?;
         }
         let root_idx = self.alloc_block(&node)?;
 
@@ -637,7 +719,7 @@ fn write_car_bom(
             }
         }
     }
-    bom.alloc_tree("RENDITIONS", &rend_entries, STANDARD_TREE_BLOCK_SIZE, 0, 18)?;
+    bom.alloc_tree("RENDITIONS", &rend_entries, STANDARD_TREE_BLOCK_SIZE, 0)?;
 
     let mut facet_entries = Vec::with_capacity(facets.len());
     for (name, &(part, ident)) in facets {
@@ -645,13 +727,7 @@ fn write_car_bom(
         let val_blk = bom.alloc_block(&build_facet_value(part, ident))?;
         facet_entries.push((val_blk, key_blk));
     }
-    bom.alloc_tree(
-        "FACETKEYS",
-        &facet_entries,
-        STANDARD_TREE_BLOCK_SIZE,
-        0,
-        u32::MAX,
-    )?;
+    bom.alloc_tree("FACETKEYS", &facet_entries, STANDARD_TREE_BLOCK_SIZE, 0)?;
 
     let app_rows = build_sorted_appearance_rows(appearances_used);
     let mut app_entries = Vec::with_capacity(app_rows.len());
@@ -660,13 +736,7 @@ fn write_car_bom(
         let val_blk = bom.alloc_block(&token.to_le_bytes())?;
         app_entries.push((val_blk, key_blk));
     }
-    bom.alloc_tree(
-        "APPEARANCEKEYS",
-        &app_entries,
-        STANDARD_TREE_BLOCK_SIZE,
-        0,
-        u32::MAX,
-    )?;
+    bom.alloc_tree("APPEARANCEKEYS", &app_entries, STANDARD_TREE_BLOCK_SIZE, 0)?;
 
     let keyfmt_blk = bom.alloc_block(&build_key_format_block())?;
     bom.vars.insert("KEYFORMAT".to_owned(), keyfmt_blk);
@@ -679,7 +749,7 @@ fn write_car_bom(
         let val_blk = bom.alloc_block(&build_bitmap_key_descriptor(&masks))?;
         bmp_entries.push((val_blk, u32::from(ident)));
     }
-    bom.alloc_tree("BITMAPKEYS", &bmp_entries, BITMAPKEYS_TREE_BLOCK_SIZE, 1, 0)?;
+    bom.alloc_tree("BITMAPKEYS", &bmp_entries, BITMAPKEYS_TREE_BLOCK_SIZE, 1)?;
 
     bom.finalize()
 }
@@ -1153,20 +1223,109 @@ pub fn validate_car_bytes(data: &[u8]) -> Result<CarSummary, String> {
         }
     }
     let key_fmt = parse_key_format(&bom)?;
+    verify_fixed_key_tree(&bom, "RENDITIONS")?;
     let renditions = bom.leaves("RENDITIONS")?;
     if renditions.is_empty() {
         return Err("car has no renditions (invalid bitmapindex)".to_owned());
     }
     let masks = verify_renditions(&bom, &key_fmt, &renditions)?;
     let bitmap_key_count = verify_bitmap_keys(&bom, &key_fmt, &masks)?;
+    verify_fixed_key_tree(&bom, "FACETKEYS")?;
     let facets = bom.leaves("FACETKEYS")?;
     verify_facets_sorted(&bom, &facets)?;
+    if bom.vars.contains_key("APPEARANCEKEYS") {
+        verify_fixed_key_tree(&bom, "APPEARANCEKEYS")?;
+    }
 
     Ok(CarSummary {
         renditions: u32::try_from(renditions.len()).unwrap_or(u32::MAX),
         facets: u32::try_from(facets.len()).unwrap_or(u32::MAX),
         bitmap_keys: bitmap_key_count,
     })
+}
+
+fn verify_fixed_key_tree(bom: &ParsedBom<'_>, var_name: &str) -> Result<(), String> {
+    let tree_blk = *bom
+        .vars
+        .get(var_name)
+        .ok_or_else(|| format!("missing BOM variable {var_name}"))?;
+    let head = bom.block(tree_blk)?;
+    if head.get(..4) != Some(b"tree".as_slice()) || head.len() < 25 {
+        return Err(format!("{var_name} has invalid BOM tree header"));
+    }
+    let bsz = read_u32_be(head, 12)? as usize;
+    let mode = *head
+        .get(20)
+        .ok_or_else(|| format!("{var_name} header missing mode"))?;
+    let fks = read_u32_be(head, 21)?;
+    if mode != 0 || fks == 0 || fks == u32::MAX {
+        return Ok(());
+    }
+    let key_len = usize::try_from(fks).map_err(|_| "BOM fixed key size overflow".to_owned())?;
+    let mut node = read_u32_be(head, 8)? as usize;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(node) {
+            return Err(format!("{var_name} tree loops"));
+        }
+        let blk = bom.block(node)?;
+        let is_leaf = read_u16_be(blk, 0)?;
+        let forward = read_u32_be(blk, 4)? as usize;
+        if is_leaf == 0 {
+            node = read_u32_be(blk, 12)? as usize;
+            continue;
+        }
+        verify_leaf_inline_keys(bom, var_name, blk, bsz, key_len)?;
+        if forward == 0 {
+            return Ok(());
+        }
+        node = forward;
+    }
+}
+
+fn verify_leaf_inline_keys(
+    bom: &ParsedBom<'_>,
+    var_name: &str,
+    blk: &[u8],
+    bsz: usize,
+    key_len: usize,
+) -> Result<(), String> {
+    let count = usize::from(read_u16_be(blk, 2)?);
+    let tail_len = count
+        .checked_mul(key_len)
+        .ok_or_else(|| format!("{var_name} inline key length overflow"))?;
+    let expected_len = bsz
+        .checked_add(tail_len)
+        .ok_or_else(|| format!("{var_name} leaf length overflow"))?;
+    if blk.len() != expected_len {
+        return Err(format!(
+            "{var_name} leaf length {} != expected {expected_len}",
+            blk.len()
+        ));
+    }
+    let end_ent = 12usize
+        .checked_add(
+            count
+                .checked_mul(8)
+                .ok_or_else(|| format!("{var_name} leaf entry count overflow"))?,
+        )
+        .ok_or_else(|| format!("{var_name} leaf entry offset overflow"))?;
+    if read_u32_be(blk, end_ent)? != 0 {
+        return Err(format!("{var_name} leaf inline sentinel is non-zero"));
+    }
+    let inline_start = end_ent + 4;
+    for i in 0..count {
+        let key_idx = read_u32_be(blk, 16 + i * 8)? as usize;
+        let expected_key = bom.block(key_idx)?;
+        let slot_start = inline_start + i * key_len;
+        let inline_key = blk
+            .get(slot_start..slot_start + key_len)
+            .ok_or_else(|| format!("{var_name} inline key {i} out of bounds"))?;
+        if inline_key != expected_key {
+            return Err(format!("{var_name} inline key {i} mismatch"));
+        }
+    }
+    Ok(())
 }
 
 fn parse_key_format(bom: &ParsedBom<'_>) -> Result<Vec<u32>, String> {
@@ -1521,6 +1680,70 @@ mod tests {
         assert_eq!(summary.renditions, 10);
         assert_eq!(summary.facets, 3);
         assert_eq!(summary.bitmap_keys, 3);
+
+        // RENDITIONS must store fixed_key_size=18 inline keys, while multi-length FACETKEYS/APPEARANCEKEYS use u32::MAX.
+        let bom = ParsedBom::parse(&compiled.bytes).unwrap();
+        let rend_tree = bom.block(bom.vars["RENDITIONS"]).unwrap();
+        assert_eq!(read_u32_be(rend_tree, 12).unwrap(), 4096);
+        assert_eq!(read_u32_be(rend_tree, 21).unwrap(), 18);
+        let rend_root = bom
+            .block(read_u32_be(rend_tree, 8).unwrap() as usize)
+            .unwrap();
+        assert_eq!(rend_root.len(), 4096 + 10 * 18);
+        let inline_start = 12 + 10 * 8 + 4;
+        for (i, (k_idx, _)) in bom.leaves("RENDITIONS").unwrap().iter().enumerate() {
+            assert_eq!(
+                &rend_root[inline_start + i * 18..inline_start + (i + 1) * 18],
+                bom.block(*k_idx).unwrap()
+            );
+        }
+
+        let facet_tree = bom.block(bom.vars["FACETKEYS"]).unwrap();
+        assert_eq!(read_u32_be(facet_tree, 21).unwrap(), u32::MAX);
+        let app_tree = bom.block(bom.vars["APPEARANCEKEYS"]).unwrap();
+        assert_eq!(read_u32_be(app_tree, 21).unwrap(), u32::MAX);
+    }
+
+    #[test]
+    fn single_facet_and_appearance_trees_encode_uniform_inline_keys() {
+        let asset = CarAsset::Image {
+            name: "SingleAsset".to_owned(),
+            renditions: vec![CarBitmapRendition {
+                rendition_name: "single.png".to_owned(),
+                appearance: CarAppearance::Any,
+                idiom: CarIdiom::Universal,
+                scale: 1,
+                is_template: false,
+                image: sample_rgba(4, 4, ColorSpaceHint::Srgb),
+            }],
+        };
+        let compiled = compile_car(&[asset], &CarCompileOptions::default()).unwrap();
+        validate_car_bytes(&compiled.bytes).unwrap();
+
+        let bom = ParsedBom::parse(&compiled.bytes).unwrap();
+        let facet_tree = bom.block(bom.vars["FACETKEYS"]).unwrap();
+        let expected_facet_len = u32::try_from("SingleAsset".len()).unwrap();
+        assert_eq!(read_u32_be(facet_tree, 21).unwrap(), expected_facet_len);
+        let facet_root = bom
+            .block(read_u32_be(facet_tree, 8).unwrap() as usize)
+            .unwrap();
+        assert_eq!(facet_root.len(), 4096 + expected_facet_len as usize);
+        assert_eq!(
+            &facet_root[24..24 + expected_facet_len as usize],
+            b"SingleAsset"
+        );
+
+        let app_tree = bom.block(bom.vars["APPEARANCEKEYS"]).unwrap();
+        let expected_app_len = u32::try_from("UIAppearanceAny".len()).unwrap();
+        assert_eq!(read_u32_be(app_tree, 21).unwrap(), expected_app_len);
+        let app_root = bom
+            .block(read_u32_be(app_tree, 8).unwrap() as usize)
+            .unwrap();
+        assert_eq!(app_root.len(), 4096 + expected_app_len as usize);
+        assert_eq!(
+            &app_root[24..24 + expected_app_len as usize],
+            b"UIAppearanceAny"
+        );
     }
 
     #[test]
@@ -1570,5 +1793,17 @@ mod tests {
         let mut mutated_stride = compiled.bytes.clone();
         mutated_stride[tvl_pos..tvl_pos + 4].copy_from_slice(&999u32.to_le_bytes());
         assert!(validate_car_bytes(&mutated_stride).is_err());
+
+        // Zeroing out inline keys in RENDITIONS must fail validation
+        let rend_tree = bom.block(bom.vars["RENDITIONS"]).unwrap();
+        let root_blk = read_u32_be(rend_tree, 8).unwrap() as usize;
+        let inline_off = bom.blocks[root_blk].0 + 12 + 8 + 4;
+        let mut zeroed_inline = compiled.bytes.clone();
+        zeroed_inline[inline_off..inline_off + 18].fill(0);
+        assert!(
+            validate_car_bytes(&zeroed_inline)
+                .unwrap_err()
+                .contains("inline key")
+        );
     }
 }

@@ -133,12 +133,12 @@ pub struct StagedFile {
 }
 
 impl StagedFile {
-    /// Reserves a new file in the destination directory without following existing links.
+    /// Reserves a new file in the destination directory with explicit permissions.
     ///
     /// # Errors
     ///
     /// Returns an error if the temporary file cannot be created.
-    pub fn create(dest: &Path) -> Result<(Self, File), XdevError> {
+    pub fn create_with_mode(dest: &Path, mode: u32) -> Result<(Self, File), XdevError> {
         let parent = dest.parent().ok_or_else(|| {
             XdevError::new(
                 ErrorCode::InvalidArgument,
@@ -148,15 +148,30 @@ impl StagedFile {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
         let (path, file) = create_unique(parent, |path| opts.open(path))?;
-        Ok((
-            Self {
-                path,
-                published: false,
-            },
-            file,
-        ))
+        let staged = Self {
+            path,
+            published: false,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|err| XdevError::io(&staged.path, &err))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        Ok((staged, file))
+    }
+
+    /// Reserves a new file in the destination directory without following existing links (`0o600`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the temporary file cannot be created.
+    pub fn create(dest: &Path) -> Result<(Self, File), XdevError> {
+        Self::create_with_mode(dest, 0o600)
     }
 
     /// Returns the temporary file path for validation before publication.
@@ -176,17 +191,26 @@ impl StagedFile {
         Ok(())
     }
 
-    /// Writes and syncs a complete file before replacing its destination.
+    /// Writes and syncs a complete file with explicit permissions before replacing its destination.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating, writing, syncing or publishing the file fails.
+    pub fn write_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), XdevError> {
+        let (stage, mut file) = Self::create_with_mode(dest, mode)?;
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| XdevError::io(dest, &err))?;
+        stage.publish(dest)
+    }
+
+    /// Writes and syncs a complete file (`0o600`) before replacing its destination.
     ///
     /// # Errors
     ///
     /// Returns an error if creating, writing, syncing or publishing the file fails.
     pub fn write(dest: &Path, bytes: &[u8]) -> Result<(), XdevError> {
-        let (stage, mut file) = Self::create(dest)?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|err| XdevError::io(dest, &err))?;
-        stage.publish(dest)
+        Self::write_with_mode(dest, bytes, 0o600)
     }
 }
 
@@ -196,6 +220,21 @@ impl Drop for StagedFile {
             drop(fs::remove_file(&self.path));
         }
     }
+}
+
+fn ensure_readable_output_mode(path: &Path, meta: &fs::Metadata) -> Result<(), XdevError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cur = meta.permissions().mode() & 0o777;
+        if (cur & 0o444) != 0o444 {
+            fs::set_permissions(path, fs::Permissions::from_mode(cur | 0o644))
+                .map_err(|err| XdevError::io(path, &err))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, meta);
+    Ok(())
 }
 
 /// Computes a clean relative path from directory `from_dir` to `to_path` without filesystem calls.
@@ -328,6 +367,9 @@ impl SafeOutputRoot {
 
     /// Writes `bytes` to `target` only if changed, guaranteeing `target` never escapes the root.
     ///
+    /// Ensures staged build outputs carry world-readable `0o644` permissions on Unix while
+    /// preserving any existing execute bits on cached files.
+    ///
     /// # Errors
     ///
     /// Returns [`XdevError`] if containment fails or filesystem I/O fails.
@@ -345,10 +387,11 @@ impl SafeOutputRoot {
                 .is_ok()
                 && existing == bytes
             {
+                ensure_readable_output_mode(&dest, &meta)?;
                 return Ok(dest);
             }
         }
-        StagedFile::write(&dest, bytes)?;
+        StagedFile::write_with_mode(&dest, bytes, 0o644)?;
         Ok(dest)
     }
 
@@ -1229,5 +1272,32 @@ mod tests {
         assert!(second.publish(&dest).is_err());
         assert!(!path.exists());
         assert!(dest.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_if_changed_sets_world_readable_mode_and_preserves_exec_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let asset = root.path().join("Assets.car");
+        root.write_if_changed(&asset, b"car-data").unwrap();
+        let mode = fs::metadata(&asset).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+
+        // Warm file written under older 0o600 defaults is repaired even when bytes match.
+        fs::set_permissions(&asset, fs::Permissions::from_mode(0o600)).unwrap();
+        root.write_if_changed(&asset, b"car-data").unwrap();
+        let repaired = fs::metadata(&asset).unwrap().permissions().mode() & 0o777;
+        assert_eq!(repaired, 0o644);
+
+        // Execute bit is preserved on cached executables/shims.
+        let shim = root.path().join("tool");
+        root.write_if_changed(&shim, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        root.write_if_changed(&shim, b"#!/bin/sh\n").unwrap();
+        let shim_mode = fs::metadata(&shim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(shim_mode, 0o755);
     }
 }

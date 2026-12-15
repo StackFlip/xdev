@@ -117,7 +117,8 @@ pub fn stage_expo_app_resources(
         &device_family,
         matched_storyboard,
     )?;
-    stage_expo_asset_catalogs(app_root, &res_dir, req, &device_family, &mut prepared_plist)?;
+    let has_compiled_bundle_icons =
+        stage_expo_asset_catalogs(app_root, &res_dir, req, &device_family, &mut prepared_plist)?;
     if !req.embed_js_bundle
         && let Some(host) = req.packager_host.map(str::trim).filter(|h| !h.is_empty())
     {
@@ -143,7 +144,11 @@ pub fn stage_expo_app_resources(
     stage_rnsvg_filters_bundle(app_root, &res_dir, req.rn_manifest, req.is_simulator)?;
 
     let entries = list_staged_resource_entries(&res_dir)?;
-    let icon_path = resolve_icon_path(req.project_dir, req.expo_public_config);
+    let icon_path = if has_compiled_bundle_icons {
+        None
+    } else {
+        resolve_icon_path(req.project_dir, req.expo_public_config)
+    };
     Ok(StagedResources { entries, icon_path })
 }
 
@@ -278,10 +283,10 @@ fn stage_expo_asset_catalogs(
     req: &ResourceStageRequest<'_>,
     device_family: &[i64],
     prepared_plist: &mut Vec<u8>,
-) -> Result<(), XdevError> {
+) -> Result<bool, XdevError> {
     let catalogs = discover_expo_xcassets(req.app_ios_src)?;
     if catalogs.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     crate::build_common::reset_generated(app_root, ".actool-stage")?;
     let stage = app_root.open_subdir(Path::new(".actool-stage"))?;
@@ -307,7 +312,7 @@ fn compile_and_copy_catalogs(
     is_simulator: bool,
     device_family: &[i64],
     prepared_plist: &mut Vec<u8>,
-) -> Result<(), XdevError> {
+) -> Result<bool, XdevError> {
     let compile_dir = stage_dir.join("compiled");
     let partial_path = stage_dir.join("partial.plist");
     let app_icon = detect_catalog_app_icon(catalogs);
@@ -402,20 +407,21 @@ fn merge_partial_plist_dict(
 fn merge_partial_info_plist(
     partial_path: &Path,
     prepared_plist: &mut Vec<u8>,
-) -> Result<(), XdevError> {
+) -> Result<bool, XdevError> {
     if !partial_path.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let partial_raw = fs::read(partial_path).map_err(|e| XdevError::io(partial_path, &e))?;
     let Ok(partial_val) = plist::from_bytes::<plist::Value>(&partial_raw) else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(partial_dict) = partial_val.into_dictionary() else {
-        return Ok(());
+        return Ok(false);
     };
     if partial_dict.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
+    let has_bundle_icons = partial_dict.contains_key("CFBundleIcons");
     let mut main_val = plist::from_bytes::<plist::Value>(prepared_plist).map_err(|e| {
         XdevError::new(
             ErrorCode::InvalidManifest,
@@ -434,7 +440,7 @@ fn merge_partial_info_plist(
     })?;
     encoded.push(b'\n');
     *prepared_plist = encoded;
-    Ok(())
+    Ok(has_bundle_icons)
 }
 
 fn inject_default_launcher_url_if_absent(
@@ -1199,10 +1205,7 @@ mod tests {
         assert!(!staged_plist.contains("<key>UILaunchScreen</key>"));
     }
 
-    #[test]
-    fn stages_expo_xcassets_into_assets_car_and_info_plist_icons() {
-        let dir = TempDir::new().unwrap();
-        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+    fn create_xcassets_test_fixture(app_ios: &Path) {
         let cat = app_ios.join("Images.xcassets");
         fs::create_dir_all(cat.join("AppIcon.appiconset")).unwrap();
         fs::create_dir_all(cat.join("SplashScreenLogo.imageset")).unwrap();
@@ -1232,7 +1235,15 @@ mod tests {
             br#"{"colors":[{"idiom":"universal","color":{"color-space":"srgb","components":{"red":"0.1","green":"0.5","blue":"0.9","alpha":"1.0"}}}]}"#,
         )
         .unwrap();
+    }
 
+    #[test]
+    fn stages_expo_xcassets_into_assets_car_and_info_plist_icons() {
+        let dir = TempDir::new().unwrap();
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir.path());
+        create_xcassets_test_fixture(&app_ios);
+
+        let cfg = serde_json::json!({ "icon": "icon.png" });
         let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
         let req = ResourceStageRequest {
             project_dir: &proj,
@@ -1243,7 +1254,7 @@ mod tests {
             bundle_assets_dir: &dir.path().join("bundle-assets"),
             js_entry_path: None,
             expo_updates_root: None,
-            expo_public_config: None,
+            expo_public_config: Some(&cfg),
             rn_manifest: &rn_manifest,
             node_bin: Path::new("node"),
             metro_port: 8081,
@@ -1254,9 +1265,11 @@ mod tests {
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(staged.entries.contains(&"Resources/Assets.car".to_owned()));
+        assert!(staged.icon_path.is_none());
         assert!(!out_root.path().join(".actool-stage").exists());
 
-        let car_bytes = fs::read(out_root.path().join("Resources/Assets.car")).unwrap();
+        let car_path = out_root.path().join("Resources/Assets.car");
+        let car_bytes = fs::read(&car_path).unwrap();
         assert!(xdev_core::car::validate_car_bytes(&car_bytes).is_ok());
         assert!(
             out_root
@@ -1264,12 +1277,20 @@ mod tests {
                 .join("Resources/AppIcon60x60@2x.png")
                 .is_file()
         );
-        assert!(
-            out_root
-                .path()
-                .join("Resources/AppIcon76x76@2x~ipad.png")
-                .is_file()
-        );
+        let ipad_icon = out_root.path().join("Resources/AppIcon76x76@2x~ipad.png");
+        assert!(ipad_icon.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                fs::metadata(&car_path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+            assert_eq!(
+                fs::metadata(&ipad_icon).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
 
         let staged_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(staged_plist.contains("<key>CFBundleIcons</key>"));

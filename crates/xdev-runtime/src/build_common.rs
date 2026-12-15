@@ -588,6 +588,74 @@ pub fn finalize_app_bundle_info_plist(app_bundle_path: &Path) -> Result<(), Xdev
     if binary != raw_plist {
         root.write_if_changed(&plist_path, &binary)?;
     }
+    normalize_app_bundle_permissions(&root)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_world_readable_mode(path: &Path, cur_mode: u32) -> Result<(), XdevError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let perm = cur_mode & 0o777;
+    if (perm & 0o111) != 0 {
+        let want = perm | 0o755;
+        if perm != want {
+            fs::set_permissions(path, fs::Permissions::from_mode(want))
+                .map_err(|err| XdevError::io(path, &err))?;
+        }
+    } else if (perm & 0o444) != 0o444 {
+        fs::set_permissions(path, fs::Permissions::from_mode(perm | 0o644))
+            .map_err(|err| XdevError::io(path, &err))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn normalize_bundle_dir_permissions(dir: &Path, depth: usize) -> Result<(), XdevError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const DEPTH_MAX: usize = 64;
+    if depth > DEPTH_MAX {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "excessive app bundle nesting depth while normalizing permissions",
+        ));
+    }
+    let dir_meta = fs::symlink_metadata(dir).map_err(|err| XdevError::io(dir, &err))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Ok(());
+    }
+    let dir_perm = dir_meta.permissions().mode() & 0o777;
+    if (dir_perm & 0o755) != 0o755 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(dir_perm | 0o755))
+            .map_err(|err| XdevError::io(dir, &err))?;
+    }
+    let entries = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| XdevError::io(dir, &err))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| XdevError::io(&path, &err))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            normalize_bundle_dir_permissions(&path, depth + 1)?;
+        } else if meta.is_file() {
+            ensure_world_readable_mode(&path, meta.permissions().mode())?;
+        }
+    }
+    Ok(())
+}
+
+fn normalize_app_bundle_permissions(root: &SafeOutputRoot) -> Result<(), XdevError> {
+    #[cfg(unix)]
+    {
+        normalize_bundle_dir_permissions(root.path(), 0)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+    }
     Ok(())
 }
 
@@ -1867,6 +1935,11 @@ fn copy_app_tree(src_dir: &Path, dst_dir: &Path, depth: usize) -> Result<(), Xde
         } else if meta.is_file() && !dst_path.is_symlink() {
             retry_interrupted(|| fs::copy(&src_path, &dst_path))
                 .map_err(|err| XdevError::io(&dst_path, &err))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                ensure_world_readable_mode(&dst_path, meta.permissions().mode())?;
+            }
         } else {
             return Err(XdevError::new(
                 ErrorCode::InvalidManifest,
@@ -3211,5 +3284,53 @@ mod tests {
             );
             assert!(dir.path().join("Outside.framework/Outside").is_file());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finalize_app_bundle_normalizes_restrictive_resource_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let plist = app_dir.join("Info.plist");
+        fs::write(
+            &plist,
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>dev.expo.Demo</string>
+  <key>CFBundleExecutable</key><string>Demo</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        let car = app_dir.join("Assets.car");
+        let icon = app_dir.join("AppIcon76x76@2x~ipad.png");
+        let bin = app_dir.join("Demo");
+        fs::write(&car, b"car").unwrap();
+        fs::write(&icon, b"png").unwrap();
+        fs::write(&bin, b"\xcf\xfa\xed\xfe").unwrap();
+        fs::set_permissions(&plist, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&car, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&icon, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+        finalize_app_bundle_info_plist(&app_dir).unwrap();
+        assert_eq!(
+            fs::metadata(&plist).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&car).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&icon).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }
