@@ -987,10 +987,11 @@ pub fn prepare_rn_library_targets(
     ctx: &BuildContext<'_>,
     manifest: &RnAutolinkingManifest,
     autolinking_pkg_root: Option<&Path>,
+    skip_packages: &BTreeSet<String>,
 ) -> Result<GeneratedTargetSet, XdevError> {
     let mut out = GeneratedTargetSet::default();
     for (pkg_name, dep) in &manifest.dependencies {
-        if pkg_name == "expo" {
+        if pkg_name == "expo" || skip_packages.contains(pkg_name) {
             continue;
         }
         let version = read_pkg_version(&dep.root).unwrap_or_else(|| "0.0.0".to_owned());
@@ -2387,8 +2388,30 @@ fn collect_podspec_alias_candidates(
             candidates.push((pod.pod_name.clone(), pkg_root, podspec, true));
         }
     }
+    let expo_packages: BTreeSet<&str> = expo_manifest
+        .modules
+        .iter()
+        .map(|m| m.package_name.as_str())
+        .collect();
+    collect_rn_alias_candidates(
+        ctx,
+        rn_manifest,
+        &expo_packages,
+        &mut seen_pods,
+        &mut candidates,
+    )?;
+    Ok(candidates)
+}
+
+fn collect_rn_alias_candidates(
+    ctx: &PodAliasDiscoveryContext<'_>,
+    rn_manifest: &RnAutolinkingManifest,
+    expo_packages: &BTreeSet<&str>,
+    seen_pods: &mut BTreeSet<String>,
+    candidates: &mut Vec<(String, PathBuf, PathBuf, bool)>,
+) -> Result<(), XdevError> {
     for (pkg_name, dep) in &rn_manifest.dependencies {
-        if pkg_name == "expo" {
+        if pkg_name == "expo" || expo_packages.contains(pkg_name.as_str()) {
             continue;
         }
         let Some(ios) = &dep.platforms.ios else {
@@ -2415,7 +2438,7 @@ fn collect_podspec_alias_candidates(
             candidates.push((pod_name, dep.root.clone(), ios.podspec_path.clone(), false));
         }
     }
-    Ok(candidates)
+    Ok(())
 }
 
 fn resolve_expo_podspec_path(podspec_dir: &Path, pod_name: &str) -> PathBuf {
@@ -4517,7 +4540,8 @@ mod tests {
             darwin_sdk_version: None,
         };
 
-        let generated = prepare_rn_library_targets(&ctx, &fix.manifest, None).unwrap();
+        let generated =
+            prepare_rn_library_targets(&ctx, &fix.manifest, None, &BTreeSet::new()).unwrap();
         assert_eq!(generated.pending_packages, Vec::<String>::new());
         assert!(generated.app_dependencies.contains(&"NitroMmkv".to_owned()));
         assert!(
@@ -4766,7 +4790,8 @@ mod tests {
             pod_target_aliases: &empty_aliases,
             darwin_sdk_version: None,
         };
-        let generated = prepare_rn_library_targets(&ctx, &fix.manifest, None).unwrap();
+        let generated =
+            prepare_rn_library_targets(&ctx, &fix.manifest, None, &BTreeSet::new()).unwrap();
         assert!(!fix.project_dir.join(".xdev").exists());
         assert!(build_root.path().join("podspecs.lock.json").is_file());
         assert_mmkv_objcxx_targets(&generated, app_root.path());
@@ -6701,5 +6726,108 @@ mod tests {
             adapt_swift_future_ios_availability(src, Some("27.1")).as_ref(),
             src
         );
+    }
+
+    fn build_dual_expo_rn_manifests(
+        h: &PodFallbackHarness,
+    ) -> (ExpoAutolinkingManifest, RnAutolinkingManifest) {
+        let media_dir = h.project_dir.join("node_modules/expo-media-library");
+        let rn_dir = h.project_dir.join("node_modules/rn-only-pkg");
+        fs::create_dir_all(media_dir.join("ios")).unwrap();
+        fs::create_dir_all(rn_dir.join("ios")).unwrap();
+        fs::write(
+            media_dir.join("spm.config.json"),
+            r#"{"products":[{"name":"ExpoMediaLibrary","targets":[{"type":"swift","name":"ExpoMediaLibrary","path":"ios","pattern":"**/*.swift"}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            media_dir.join("ios/MediaLibraryModule.swift"),
+            "public final class MediaLibraryModule {}\n",
+        )
+        .unwrap();
+        fs::write(
+            media_dir.join("ios/ExpoMediaLibrary.podspec"),
+            "Pod::Spec.new { |s| s.name = 'ExpoMediaLibrary'\ns.module_name = 'CustomMediaLib'\ns.source_files = '**/*.swift' }\n",
+        )
+        .unwrap();
+        fs::write(
+            rn_dir.join("spm.config.json"),
+            r#"{"products":[{"name":"RnOnlyLib","targets":[{"type":"swift","name":"RnOnlyLib","path":"ios","pattern":"**/*.swift"}]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            rn_dir.join("ios/RnOnly.swift"),
+            "public final class RnOnly {}\n",
+        )
+        .unwrap();
+
+        let mut deps = BTreeMap::new();
+        for (name, root, podspec) in [
+            (
+                "expo-media-library",
+                &media_dir,
+                media_dir.join("ios/ExpoMediaLibrary.podspec"),
+            ),
+            ("rn-only-pkg", &rn_dir, rn_dir.join("ios/RnOnlyLib.podspec")),
+        ] {
+            deps.insert(
+                name.to_owned(),
+                RnDependencyEntry {
+                    root: root.clone(),
+                    name: Some(name.to_owned()),
+                    platforms: xdev_core::autolinking::RnDependencyPlatforms {
+                        ios: Some(xdev_core::autolinking::RnIosPlatformConfig {
+                            podspec_path: podspec,
+                            version: Some("1.0.0".to_owned()),
+                        }),
+                    },
+                },
+            );
+        }
+        let expo_manifest = ExpoAutolinkingManifest {
+            modules: vec![ExpoModuleEntry {
+                package_name: "expo-media-library".to_owned(),
+                package_version: "58.0.12".to_owned(),
+                pods: vec![xdev_core::autolinking::ExpoPodEntry {
+                    pod_name: "ExpoMediaLibrary".to_owned(),
+                    podspec_dir: media_dir.join("ios"),
+                }],
+                swift_module_names: Vec::new(),
+                debug_only: false,
+                modules: Vec::new(),
+                app_delegate_subscribers: Vec::new(),
+                react_delegate_handlers: Vec::new(),
+            }],
+        };
+        (expo_manifest, RnAutolinkingManifest { dependencies: deps })
+    }
+
+    #[test]
+    fn prepare_rn_library_targets_skips_expo_managed_packages_and_aliases() {
+        let h = PodFallbackHarness::new(
+            &["expo-media-library", "rn-only-pkg"],
+            &["expo-media-library", "rn-only-pkg"],
+        );
+        let (expo_manifest, rn_manifest) = build_dual_expo_rn_manifests(&h);
+        let ctx = h.ctx();
+        let skip = BTreeSet::from(["expo-media-library".to_owned()]);
+        let generated = prepare_rn_library_targets(&ctx, &rn_manifest, None, &skip).unwrap();
+        assert_eq!(generated.app_dependencies, vec!["RnOnlyLib".to_owned()]);
+        let joined = generated.targets.join("\n");
+        assert!(!joined.contains("ExpoMediaLibrary"));
+        assert!(joined.contains("RnOnlyLib"));
+
+        let disc_ctx = PodAliasDiscoveryContext {
+            project_dir: &h.project_dir,
+            app_root: h.app_root.path(),
+            project_ios_dir: None,
+            ruby_bin: None,
+            autolinking_root: None,
+            configuration: BuildConfiguration::Debug,
+            installed_rn_packages: &h.installed,
+        };
+        let aliases =
+            collect_podspec_alias_candidates(&disc_ctx, &expo_manifest, &rn_manifest).unwrap();
+        assert_eq!(aliases, Vec::new());
     }
 }

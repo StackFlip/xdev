@@ -557,7 +557,7 @@ fn merge_bare_rn_targets(
     rn_manifest: &RnAutolinkingManifest,
 ) -> Result<GeneratedTargetSet, XdevError> {
     let mut merged = prepare_codegen_targets(ctx)?;
-    let rn_targets = prepare_rn_library_targets(ctx, rn_manifest, None)?;
+    let rn_targets = prepare_rn_library_targets(ctx, rn_manifest, None, &BTreeSet::new())?;
     merged.targets.extend(rn_targets.targets);
     merged.app_dependencies.extend(rn_targets.app_dependencies);
     merged.binary_targets.extend(rn_targets.binary_targets);

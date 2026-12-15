@@ -296,6 +296,11 @@ fn populate_expo_plan(
         project_dir,
     )?;
     let expo_manifest = parse_expo_autolinking(&expo_stdout)?;
+    let expo_packages: BTreeSet<String> = expo_manifest
+        .modules
+        .iter()
+        .map(|module| module.package_name.clone())
+        .collect();
     for module in &expo_manifest.modules {
         let planned = classify_expo_module(module, flavor, &podfile_props, &mut remotes);
         if planned.strategy == ModuleResolutionStrategy::Pending {
@@ -319,6 +324,7 @@ fn populate_expo_plan(
     classify_rn_manifest(
         &rn_manifest,
         Some(&al_root),
+        &expo_packages,
         &podfile_props,
         &mut remotes,
         report,
@@ -352,7 +358,15 @@ fn populate_bare_rn_plan(
     let manifest = parse_rn_autolinking(&raw)?;
     let podfile_props = read_podfile_properties(Some(&project_dir.join("ios")));
     let mut remotes = BTreeSet::new();
-    classify_rn_manifest(&manifest, None, &podfile_props, &mut remotes, report);
+    let empty_skip = BTreeSet::new();
+    classify_rn_manifest(
+        &manifest,
+        None,
+        &empty_skip,
+        &podfile_props,
+        &mut remotes,
+        report,
+    );
     report.remote_packages = remotes.into_iter().collect();
     Ok(())
 }
@@ -360,13 +374,14 @@ fn populate_bare_rn_plan(
 fn classify_rn_manifest(
     manifest: &xdev_core::autolinking::RnAutolinkingManifest,
     al_root: Option<&Path>,
+    skip_packages: &BTreeSet<String>,
     podfile_props: &BTreeMap<String, String>,
     remotes: &mut BTreeSet<String>,
     report: &mut BuildPlanReport,
 ) {
     let installed: BTreeSet<String> = manifest.dependencies.keys().cloned().collect();
     for (pkg_name, dep) in &manifest.dependencies {
-        if pkg_name == "expo" {
+        if pkg_name == "expo" || skip_packages.contains(pkg_name) {
             continue;
         }
         let planned =
@@ -530,5 +545,100 @@ mod tests {
             !marker.exists(),
             "hoisted ancestor node_modules must resolve without spawning node"
         );
+    }
+
+    fn make_rn_dep_map(
+        proj: &Path,
+        media_dir: &Path,
+        rn_dir: &Path,
+    ) -> xdev_core::autolinking::RnAutolinkingManifest {
+        fs::create_dir_all(media_dir.join("ios")).unwrap();
+        fs::create_dir_all(rn_dir).unwrap();
+        fs::write(
+            proj.join("package.json"),
+            r#"{"name":"demo","dependencies":{"expo":"58.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            media_dir.join("spm.config.json"),
+            r#"{"products":[{"name":"ExpoMediaLibrary","targets":[]}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            rn_dir.join("spm.config.json"),
+            r#"{"products":[{"name":"RNSVG","targets":[]}]}"#,
+        )
+        .unwrap();
+        let mut deps = BTreeMap::new();
+        for (name, root, podspec) in [
+            (
+                "expo-media-library",
+                media_dir.to_path_buf(),
+                media_dir.join("ios/ExpoMediaLibrary.podspec"),
+            ),
+            (
+                "react-native-svg",
+                rn_dir.to_path_buf(),
+                rn_dir.join("RNSVG.podspec"),
+            ),
+        ] {
+            deps.insert(
+                name.to_owned(),
+                xdev_core::autolinking::RnDependencyEntry {
+                    root,
+                    name: Some(name.to_owned()),
+                    platforms: xdev_core::autolinking::RnDependencyPlatforms {
+                        ios: Some(xdev_core::autolinking::RnIosPlatformConfig {
+                            podspec_path: podspec,
+                            version: Some("1.0.0".to_owned()),
+                        }),
+                    },
+                },
+            );
+        }
+        xdev_core::autolinking::RnAutolinkingManifest { dependencies: deps }
+    }
+
+    #[test]
+    fn classify_rn_manifest_skips_expo_managed_packages() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("demo");
+        let media_dir = proj.join("packages/expo-media-library");
+        let rn_dir = proj.join("node_modules/react-native-svg");
+        let manifest = make_rn_dep_map(&proj, &media_dir, &rn_dir);
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some(
+                dir.path()
+                    .join("absent.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..EnvSnapshot::default()
+        };
+        let probe = crate::toolchain::probe_toolchain(HostPlatform::Linux, &env);
+        let mut report = plan_project_build(
+            &proj,
+            BuildConfiguration::Debug,
+            HostPlatform::Linux,
+            &probe,
+            &env,
+        )
+        .unwrap();
+        let skip = BTreeSet::from(["expo-media-library".to_owned()]);
+        let mut remotes = BTreeSet::new();
+        classify_rn_manifest(
+            &manifest,
+            None,
+            &skip,
+            &BTreeMap::new(),
+            &mut remotes,
+            &mut report,
+        );
+        let rn_names: Vec<&str> = report
+            .rn_libraries
+            .iter()
+            .map(|m| m.package_name.as_str())
+            .collect();
+        assert_eq!(rn_names, vec!["react-native-svg"]);
     }
 }

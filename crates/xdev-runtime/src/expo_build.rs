@@ -804,21 +804,40 @@ fn build_merged_expo_targets(
         &mut merged,
         prepare_expo_module_targets(&ctx, &js_stage.expo_manifest)?,
     );
+    let expo_packages = collect_expo_package_names(&js_stage.expo_manifest);
     merge_targets(
         &mut merged,
-        prepare_rn_library_targets(&ctx, &js_stage.rn_manifest, autolinking_root)?,
+        prepare_rn_library_targets(
+            &ctx,
+            &js_stage.rn_manifest,
+            autolinking_root,
+            &expo_packages,
+        )?,
     );
-    if !merged.pending_packages.is_empty() {
-        return Err(XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!(
-                "native libraries lack SwiftPM or podspec definitions: {}",
-                merged.pending_packages.join(", ")
-            ),
-        ));
-    }
+    check_no_pending_packages(&merged.pending_packages)?;
     propagate_swift_bridge_flags(&mut merged);
     Ok(merged)
+}
+
+fn collect_expo_package_names(manifest: &ExpoAutolinkingManifest) -> BTreeSet<String> {
+    manifest
+        .modules
+        .iter()
+        .map(|module| module.package_name.clone())
+        .collect()
+}
+
+fn check_no_pending_packages(pending: &[String]) -> Result<(), XdevError> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    Err(XdevError::new(
+        ErrorCode::InvalidManifest,
+        format!(
+            "native libraries lack SwiftPM or podspec definitions: {}",
+            pending.join(", ")
+        ),
+    ))
 }
 
 fn collect_installed_pod_names(js_stage: &PreparedJsAndCodegen) -> BTreeSet<String> {
