@@ -109,7 +109,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             }],
         }),
         "expo-updates" if pkg_root.join("vendor/bspatch/bspatch.c").is_file() => {
-            Some(expo_updates_quirk(pod_name))
+            Some(expo_updates_quirk(pod_name, pkg_root))
         }
         _ => None,
     }
@@ -165,7 +165,12 @@ pub fn lookup_rn_quirk_with_packages(
     }
 }
 
-fn expo_updates_quirk(pod_name: &str) -> SpmProduct {
+fn expo_updates_quirk(pod_name: &str, pkg_root: &Path) -> SpmProduct {
+    let objc_path = if pkg_root.join("ios/EXUpdatesObjC").is_dir() {
+        "ios/EXUpdatesObjC"
+    } else {
+        "ios/EXUpdates"
+    };
     SpmProduct {
         name: pod_name.to_owned(),
         codegen_name: None,
@@ -179,7 +184,7 @@ fn expo_updates_quirk(pod_name: &str) -> SpmProduct {
                 exclude: vec!["EXUpdates.h".to_owned()],
                 extra_sources: vec!["vendor/bspatch/bspatch.c".to_owned()],
                 linked_libraries: vec!["bz2".to_owned()],
-                ..target_objc("EXUpdates_ObjC", "ios/EXUpdates", Some("**/*.m"))
+                ..target_objc("EXUpdates_ObjC", objc_path, Some("**/*.m"))
             },
             SpmTarget {
                 dependencies: vec![
@@ -476,5 +481,36 @@ mod tests {
         let v58 = lookup_expo_quirk("expo-constants", "EXConstants", dir.path()).unwrap();
         assert_eq!(v58.targets[0].path.as_deref(), Some("ios/EXConstantsObjC"));
         assert_eq!(v58.targets[1].path.as_deref(), Some("ios/EXConstants"));
+    }
+
+    #[test]
+    fn matches_expo_updates_legacy_and_split_objc_layouts() {
+        let dir = TempDir::new().unwrap();
+        assert!(lookup_expo_quirk("expo-updates", "EXUpdates", dir.path()).is_none());
+
+        std::fs::create_dir_all(dir.path().join("vendor/bspatch")).unwrap();
+        std::fs::write(
+            dir.path().join("vendor/bspatch/bspatch.c"),
+            b"int bspatch_main(void) { return 0; }\n",
+        )
+        .unwrap();
+        let legacy = lookup_expo_quirk("expo-updates", "EXUpdates", dir.path()).unwrap();
+        assert_eq!(legacy.targets[0].name, "EXUpdates_ObjC");
+        assert_eq!(legacy.targets[0].path.as_deref(), Some("ios/EXUpdates"));
+        assert_eq!(
+            legacy.targets[0].extra_sources,
+            vec!["vendor/bspatch/bspatch.c"]
+        );
+        assert_eq!(legacy.targets[1].path.as_deref(), Some("ios/EXUpdates"));
+
+        std::fs::create_dir_all(dir.path().join("ios/EXUpdatesObjC")).unwrap();
+        let split = lookup_expo_quirk("expo-updates", "EXUpdates", dir.path()).unwrap();
+        assert_eq!(split.targets[0].name, "EXUpdates_ObjC");
+        assert_eq!(split.targets[0].path.as_deref(), Some("ios/EXUpdatesObjC"));
+        assert_eq!(
+            split.targets[0].extra_sources,
+            vec!["vendor/bspatch/bspatch.c"]
+        );
+        assert_eq!(split.targets[1].path.as_deref(), Some("ios/EXUpdates"));
     }
 }
