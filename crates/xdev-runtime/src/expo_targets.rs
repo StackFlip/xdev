@@ -1675,7 +1675,59 @@ fn emit_spm_product_targets_with_options(
             out,
         )?;
     }
+    if opts.is_expo_module {
+        write_expo_swift_objc_reexports(ctx.app_root, &active_targets, &local_names, out)?;
+    }
     Ok(true)
+}
+
+fn write_expo_swift_objc_reexports(
+    app_root: &SafeOutputRoot,
+    active_targets: &[&SpmTarget],
+    local_names: &BTreeSet<&str>,
+    out: &GeneratedTargetSet,
+) -> Result<(), XdevError> {
+    for target in active_targets {
+        if target.kind != "swift" {
+            continue;
+        }
+        let Some(deps) = out.swift_target_deps.get(&target.name) else {
+            continue;
+        };
+        let mut reexports = BTreeSet::new();
+        for dep in deps {
+            if !local_names.contains(dep.as_str()) || !dep.ends_with("ObjC") {
+                continue;
+            }
+            let mmap = app_root
+                .path()
+                .join("Sources")
+                .join(dep)
+                .join("include/module.modulemap");
+            let Ok(text) = fs::read_to_string(&mmap) else {
+                continue;
+            };
+            if !text.contains("requires cplusplus") {
+                reexports.insert(sanitize_module_ident(dep));
+            }
+        }
+        if reexports.is_empty() {
+            continue;
+        }
+        let mut body = String::new();
+        for module in reexports {
+            body.push_str("@_exported public import ");
+            body.push_str(&module);
+            body.push('\n');
+        }
+        let dest = app_root
+            .path()
+            .join("Sources")
+            .join(&target.name)
+            .join("_XdevExports.swift");
+        app_root.write_if_changed(&dest, body.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn sibling_patched_dep_overrides(
@@ -8437,6 +8489,10 @@ let package = Package(name: "expo-modules-core", targets: [
                 .lines()
                 .any(|line| line == "import ExpoModulesCore")
         );
+        let reexports =
+            fs::read_to_string(app.join("Sources/ExpoModulesCore/_XdevExports.swift")).unwrap();
+        assert_eq!(reexports, "@_exported public import ExpoModulesCoreObjC\n");
+        assert!(!reexports.contains("ExpoModulesCore_common_cpp"));
 
         let bootstrap = render_expo_bootstrap_snippets(&ctx, &app.join("Headers"))
             .targets
@@ -8830,6 +8886,13 @@ let package = Package(
             .unwrap();
         assert!(swift_snippet.contains(r#""ExpoInsightsObjC""#));
         assert!(!swift_snippet.contains("ExpoModulesCoreHeaders"));
+        let reexports = fs::read_to_string(
+            h.app_root
+                .path()
+                .join("Sources/ExpoInsights/_XdevExports.swift"),
+        )
+        .unwrap();
+        assert_eq!(reexports, "@_exported public import ExpoInsightsObjC\n");
     }
 
     fn setup_sdk59_expo_bootstrap_fixture(project_dir: &Path) -> PathBuf {
@@ -9031,5 +9094,54 @@ let package = Package(
         let cxx_mm = fs::read_to_string(cxx_inc.join("module.modulemap")).unwrap();
         assert!(cxx_mm.contains("requires cplusplus"));
         assert!(!cxx_mm.contains("_XdevObjCPrefix.h"));
+    }
+
+    #[test]
+    fn write_expo_swift_objc_reexports_skips_cxx_and_non_objc_companions() {
+        let dir = TempDir::new().unwrap();
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+
+        let cxx_objc_mm = app_root.path().join("Sources/CxxHelperObjC/include");
+        write_c_family_modulemap(
+            &app_root,
+            &cxx_objc_mm,
+            "CxxHelperObjC",
+            CModuleMapMode::Cxx,
+            &[],
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        let non_objc_mm = app_root.path().join("Sources/PlainHelper/include");
+        write_c_family_modulemap(
+            &app_root,
+            &non_objc_mm,
+            "PlainHelper",
+            CModuleMapMode::ObjC,
+            &[],
+            &BTreeSet::new(),
+        )
+        .unwrap();
+
+        let swift_target: SpmTarget =
+            serde_json::from_str(r#"{"type":"swift","name":"DemoSwift"}"#).unwrap();
+        let cxx_target: SpmTarget =
+            serde_json::from_str(r#"{"type":"cpp","name":"CxxHelperObjC"}"#).unwrap();
+        let plain_target: SpmTarget =
+            serde_json::from_str(r#"{"type":"objc","name":"PlainHelper"}"#).unwrap();
+        let active = vec![&swift_target, &cxx_target, &plain_target];
+        let local_names = BTreeSet::from(["DemoSwift", "CxxHelperObjC", "PlainHelper"]);
+        let mut out = GeneratedTargetSet::default();
+        out.swift_target_deps.insert(
+            "DemoSwift".to_owned(),
+            vec!["CxxHelperObjC".to_owned(), "PlainHelper".to_owned()],
+        );
+
+        write_expo_swift_objc_reexports(&app_root, &active, &local_names, &out).unwrap();
+        assert!(
+            !app_root
+                .path()
+                .join("Sources/DemoSwift/_XdevExports.swift")
+                .exists()
+        );
     }
 }
