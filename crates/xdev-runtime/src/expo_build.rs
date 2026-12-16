@@ -47,7 +47,7 @@ use crate::build_common::{
     has_binary_info_plist, has_xcbuilddata_dir, install_and_launch_app_with_hook,
     install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
     lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
-    require_bundle, reset_generated, resolve_build_root, resolve_default_packager_host,
+    require_bundle, reset_generated, resolve_build_root, resolve_default_packager_host_for_target,
     resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
     resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
     run_xtool_build_for_triple, verify_rpath_for_target,
@@ -160,7 +160,12 @@ pub fn run_linux_expo_build_with_hook(
         && options.device != DeviceSelector::GenericBuildOnly;
     let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let excludes = resolve_excluded_expo_modules(options.configuration, options.bundler, env);
-    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
+    let packager_host = resolve_default_packager_host_for_target(
+        options.configuration,
+        options.bundler,
+        target,
+        env,
+    );
     let fingerprint = compute_expo_fingerprint(
         &options.project_dir,
         options,
@@ -413,7 +418,12 @@ fn reuse_cached_expo_build(
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
     let swift_path = prepend_swift_path(swift_bin, &env.path);
-    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
+    let packager_host = resolve_default_packager_host_for_target(
+        options.configuration,
+        options.bundler,
+        target,
+        env,
+    );
     let default_launcher_url = live_metro_default_url(options, target, packager_host.as_deref());
     let sim_out = install_expo_artifact(
         target,

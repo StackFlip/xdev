@@ -40,9 +40,10 @@ use crate::build_common::{
     capture_checked_cmd, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
     discover_configured_target, finalize_app_bundle_info_plist, install_and_launch_app_with_hook,
     install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
-    reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
-    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
-    run_checked_cmd, run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
+    reset_generated, resolve_build_root, resolve_default_packager_host_for_target,
+    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple,
+    should_embed_js_bundle, verify_rpath_for_target,
     write_app_package_swift_and_invalidate_resolved,
 };
 use crate::darwin_tools::{SwiftToolPathOptions, build_swift_tool_path_with_options};
@@ -256,7 +257,12 @@ pub fn run_linux_bare_rn_build_with_hook(
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
     let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
-    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
+    let packager_host = resolve_default_packager_host_for_target(
+        options.configuration,
+        options.bundler,
+        target,
+        env,
+    );
     let fingerprint = compute_bare_rn_fingerprint(
         &options.project_dir,
         options,
@@ -266,17 +272,8 @@ pub fn run_linux_bare_rn_build_with_hook(
     )?;
     let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
-    let toolchain = BareRnToolchain {
-        swift_bin,
-        swift_cpp_inc,
-        xtool_bin,
-        ruby_bin: probe.ruby_bin.as_deref(),
-        node_bin: &node_bin,
-        existing_path: &env.path,
-        xdev_exe: env.xdev_exe.as_deref(),
-        darwin_sdk_root: probe.darwin_sdk.as_ref().map(|s| s.bundle_root.as_path()),
-        darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.as_str()),
-    };
+    let toolchain =
+        build_bare_rn_toolchain(swift_bin, swift_cpp_inc, xtool_bin, &node_bin, probe, env);
     let swift_path = build_bare_rn_swift_path(&build_root, &toolchain, None)?;
     let need_signed_cache = should_install && !target.is_simulator();
 
@@ -319,6 +316,27 @@ pub fn run_linux_bare_rn_build_with_hook(
         should_install,
         before_launch,
     )
+}
+
+fn build_bare_rn_toolchain<'a>(
+    swift_bin: &'a Path,
+    swift_cpp_inc: &'a Path,
+    xtool_bin: &'a Path,
+    node_bin: &'a Path,
+    probe: &'a ToolchainProbe,
+    env: &'a EnvSnapshot,
+) -> BareRnToolchain<'a> {
+    BareRnToolchain {
+        swift_bin,
+        swift_cpp_inc,
+        xtool_bin,
+        ruby_bin: probe.ruby_bin.as_deref(),
+        node_bin,
+        existing_path: &env.path,
+        xdev_exe: env.xdev_exe.as_deref(),
+        darwin_sdk_root: probe.darwin_sdk.as_ref().map(|s| s.bundle_root.as_path()),
+        darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.as_str()),
+    }
 }
 
 fn bare_rn_cache_matches(

@@ -794,6 +794,18 @@ pub fn resolve_excluded_expo_modules(
     Vec::new()
 }
 
+fn resolve_default_packager_host_with_mode(
+    configuration: BuildConfiguration,
+    bundler: BundlerPolicy,
+    mode: MetroHostMode,
+    env: &EnvSnapshot,
+) -> Option<String> {
+    if configuration == BuildConfiguration::Release || bundler == BundlerPolicy::Skip {
+        return env.packager_hostname.clone();
+    }
+    Some(resolve_advertise_host(mode, env))
+}
+
 /// Resolves the advertised Metro host embedded into Debug dev-client builds cleanly.
 #[must_use]
 pub fn resolve_default_packager_host(
@@ -801,10 +813,26 @@ pub fn resolve_default_packager_host(
     bundler: BundlerPolicy,
     env: &EnvSnapshot,
 ) -> Option<String> {
-    if configuration == BuildConfiguration::Release || bundler == BundlerPolicy::Skip {
-        return env.packager_hostname.clone();
-    }
-    Some(resolve_advertise_host(MetroHostMode::Lan, env))
+    resolve_default_packager_host_with_mode(configuration, bundler, MetroHostMode::Lan, env)
+}
+
+/// Resolves the advertised Metro host for `target`: simulator builds default to loopback
+/// (`127.0.0.1`, reachable inside `xsim` containers and macOS Simulator), while physical
+/// device builds default to the host LAN IPv4 address. Explicit `REACT_NATIVE_PACKAGER_HOSTNAME`
+/// always overrides both defaults.
+#[must_use]
+pub fn resolve_default_packager_host_for_target(
+    configuration: BuildConfiguration,
+    bundler: BundlerPolicy,
+    target: LinuxBuildTarget,
+    env: &EnvSnapshot,
+) -> Option<String> {
+    let mode = if target.is_simulator() {
+        MetroHostMode::Localhost
+    } else {
+        MetroHostMode::Lan
+    };
+    resolve_default_packager_host_with_mode(configuration, bundler, mode, env)
 }
 
 /// Constructs a canonical default [`FingerprintContext`] shared by `xdev plan`,
@@ -3373,6 +3401,87 @@ mod tests {
         assert_eq!(
             fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
             0o755
+        );
+    }
+
+    #[test]
+    fn resolve_default_packager_host_for_target_defaults_simulators_to_loopback() {
+        let env = EnvSnapshot::default();
+        assert_eq!(
+            resolve_default_packager_host_for_target(
+                BuildConfiguration::Debug,
+                BundlerPolicy::Start,
+                LinuxBuildTarget::SimulatorX86_64,
+                &env,
+            )
+            .as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_default_packager_host_for_target(
+                BuildConfiguration::Debug,
+                BundlerPolicy::Start,
+                LinuxBuildTarget::SimulatorArm64,
+                &env,
+            )
+            .as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_default_packager_host_for_target(
+                BuildConfiguration::Debug,
+                BundlerPolicy::Start,
+                LinuxBuildTarget::DeviceArm64,
+                &env,
+            ),
+            Some(resolve_advertise_host(MetroHostMode::Lan, &env))
+        );
+    }
+
+    #[test]
+    fn resolve_default_packager_host_for_target_honors_override_and_skip() {
+        let env = EnvSnapshot::default();
+        let override_env = EnvSnapshot {
+            packager_hostname: Some("10.0.0.5".to_owned()),
+            ..EnvSnapshot::default()
+        };
+        assert_eq!(
+            resolve_default_packager_host_for_target(
+                BuildConfiguration::Debug,
+                BundlerPolicy::Start,
+                LinuxBuildTarget::SimulatorX86_64,
+                &override_env,
+            )
+            .as_deref(),
+            Some("10.0.0.5")
+        );
+        assert_eq!(
+            resolve_default_packager_host_for_target(
+                BuildConfiguration::Release,
+                BundlerPolicy::Start,
+                LinuxBuildTarget::SimulatorX86_64,
+                &override_env,
+            )
+            .as_deref(),
+            Some("10.0.0.5")
+        );
+        assert_eq!(
+            resolve_default_packager_host_for_target(
+                BuildConfiguration::Release,
+                BundlerPolicy::Start,
+                LinuxBuildTarget::SimulatorX86_64,
+                &env,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_default_packager_host_for_target(
+                BuildConfiguration::Debug,
+                BundlerPolicy::Skip,
+                LinuxBuildTarget::SimulatorX86_64,
+                &env,
+            ),
+            None
         );
     }
 }

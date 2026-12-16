@@ -28,7 +28,7 @@ use crate::build_common::{
     configured_subdir, copy_app_bundle_to, finalize_app_bundle_info_plist,
     install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
-    resolve_default_packager_host, resolve_linux_build_target, run_checked_cmd,
+    resolve_default_packager_host_for_target, resolve_linux_build_target, run_checked_cmd,
     run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
@@ -389,7 +389,12 @@ fn prepare_nitro_build_session<'a>(
         options.configuration,
     ));
     let cache_path = build_dir.join("fingerprint-cache.json");
-    let packager_host = resolve_default_packager_host(options.configuration, options.bundler, env);
+    let packager_host = resolve_default_packager_host_for_target(
+        options.configuration,
+        options.bundler,
+        target,
+        env,
+    );
     let fingerprint =
         compute_nitro_fingerprint(options, probe, &app_cfg, target, packager_host.clone())?;
     let cache = NativeBuildCache::load_or_empty(&cache_path)?;
