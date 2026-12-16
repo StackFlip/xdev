@@ -25,30 +25,37 @@ use xdev_core::overlay::{
     SafeOutputRoot, prepare_react_header_bridge, relative_path,
     render_app_package_swift_with_linker_flags, render_xtool_yml, write_swift_interop_headers,
 };
-use xdev_core::plist_util::{prepare_ios_info_plist, stamp_ios_sdk_info_plist};
+use xdev_core::plist_util::{
+    prepare_ios_info_plist_with_launch_storyboard, stamp_ios_sdk_info_plist,
+};
 
 use crate::artifacts::{
     fetch_maven_artifact_set, maven_artifact_urls_with_base, resolve_hermes_version,
     resolve_maven_base_url,
 };
 use crate::build_common::{
-    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
-    cache_app_path, cache_matches_live_metro_policy, cache_matches_sdk_version,
-    cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd, configured_subdir,
-    copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
-    finalize_app_bundle_info_plist, install_and_launch_app_with_hook,
+    BeforeLaunchHook, DiscoveredIosTarget, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
+    artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
+    cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
+    capture_checked_cmd, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
+    discover_configured_target, finalize_app_bundle_info_plist, install_and_launch_app_with_hook,
     install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
     reset_generated, resolve_build_root, resolve_default_packager_host, resolve_linux_build_target,
     resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
     run_checked_cmd, run_xtool_build_for_triple, should_embed_js_bundle, verify_rpath_for_target,
     write_app_package_swift_and_invalidate_resolved,
 };
-use crate::darwin_tools::build_swift_tool_path;
+use crate::darwin_tools::{SwiftToolPathOptions, build_swift_tool_path_with_options};
+use crate::expo_resources::{
+    extract_launch_storyboard_name, list_staged_resource_entries, stage_asset_catalogs,
+    stage_launch_storyboards,
+};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, append_staged_pod_resource_bundles,
     collect_header_dirs, deduplicate_remote_package_clauses, prepare_codegen_targets,
     prepare_rn_library_targets, propagate_swift_bridge_flags,
 };
+use crate::rn_spm::{StagedRnSwiftpm, discover_rn_swiftpm_packages, stage_rn_swiftpm_workspace};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
 /// Structured report emitted after a Stage 3 bare React Native Linux build.
@@ -195,6 +202,42 @@ fn open_bare_rn_build_dirs(
     Ok((build_root, cache_dir, frameworks_dir, fp_cache_path))
 }
 
+struct BareRnToolchain<'a> {
+    swift_bin: &'a Path,
+    swift_cpp_inc: &'a Path,
+    xtool_bin: &'a Path,
+    ruby_bin: Option<&'a Path>,
+    node_bin: &'a Path,
+    existing_path: &'a str,
+    xdev_exe: Option<&'a Path>,
+    darwin_sdk_root: Option<&'a Path>,
+    darwin_sdk_version: Option<&'a str>,
+}
+
+struct StagedBareRnPackage {
+    nitro_modules: Vec<String>,
+    swift_objc_guard_dir: Option<PathBuf>,
+}
+
+fn build_bare_rn_swift_path(
+    build_root: &SafeOutputRoot,
+    toolchain: &BareRnToolchain<'_>,
+    swift_objc_guard_dir: Option<&Path>,
+) -> Result<String, XdevError> {
+    build_swift_tool_path_with_options(
+        build_root,
+        &SwiftToolPathOptions {
+            swift_bin: toolchain.swift_bin,
+            existing_path: toolchain.existing_path,
+            xdev_exe: toolchain.xdev_exe,
+            darwin_sdk_root: toolchain.darwin_sdk_root,
+            swift_cpp_include: Some(toolchain.swift_cpp_inc),
+            swift_objc_guard_dir,
+            wrapper_subdir: "bare-rn",
+        },
+    )
+}
+
 /// Runs the Stage 3 Linux bare RN build and invokes `before_launch` right before app launch.
 ///
 /// # Errors
@@ -223,27 +266,36 @@ pub fn run_linux_bare_rn_build_with_hook(
     )?;
     let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
-    let sdk_root = probe.darwin_sdk.as_ref().map(|s| s.bundle_root.as_path());
-    let sdk_ver = probe.darwin_sdk.as_ref().map(|s| s.sdk_version.as_str());
-    let swift_path = build_swift_tool_path(
-        &build_root,
+    let toolchain = BareRnToolchain {
         swift_bin,
-        &env.path,
-        env.xdev_exe.as_deref(),
-        sdk_root,
-    )?;
+        swift_cpp_inc,
+        xtool_bin,
+        ruby_bin: probe.ruby_bin.as_deref(),
+        node_bin: &node_bin,
+        existing_path: &env.path,
+        xdev_exe: env.xdev_exe.as_deref(),
+        darwin_sdk_root: probe.darwin_sdk.as_ref().map(|s| s.bundle_root.as_path()),
+        darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.as_str()),
+    };
+    let swift_path = build_bare_rn_swift_path(&build_root, &toolchain, None)?;
     let need_signed_cache = should_install && !target.is_simulator();
 
     if can_reuse_native_build_cache(options)
         && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
-        && bare_rn_cache_matches(hit, build_root.path(), options, target, sdk_ver)
+        && bare_rn_cache_matches(
+            hit,
+            build_root.path(),
+            options,
+            target,
+            toolchain.darwin_sdk_version,
+        )
     {
         return reuse_cached_bare_rn_build(
             options,
             hit,
             target,
             sim_install.as_ref(),
-            xtool_bin,
+            toolchain.xtool_bin,
             &swift_path,
             should_install,
             before_launch,
@@ -262,11 +314,7 @@ pub fn run_linux_bare_rn_build_with_hook(
         sim_install.as_ref(),
         &fingerprint,
         packager_host.as_deref(),
-        swift_cpp_inc,
-        xtool_bin,
-        probe.ruby_bin.as_deref(),
-        sdk_ver,
-        &node_bin,
+        &toolchain,
         &swift_path,
         should_install,
         before_launch,
@@ -311,28 +359,27 @@ fn build_and_record_bare_rn(
     sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
     packager_host: Option<&str>,
-    swift_cpp_inc: &Path,
-    xtool_bin: &Path,
-    ruby_bin: Option<&Path>,
-    darwin_sdk_version: Option<&str>,
-    node_bin: &Path,
+    toolchain: &BareRnToolchain<'_>,
     swift_path: &str,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
-    let rn_root =
-        resolve_node_package_root(node_bin, &options.project_dir, "react-native/package.json")?;
+    let rn_root = resolve_node_package_root(
+        toolchain.node_bin,
+        &options.project_dir,
+        "react-native/package.json",
+    )?;
     let rn_version = read_pkg_version(&rn_root)?;
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
     let hermes_version = resolve_hermes_version(&rn_root)?;
 
-    let (rn_manifest, rn_raw) = run_rn_cli_config(node_bin, &options.project_dir)?;
+    let (rn_manifest, rn_raw) = run_rn_cli_config(toolchain.node_bin, &options.project_dir)?;
     reset_generated(build_root, "codegen")?;
     reset_generated(build_root, "main.jsbundle")?;
     reset_generated(build_root, "bundle-assets")?;
     let codegen_dir = build_root.path().join("codegen");
     run_bare_rn_codegen(
-        node_bin,
+        toolchain.node_bin,
         &options.project_dir,
         &rn_root,
         &codegen_dir,
@@ -344,7 +391,7 @@ fn build_and_record_bare_rn(
     let assets_dir = build_root.path().join("bundle-assets");
     if embed_js {
         bundle_bare_rn_js(
-            node_bin,
+            toolchain.node_bin,
             &options.project_dir,
             options,
             &js_bundle,
@@ -376,10 +423,7 @@ fn build_and_record_bare_rn(
         target,
         sim_install,
         fingerprint,
-        swift_cpp_inc,
-        ruby_bin,
-        darwin_sdk_version,
-        xtool_bin,
+        toolchain,
         swift_path,
         &rn_minor,
         packager_host,
@@ -409,10 +453,7 @@ fn assemble_and_build_bare_rn(
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     fingerprint: &str,
-    swift_cpp_inc: &Path,
-    ruby_bin: Option<&Path>,
-    darwin_sdk_version: Option<&str>,
-    xtool_bin: &Path,
+    toolchain: &BareRnToolchain<'_>,
     swift_path: &str,
     rn_minor: &str,
     packager_host: Option<&str>,
@@ -424,23 +465,17 @@ fn assemble_and_build_bare_rn(
         options.configuration,
     ))?;
     let project_ios = options.project_dir.join("ios");
-    let (app_name, app_ios_src, bundle_id, deployment_target) = discover_bare_rn_target(
+    let discovered = discover_bare_rn_target(
         &project_ios,
         options.scheme.as_deref(),
         options.configuration,
     )?;
+    let app_name = discovered.app_name.clone();
+    let bundle_id = discovered.bundle_id.clone();
 
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
-    let installed_rn_packages: BTreeSet<String> =
-        rn_manifest.dependencies.keys().cloned().collect();
-    let installed_pod_names: BTreeSet<String> = rn_manifest
-        .dependencies
-        .values()
-        .filter_map(|dep| dep.platforms.ios.as_ref())
-        .filter_map(|ios| ios.podspec_path.file_stem())
-        .filter_map(|stem| stem.to_str())
-        .map(str::to_owned)
-        .collect();
+    let (installed_rn_packages, installed_pod_names) =
+        collect_installed_package_and_pod_names(rn_manifest);
     let ctx = BuildContext {
         project_dir: &options.project_dir,
         app_root: &app_root,
@@ -449,26 +484,23 @@ fn assemble_and_build_bare_rn(
         header_bridge,
         react_header_subdirs: &react_header_subdirs,
         core_frameworks: core_fw,
-        swift_cpp_include: swift_cpp_inc,
+        swift_cpp_include: toolchain.swift_cpp_inc,
         macro_plugin_flags: &[],
         rn_minor,
         configuration: options.configuration,
         project_ios_dir: Some(&project_ios),
-        ruby_bin,
+        ruby_bin: toolchain.ruby_bin,
         platform_dir_suffix: target.platform_dir_suffix(),
         installed_rn_packages: &installed_rn_packages,
         installed_pod_names: &installed_pod_names,
         pod_target_aliases: &BTreeMap::new(),
-        darwin_sdk_version,
+        darwin_sdk_version: toolchain.darwin_sdk_version,
     };
 
-    let nitro_modules = stage_bare_rn_package(
+    let staged = stage_bare_rn_package(
         &ctx,
         rn_manifest,
-        &app_ios_src,
-        &app_name,
-        &bundle_id,
-        &deployment_target,
+        &discovered,
         target,
         js_bundle,
         assets_dir,
@@ -476,6 +508,12 @@ fn assemble_and_build_bare_rn(
         options.port,
         packager_host,
     )?;
+    let guard_swift_path = staged
+        .swift_objc_guard_dir
+        .as_deref()
+        .map(|guard_dir| build_bare_rn_swift_path(build_root, toolchain, Some(guard_dir)))
+        .transpose()?;
+    let effective_swift_path = guard_swift_path.as_deref().unwrap_or(swift_path);
 
     compile_verify_and_install_bare_rn(
         options,
@@ -486,12 +524,27 @@ fn assemble_and_build_bare_rn(
         target,
         sim_install,
         fingerprint,
-        nitro_modules,
-        xtool_bin,
-        swift_path,
+        staged.nitro_modules,
+        toolchain.xtool_bin,
+        effective_swift_path,
         should_install,
         before_launch,
     )
+}
+
+fn collect_installed_package_and_pod_names(
+    rn_manifest: &RnAutolinkingManifest,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let installed_rn_packages = rn_manifest.dependencies.keys().cloned().collect();
+    let installed_pod_names = rn_manifest
+        .dependencies
+        .values()
+        .filter_map(|dep| dep.platforms.ios.as_ref())
+        .filter_map(|ios| ios.podspec_path.file_stem())
+        .filter_map(|stem| stem.to_str())
+        .map(str::to_owned)
+        .collect();
+    (installed_rn_packages, installed_pod_names)
 }
 
 #[expect(
@@ -501,35 +554,60 @@ fn assemble_and_build_bare_rn(
 fn stage_bare_rn_package(
     ctx: &BuildContext<'_>,
     rn_manifest: &RnAutolinkingManifest,
-    app_ios_src: &Path,
-    app_name: &str,
-    bundle_id: &str,
-    deployment_target: &str,
+    discovered: &DiscoveredIosTarget,
     target: LinuxBuildTarget,
     js_bundle: &Path,
     assets_dir: &Path,
     embed_js: bool,
     metro_port: u16,
     packager_host: Option<&str>,
-) -> Result<Vec<String>, XdevError> {
-    let mut merged = merge_bare_rn_targets(ctx, rn_manifest)?;
-    let nitro_modules =
-        stage_nitro_interop_bridges(ctx.app_root, rn_manifest, target.platform_dir_suffix())?;
+) -> Result<StagedBareRnPackage, XdevError> {
+    let staged_spm = if let Some((rn_headers, rn_deps_headers, spm_pkgs)) =
+        discover_rn_swiftpm_packages(rn_manifest, ctx.core_frameworks)?
+    {
+        Some(stage_rn_swiftpm_workspace(
+            ctx.app_root,
+            ctx.codegen_ios_dir,
+            ctx.core_frameworks,
+            &rn_headers,
+            &rn_deps_headers,
+            &spm_pkgs,
+        )?)
+    } else {
+        None
+    };
+
+    let skip_packages = staged_spm
+        .as_ref()
+        .map_or_else(BTreeSet::new, |spm| spm.handled_npm_packages.clone());
+    let mut merged = merge_bare_rn_targets(ctx, rn_manifest, staged_spm.is_some(), &skip_packages)?;
+    let mut nitro_modules = stage_nitro_interop_bridges(
+        ctx.app_root,
+        rn_manifest,
+        target.platform_dir_suffix(),
+        &skip_packages,
+    )?;
+    if let Some(spm) = &staged_spm {
+        for name in &spm.nitro_modules {
+            if !nitro_modules.contains(name) {
+                nitro_modules.push(name.clone());
+            }
+        }
+    }
+
     let project_ios = ctx.project_dir.join("ios");
     copy_app_sources_and_objc_helper(
         ctx.app_root,
         &project_ios,
-        app_ios_src,
-        app_name,
+        &discovered.app_ios_src,
+        &discovered.app_name,
         ctx.header_bridge,
         ctx.core_frameworks,
         &mut merged,
     )?;
     let mut resources = stage_bare_rn_resources(
         ctx.app_root,
-        app_ios_src,
-        app_name,
-        bundle_id,
+        discovered,
         js_bundle,
         assets_dir,
         embed_js,
@@ -541,24 +619,34 @@ fn stage_bare_rn_package(
     append_staged_pod_resource_bundles(ctx.app_root, &mut resources, &merged.pod_resource_bundles)?;
     write_bare_rn_manifests(
         ctx.app_root,
-        app_name,
-        bundle_id,
-        deployment_target,
+        &discovered.app_name,
+        &discovered.bundle_id,
+        &discovered.deployment_target,
         target,
         ctx.core_frameworks,
         ctx.header_bridge,
-        merged,
+        &merged,
+        staged_spm.as_ref(),
         &resources,
     )?;
-    Ok(nitro_modules)
+    Ok(StagedBareRnPackage {
+        nitro_modules,
+        swift_objc_guard_dir: staged_spm.and_then(|spm| spm.swift_objc_guard_dir),
+    })
 }
 
 fn merge_bare_rn_targets(
     ctx: &BuildContext<'_>,
     rn_manifest: &RnAutolinkingManifest,
+    use_rn_swiftpm_codegen: bool,
+    skip_packages: &BTreeSet<String>,
 ) -> Result<GeneratedTargetSet, XdevError> {
-    let mut merged = prepare_codegen_targets(ctx)?;
-    let rn_targets = prepare_rn_library_targets(ctx, rn_manifest, None, &BTreeSet::new())?;
+    let mut merged = if use_rn_swiftpm_codegen {
+        GeneratedTargetSet::default()
+    } else {
+        prepare_codegen_targets(ctx)?
+    };
+    let rn_targets = prepare_rn_library_targets(ctx, rn_manifest, None, skip_packages)?;
     merged.targets.extend(rn_targets.targets);
     merged.app_dependencies.extend(rn_targets.app_dependencies);
     merged.binary_targets.extend(rn_targets.binary_targets);
@@ -701,9 +789,13 @@ fn stage_nitro_interop_bridges(
     app_root: &SafeOutputRoot,
     rn_manifest: &RnAutolinkingManifest,
     platform_dir_suffix: &str,
+    skip_packages: &BTreeSet<String>,
 ) -> Result<Vec<String>, XdevError> {
     let mut staged = Vec::new();
     for (pkg_name, dep) in &rn_manifest.dependencies {
+        if skip_packages.contains(pkg_name) {
+            continue;
+        }
         if has_nitrogen_generated_ios(&dep.root) {
             let pod_stem = dep
                 .platforms
@@ -1013,15 +1105,8 @@ fn discover_bare_rn_target(
     project_ios: &Path,
     requested_scheme: Option<&str>,
     configuration: BuildConfiguration,
-) -> Result<(String, PathBuf, String, String), XdevError> {
-    let target =
-        discover_configured_target(project_ios, requested_scheme, None, "16.4", configuration)?;
-    Ok((
-        target.app_name,
-        target.app_ios_src,
-        target.bundle_id,
-        target.deployment_target,
-    ))
+) -> Result<DiscoveredIosTarget, XdevError> {
+    discover_configured_target(project_ios, requested_scheme, None, "16.4", configuration)
 }
 
 fn copy_app_sources_and_objc_helper(
@@ -1134,15 +1219,57 @@ fn emit_app_objc_helper_target(
     Ok(())
 }
 
+fn parse_targeted_device_family(raw: Option<&str>) -> Vec<i64> {
+    let mut out = Vec::new();
+    if let Some(text) = raw {
+        for part in text.split(',') {
+            if let Ok(val) = part.trim().parse::<i64>()
+                && !out.contains(&val)
+            {
+                out.push(val);
+            }
+        }
+    }
+    if out.is_empty() { vec![1] } else { out }
+}
+
+fn build_bare_rn_plist_vars(
+    discovered: &DiscoveredIosTarget,
+    metro_port: u16,
+) -> BTreeMap<String, String> {
+    let mut vars = BTreeMap::new();
+    for (key, raw_val) in &discovered.build_settings {
+        let expanded = raw_val
+            .replace("$(TARGET_NAME)", &discovered.app_name)
+            .replace("$(PRODUCT_NAME)", &discovered.app_name);
+        if !expanded.contains("$(") {
+            vars.insert(key.clone(), expanded);
+        }
+    }
+    vars.insert("TARGET_NAME".to_owned(), discovered.app_name.clone());
+    vars.insert("DEVELOPMENT_LANGUAGE".to_owned(), "en".to_owned());
+    vars.insert("EXECUTABLE_NAME".to_owned(), discovered.app_name.clone());
+    vars.insert(
+        "PRODUCT_MODULE_NAME".to_owned(),
+        discovered.app_name.clone(),
+    );
+    vars.insert(
+        "PRODUCT_BUNDLE_IDENTIFIER".to_owned(),
+        discovered.bundle_id.clone(),
+    );
+    vars.insert("PRODUCT_NAME".to_owned(), discovered.app_name.clone());
+    vars.insert("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned());
+    vars.insert("RCT_METRO_PORT".to_owned(), metro_port.to_string());
+    vars
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "stages bare RN Info.plist, main.jsbundle, bundle assets, and ip.txt cleanly"
+    reason = "stages bare RN Info.plist, storyboards, asset catalogs, privacy, and JS resources"
 )]
 fn stage_bare_rn_resources(
     app_root: &SafeOutputRoot,
-    app_ios_src: &Path,
-    app_name: &str,
-    bundle_id: &str,
+    discovered: &DiscoveredIosTarget,
     js_bundle: &Path,
     assets_dir: &Path,
     embed_js: bool,
@@ -1151,46 +1278,90 @@ fn stage_bare_rn_resources(
     darwin_sdk_version: Option<&str>,
     is_simulator: bool,
 ) -> Result<Vec<String>, XdevError> {
-    let raw_plist = fs::read(app_ios_src.join("Info.plist"))
-        .map_err(|err| XdevError::io(&app_ios_src.join("Info.plist"), &err))?;
-    let vars = BTreeMap::from([
-        ("DEVELOPMENT_LANGUAGE".to_owned(), "en".to_owned()),
-        ("EXECUTABLE_NAME".to_owned(), app_name.to_owned()),
-        ("PRODUCT_MODULE_NAME".to_owned(), app_name.to_owned()),
-        ("PRODUCT_BUNDLE_IDENTIFIER".to_owned(), bundle_id.to_owned()),
-        ("PRODUCT_NAME".to_owned(), app_name.to_owned()),
-        ("PRODUCT_BUNDLE_PACKAGE_TYPE".to_owned(), "APPL".to_owned()),
-        ("RCT_METRO_PORT".to_owned(), metro_port.to_string()),
-    ]);
-    let mut prepared = prepare_ios_info_plist(&raw_plist, &vars, &[1])?;
+    let raw_plist = fs::read(discovered.app_ios_src.join("Info.plist"))
+        .map_err(|err| XdevError::io(&discovered.app_ios_src.join("Info.plist"), &err))?;
+    let device_family = parse_targeted_device_family(discovered.targeted_device_family.as_deref());
+    let vars = build_bare_rn_plist_vars(discovered, metro_port);
+
+    reset_generated(app_root, "Resources")?;
+    let res_dir = app_root
+        .open_subdir(Path::new("Resources"))?
+        .path()
+        .to_path_buf();
+
+    let compiled_stems = stage_launch_storyboards(app_root, &discovered.app_ios_src)?;
+    let requested_storyboard = extract_launch_storyboard_name(&raw_plist);
+    let matched_storyboard = requested_storyboard
+        .as_deref()
+        .and_then(|name| compiled_stems.iter().find(|stem| stem.as_str() == name))
+        .map(String::as_str);
+    let mut prepared = prepare_ios_info_plist_with_launch_storyboard(
+        &raw_plist,
+        &vars,
+        &device_family,
+        matched_storyboard,
+    )?;
+    stage_asset_catalogs(
+        app_root,
+        &res_dir,
+        &discovered.app_ios_src,
+        is_simulator,
+        &device_family,
+        &mut prepared,
+    )?;
     if let Some(sdk_ver) = darwin_sdk_version {
         prepared = stamp_ios_sdk_info_plist(&prepared, sdk_ver, is_simulator)?;
     }
     app_root.write_if_changed(&app_root.path().join("Info.plist"), &prepared)?;
 
-    reset_generated(app_root, "Resources")?;
-    let res_dir = app_root.path().join("Resources");
-    let mut staged = Vec::new();
+    stage_bare_rn_bundle_files(
+        app_root,
+        &discovered.app_ios_src,
+        &res_dir,
+        js_bundle,
+        assets_dir,
+        embed_js,
+        packager_host,
+    )?;
+    list_staged_resource_entries(&res_dir)
+}
+
+fn stage_bare_rn_bundle_files(
+    app_root: &SafeOutputRoot,
+    app_ios_src: &Path,
+    res_dir: &Path,
+    js_bundle: &Path,
+    assets_dir: &Path,
+    embed_js: bool,
+    packager_host: Option<&str>,
+) -> Result<(), XdevError> {
+    let privacy = app_ios_src.join("PrivacyInfo.xcprivacy");
+    if privacy
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+    {
+        let bytes = fs::read(&privacy).map_err(|err| XdevError::io(&privacy, &err))?;
+        app_root.write_if_changed(&res_dir.join("PrivacyInfo.xcprivacy"), &bytes)?;
+    }
     if embed_js {
         require_bundle(js_bundle)?;
         let bytes = fs::read(js_bundle).map_err(|err| XdevError::io(js_bundle, &err))?;
         app_root.write_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
-        staged.push("Resources/main.jsbundle".to_owned());
         let nested_assets = assets_dir.join("assets");
         if nested_assets.is_dir() {
+            let mut unused = Vec::new();
             copy_bare_assets_tree(
                 app_root,
                 &nested_assets,
                 &res_dir.join("assets"),
-                &mut staged,
+                &mut unused,
             )?;
         }
     }
     if let Some(host) = packager_host {
         app_root.write_if_changed(&res_dir.join("ip.txt"), format!("{host}\n").as_bytes())?;
-        staged.push("Resources/ip.txt".to_owned());
     }
-    Ok(staged)
+    Ok(())
 }
 
 fn copy_bare_assets_tree(
@@ -1224,6 +1395,88 @@ fn copy_bare_assets_tree(
     Ok(())
 }
 
+fn collect_bare_rn_binaries_and_deps(
+    app_root: &SafeOutputRoot,
+    core_fw: &CoreFrameworkPaths,
+    merged: &GeneratedTargetSet,
+    staged_spm: Option<&StagedRnSwiftpm>,
+) -> (BTreeMap<String, String>, Vec<String>) {
+    let mut binaries = BTreeMap::new();
+    if staged_spm.is_none() {
+        for (name, path) in [
+            ("React", &core_fw.react),
+            ("ReactNativeDependencies", &core_fw.react_dependencies),
+            ("hermesvm", &core_fw.hermes),
+        ] {
+            binaries.insert(
+                name.to_owned(),
+                relative_path(app_root.path(), path)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    for (name, path) in &merged.binary_targets {
+        binaries.insert(
+            name.clone(),
+            relative_path(app_root.path(), path)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+
+    let mut deps = staged_spm.map_or_else(Vec::new, |spm| spm.app_product_deps.clone());
+    for name in binaries.keys() {
+        if !deps.contains(name) {
+            deps.push(name.clone());
+        }
+    }
+    for dep in &merged.app_dependencies {
+        if !deps.contains(dep) {
+            deps.push(dep.clone());
+        }
+    }
+    (binaries, deps)
+}
+
+fn collect_bare_rn_flags(
+    target: LinuxBuildTarget,
+    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
+    merged: &GeneratedTargetSet,
+    has_staged_spm: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut swift_flags = if has_staged_spm {
+        Vec::new()
+    } else {
+        vec![
+            "-Xcc".to_owned(),
+            "-ivfsoverlay".to_owned(),
+            "-Xcc".to_owned(),
+            header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
+            "-Xcc".to_owned(),
+            format!("-I{}", header_bridge.react_headers_dir.display()),
+            "-Xcc".to_owned(),
+            format!(
+                "-fmodule-map-file={}",
+                header_bridge.app_delegate_modulemap_path.display()
+            ),
+            "-Xcc".to_owned(),
+            "-Wno-incomplete-umbrella".to_owned(),
+        ]
+    };
+    swift_flags.extend(merged.app_swift_flags.clone());
+
+    let mut linker_flags = Vec::new();
+    if target.is_simulator() {
+        linker_flags.push("-Xlinker".to_owned());
+        linker_flags.push("-adhoc_codesign".to_owned());
+    }
+    linker_flags.push("-Xlinker".to_owned());
+    linker_flags.push("-ObjC".to_owned());
+    linker_flags.extend(merged.app_linker_flags.clone());
+    (swift_flags, linker_flags)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "renders bare RN Package.swift and xtool.yml under 70 lines"
@@ -1236,61 +1489,16 @@ fn write_bare_rn_manifests(
     target: LinuxBuildTarget,
     core_fw: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    merged: GeneratedTargetSet,
+    merged: &GeneratedTargetSet,
+    staged_spm: Option<&StagedRnSwiftpm>,
     resources: &[String],
 ) -> Result<(), XdevError> {
-    let mut binaries = BTreeMap::new();
-    for (name, path) in [
-        ("React", &core_fw.react),
-        ("ReactNativeDependencies", &core_fw.react_dependencies),
-        ("hermesvm", &core_fw.hermes),
-    ] {
-        binaries.insert(
-            name.to_owned(),
-            relative_path(app_root.path(), path)
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
-    for (name, path) in &merged.binary_targets {
-        binaries.insert(
-            name.clone(),
-            relative_path(app_root.path(), path)
-                .to_string_lossy()
-                .into_owned(),
-        );
-    }
+    let (binaries, deps) = collect_bare_rn_binaries_and_deps(app_root, core_fw, merged, staged_spm);
+    let (swift_flags, linker_flags) =
+        collect_bare_rn_flags(target, header_bridge, merged, staged_spm.is_some());
 
-    let mut deps: Vec<String> = binaries.keys().cloned().collect();
-    for dep in &merged.app_dependencies {
-        if !deps.contains(dep) {
-            deps.push(dep.clone());
-        }
-    }
-    let mut swift_flags = vec![
-        "-Xcc".to_owned(),
-        "-ivfsoverlay".to_owned(),
-        "-Xcc".to_owned(),
-        header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
-        "-Xcc".to_owned(),
-        format!("-I{}", header_bridge.react_headers_dir.display()),
-        "-Xcc".to_owned(),
-        format!(
-            "-fmodule-map-file={}",
-            header_bridge.app_delegate_modulemap_path.display()
-        ),
-        "-Xcc".to_owned(),
-        "-Wno-incomplete-umbrella".to_owned(),
-    ];
-    swift_flags.extend(merged.app_swift_flags);
-
-    let mut linker_flags = if target.is_simulator() {
-        vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
-    } else {
-        Vec::new()
-    };
-    linker_flags.extend(merged.app_linker_flags);
-    let remote_pkgs = deduplicate_remote_package_clauses(&merged.remote_packages);
+    let mut remote_pkgs = staged_spm.map_or_default(|spm| spm.package_clauses.clone());
+    remote_pkgs.extend(deduplicate_remote_package_clauses(&merged.remote_packages));
     let pkg = render_app_package_swift_with_linker_flags(
         app_name,
         deployment_target,
@@ -1314,9 +1522,17 @@ fn verify_bare_rn_gates(
     target: LinuxBuildTarget,
 ) -> Result<(RpathAuditReport, Option<FabricAuditReport>), XdevError> {
     let rpath = verify_rpath_for_target(app_bundle_path, app_name, target)?;
-    let provider = app_root
+    let spm_provider = app_root
+        .path()
+        .join("build/generated/ios/ReactCodegen/RCTThirdPartyComponentsProvider.mm");
+    let legacy_provider = app_root
         .path()
         .join("Sources/ReactCodegen/RCTThirdPartyComponentsProvider.mm");
+    let provider = if spm_provider.is_file() {
+        spm_provider
+    } else {
+        legacy_provider
+    };
     let fabric = if provider.is_file() {
         let src = fs::read_to_string(&provider).map_err(|err| XdevError::io(&provider, &err))?;
         let report = verify_fabric_components(&app_bundle_path.join(app_name), &src)?;
@@ -1379,5 +1595,123 @@ mod tests {
         let header =
             fs::read_to_string(dir.path().join("Headers/SwiftInterop/NitroMmkv-Swift.h")).unwrap();
         assert!(header.contains("GeneratedModuleMaps-iphonesimulator/NitroMmkv-Swift.h"));
+    }
+
+    fn write_bare_rn_ios_fixtures(src: &Path) {
+        fs::create_dir_all(src).unwrap();
+        fs::write(
+            src.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
+  <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+  <key>CFBundleName</key><string>$(PRODUCT_NAME)</string>
+  <key>CFBundleShortVersionString</key><string>$(MARKETING_VERSION)</string>
+  <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>UILaunchStoryboardName</key><string>LaunchScreen</string>
+  <key>UISceneDelegateClassName</key><string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("LaunchScreen.storyboard"),
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="13122.16" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" launchScreen="YES" useTraitCollections="YES" initialViewController="01J-lp-oVM">
+  <scenes><scene sceneID="EHf-IW-A2E"><objects>
+    <viewController id="01J-lp-oVM" sceneMemberID="viewController"><view key="view" contentMode="scaleToFill" id="Ze5-6b-2t3"/></viewController>
+    <placeholder placeholderIdentifier="IBFirstResponder" id="iYj-Kq-Ea1" userLabel="First Responder" sceneMemberID="firstResponder"/>
+  </objects></scene></scenes>
+</document>"#,
+        )
+        .unwrap();
+        let icon_dir = src.join("Images.xcassets/AppIcon.appiconset");
+        fs::create_dir_all(&icon_dir).unwrap();
+        fs::write(
+            src.join("Images.xcassets/Contents.json"),
+            r#"{"info":{"version":1,"author":"xcode"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            icon_dir.join("Contents.json"),
+            r#"{"images":[{"size":"1024x1024","idiom":"universal","platform":"ios","filename":"1024.png"}],"info":{"version":1,"author":"xcode"}}"#,
+        )
+        .unwrap();
+        let png = [
+            0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 10, b'I', b'D',
+            b'A', b'T', 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0,
+            b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        fs::write(icon_dir.join("1024.png"), png).unwrap();
+        fs::write(src.join("PrivacyInfo.xcprivacy"), "<plist/>").unwrap();
+    }
+
+    #[test]
+    fn stage_bare_rn_resources_expands_pbxproj_vars_and_compiles_resources() {
+        let dir = TempDir::new().unwrap();
+        let src = dir.path().join("ios/DemoApp");
+        write_bare_rn_ios_fixtures(&src);
+
+        let js_bundle = dir.path().join("main.jsbundle");
+        fs::write(&js_bundle, b"console.log('hi');").unwrap();
+        let assets = dir.path().join("bundle-assets");
+        fs::create_dir_all(&assets).unwrap();
+
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let discovered = DiscoveredIosTarget {
+            app_name: "DemoApp".to_owned(),
+            app_ios_src: src,
+            bundle_id: "com.example.demo".to_owned(),
+            deployment_target: "16.0".to_owned(),
+            build_settings: BTreeMap::from([
+                ("CURRENT_PROJECT_VERSION".to_owned(), "42".to_owned()),
+                ("MARKETING_VERSION".to_owned(), "2.5.0".to_owned()),
+            ]),
+            targeted_device_family: Some("1,2".to_owned()),
+        };
+
+        let staged = stage_bare_rn_resources(
+            &app_root,
+            &discovered,
+            &js_bundle,
+            &assets,
+            true,
+            8081,
+            None,
+            Some("27.0"),
+            false,
+        )
+        .unwrap();
+
+        let plist_val =
+            plist::from_file::<_, plist::Value>(app_root.path().join("Info.plist")).unwrap();
+        let dict = plist_val.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("CFBundleVersion").and_then(|v| v.as_string()),
+            Some("42")
+        );
+        assert_eq!(
+            dict.get("CFBundleShortVersionString")
+                .and_then(|v| v.as_string()),
+            Some("2.5.0")
+        );
+        assert_eq!(
+            dict.get("UISceneDelegateClassName")
+                .and_then(|v| v.as_string()),
+            Some("DemoApp.SceneDelegate")
+        );
+        assert_eq!(
+            dict.get("UIDeviceFamily")
+                .and_then(|v| v.as_array())
+                .unwrap()
+                .len(),
+            2
+        );
+
+        assert!(staged.contains(&"Resources/Assets.car".to_owned()));
+        assert!(staged.contains(&"Resources/LaunchScreen.storyboardc".to_owned()));
+        assert!(staged.contains(&"Resources/PrivacyInfo.xcprivacy".to_owned()));
+        assert!(staged.contains(&"Resources/main.jsbundle".to_owned()));
     }
 }

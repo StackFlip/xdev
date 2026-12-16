@@ -1497,6 +1497,7 @@ fn prepare_nitro_swift_path(
             xdev_exe,
             darwin_sdk_root,
             swift_cpp_include,
+            swift_objc_guard_dir: None,
             wrapper_subdir: "nitro-ui",
         },
     )

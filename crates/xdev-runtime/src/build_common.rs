@@ -1981,6 +1981,10 @@ pub struct DiscoveredIosTarget {
     pub bundle_id: String,
     /// Resolved `IPHONEOS_DEPLOYMENT_TARGET`.
     pub deployment_target: String,
+    /// Merged `XCBuildConfiguration` scalar build settings (`PROJECT` < `TARGET`).
+    pub build_settings: BTreeMap<String, String>,
+    /// Resolved `TARGETED_DEVICE_FAMILY` raw string (for example `"1,2"`).
+    pub targeted_device_family: Option<String>,
 }
 
 /// Collects deterministic `project.pbxproj` candidates under `search_dir` and returns the
@@ -2139,6 +2143,12 @@ pub(crate) fn discover_configured_target(
     );
     validate_app_name(&app_name)?;
     let settings = chosen.and_then(|t| t.settings(configuration));
+    let build_settings = pbx_meta
+        .zip(chosen)
+        .map_or_default(|(meta, target)| meta.merged_build_settings(target, configuration));
+    let targeted_device_family = settings
+        .and_then(|c| c.targeted_device_family.clone())
+        .or_else(|| build_settings.get("TARGETED_DEVICE_FAMILY").cloned());
     let bundle_id = settings
         .and_then(|c| c.bundle_identifier.clone())
         .unwrap_or_else(|| format!("dev.stackflip.{}", app_name.to_ascii_lowercase()));
@@ -2153,6 +2163,8 @@ pub(crate) fn discover_configured_target(
         app_ios_src,
         bundle_id,
         deployment_target,
+        build_settings,
+        targeted_device_family,
     })
 }
 
@@ -2364,9 +2376,9 @@ mod tests {
     A = { isa = PBXNativeTarget; name = "Rocket.App"; productType = "com.apple.product-type.application"; buildConfigurationList = AL; };
     WL = { isa = XCConfigurationList; buildConfigurations = (WD); };
     AL = { isa = XCConfigurationList; buildConfigurations = (AD, AR); };
-    AR = { isa = XCBuildConfiguration; name = Release; buildSettings = { INFOPLIST_FILE = "RocketRN/Info.plist"; PRODUCT_BUNDLE_IDENTIFIER = "chat.release"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; }; };
+    AR = { isa = XCBuildConfiguration; name = Release; buildSettings = { INFOPLIST_FILE = "RocketRN/Info.plist"; PRODUCT_BUNDLE_IDENTIFIER = "chat.release"; IPHONEOS_DEPLOYMENT_TARGET = 17.0; CURRENT_PROJECT_VERSION = 7; MARKETING_VERSION = 2.1; TARGETED_DEVICE_FAMILY = "1,2"; }; };
     WD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = watchos; PRODUCT_BUNDLE_IDENTIFIER = "chat.watch"; }; };
-    AD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { INFOPLIST_FILE = "RocketRN/Info.plist"; IPHONEOS_DEPLOYMENT_TARGET = 16.4; PRODUCT_BUNDLE_IDENTIFIER = "chat.ios"; }; };
+    AD = { isa = XCBuildConfiguration; name = Debug; buildSettings = { INFOPLIST_FILE = "RocketRN/Info.plist"; IPHONEOS_DEPLOYMENT_TARGET = 16.4; PRODUCT_BUNDLE_IDENTIFIER = "chat.ios"; CURRENT_PROJECT_VERSION = 1; MARKETING_VERSION = 1.0; TARGETED_DEVICE_FAMILY = "1,2"; }; };
   };
 }"#,
         )
@@ -2375,11 +2387,33 @@ mod tests {
         let target = discover_ios_app_target(&ios, None, None, "16.4").unwrap();
         assert_eq!(target.app_name, "Rocket.App");
         assert_eq!(target.bundle_id, "chat.ios");
+        assert_eq!(
+            target
+                .build_settings
+                .get("CURRENT_PROJECT_VERSION")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            target
+                .build_settings
+                .get("MARKETING_VERSION")
+                .map(String::as_str),
+            Some("1.0")
+        );
+        assert_eq!(target.targeted_device_family.as_deref(), Some("1,2"));
         let release =
             discover_configured_target(&ios, None, None, "16.4", BuildConfiguration::Release)
                 .unwrap();
         assert_eq!(release.bundle_id, "chat.release");
         assert_eq!(release.deployment_target, "17.0");
+        assert_eq!(
+            release
+                .build_settings
+                .get("CURRENT_PROJECT_VERSION")
+                .map(String::as_str),
+            Some("7")
+        );
         assert_eq!(target.app_ios_src, ios.join("RocketRN"));
 
         let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();

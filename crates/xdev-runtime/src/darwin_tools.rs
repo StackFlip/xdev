@@ -44,6 +44,8 @@ pub struct SwiftToolPathOptions<'a> {
     pub darwin_sdk_root: Option<&'a Path>,
     /// Optional Swift C++ interop include directory injected during `swift build`.
     pub swift_cpp_include: Option<&'a Path>,
+    /// Optional include directory providing `__OBJC__`-guarded `*-Swift.h` shims via `-Xcc -I`.
+    pub swift_objc_guard_dir: Option<&'a Path>,
     /// Subdirectory under `<build_root>/shims/` storing the `swift` and `swift-build` wrappers.
     pub wrapper_subdir: &'a str,
 }
@@ -442,10 +444,18 @@ fn write_swift_wrapper_shims(
             "if [ -n \"${{XCODE_EXTRA_PLATFORM_FOLDERS:-}}\" ]; then\n  export XCODE_EXTRA_PLATFORM_FOLDERS={quoted_overlay}\nfi\n"
         )
     });
-    let injected_flags = opts.swift_cpp_include.map(|include_dir| {
+    let mut flag_parts = Vec::new();
+    if let Some(include_dir) = opts.swift_cpp_include {
         let inc_flag = shell_single_quote(&format!("-I{}", include_dir.display()));
-        format!("-Xcc {inc_flag} -Xcxx {inc_flag} -Xswiftc -Xcc -Xswiftc {inc_flag}")
-    });
+        flag_parts.push(format!(
+            "-Xcc {inc_flag} -Xcxx {inc_flag} -Xswiftc -Xcc -Xswiftc {inc_flag}"
+        ));
+    }
+    if let Some(guard_dir) = opts.swift_objc_guard_dir {
+        let guard_flag = shell_single_quote(&format!("-I{}", guard_dir.display()));
+        flag_parts.push(format!("-Xcc {guard_flag}"));
+    }
+    let injected_flags = (!flag_parts.is_empty()).then(|| flag_parts.join(" "));
 
     let swift_shim = match injected_flags.as_deref() {
         Some(injected) => format!(
@@ -507,7 +517,10 @@ pub fn build_swift_tool_path_with_options(
                 prepare_darwin_platform_overlay(build_root, sdk_root, &tools_dir, Some(exe))?;
         }
     }
-    if overlay_platforms.is_none() && opts.swift_cpp_include.is_none() {
+    if overlay_platforms.is_none()
+        && opts.swift_cpp_include.is_none()
+        && opts.swift_objc_guard_dir.is_none()
+    {
         return Ok(base_path);
     }
     let wrapper_dir =
@@ -541,6 +554,7 @@ pub fn build_swift_tool_path(
             xdev_exe,
             darwin_sdk_root,
             swift_cpp_include: None,
+            swift_objc_guard_dir: None,
             wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
         },
     )
@@ -1103,6 +1117,7 @@ mod tests {
             xdev_exe: None,
             darwin_sdk_root: None,
             swift_cpp_include: None,
+            swift_objc_guard_dir: None,
             wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
         };
         let wrapper_dir = write_swift_wrapper_shims(&build_root, "/usr/bin", &opts, None).unwrap();
@@ -1152,5 +1167,40 @@ mod tests {
         let logged = fs::read_to_string(&log_file).unwrap();
         assert!(logged.contains("--disable-automatic-resolution"));
         assert!(logged.contains(&format!("build --package-path {}", xtmp1.display())));
+    }
+
+    #[test]
+    fn swift_wrapper_injects_objc_guard_dir_via_xcc_only() {
+        let dir = TempDir::new().unwrap();
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let mock_swift = dir.path().join("swift");
+        fs::write(&mock_swift, "#!/bin/sh\n").unwrap();
+        let guard_dir = dir.path().join("objc-guards");
+        fs::create_dir_all(&guard_dir).unwrap();
+
+        let opts = SwiftToolPathOptions {
+            swift_bin: &mock_swift,
+            existing_path: "/usr/bin",
+            xdev_exe: None,
+            darwin_sdk_root: None,
+            swift_cpp_include: None,
+            swift_objc_guard_dir: Some(&guard_dir),
+            wrapper_subdir: "objc-guard-test",
+        };
+        let path_env = build_swift_tool_path_with_options(&build_root, &opts).unwrap();
+        let wrapper_dir = build_root.path().join("shims/objc-guard-test");
+        assert!(path_env.starts_with(&wrapper_dir.display().to_string()));
+
+        let quoted_guard = shell_single_quote(&format!("-I{}", guard_dir.display()));
+        let expected_xcc = format!("-Xcc {quoted_guard}");
+        let unexpected_cxx = format!("-Xcxx {quoted_guard}");
+        let unexpected_swiftc = format!("-Xswiftc {quoted_guard}");
+
+        for bin_name in ["swift", "swift-build"] {
+            let script = fs::read_to_string(wrapper_dir.join(bin_name)).unwrap();
+            assert!(script.contains(&expected_xcc));
+            assert!(!script.contains(&unexpected_cxx));
+            assert!(!script.contains(&unexpected_swiftc));
+        }
     }
 }

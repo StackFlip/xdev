@@ -829,6 +829,24 @@ pub fn render_app_package_swift(
     )
 }
 
+fn format_swiftpm_dependency_list(deps: &[String]) -> String {
+    let entries: Vec<String> = deps
+        .iter()
+        .map(|dep| {
+            let trimmed = dep.trim();
+            if trimmed.starts_with(".product(")
+                || trimmed.starts_with(".target(")
+                || trimmed.starts_with(".byName(")
+            {
+                trimmed.to_owned()
+            } else {
+                serde_json::to_string(dep).unwrap_or_else(|_| format!("{dep:?}"))
+            }
+        })
+        .collect();
+    format!("[{}]", entries.join(", "))
+}
+
 /// Renders a deterministic SwiftPM `Package.swift` manifest with optional app-target linker flags.
 #[expect(
     clippy::too_many_arguments,
@@ -866,20 +884,21 @@ pub fn render_app_package_swift_with_linker_flags(
         lines.push(format!("        {target_snippet},"));
     }
 
-    let deps_json = serde_json::to_string(app_dependencies).unwrap_or_else(|_| "[]".to_owned());
-    let flags_json = serde_json::to_string(app_swift_flags).unwrap_or_else(|_| "[]".to_owned());
+    let deps_expr = format_swiftpm_dependency_list(app_dependencies);
+    let swift_settings = if app_swift_flags.is_empty() {
+        "[.swiftLanguageMode(.v5)]".to_owned()
+    } else {
+        let flags_json = serde_json::to_string(app_swift_flags).unwrap_or_else(|_| "[]".to_owned());
+        format!("[.swiftLanguageMode(.v5), .unsafeFlags({flags_json})]")
+    };
     lines.push("        .target(".to_owned());
     lines.push(format!("            name: {app_name:?},"));
-    lines.push(format!("            dependencies: {deps_json},"));
+    lines.push(format!("            dependencies: {deps_expr},"));
     if app_linker_flags.is_empty() {
-        lines.push(format!(
-            "            swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({flags_json})]"
-        ));
+        lines.push(format!("            swiftSettings: {swift_settings}"));
     } else {
         let link_json = serde_json::to_string(app_linker_flags).unwrap_or_else(|_| "[]".to_owned());
-        lines.push(format!(
-            "            swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({flags_json})],"
-        ));
+        lines.push(format!("            swiftSettings: {swift_settings},"));
         lines.push(format!(
             "            linkerSettings: [.unsafeFlags({link_json})]"
         ));
@@ -1299,5 +1318,32 @@ mod tests {
         root.write_if_changed(&shim, b"#!/bin/sh\n").unwrap();
         let shim_mode = fs::metadata(&shim).unwrap().permissions().mode() & 0o777;
         assert_eq!(shim_mode, 0o755);
+    }
+
+    #[test]
+    fn render_app_package_swift_supports_product_expressions_and_empty_swift_flags() {
+        let pkg = render_app_package_swift_with_linker_flags(
+            "NitroExample",
+            "16.0",
+            &[
+                ".package(name: \"ReactNative\", path: \"build/xcframeworks\")".to_owned(),
+                ".package(name: \"NitroModules\", path: \"build/generated/autolinking/libs/NitroModules\")".to_owned(),
+            ],
+            &BTreeMap::new(),
+            &[],
+            &[
+                ".product(name: \"React\", package: \"ReactNative\")".to_owned(),
+                "LocalHelper".to_owned(),
+                ".product(name: \"NitroModules\", package: \"NitroModules\")".to_owned(),
+            ],
+            &[],
+            &["-Xlinker".to_owned(), "-ObjC".to_owned()],
+        );
+        assert!(pkg.contains(
+            "dependencies: [.product(name: \"React\", package: \"ReactNative\"), \"LocalHelper\", .product(name: \"NitroModules\", package: \"NitroModules\")],"
+        ));
+        assert!(pkg.contains("swiftSettings: [.swiftLanguageMode(.v5)],"));
+        assert!(!pkg.contains(".unsafeFlags([])"));
+        assert!(pkg.contains("linkerSettings: [.unsafeFlags([\"-Xlinker\",\"-ObjC\"])]"));
     }
 }

@@ -23,6 +23,7 @@ pub mod plan;
 pub mod plugin_proxy;
 pub mod pod_quirks;
 pub mod release;
+pub mod rn_spm;
 pub mod simctl;
 pub mod toolchain;
 pub mod usbmux;

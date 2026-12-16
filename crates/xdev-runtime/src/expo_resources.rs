@@ -105,7 +105,7 @@ pub fn stage_expo_app_resources(
         .path()
         .to_path_buf();
 
-    let compiled_stems = stage_expo_launch_storyboards(app_root, req.app_ios_src)?;
+    let compiled_stems = stage_launch_storyboards(app_root, req.app_ios_src)?;
     let requested_storyboard = extract_launch_storyboard_name(&raw_plist);
     let matched_storyboard = requested_storyboard
         .as_deref()
@@ -117,8 +117,14 @@ pub fn stage_expo_app_resources(
         &device_family,
         matched_storyboard,
     )?;
-    let has_compiled_bundle_icons =
-        stage_expo_asset_catalogs(app_root, &res_dir, req, &device_family, &mut prepared_plist)?;
+    let has_compiled_bundle_icons = stage_asset_catalogs(
+        app_root,
+        &res_dir,
+        req.app_ios_src,
+        req.is_simulator,
+        &device_family,
+        &mut prepared_plist,
+    )?;
     if !req.embed_js_bundle
         && let Some(host) = req.packager_host.map(str::trim).filter(|h| !h.is_empty())
     {
@@ -152,7 +158,7 @@ pub fn stage_expo_app_resources(
     Ok(StagedResources { entries, icon_path })
 }
 
-fn extract_launch_storyboard_name(raw_plist: &[u8]) -> Option<String> {
+pub(crate) fn extract_launch_storyboard_name(raw_plist: &[u8]) -> Option<String> {
     let val = plist::from_bytes::<plist::Value>(raw_plist).ok()?;
     let raw = val
         .as_dictionary()?
@@ -196,7 +202,7 @@ fn collect_storyboard_files(dir: &Path) -> Result<Vec<PathBuf>, XdevError> {
     Ok(files)
 }
 
-fn stage_expo_launch_storyboards(
+pub(crate) fn stage_launch_storyboards(
     app_root: &SafeOutputRoot,
     app_ios_src: &Path,
 ) -> Result<Vec<String>, XdevError> {
@@ -277,14 +283,15 @@ fn detect_catalog_app_icon(catalogs: &[PathBuf]) -> Option<String> {
     None
 }
 
-fn stage_expo_asset_catalogs(
+pub(crate) fn stage_asset_catalogs(
     app_root: &SafeOutputRoot,
     res_dir: &Path,
-    req: &ResourceStageRequest<'_>,
+    app_ios_src: &Path,
+    is_simulator: bool,
     device_family: &[i64],
     prepared_plist: &mut Vec<u8>,
 ) -> Result<bool, XdevError> {
-    let catalogs = discover_expo_xcassets(req.app_ios_src)?;
+    let catalogs = discover_expo_xcassets(app_ios_src)?;
     if catalogs.is_empty() {
         return Ok(false);
     }
@@ -296,7 +303,7 @@ fn stage_expo_asset_catalogs(
         res_dir,
         &stage_dir,
         &catalogs,
-        req.is_simulator,
+        is_simulator,
         device_family,
         prepared_plist,
     );
@@ -888,7 +895,7 @@ fn resolve_icon_path(
     full.is_file().then(|| full.to_string_lossy().into_owned())
 }
 
-fn list_staged_resource_entries(res_dir: &Path) -> Result<Vec<String>, XdevError> {
+pub(crate) fn list_staged_resource_entries(res_dir: &Path) -> Result<Vec<String>, XdevError> {
     let mut names = Vec::new();
     let entries = fs::read_dir(res_dir).map_err(|err| XdevError::io(res_dir, &err))?;
     for entry in entries {
