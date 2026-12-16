@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{ErrorCode, XdevError};
 use crate::model::{BuildConfiguration, BundlerPolicy, ProjectKind};
 
+/// Canonical native fingerprint schema tag.
+const FINGERPRINT_SCHEMA: &str = "xdev-native-fingerprint-v3";
+
 /// Maximum number of native files hashed into one fingerprint.
 pub const FINGERPRINT_FILES_MAX: usize = 32_768;
 
@@ -318,7 +321,7 @@ pub fn compute_native_fingerprint(
 }
 
 fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
-    hash_tagged_str(hasher, "schema", "xdev-native-fingerprint-v2");
+    hash_tagged_str(hasher, "schema", FINGERPRINT_SCHEMA);
     hash_tagged_str(hasher, "kind", &format!("{:?}", ctx.kind));
     hash_tagged_str(hasher, "config", &format!("{:?}", ctx.configuration));
     if let Some(triple) = &ctx.target_triple {
