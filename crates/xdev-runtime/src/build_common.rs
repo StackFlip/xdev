@@ -1059,17 +1059,24 @@ pub fn has_ancestor_node_modules(base_dir: &Path) -> bool {
         .any(|ancestor| ancestor.join("node_modules").is_dir())
 }
 
-pub(crate) fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
+pub(crate) fn find_file_in_ancestor_node_modules(
+    base_dir: &Path,
+    rel_path: &str,
+) -> Option<PathBuf> {
     let start = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     for ancestor in start.ancestors().take(NODE_MODULES_ANCESTOR_DEPTH_MAX) {
-        let candidate = ancestor.join("node_modules").join(spec);
-        if candidate.is_file()
-            && let Some(parent) = candidate.parent()
-        {
-            return Some(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()));
+        let candidate = ancestor.join("node_modules").join(rel_path);
+        if candidate.is_file() {
+            return Some(candidate);
         }
     }
     None
+}
+
+pub(crate) fn find_pkg_in_ancestor_node_modules(base_dir: &Path, spec: &str) -> Option<PathBuf> {
+    let candidate = find_file_in_ancestor_node_modules(base_dir, spec)?;
+    let parent = candidate.parent()?;
+    Some(fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
 }
 
 /// Resolves an installed npm package directory from `base_dir` without mutating `node_modules/`,

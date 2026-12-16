@@ -17,7 +17,7 @@ use xdev_core::model::{
     StartRuntimeTarget, TransportScheme,
 };
 
-use crate::build_common::discover_ios_app_target;
+use crate::build_common::{discover_ios_app_target, find_file_in_ancestor_node_modules};
 use crate::dev_client::{DevClientIpaInfo, install_dev_client_ipa_for_device};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
@@ -819,12 +819,17 @@ fn spawn_dev_server(plan: &DevServerPlan, json_mode: bool) -> Result<u8, XdevErr
     Ok(code)
 }
 
+fn resolve_node_cli_script(project_dir: &Path, rel_path: &str) -> PathBuf {
+    find_file_in_ancestor_node_modules(project_dir, rel_path)
+        .unwrap_or_else(|| project_dir.join("node_modules").join(rel_path))
+}
+
 fn plan_expo_dev_server(
     node_bin: &Path,
     options: &StartOptions,
     advertise_host: &str,
 ) -> DevServerPlan {
-    let cli_script = options.project_dir.join("node_modules/expo/bin/cli");
+    let cli_script = resolve_node_cli_script(&options.project_dir, "expo/bin/cli");
     let mut args = vec![
         cli_script.to_string_lossy().into_owned(),
         "start".to_owned(),
@@ -890,7 +895,7 @@ fn plan_bare_rn_dev_server(
     options: &StartOptions,
     advertise_host: &str,
 ) -> DevServerPlan {
-    let cli_script = options.project_dir.join("node_modules/react-native/cli.js");
+    let cli_script = resolve_node_cli_script(&options.project_dir, "react-native/cli.js");
     let mut args = vec![
         cli_script.to_string_lossy().into_owned(),
         "start".to_owned(),
@@ -1014,18 +1019,13 @@ fn read_expo_public_config_json(
     node_bin: Option<&Path>,
 ) -> Option<serde_json::Value> {
     let node = node_bin?;
-    let cli_script = project_dir.join("node_modules/expo/bin/cli");
+    let cli_script = resolve_node_cli_script(project_dir, "expo/bin/cli");
     if !cli_script.is_file() {
         return None;
     }
     let out = Command::new(node)
-        .args([
-            "node_modules/expo/bin/cli",
-            "config",
-            "--type",
-            "public",
-            "--json",
-        ])
+        .arg(&cli_script)
+        .args(["config", "--type", "public", "--json"])
         .current_dir(project_dir)
         .stdin(Stdio::null())
         .output()
@@ -2075,5 +2075,70 @@ mod tests {
             assert_eq!(plan.args, base_plan.args, "{kind:?}");
             assert!(plan.env_overrides.is_empty(), "{kind:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_hoisted_monorepo_cli_scripts_across_ancestor_node_modules() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let rn_cli = root.join("node_modules/react-native/cli.js");
+        let expo_cli = root.join("node_modules/expo/bin/cli");
+        std::fs::create_dir_all(rn_cli.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(expo_cli.parent().unwrap()).unwrap();
+        std::fs::write(&rn_cli, "// rn cli\n").unwrap();
+        std::fs::write(&expo_cli, "// expo cli\n").unwrap();
+
+        let app_dir = root.join("apps/example");
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let Command::Start(opts) =
+            parse_command(&args(&["start", "-p", "8081"]), &app_dir).unwrap()
+        else {
+            panic!("expected Start");
+        };
+
+        let bare_plan = plan_linux_dev_server(
+            ProjectKind::BareReactNative,
+            &opts,
+            Some(Path::new("/usr/bin/node")),
+            None,
+            "127.0.0.1",
+        )
+        .unwrap();
+        assert_eq!(bare_plan.args[0], rn_cli.to_string_lossy());
+
+        let expo_plan = plan_linux_dev_server(
+            ProjectKind::Expo,
+            &opts,
+            Some(Path::new("/usr/bin/node")),
+            None,
+            "127.0.0.1",
+        )
+        .unwrap();
+        assert_eq!(expo_plan.args[0], expo_cli.to_string_lossy());
+
+        let fake_node = root.join("node");
+        std::fs::write(
+            &fake_node,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = {} ] && [ \"$2\" = \"config\" ]; then\n  printf '%s' '{{\"name\":\"MonorepoApp\",\"slug\":\"mono\"}}'\n  exit 0\nfi\nexit 1\n",
+                crate::nitro_ui::shell_single_quote(&expo_cli.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let meta = resolve_expo_bonjour_metadata(&app_dir, Some(&fake_node), None);
+        assert_eq!(meta.name.as_deref(), Some("MonorepoApp"));
+        assert_eq!(meta.slug.as_deref(), Some("mono"));
+
+        let missing_dir = Path::new("/nonexistent/app/without/node_modules");
+        assert_eq!(
+            resolve_node_cli_script(missing_dir, "react-native/cli.js"),
+            missing_dir.join("node_modules/react-native/cli.js")
+        );
     }
 }
