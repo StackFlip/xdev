@@ -1527,7 +1527,7 @@ mod tests {
         let overrides =
             prepare_nitro_dev_shims(&proj, 8081, "auto", "192.168.1.20", &xdev, &env).unwrap();
 
-        let shim_dir = dir.path().join("build/shims/nitro-dev");
+        let shim_dir = resolve_abs_path(&dir.path().join("build/shims/nitro-dev"));
         for name in ["xcrun", "plutil", "xcode-select", "open"] {
             let shim_path = shim_dir.join(name);
             assert!(shim_path.is_file());

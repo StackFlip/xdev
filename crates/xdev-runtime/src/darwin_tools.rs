@@ -421,7 +421,7 @@ xdev_sync_resolved() {\n\
       _root=\"${_pkg%/xtool/.xtool-tmp}\"\n\
       [ -n \"$_root\" ] || _root=\".\"\n\
       if [ -d \"$_pkg\" ] && [ ! -L \"$_pkg\" ] && [ ! -L \"$_root/xtool\" ] && [ -f \"$_pkg/Package.swift\" ] && [ -f \"$_root/Package.resolved\" ] && [ ! -L \"$_root/Package.resolved\" ] && [ ! -L \"$_pkg/Package.resolved\" ]; then\n\
-        cmp -s \"$_root/Package.resolved\" \"$_pkg/Package.resolved\" 2>/dev/null || cp -f \"$_root/Package.resolved\" \"$_pkg/Package.resolved\" 2>/dev/null || true\n\
+        cmp -s \"$_root/Package.resolved\" \"$_pkg/Package.resolved\" 2>/dev/null || /bin/cp -f \"$_root/Package.resolved\" \"$_pkg/Package.resolved\" 2>/dev/null || cp -f \"$_root/Package.resolved\" \"$_pkg/Package.resolved\" 2>/dev/null || true\n\
       fi\n\
       ;;\n\
   esac\n\

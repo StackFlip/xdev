@@ -969,12 +969,16 @@ fn read_rpc_frame(
 fn handle_rpc_client(
     state: &mut XdevRpcState,
     stream: &mut std::os::unix::net::UnixStream,
-    socket_path: &Path,
+    _socket_path: &Path,
 ) -> Result<Option<bool>, XdevError> {
-    stream
-        .set_write_timeout(Some(RPC_CLIENT_WRITE_TIMEOUT))
-        .map_err(|err| XdevError::io(socket_path, &err))?;
     // A stalled or disconnected client must not take down the single-threaded daemon.
+    // On macOS/XNU, setsockopt(SO_SNDTIMEO) returns EINVAL if the peer already closed.
+    if stream
+        .set_write_timeout(Some(RPC_CLIENT_WRITE_TIMEOUT))
+        .is_err()
+    {
+        return Ok(None);
+    }
     let Ok(raw) = read_rpc_frame(stream, RPC_REQUEST_BYTES_MAX, RPC_CLIENT_WRITE_TIMEOUT) else {
         return Ok(None);
     };

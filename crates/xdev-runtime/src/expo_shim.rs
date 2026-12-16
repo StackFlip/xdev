@@ -792,7 +792,8 @@ mod tests {
         )
         .unwrap();
 
-        let expected_bridge = build_root.join("shims/expo-dev/expo-ios-bridge.cjs");
+        let expected_bridge =
+            resolve_abs_path(&build_root).join("shims/expo-dev/expo-ios-bridge.cjs");
         assert_eq!(prepared.preload_script, expected_bridge);
         assert!(expected_bridge.is_file());
         assert!(!project_dir.join("node_modules").exists());
