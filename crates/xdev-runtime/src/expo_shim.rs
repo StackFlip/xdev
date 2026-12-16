@@ -737,7 +737,6 @@ fn emit_usb_fallback_note(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::process::Command;
 
     use tempfile::TempDir;
 
@@ -1126,6 +1125,8 @@ exit 0
         reason = "end-to-end offline Node preload test sets up synthetic @expo/cli modules and asserts 6 bridge behaviors"
     )]
     fn node_preload_bridge_enables_commands_table_and_routes_ios_actions() {
+        use std::process::Command;
+
         let Ok(node_out) = Command::new("node")
             .args(["-e", "process.stdout.write(process.execPath)"])
             .output()

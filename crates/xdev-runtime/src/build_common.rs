@@ -915,6 +915,7 @@ pub fn prepend_swift_path(swift_bin: &Path, existing_path: &str) -> String {
 /// Target minimum soft `RLIMIT_NOFILE` file descriptor limit for `xdev` and build subprocesses.
 pub const TARGET_NOFILE_SOFT_LIMIT: u64 = 65_536;
 
+#[cfg(any(target_os = "linux", test))]
 fn compute_target_nofile_limit(
     current: Option<u64>,
     maximum: Option<u64>,
