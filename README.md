@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/brand/xdev.svg" width="84" alt="xdev" />
+
 # xdev
 
 **Build, run, debug, and ship iOS apps on Linux and macOS from one CLI.**
