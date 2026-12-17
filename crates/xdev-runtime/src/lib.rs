@@ -25,5 +25,6 @@ pub mod pod_quirks;
 pub mod release;
 pub mod rn_spm;
 pub mod simctl;
+pub mod swift_sdk_compat;
 pub mod toolchain;
 pub mod usbmux;

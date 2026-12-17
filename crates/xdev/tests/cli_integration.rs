@@ -1221,3 +1221,92 @@ fn expo_shim_cli_lists_devices_and_rejects_invalid_subcommand() {
     assert!(!unknown_out.status.success());
     assert!(String::from_utf8_lossy(&unknown_out.stderr).contains("unknown subcommand"));
 }
+
+#[cfg(unix)]
+#[test]
+fn darwin_tool_cli_adapt_sdk_swift_rewrites_readonly_checkouts() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let dot_build = root.join(".build");
+    let checkouts = dot_build.join("checkouts");
+    let posthog_dir = checkouts.join("posthog-ios/PostHog");
+    fs::create_dir_all(&posthog_dir).unwrap();
+    let reporter = posthog_dir.join("Reporter.swift");
+    fs::write(
+        &reporter,
+        "#if os(iOS) && !targetEnvironment(macCatalyst) && compiler(>=6.4)\nimport MetricKit\n#endif\n",
+    )
+    .unwrap();
+    fs::set_permissions(&reporter, fs::Permissions::from_mode(0o464)).unwrap();
+
+    let ok_out = isolated(root)
+        .args([
+            "__darwin-tool",
+            "adapt-sdk-swift",
+            "--sdk-version",
+            "26.5",
+            "--sdk-swift-version",
+            "6.3",
+            checkouts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert_eq!(ok_out.stdout, [] as [u8; 0]);
+    assert_eq!(ok_out.stderr, [] as [u8; 0]);
+    assert!(
+        fs::read_to_string(&reporter)
+            .unwrap()
+            .contains("false /* xdev: SDK 26.5 (Swift 6.3) */")
+    );
+    assert_eq!(
+        fs::read_to_string(dot_build.join(".xdev-adapted-checkouts.txt")).unwrap(),
+        "posthog-ios\n"
+    );
+}
+
+#[test]
+fn darwin_tool_cli_adapt_sdk_swift_rejects_bad_args() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let checkouts = root.join(".build/checkouts");
+    fs::create_dir_all(&checkouts).unwrap();
+
+    let missing_ver = isolated(root)
+        .args([
+            "__darwin-tool",
+            "adapt-sdk-swift",
+            checkouts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_ver.status.success());
+    assert_eq!(missing_ver.stdout, [] as [u8; 0]);
+    assert!(
+        String::from_utf8_lossy(&missing_ver.stderr).contains("missing required --sdk-version")
+    );
+
+    let bad_swift = isolated(root)
+        .args([
+            "__darwin-tool",
+            "adapt-sdk-swift",
+            "--sdk-version",
+            "26.5",
+            "--sdk-swift-version",
+            "bogus",
+            checkouts.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_swift.status.success());
+    assert_eq!(bad_swift.stdout, [] as [u8; 0]);
+    assert!(
+        String::from_utf8_lossy(&bad_swift.stderr).contains("invalid --sdk-swift-version 'bogus'")
+    );
+}

@@ -5614,88 +5614,11 @@ fn has_same_target_swift_forward_decl(
     false
 }
 
-fn parse_ios_major_minor(version: &str) -> Option<(u32, u32)> {
-    let trimmed = version.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = trimmed.split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = match parts.next() {
-        Some(raw) if !raw.is_empty() => raw.parse().ok()?,
-        _ => 0,
-    };
-    Some((major, minor))
-}
-
-fn extract_available_ios_version(line: &str) -> Option<(u32, u32)> {
-    if !line.trim().starts_with("if #available(") {
-        return None;
-    }
-    let (_, after) = line.split_once("iOS ")?;
-    let ver: String = after
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
-        .collect();
-    parse_ios_major_minor(&ver)
-}
-
-fn next_code_line<'a>(lines: &[&'a str], start: usize) -> Option<&'a str> {
-    let mut idx = start;
-    while let Some(line) = lines.get(idx) {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("//") {
-            return Some(trimmed);
-        }
-        idx += 1;
-    }
-    None
-}
-
 fn adapt_swift_future_ios_availability<'a>(
     raw: &'a str,
     sdk_version: Option<&str>,
 ) -> Cow<'a, str> {
-    let Some((sdk_maj, sdk_min)) = sdk_version.and_then(parse_ios_major_minor) else {
-        return Cow::Borrowed(raw);
-    };
-    if !raw.contains("#if ") || !raw.contains("#available(") {
-        return Cow::Borrowed(raw);
-    }
-    let lines: Vec<&str> = raw.lines().collect();
-    let mut changed = false;
-    let mut out = String::with_capacity(raw.len());
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("#if ")
-            && trimmed.contains("compiler(")
-            && let Some(next) = next_code_line(&lines, idx + 1)
-            && let Some((req_maj, req_min)) = extract_available_ios_version(next)
-            && (req_maj, req_min) > (sdk_maj, sdk_min)
-        {
-            out.push_str("#if false // xdev: requires iOS ");
-            out.push_str(&req_maj.to_string());
-            out.push('.');
-            out.push_str(&req_min.to_string());
-            out.push_str("+ SDK (active SDK ");
-            out.push_str(&sdk_maj.to_string());
-            out.push('.');
-            out.push_str(&sdk_min.to_string());
-            out.push_str(")\n");
-            changed = true;
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    if changed {
-        if !raw.ends_with('\n') && out.ends_with('\n') {
-            out.pop();
-        }
-        Cow::Owned(out)
-    } else {
-        Cow::Borrowed(raw)
-    }
+    crate::swift_sdk_compat::adapt_swift_source_for_sdk(raw, sdk_version, None)
 }
 
 fn write_bridge_modulemap(

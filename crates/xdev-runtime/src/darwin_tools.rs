@@ -21,6 +21,7 @@ use crate::nitro_ui::{
     SvgRasterizer, find_svg_rasterizer, rasterize_svg_to_png, shell_single_quote,
     write_executable_shim,
 };
+use crate::swift_sdk_compat::{SdkSwiftCompatInfo, probe_darwin_sdk_compat};
 use crate::toolchain::{EnvSnapshot, find_executable_in_env};
 
 const DARWIN_TOOLS_SHIM_SUBDIR: &str = "darwin-tools";
@@ -428,22 +429,60 @@ xdev_sync_resolved() {\n\
 }\n\
 xdev_sync_resolved \"$@\"\n";
 
-fn write_swift_wrapper_shims(
-    build_root: &SafeOutputRoot,
-    base_path: &str,
-    opts: &SwiftToolPathOptions<'_>,
-    overlay_platforms: Option<&Path>,
-) -> Result<PathBuf, XdevError> {
-    let shims_parent = build_root.open_subdir(Path::new("shims"))?;
-    let wrapper_root = shims_parent.open_subdir(Path::new(opts.wrapper_subdir))?;
-    let quoted_swift = shell_single_quote(&opts.swift_bin.to_string_lossy());
-    let quoted_base_path = shell_single_quote(base_path);
-    let overlay_block = overlay_platforms.map_or_else(String::new, |platforms_dir| {
-        let quoted_overlay = shell_single_quote(&platforms_dir.to_string_lossy());
-        format!(
-            "if [ -n \"${{XCODE_EXTRA_PLATFORM_FOLDERS:-}}\" ]; then\n  export XCODE_EXTRA_PLATFORM_FOLDERS={quoted_overlay}\nfi\n"
-        )
-    });
+const ADAPT_SDK_CHECKOUTS_PARSE_SH: &str = "\
+xdev_adapt_sdk_checkouts() {\n\
+  _pkg=\"$PWD\"\n\
+  _scratch=\"\"\n\
+  _next=\"\"\n\
+  for _a in \"$@\"; do\n\
+    if [ \"$_next\" = \"pkg\" ]; then _pkg=\"$_a\"; _next=\"\"; continue; fi\n\
+    if [ \"$_next\" = \"scratch\" ]; then _scratch=\"$_a\"; _next=\"\"; continue; fi\n\
+    case \"$_a\" in\n\
+      --) break ;;\n\
+      --package-path) _next=\"pkg\" ;;\n\
+      --package-path=*) _pkg=\"${_a#--package-path=}\" ;;\n\
+      --scratch-path|--build-path) _next=\"scratch\" ;;\n\
+      --scratch-path=*) _scratch=\"${_a#--scratch-path=}\" ;;\n\
+      --build-path=*) _scratch=\"${_a#--build-path=}\" ;;\n\
+    esac\n\
+  done\n\
+  _pkg=\"${_pkg%/}\"\n\
+  if [ -z \"$_scratch\" ]; then\n\
+    case \"$_pkg\" in\n\
+      xtool/.xtool-tmp|*/xtool/.xtool-tmp)\n\
+        _root=\"${_pkg%/xtool/.xtool-tmp}\"\n\
+        [ -n \"$_root\" ] || _root=\".\"\n\
+        if [ ! -L \"$_root/.build\" ] && [ -d \"$_root/.build/checkouts\" ]; then\n\
+          _scratch=\"$_root/.build\"\n\
+        else\n\
+          _scratch=\"$_pkg/.build\"\n\
+        fi\n\
+        ;;\n\
+      *) _scratch=\"$_pkg/.build\" ;;\n\
+    esac\n\
+  fi\n\
+  _scratch=\"${_scratch%/}\"\n\
+  if [ -n \"$_scratch\" ] && [ ! -L \"$_scratch\" ] && [ -d \"$_scratch/checkouts\" ] && [ ! -L \"$_scratch/checkouts\" ] && ";
+
+fn render_adapt_sdk_checkouts_preamble(
+    xdev_exe: Option<&Path>,
+    sdk_compat: Option<&SdkSwiftCompatInfo>,
+) -> Option<String> {
+    let (exe, compat) = (xdev_exe?, sdk_compat?);
+    let quoted_exe = shell_single_quote(&exe.to_string_lossy());
+    let quoted_sdk_ver = shell_single_quote(&compat.sdk_version);
+    let swift_ver_flag = compat
+        .sdk_swift_version
+        .map_or_else(String::new, |(maj, min)| {
+            format!("--sdk-swift-version '{maj}.{min}' ")
+        });
+    Some(format!(
+        "{ADAPT_SDK_CHECKOUTS_PARSE_SH}[ -x {quoted_exe} ]; then\n    \
+         {quoted_exe} __darwin-tool adapt-sdk-swift --sdk-version {quoted_sdk_ver} {swift_ver_flag}\"$_scratch/checkouts\" || exit $?\n  fi\n}}\n"
+    ))
+}
+
+fn collect_swift_injected_flags(opts: &SwiftToolPathOptions<'_>) -> Option<String> {
     let mut flag_parts = Vec::new();
     if let Some(include_dir) = opts.swift_cpp_include {
         let inc_flag = shell_single_quote(&format!("-I{}", include_dir.display()));
@@ -455,24 +494,66 @@ fn write_swift_wrapper_shims(
         let guard_flag = shell_single_quote(&format!("-I{}", guard_dir.display()));
         flag_parts.push(format!("-Xcc {guard_flag}"));
     }
-    let injected_flags = (!flag_parts.is_empty()).then(|| flag_parts.join(" "));
+    (!flag_parts.is_empty()).then(|| flag_parts.join(" "))
+}
 
-    let swift_shim = match injected_flags.as_deref() {
-        Some(injected) => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}if [ \"${{1:-}}\" = \"build\" ]; then\n  shift\n  exec {quoted_swift} build {injected} \"$@\"\nfi\nexec {quoted_swift} \"$@\"\n"
-        ),
-        None => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}exec {quoted_swift} \"$@\"\n"
-        ),
+fn render_swift_shim_scripts(
+    base_path: &str,
+    opts: &SwiftToolPathOptions<'_>,
+    overlay_platforms: Option<&Path>,
+    sdk_compat: Option<&SdkSwiftCompatInfo>,
+) -> (String, String) {
+    let quoted_swift = shell_single_quote(&opts.swift_bin.to_string_lossy());
+    let quoted_base_path = shell_single_quote(base_path);
+    let overlay_block = overlay_platforms.map_or_else(String::new, |platforms_dir| {
+        let quoted_overlay = shell_single_quote(&platforms_dir.to_string_lossy());
+        format!(
+            "if [ -n \"${{XCODE_EXTRA_PLATFORM_FOLDERS:-}}\" ]; then\n  export XCODE_EXTRA_PLATFORM_FOLDERS={quoted_overlay}\nfi\n"
+        )
+    });
+    let injected = collect_swift_injected_flags(opts);
+    let adapt_preamble = render_adapt_sdk_checkouts_preamble(opts.xdev_exe, sdk_compat);
+    let adapt_def = adapt_preamble.as_deref().unwrap_or("");
+    let adapt_call_indented = if adapt_preamble.is_some() {
+        "  xdev_adapt_sdk_checkouts \"$@\"\n"
+    } else {
+        ""
     };
-    let swift_build_shim = match injected_flags.as_deref() {
-        Some(injected) => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}exec {quoted_swift} build {injected} \"$@\"\n"
-        ),
-        None => format!(
-            "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}exec {quoted_swift} build \"$@\"\n"
-        ),
+    let adapt_call = if adapt_preamble.is_some() {
+        "xdev_adapt_sdk_checkouts \"$@\"\n"
+    } else {
+        ""
     };
+    let build_args = injected
+        .as_deref()
+        .map_or_else(|| "build".to_owned(), |flags| format!("build {flags}"));
+    let swift_exec = if injected.is_some() || adapt_preamble.is_some() {
+        format!(
+            "if [ \"${{1:-}}\" = \"build\" ]; then\n  shift\n{adapt_call_indented}  exec {quoted_swift} {build_args} \"$@\"\nfi\nexec {quoted_swift} \"$@\"\n"
+        )
+    } else {
+        format!("exec {quoted_swift} \"$@\"\n")
+    };
+    let swift_shim = format!(
+        "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}{adapt_def}{swift_exec}"
+    );
+    let swift_build_shim = format!(
+        "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}{adapt_def}{adapt_call}exec {quoted_swift} {build_args} \"$@\"\n"
+    );
+    (swift_shim, swift_build_shim)
+}
+
+fn write_swift_wrapper_shims(
+    build_root: &SafeOutputRoot,
+    base_path: &str,
+    opts: &SwiftToolPathOptions<'_>,
+    overlay_platforms: Option<&Path>,
+    sdk_compat: Option<&SdkSwiftCompatInfo>,
+) -> Result<PathBuf, XdevError> {
+    let shims_parent = build_root.open_subdir(Path::new("shims"))?;
+    let wrapper_root = shims_parent.open_subdir(Path::new(opts.wrapper_subdir))?;
+    let (swift_shim, swift_build_shim) =
+        render_swift_shim_scripts(base_path, opts, overlay_platforms, sdk_compat);
     write_executable_shim(&wrapper_root, "swift", &swift_shim)?;
     write_executable_shim(&wrapper_root, "swift-build", &swift_build_shim)?;
     Ok(wrapper_root.path().to_path_buf())
@@ -517,14 +598,21 @@ pub fn build_swift_tool_path_with_options(
                 prepare_darwin_platform_overlay(build_root, sdk_root, &tools_dir, Some(exe))?;
         }
     }
+    let sdk_compat = opts.darwin_sdk_root.and_then(probe_darwin_sdk_compat);
     if overlay_platforms.is_none()
         && opts.swift_cpp_include.is_none()
         && opts.swift_objc_guard_dir.is_none()
+        && !(opts.xdev_exe.is_some() && sdk_compat.is_some())
     {
         return Ok(base_path);
     }
-    let wrapper_dir =
-        write_swift_wrapper_shims(build_root, &base_path, opts, overlay_platforms.as_deref())?;
+    let wrapper_dir = write_swift_wrapper_shims(
+        build_root,
+        &base_path,
+        opts,
+        overlay_platforms.as_deref(),
+        sdk_compat.as_ref(),
+    )?;
     if base_path.is_empty() {
         Ok(wrapper_dir.display().to_string())
     } else {
@@ -659,6 +747,7 @@ pub fn run_darwin_tool_with_stdin(
         "swift-plugin-server" => {
             crate::plugin_proxy::run_swift_plugin_server_proxy(args, stdin, stdout, stderr)
         }
+        "adapt-sdk-swift" => crate::swift_sdk_compat::run_adapt_sdk_swift_tool(args, stderr),
         unknown => {
             drop(writeln!(stderr, "unknown darwin build tool: {unknown}"));
             1
@@ -1120,7 +1209,8 @@ mod tests {
             swift_objc_guard_dir: None,
             wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
         };
-        let wrapper_dir = write_swift_wrapper_shims(&build_root, "/usr/bin", &opts, None).unwrap();
+        let wrapper_dir =
+            write_swift_wrapper_shims(&build_root, "/usr/bin", &opts, None, None).unwrap();
 
         let xtmp1 = seed_xtool_tmp_fixture(&dir.path().join("app1"));
         assert!(
@@ -1202,5 +1292,160 @@ mod tests {
             assert!(!script.contains(&unexpected_cxx));
             assert!(!script.contains(&unexpected_swiftc));
         }
+    }
+
+    #[cfg(unix)]
+    fn write_compat_sdk_fixture(sdk_root: &Path) {
+        let uikit = sdk_root.join(
+            "Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/System/Library/Frameworks/UIKit.framework/Modules/UIKit.swiftmodule",
+        );
+        fs::create_dir_all(&uikit).unwrap();
+        fs::write(
+            sdk_root.join(
+                "Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/SDKSettings.json",
+            ),
+            r#"{"Version":"26.5"}"#,
+        )
+        .unwrap();
+        fs::write(
+            uikit.join("arm64e-apple-ios.swiftinterface"),
+            "// swift-interface-format-version: 1.0\n// swift-compiler-version: Apple Swift version 6.3.2\n",
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn setup_adapt_wrapper_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let build_root = SafeOutputRoot::open_or_create(&dir.join("build")).unwrap();
+        let sdk_root = dir.join("darwin.artifactbundle");
+        write_compat_sdk_fixture(&sdk_root);
+
+        let log_file = dir.join("calls.log");
+        let mock_xdev = dir.join("mock-xdev");
+        fs::write(
+            &mock_xdev,
+            format!(
+                "#!/bin/sh\nprintf 'xdev:%s\\n' \"$*\" >> {}\n",
+                shell_single_quote(&log_file.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_xdev, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock_swift = dir.join("mock-swift");
+        fs::write(
+            &mock_swift,
+            format!(
+                "#!/bin/sh\nprintf 'swift:%s\\n' \"$*\" >> {}\n",
+                shell_single_quote(&log_file.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = SwiftToolPathOptions {
+            swift_bin: &mock_swift,
+            existing_path: "/usr/bin",
+            xdev_exe: Some(&mock_xdev),
+            darwin_sdk_root: Some(&sdk_root),
+            swift_cpp_include: None,
+            swift_objc_guard_dir: None,
+            wrapper_subdir: "adapt-checkouts-test",
+        };
+        let path_env = build_swift_tool_path_with_options(&build_root, &opts).unwrap();
+        let wrapper_dir = build_root.path().join("shims/adapt-checkouts-test");
+        assert!(path_env.starts_with(&wrapper_dir.display().to_string()));
+        (wrapper_dir, log_file)
+    }
+
+    #[cfg(unix)]
+    fn run_logged_shim_call(shim: &Path, log_file: &Path, args: &[&str]) -> Vec<String> {
+        fs::write(log_file, "").unwrap();
+        assert!(Command::new(shim).args(args).status().unwrap().success());
+        fs::read_to_string(log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swift_wrapper_invokes_adapt_sdk_swift_before_swift_build() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let (wrapper_dir, log_file) = setup_adapt_wrapper_fixture(dir.path());
+        let app1 = dir.path().join("app1");
+        let xtmp1 = seed_xtool_tmp_fixture(&app1);
+        let checkouts1 = app1.join(".build/checkouts");
+        fs::create_dir_all(&checkouts1).unwrap();
+
+        let app1_str = app1.to_str().unwrap();
+        let xtmp1_str = xtmp1.to_str().unwrap();
+        let build1_str = app1.join(".build").to_str().unwrap().to_owned();
+
+        let resolve_lines = run_logged_shim_call(
+            &wrapper_dir.join("swift"),
+            &log_file,
+            &["package", "resolve", "--package-path", app1_str],
+        );
+        assert_eq!(resolve_lines.len(), 1);
+        assert!(resolve_lines[0].starts_with("swift:package resolve"));
+
+        let build_lines = run_logged_shim_call(
+            &wrapper_dir.join("swift"),
+            &log_file,
+            &[
+                "build",
+                "--package-path",
+                xtmp1_str,
+                "--scratch-path",
+                &build1_str,
+            ],
+        );
+        assert_eq!(build_lines.len(), 2);
+        assert_eq!(
+            build_lines.first().map(String::as_str),
+            Some(
+                format!(
+                    "xdev:__darwin-tool adapt-sdk-swift --sdk-version 26.5 --sdk-swift-version 6.3 {}",
+                    checkouts1.display()
+                )
+                .as_str()
+            )
+        );
+        assert!(build_lines[1].starts_with("swift:build --package-path "));
+
+        let swift_build_lines = run_logged_shim_call(
+            &wrapper_dir.join("swift-build"),
+            &log_file,
+            &["--package-path", xtmp1_str],
+        );
+        assert_eq!(swift_build_lines.len(), 2);
+        assert!(swift_build_lines[0].contains("adapt-sdk-swift"));
+        assert!(swift_build_lines[0].ends_with(&checkouts1.display().to_string()));
+        assert!(swift_build_lines[1].starts_with("swift:build --package-path "));
+
+        let app2 = dir.path().join("app2");
+        let xtmp2 = seed_xtool_tmp_fixture(&app2);
+        fs::create_dir_all(app2.join(".build")).unwrap();
+        let outside = dir.path().join("outside-checkouts");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, app2.join(".build/checkouts")).unwrap();
+        let symlink_lines = run_logged_shim_call(
+            &wrapper_dir.join("swift-build"),
+            &log_file,
+            &[
+                "--package-path",
+                xtmp2.to_str().unwrap(),
+                "--scratch-path",
+                app2.join(".build").to_str().unwrap(),
+            ],
+        );
+        assert_eq!(symlink_lines.len(), 1);
+        assert!(symlink_lines[0].starts_with("swift:build --package-path "));
     }
 }

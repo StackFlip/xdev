@@ -1399,6 +1399,9 @@ pub(crate) fn write_app_package_swift_and_invalidate_resolved(
                 remove_regular_file_if_present(&xtmp.join("Package.resolved"))?;
             }
             let dot_build = app_root.path().join(".build");
+            if non_symlink_dir(&dot_build) {
+                crate::swift_sdk_compat::cleanup_adapted_checkouts_on_dep_change(&dot_build)?;
+            }
             let out = dot_build.join("out");
             let intermediates = out.join("Intermediates.noindex");
             if non_symlink_dir(&dot_build)
