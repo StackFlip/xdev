@@ -32,7 +32,7 @@ use crate::build_common::{
     copy_app_bundle_to, default_fingerprint_context, ensure_build_nofile_limit,
     install_and_launch_app, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root,
-    resolve_linux_build_target, run_xtool_build_for_triple, validate_app_name,
+    resolve_linux_build_target, run_xtool_build_for_triple_with_output, validate_app_name,
 };
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
 use crate::passthrough::PassthroughInvocation;
@@ -840,12 +840,13 @@ pub fn run_linux_swift_package_build(
     } else {
         base_swift_path
     };
-    run_xtool_build_for_triple(
+    run_xtool_build_for_triple_with_output(
         xtool,
         project,
         &swift_path,
         options.configuration,
         target.is_simulator().then(|| target.triple()),
+        options.output_format,
     )?;
     let source = locate_xtool_app(&output, &product)?;
     if let Some(dest) = &options.output {

@@ -16,7 +16,7 @@ fn isolated(root: &std::path::Path) -> Command {
     let mut cmd = Command::new(xdev_bin());
     cmd.env_clear()
         .current_dir(root)
-        .env("HOME", root.join("home"))
+        .env("HOME", root.join("user-home"))
         .env("PATH", root.join("bin"))
         .env("USBMUXD_SOCKET_ADDRESS", root.join("absent.sock"))
         .env("XDEV_OFFLINE", "1")
@@ -492,7 +492,7 @@ mod first_run {
         assert!(
             report["remediations"]
                 .to_string()
-                .contains("apt-get install ruby")
+                .contains(xdev_runtime::toolchain::remedy::host_ruby_remedy())
         );
         fs::write(spec.with_extension("podspec.json"), r#"{"name":"Example"}"#).unwrap();
         let ok = cmd.output().unwrap();
@@ -611,7 +611,7 @@ mod first_run {
                 "--no-verify",
                 "--upload",
             ]),
-            "bin/xtoolbox",
+            "https://xtoolbox.dev/install.sh",
         )
         .unwrap();
     }
@@ -1150,7 +1150,7 @@ fn cli_raises_low_nofile_soft_limit_for_child_processes() {
     let status = Command::new("sh")
         .env_clear()
         .current_dir(root)
-        .env("HOME", root.join("home"))
+        .env("HOME", root.join("user-home"))
         .env("PATH", "/bin:/usr/bin")
         .env("USBMUXD_SOCKET_ADDRESS", root.join("absent.sock"))
         .env("XDEV_OFFLINE", "1")

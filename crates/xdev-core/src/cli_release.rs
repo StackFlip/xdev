@@ -25,12 +25,24 @@ pub enum CacheAction {
         /// Logical artifact label stored in manifest metadata.
         artifact_name: String,
     },
+    /// Summarize disk usage of project build caches, shared XCFrameworks, and toolchains.
+    Du {
+        /// Optional project directory (`--project <dir>` or positional `[dir]`).
+        project_dir: Option<PathBuf>,
+    },
+    /// Safely clean cached build artifacts while respecting active build/artifact locks.
+    Clean {
+        /// Optional specific project directory (`--project <dir>`).
+        project_dir: Option<PathBuf>,
+        /// Clean all project build directories and shared caches (`--all`).
+        all: bool,
+    },
 }
 
-/// Parsed options for `xdev cache <status|pull|push> ...`.
+/// Parsed options for `xdev cache <status|pull|push|du|clean> ...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheCommandOptions {
-    /// Subcommand action (`status`, `pull`, `push`).
+    /// Subcommand action (`status`, `pull`, `push`, `du`, `clean`).
     pub action: CacheAction,
     /// Target triple (`arm64-apple-ios`, etc.).
     pub triple: String,
@@ -251,7 +263,7 @@ pub(crate) fn parse_cache_args(args: &[String]) -> Result<Command, XdevError> {
     let Some(sub) = args.first() else {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            "missing subcommand after `cache` (expected status, pull, or push)",
+            "missing subcommand after `cache` (expected status, pull, push, du, or clean)",
         ));
     };
     if matches!(sub.as_str(), "-h" | "--help") {
@@ -281,6 +293,8 @@ struct CacheRawFlags {
     artifact: Option<String>,
     url: Option<String>,
     cache_dir: Option<PathBuf>,
+    project_dir: Option<PathBuf>,
+    all: bool,
     offline: bool,
     output_format: OutputFormat,
 }
@@ -296,6 +310,8 @@ impl Default for CacheRawFlags {
             artifact: None,
             url: None,
             cache_dir: None,
+            project_dir: None,
+            all: false,
             offline: false,
             output_format: OutputFormat::Human,
         }
@@ -310,6 +326,10 @@ fn apply_cache_flag(
     match flag {
         "--offline" => {
             out.offline = true;
+            Ok(1)
+        }
+        "--all" => {
+            out.all = true;
             Ok(1)
         }
         "--json" => {
@@ -348,28 +368,34 @@ fn apply_cache_flag(
             out.cache_dir = Some(PathBuf::from(require_value(flag, next)?));
             Ok(2)
         }
+        "--project" => {
+            out.project_dir = Some(PathBuf::from(require_value(flag, next)?));
+            Ok(2)
+        }
+        _ if !flag.starts_with('-') && out.project_dir.is_none() => {
+            out.project_dir = Some(PathBuf::from(flag));
+            Ok(1)
+        }
         _ => Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            format!("unknown flag for cache: '{flag}'"),
+            format!("unknown flag or extra argument for cache: '{flag}'"),
         )),
     }
 }
 
-fn build_cache_command(sub: &str, flags: CacheRawFlags) -> Result<Command, XdevError> {
-    let triple = flags.triple.unwrap_or_else(|| "arm64-apple-ios".to_owned());
-    let swift_version = flags.swift.unwrap_or_else(|| "6.2.0".to_owned());
-    let action = match sub {
-        "status" => CacheAction::Status,
-        "pull" => CacheAction::Pull {
-            output_path: flags.output.ok_or_else(|| {
+fn build_cache_action(sub: &str, flags: &mut CacheRawFlags) -> Result<CacheAction, XdevError> {
+    match sub {
+        "status" if flags.project_dir.is_none() && !flags.all => Ok(CacheAction::Status),
+        "pull" if flags.project_dir.is_none() && !flags.all => Ok(CacheAction::Pull {
+            output_path: flags.output.take().ok_or_else(|| {
                 XdevError::new(
                     ErrorCode::InvalidArgument,
                     "`xdev cache pull` requires --output <path>",
                 )
             })?,
-        },
-        "push" => CacheAction::Push {
-            input_path: flags.input.ok_or_else(|| {
+        }),
+        "push" if flags.project_dir.is_none() && !flags.all => Ok(CacheAction::Push {
+            input_path: flags.input.take().ok_or_else(|| {
                 XdevError::new(
                     ErrorCode::InvalidArgument,
                     "`xdev cache push` requires --input <archive.tar.gz>",
@@ -377,19 +403,50 @@ fn build_cache_command(sub: &str, flags: CacheRawFlags) -> Result<Command, XdevE
             })?,
             artifact_name: flags
                 .artifact
+                .take()
                 .unwrap_or_else(|| "xcframework-bundle".to_owned()),
-        },
-        other => {
-            return Err(XdevError::new(
-                ErrorCode::InvalidArgument,
-                format!("unknown cache subcommand '{other}' (expected status, pull, or push)"),
-            ));
-        }
-    };
+        }),
+        "du" if !flags.all => Ok(CacheAction::Du {
+            project_dir: flags.project_dir.take(),
+        }),
+        "du" => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "`xdev cache du` already inspects all caches; remove `--all`",
+        )),
+        "clean" if flags.all && flags.project_dir.is_some() => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "`--project` and `--all` are mutually exclusive in `xdev cache clean`",
+        )),
+        "clean" => Ok(CacheAction::Clean {
+            project_dir: flags.project_dir.take(),
+            all: flags.all,
+        }),
+        "status" | "pull" | "push" => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "`--project` and `--all` apply only to `xdev cache du|clean`",
+        )),
+        other => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "unknown cache subcommand '{other}' (expected status, pull, push, du, or clean)"
+            ),
+        )),
+    }
+}
+
+fn build_cache_command(sub: &str, mut flags: CacheRawFlags) -> Result<Command, XdevError> {
+    let triple = flags
+        .triple
+        .take()
+        .unwrap_or_else(|| "arm64-apple-ios".to_owned());
+    let swift_version = flags.swift.take().unwrap_or_else(|| "6.2.0".to_owned());
+    let action = build_cache_action(sub, &mut flags)?;
 
     let fingerprint = match (&action, flags.fingerprint) {
         (_, Some(fp)) => fp,
         (CacheAction::Status, None) => "status".to_owned(),
+        (CacheAction::Du { .. }, None) => "du".to_owned(),
+        (CacheAction::Clean { .. }, None) => "clean".to_owned(),
         (_, None) => {
             return Err(XdevError::new(
                 ErrorCode::InvalidArgument,

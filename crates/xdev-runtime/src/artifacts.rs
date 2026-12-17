@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::usbmux::retry_interrupted;
 use flate2::read::GzDecoder;
@@ -39,6 +39,41 @@ const DOWNLOAD_RETRIES_MAX: u32 = 5;
 
 /// Default Maven Central base URL for official React Native and Hermes artifacts.
 pub const MAVEN_CENTRAL_BASE_URL: &str = "https://repo1.maven.org/maven2";
+
+/// Minimum wall-clock interval between progress updates on `stderr`.
+const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Minimum entry interval between periodic extraction progress messages.
+const EXTRACT_PROGRESS_ENTRY_STEP: usize = 500;
+
+fn emit_progress_line(sink: &mut Option<&mut dyn Write>, line: &str) {
+    if let Some(writer) = sink.as_deref_mut() {
+        let mut msg = String::with_capacity(line.len() + 1);
+        msg.push_str(line);
+        msg.push('\n');
+        drop(writer.write_all(msg.as_bytes()));
+        drop(writer.flush());
+    }
+}
+
+fn format_mib_tenths(bytes: u64) -> String {
+    let tenths = u128::from(bytes).saturating_mul(10) / (1024 * 1024);
+    let tenths = if bytes > 0 { tenths.max(1) } else { 0 };
+    format!("{}.{} MiB", tenths / 10, tenths % 10)
+}
+
+fn format_speed_mib_per_sec(bytes: u64, elapsed: Duration) -> String {
+    let ms = elapsed.as_millis().max(1);
+    let tenths = u128::from(bytes).saturating_mul(10_000) / (1024_u128 * 1024 * ms);
+    format!("{}.{} MiB/s", tenths / 10, tenths % 10)
+}
+
+fn archive_display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
 
 /// Policy controlling network access and mirror overrides when fetching Maven artifacts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -209,32 +244,52 @@ pub fn fetch_maven_artifact_set(
     config: BuildConfiguration,
     policy: &ArtifactFetchPolicy,
 ) -> Result<FetchedArtifactSet, XdevError> {
+    fetch_maven_artifact_set_with_progress(specs, cache_dir, frameworks_dir, config, policy, true)
+}
+
+/// Downloads and extracts all three core XCFrameworks concurrently, optionally streaming
+/// human-readable download and extraction progress to `stderr`.
+///
+/// # Errors
+///
+/// Returns the first [`XdevError`] if any artifact fetch, digest verification, or extraction fails.
+pub fn fetch_maven_artifact_set_with_progress(
+    specs: &MavenArtifactSet,
+    cache_dir: &Path,
+    frameworks_dir: &Path,
+    config: BuildConfiguration,
+    policy: &ArtifactFetchPolicy,
+    emit_progress: bool,
+) -> Result<FetchedArtifactSet, XdevError> {
     std::thread::scope(|scope| {
         let h_core = scope.spawn(|| {
-            ensure_artifact_extracted_with_policy(
+            ensure_artifact_extracted_with_progress(
                 &specs.react_core,
                 cache_dir,
                 frameworks_dir,
                 config,
                 policy,
+                emit_progress,
             )
         });
         let h_deps = scope.spawn(|| {
-            ensure_artifact_extracted_with_policy(
+            ensure_artifact_extracted_with_progress(
                 &specs.react_dependencies,
                 cache_dir,
                 frameworks_dir,
                 config,
                 policy,
+                emit_progress,
             )
         });
         let h_hermes = scope.spawn(|| {
-            ensure_artifact_extracted_with_policy(
+            ensure_artifact_extracted_with_progress(
                 &specs.hermes,
                 cache_dir,
                 frameworks_dir,
                 config,
                 policy,
+                emit_progress,
             )
         });
         let react_core = join_fetch_thread(h_core, "react-native-core")?;
@@ -293,6 +348,22 @@ pub fn ensure_artifact_extracted_with_policy(
     config: BuildConfiguration,
     policy: &ArtifactFetchPolicy,
 ) -> Result<(PathBuf, String), XdevError> {
+    ensure_artifact_extracted_with_progress(spec, cache_dir, frameworks_dir, config, policy, true)
+}
+
+/// Progress-controlled variant of [`ensure_artifact_extracted_with_policy`].
+///
+/// # Errors
+///
+/// Returns [`XdevError`] on lock, offline rejection, network, digest, size-cap, or extraction error.
+pub fn ensure_artifact_extracted_with_progress(
+    spec: &MavenArtifactSpec,
+    cache_dir: &Path,
+    frameworks_dir: &Path,
+    config: BuildConfiguration,
+    policy: &ArtifactFetchPolicy,
+    emit_progress: bool,
+) -> Result<(PathBuf, String), XdevError> {
     validate_artifact_spec(spec)?;
     fs::create_dir_all(cache_dir).map_err(|err| XdevError::io(cache_dir, &err))?;
     fs::create_dir_all(frameworks_dir).map_err(|err| XdevError::io(frameworks_dir, &err))?;
@@ -309,6 +380,8 @@ pub fn ensure_artifact_extracted_with_policy(
     retry_interrupted(|| flock(&lock_file, FlockOperation::LockExclusive).map_err(Into::into))
         .map_err(|err| XdevError::io(&lock_path, &err))?;
 
+    let mut stderr = std::io::stderr();
+    let mut progress: Option<&mut dyn Write> = emit_progress.then_some(&mut stderr);
     let result = ensure_artifact_locked(
         spec,
         &archive_path,
@@ -316,6 +389,7 @@ pub fn ensure_artifact_extracted_with_policy(
         frameworks_dir,
         flavor,
         policy,
+        &mut progress,
     );
     let unlock_res =
         retry_interrupted(|| flock(&lock_file, FlockOperation::Unlock).map_err(Into::into))
@@ -386,6 +460,7 @@ fn ensure_artifact_locked(
     frameworks_dir: &Path,
     flavor: &str,
     policy: &ArtifactFetchPolicy,
+    progress: &mut Option<&mut dyn Write>,
 ) -> Result<(PathBuf, String), XdevError> {
     if let Ok(meta) = fs::symlink_metadata(archive_path) {
         if !meta.is_file() || meta.len() > ARTIFACT_ARCHIVE_BYTES_MAX {
@@ -405,7 +480,7 @@ fn ensure_artifact_locked(
             )
             .with_hint("unset XDEV_OFFLINE or populate the artifact cache before building"));
         }
-        download_and_verify(&spec.url, archive_path)?;
+        download_and_verify(&spec.url, archive_path, &spec.name, progress)?;
     }
 
     let sha256_hex = verify_cached_or_upstream_archive(spec, archive_path, sha_sidecar, policy)?;
@@ -423,7 +498,7 @@ fn ensure_artifact_locked(
     }
     let bundle_path = extract_root.join(&spec.framework_rel_path);
     if !bundle_path.join("Info.plist").is_file() {
-        extract_tar_gz_safely(archive_path, &extract_root)?;
+        extract_tar_gz_into_root(archive_path, &extract_root, &spec.name, progress)?;
     }
     if !bundle_path.join("Info.plist").is_file() {
         return Err(XdevError::new(
@@ -448,13 +523,38 @@ fn ensure_artifact_locked(
 ///
 /// Returns [`XdevError`] when archive entries violate safety bounds or extraction fails.
 pub fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), XdevError> {
+    extract_tar_gz_safely_with_progress(archive_path, dest_dir, "extract", true)
+}
+
+/// Progress-controlled variant of [`extract_tar_gz_safely`] emitting extraction updates under `label`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when archive entries violate safety bounds or extraction fails.
+pub fn extract_tar_gz_safely_with_progress(
+    archive_path: &Path,
+    dest_dir: &Path,
+    label: &str,
+    emit_progress: bool,
+) -> Result<(), XdevError> {
+    let mut stderr = std::io::stderr();
+    let mut progress: Option<&mut dyn Write> = emit_progress.then_some(&mut stderr);
+    extract_tar_gz_into_root(archive_path, dest_dir, label, &mut progress)
+}
+
+fn extract_tar_gz_into_root(
+    archive_path: &Path,
+    dest_dir: &Path,
+    label: &str,
+    progress: &mut Option<&mut dyn Write>,
+) -> Result<(), XdevError> {
     let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
 
     let staging_dir = staging_path(dest_dir);
     fs::create_dir(&staging_dir).map_err(|err| XdevError::io(&staging_dir, &err))?;
 
-    let extract_res = extract_into_staging(archive_path, &staging_dir);
+    let extract_res = extract_into_staging(archive_path, &staging_dir, label, progress);
     if let Err(err) = extract_res {
         let _ = fs::remove_dir_all(&staging_dir).ok();
         return Err(err);
@@ -473,7 +573,12 @@ pub fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(),
     Ok(())
 }
 
-fn extract_into_staging(archive_path: &Path, staging_dir: &Path) -> Result<(), XdevError> {
+fn extract_into_staging(
+    archive_path: &Path,
+    staging_dir: &Path,
+    label: &str,
+    progress: &mut Option<&mut dyn Write>,
+) -> Result<(), XdevError> {
     let canonical_dest =
         fs::canonicalize(staging_dir).map_err(|err| XdevError::io(staging_dir, &err))?;
     let file = File::open(archive_path).map_err(|err| XdevError::io(archive_path, &err))?;
@@ -483,6 +588,11 @@ fn extract_into_staging(archive_path: &Path, staging_dir: &Path) -> Result<(), X
         .entries()
         .map_err(|err| XdevError::io(archive_path, &err))?;
 
+    let name = archive_display_name(archive_path);
+    if progress.is_some() {
+        emit_progress_line(progress, &format!("[{label}] extracting {name}..."));
+    }
+    let mut last_report = Instant::now();
     let mut entry_count: usize = 0;
     let mut total_bytes: u64 = 0;
     for raw_entry in entries {
@@ -495,6 +605,28 @@ fn extract_into_staging(archive_path: &Path, staging_dir: &Path) -> Result<(), X
         }
         let mut entry = raw_entry.map_err(|err| XdevError::io(archive_path, &err))?;
         unpack_validated_entry(&mut entry, archive_path, &canonical_dest, &mut total_bytes)?;
+        if progress.is_some()
+            && entry_count.is_multiple_of(EXTRACT_PROGRESS_ENTRY_STEP)
+            && last_report.elapsed() >= PROGRESS_REPORT_INTERVAL
+        {
+            emit_progress_line(
+                progress,
+                &format!(
+                    "[{label}] extracting {name}: {entry_count} entries ({})...",
+                    format_mib_tenths(total_bytes)
+                ),
+            );
+            last_report = Instant::now();
+        }
+    }
+    if progress.is_some() {
+        emit_progress_line(
+            progress,
+            &format!(
+                "[{label}] extracted {name} ({entry_count} entries, {})",
+                format_mib_tenths(total_bytes)
+            ),
+        );
     }
     Ok(())
 }
@@ -857,11 +989,31 @@ fn build_http_agent() -> ureq::Agent {
     config.into()
 }
 
-fn download_and_verify(url: &str, final_path: &Path) -> Result<(), XdevError> {
+fn download_and_verify(
+    url: &str,
+    final_path: &Path,
+    label: &str,
+    progress: &mut Option<&mut dyn Write>,
+) -> Result<(), XdevError> {
     let agent = build_http_agent();
     let expected = fetch_expected_digest(&agent, url)?;
     let part_path = append_suffix(final_path, ".part");
-    download_with_resume_loop(&agent, url, &part_path)?;
+    download_with_resume_loop(
+        &agent,
+        url,
+        final_path,
+        &part_path,
+        label,
+        progress,
+        PROGRESS_REPORT_INTERVAL,
+    )?;
+    if progress.is_some() {
+        let name = archive_display_name(final_path);
+        emit_progress_line(
+            progress,
+            &format!("[{label}] verifying SHA-256 for {name}..."),
+        );
+    }
     verify_digest_or_cleanup(&part_path, &expected)?;
     let sha256_hex = hash_file_streaming(&part_path)?;
     let sha_sidecar = append_suffix(final_path, ".sha256");
@@ -953,10 +1105,15 @@ fn verify_digest_or_cleanup(part_path: &Path, expected: &ExpectedDigest) -> Resu
 fn download_with_resume_loop(
     agent: &ureq::Agent,
     url: &str,
+    final_path: &Path,
     part_path: &Path,
+    label: &str,
+    progress: &mut Option<&mut dyn Write>,
+    report_interval: Duration,
 ) -> Result<(), XdevError> {
     let mut last_error = String::new();
     let mut reset_used = false;
+    let display_name = archive_display_name(final_path);
     for attempt in 0..DOWNLOAD_RETRIES_MAX {
         let existing_bytes = fs::metadata(part_path).map_or(0, |m| m.len());
         if existing_bytes > ARTIFACT_ARCHIVE_BYTES_MAX {
@@ -967,7 +1124,16 @@ fn download_with_resume_loop(
             ));
         }
 
-        match download_once(agent, url, part_path, existing_bytes) {
+        match download_once(
+            agent,
+            url,
+            part_path,
+            existing_bytes,
+            &display_name,
+            label,
+            progress,
+            report_interval,
+        ) {
             DownloadOutcome::Complete => return Ok(()),
             DownloadOutcome::ResetPartial if !reset_used => {
                 reset_used = true;
@@ -997,11 +1163,19 @@ fn download_with_resume_loop(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single HTTP range attempt carrying progress sink and archive display metadata"
+)]
 fn download_once(
     agent: &ureq::Agent,
     url: &str,
     part_path: &Path,
     existing_bytes: u64,
+    display_name: &str,
+    label: &str,
+    progress: &mut Option<&mut dyn Write>,
+    report_interval: Duration,
 ) -> DownloadOutcome {
     let mut req = agent.get(url);
     if existing_bytes > 0 {
@@ -1051,7 +1225,16 @@ fn download_once(
             Ok(len) => len,
             Err(outcome) => return outcome,
         };
-    match stream_response_body(response, part_path, existing_bytes, resuming, expected_len) {
+    let ctx = DownloadStreamContext {
+        part_path,
+        existing_bytes,
+        resuming,
+        expected_len,
+        display_name,
+        label,
+        report_interval,
+    };
+    match stream_response_body(response, &ctx, progress) {
         Ok(()) => DownloadOutcome::Complete,
         Err(err) if err.code() == ErrorCode::ManifestTooLarge => DownloadOutcome::Fatal(err),
         Err(err) => DownloadOutcome::Retryable(err),
@@ -1097,15 +1280,105 @@ fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
         .then_some((start, end, total))
 }
 
-fn stream_response_body(
-    response: ureq::http::Response<ureq::Body>,
-    part_path: &Path,
+struct DownloadStreamContext<'a> {
+    part_path: &'a Path,
     existing_bytes: u64,
     resuming: bool,
     expected_len: Option<u64>,
+    display_name: &'a str,
+    label: &'a str,
+    report_interval: Duration,
+}
+
+fn emit_download_start(
+    ctx: &DownloadStreamContext<'_>,
+    total_bytes: Option<u64>,
+    progress: &mut Option<&mut dyn Write>,
+) {
+    if progress.is_none() {
+        return;
+    }
+    match (ctx.resuming, total_bytes) {
+        (true, Some(total)) => emit_progress_line(
+            progress,
+            &format!(
+                "[{}] resuming {} ({} / {})...",
+                ctx.label,
+                ctx.display_name,
+                format_mib_tenths(ctx.existing_bytes),
+                format_mib_tenths(total)
+            ),
+        ),
+        (true, None) => emit_progress_line(
+            progress,
+            &format!(
+                "[{}] resuming {} from {}...",
+                ctx.label,
+                ctx.display_name,
+                format_mib_tenths(ctx.existing_bytes)
+            ),
+        ),
+        (false, Some(total)) => emit_progress_line(
+            progress,
+            &format!(
+                "[{}] downloading {} ({})...",
+                ctx.label,
+                ctx.display_name,
+                format_mib_tenths(total)
+            ),
+        ),
+        (false, None) => emit_progress_line(
+            progress,
+            &format!("[{}] downloading {}...", ctx.label, ctx.display_name),
+        ),
+    }
+}
+
+fn format_download_progress(
+    label: &str,
+    written: u64,
+    total_bytes: Option<u64>,
+    received: u64,
+    elapsed: Duration,
+) -> String {
+    let speed = format_speed_mib_per_sec(received, elapsed);
+    if let Some(total) = total_bytes.filter(|t| *t > 0) {
+        let pct = u128::from(written).saturating_mul(100) / u128::from(total);
+        format!(
+            "[{label}] {} / {} ({}%, {speed})",
+            format_mib_tenths(written),
+            format_mib_tenths(total),
+            pct.min(100)
+        )
+    } else {
+        format!(
+            "[{label}] {} downloaded ({speed})",
+            format_mib_tenths(written)
+        )
+    }
+}
+
+fn emit_download_tick(
+    progress: &mut Option<&mut dyn Write>,
+    label: &str,
+    written: u64,
+    total_bytes: Option<u64>,
+    received: u64,
+    elapsed: Duration,
+) {
+    if progress.is_some() {
+        let msg = format_download_progress(label, written, total_bytes, received, elapsed);
+        emit_progress_line(progress, &msg);
+    }
+}
+
+fn stream_response_body(
+    response: ureq::http::Response<ureq::Body>,
+    ctx: &DownloadStreamContext<'_>,
+    progress: &mut Option<&mut dyn Write>,
 ) -> Result<(), XdevError> {
-    let mut written: u64 = if resuming { existing_bytes } else { 0 };
-    if let Some(len) = expected_len
+    let written: u64 = if ctx.resuming { ctx.existing_bytes } else { 0 };
+    if let Some(len) = ctx.expected_len
         && written.saturating_add(len) > ARTIFACT_ARCHIVE_BYTES_MAX
     {
         return Err(XdevError::new(
@@ -1114,13 +1387,51 @@ fn stream_response_body(
         ));
     }
 
-    let mut file = open_cache_file(part_path, OFlags::CREATE | OFlags::WRONLY | OFlags::APPEND)?;
-    if !resuming {
+    let total_bytes = ctx.expected_len.map(|len| written.saturating_add(len));
+    let mut file = open_cache_file(
+        ctx.part_path,
+        OFlags::CREATE | OFlags::WRONLY | OFlags::APPEND,
+    )?;
+    if !ctx.resuming {
         file.set_len(0)
-            .map_err(|err| XdevError::io(part_path, &err))?;
+            .map_err(|err| XdevError::io(ctx.part_path, &err))?;
     }
 
+    let (received, elapsed) =
+        copy_response_chunks(response, ctx, &mut file, written, total_bytes, progress)?;
+    if let Some(want_len) = ctx.expected_len
+        && received != want_len
+    {
+        return Err(XdevError::new(
+            ErrorCode::IoError,
+            format!("truncated HTTP body: expected {want_len} bytes, got {received}"),
+        ));
+    }
+    let final_written = written.saturating_add(received);
+    emit_download_tick(
+        progress,
+        ctx.label,
+        final_written,
+        total_bytes,
+        received,
+        elapsed,
+    );
+    retry_interrupted(|| file.sync_all()).map_err(|err| XdevError::io(ctx.part_path, &err))
+}
+
+fn copy_response_chunks(
+    response: ureq::http::Response<ureq::Body>,
+    ctx: &DownloadStreamContext<'_>,
+    file: &mut File,
+    initial_written: u64,
+    total_bytes: Option<u64>,
+    progress: &mut Option<&mut dyn Write>,
+) -> Result<(u64, Duration), XdevError> {
+    emit_download_start(ctx, total_bytes, progress);
+    let started = Instant::now();
+    let mut last_report = started;
     let mut received: u64 = 0;
+    let mut written = initial_written;
     let mut reader = response.into_body().into_reader();
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
     loop {
@@ -1140,18 +1451,21 @@ fn stream_response_body(
         }
         if let Some(slice) = buf.get(..read) {
             file.write_all(slice)
-                .map_err(|err| XdevError::io(part_path, &err))?;
+                .map_err(|err| XdevError::io(ctx.part_path, &err))?;
+        }
+        if progress.is_some() && last_report.elapsed() >= ctx.report_interval {
+            emit_download_tick(
+                progress,
+                ctx.label,
+                written,
+                total_bytes,
+                received,
+                started.elapsed(),
+            );
+            last_report = Instant::now();
         }
     }
-    if let Some(want_len) = expected_len
-        && received != want_len
-    {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("truncated HTTP body: expected {want_len} bytes, got {received}"),
-        ));
-    }
-    retry_interrupted(|| file.sync_all()).map_err(|err| XdevError::io(part_path, &err))
+    Ok((received, started.elapsed()))
 }
 
 fn sha1_file_streaming(path: &Path) -> Result<String, XdevError> {
@@ -1966,5 +2280,77 @@ mod tests {
         assert!(parse_content_range("bytes 0-9/10").is_some());
         assert!(parse_content_range("bytes 5-4/10").is_none());
         assert!(parse_content_range("bytes 0-9/*").is_none());
+    }
+
+    #[test]
+    fn download_and_extraction_emit_formatted_progress_lines() {
+        let dir = TempDir::new().unwrap();
+        let src_tar = dir.path().join("src.tar.gz");
+        build_tar_gz(&src_tar, &[("React.xcframework/Info.plist", b"<plist/>")]);
+        let tar_bytes = fs::read(&src_tar).unwrap();
+        let tar_sha256 = hash_file_streaming(&src_tar).unwrap();
+
+        let (base, srv) = spawn_mock_http_server(
+            move |req| {
+                if req.lines().next().unwrap_or("").contains(".sha256") {
+                    return (200, vec![], tar_sha256.as_bytes().to_vec());
+                }
+                (200, vec![], tar_bytes.clone())
+            },
+            2,
+        );
+        let specs =
+            maven_artifact_urls_with_base(&base, "0.88.1", "1.0.0", BuildConfiguration::Debug);
+        let archive_dest = dir
+            .path()
+            .join("cache/react-native-core-0.88.1-debug.tar.gz");
+        fs::create_dir_all(archive_dest.parent().unwrap()).unwrap();
+        let mut dl_buf = Vec::new();
+        {
+            let mut sink: Option<&mut dyn Write> = Some(&mut dl_buf);
+            download_and_verify(
+                &specs.react_core.url,
+                &archive_dest,
+                "react-native-core",
+                &mut sink,
+            )
+            .unwrap();
+        }
+        srv.join().unwrap();
+        let dl_log = String::from_utf8(dl_buf).unwrap();
+        assert!(
+            dl_log.contains("[react-native-core] downloading "),
+            "{dl_log}"
+        );
+        assert!(dl_log.contains("100%, "), "{dl_log}");
+        assert!(dl_log.contains("MiB/s)"), "{dl_log}");
+        assert!(
+            dl_log.contains("[react-native-core] verifying SHA-256"),
+            "{dl_log}"
+        );
+
+        let extract_dest = dir.path().join("out");
+        let mut ext_buf = Vec::new();
+        {
+            let mut sink: Option<&mut dyn Write> = Some(&mut ext_buf);
+            extract_tar_gz_into_root(&archive_dest, &extract_dest, "react-native-core", &mut sink)
+                .unwrap();
+        }
+        let ext_log = String::from_utf8(ext_buf).unwrap();
+        assert!(
+            ext_log.contains("[react-native-core] extracting "),
+            "{ext_log}"
+        );
+        assert!(
+            ext_log.contains("[react-native-core] extracted ") && ext_log.contains("1 entries"),
+            "{ext_log}"
+        );
+        assert_eq!(format_mib_tenths(0), "0.0 MiB");
+        assert_eq!(format_mib_tenths(1024), "0.1 MiB");
+        assert_eq!(format_mib_tenths(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(
+            format_speed_mib_per_sec(10 * 1024 * 1024, Duration::from_secs(2)),
+            "5.0 MiB/s"
+        );
     }
 }

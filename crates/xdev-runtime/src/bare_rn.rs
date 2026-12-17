@@ -19,7 +19,8 @@ use xdev_core::fingerprint::{
 };
 use xdev_core::macho::{FabricAuditReport, RpathAuditReport, verify_fabric_components};
 use xdev_core::model::{
-    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, OutputFormat, ProjectKind,
+    RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, prepare_react_header_bridge, relative_path,
@@ -30,7 +31,7 @@ use xdev_core::plist_util::{
 };
 
 use crate::artifacts::{
-    fetch_maven_artifact_set, maven_artifact_urls_with_base, resolve_hermes_version,
+    fetch_maven_artifact_set_with_progress, maven_artifact_urls_with_base, resolve_hermes_version,
     resolve_maven_base_url,
 };
 use crate::build_common::{
@@ -38,13 +39,13 @@ use crate::build_common::{
     artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
     cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
     capture_checked_cmd, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
-    discover_configured_target, finalize_app_bundle_info_plist, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
-    reset_generated, resolve_build_root, resolve_default_packager_host_for_target,
-    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple,
-    should_embed_js_bundle, verify_rpath_for_target,
-    write_app_package_swift_and_invalidate_resolved,
+    discover_configured_target, emit_build_phase, finalize_app_bundle_info_plist,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
+    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
+    resolve_default_packager_host_for_target, resolve_linux_build_target,
+    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
+    run_checked_cmd, run_xtool_build_for_triple_with_output, should_embed_js_bundle,
+    verify_rpath_for_target, write_app_package_swift_and_invalidate_resolved,
 };
 use crate::darwin_tools::{SwiftToolPathOptions, build_swift_tool_path_with_options};
 use crate::expo_resources::{
@@ -56,6 +57,7 @@ use crate::expo_targets::{
     collect_header_dirs, deduplicate_remote_package_clauses, prepare_codegen_targets,
     prepare_rn_library_targets, propagate_swift_bridge_flags,
 };
+use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
 use crate::rn_spm::{StagedRnSwiftpm, discover_rn_swiftpm_packages, stage_rn_swiftpm_workspace};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
 
@@ -93,6 +95,9 @@ pub struct BareRnBuildReport {
     pub simulator_pid: Option<u32>,
     /// Whether the app was signed and installed onto a USB or simulator device.
     pub installed: bool,
+    /// Metro dev-server readiness surfaced in `--json` reports.
+    #[serde(flatten)]
+    pub metro: MetroReadinessInfo,
 }
 
 /// Planned three-stage SwiftPM target triple for a Nitrogen-backed React Native module.
@@ -391,6 +396,10 @@ fn build_and_record_bare_rn(
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
     let hermes_version = resolve_hermes_version(&rn_root)?;
 
+    emit_build_phase(
+        options.output_format,
+        "[1/4] Preparing React Native codegen and autolinking...",
+    );
     let (rn_manifest, rn_raw) = run_rn_cli_config(toolchain.node_bin, &options.project_dir)?;
     reset_generated(build_root, "codegen")?;
     reset_generated(build_root, "main.jsbundle")?;
@@ -423,6 +432,7 @@ fn build_and_record_bare_rn(
         cache_dir,
         frameworks_dir,
         options.configuration,
+        options.output_format,
         env,
     )?;
     let header_bridge = prepare_react_header_bridge(build_root, &core_fw.react)?;
@@ -705,25 +715,33 @@ fn compile_verify_and_install_bare_rn(
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     let triple_opt = target.is_simulator().then(|| target.triple());
+    emit_build_phase(
+        options.output_format,
+        &format!(
+            "[3/4] Compiling native React Native app via xtool ({})...",
+            target.triple()
+        ),
+    );
     reset_generated(app_root, "xtool")?;
-    run_xtool_build_for_triple(
+    run_xtool_build_for_triple_with_output(
         xtool_bin,
         app_root.path(),
         swift_path,
         options.configuration,
         triple_opt,
+        options.output_format,
     )?;
     let built_app_path = app_root
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
+    emit_build_phase(
+        options.output_format,
+        &format!("[4/4] Verifying Mach-O gates and preparing {app_name}..."),
+    );
+    let embed_js = should_embed_js_bundle(options, target);
     if target.is_simulator() {
-        prepare_simulator_app_bundle(
-            &built_app_path,
-            app_name,
-            target,
-            !should_embed_js_bundle(options, target),
-        )?;
+        prepare_simulator_app_bundle(&built_app_path, app_name, target, !embed_js)?;
     } else {
         finalize_app_bundle_info_plist(&built_app_path)?;
     }
@@ -745,6 +763,7 @@ fn compile_verify_and_install_bare_rn(
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
+    let metro = inspect_metro_readiness(options, embed_js, should_install);
 
     Ok(BareRnBuildReport {
         app_name: app_name.to_owned(),
@@ -761,6 +780,7 @@ fn compile_verify_and_install_bare_rn(
         simulator_name: sim_out.name,
         simulator_pid: sim_out.pid,
         installed: should_install,
+        metro,
     })
 }
 
@@ -891,6 +911,14 @@ fn reuse_cached_bare_rn_build(
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
+    let short_fp = hit.fingerprint.get(..8).unwrap_or(&hit.fingerprint);
+    emit_build_phase(
+        options.output_format,
+        &format!(
+            "Reusing cached React Native build {} ({short_fp})",
+            hit.app_name
+        ),
+    );
     if target.is_simulator() {
         prepare_simulator_app_bundle(
             &hit.app_bundle_path,
@@ -927,6 +955,11 @@ fn reuse_cached_bare_rn_build(
     } else {
         SimLaunchOutcome::default()
     };
+    let metro = inspect_metro_readiness(
+        options,
+        should_embed_js_bundle(options, target),
+        should_install,
+    );
     Ok(BareRnBuildReport {
         app_name: hit.app_name.clone(),
         bundle_identifier: hit.bundle_identifier.clone(),
@@ -942,6 +975,7 @@ fn reuse_cached_bare_rn_build(
         simulator_name: sim_out.name,
         simulator_pid: sim_out.pid,
         installed: should_install,
+        metro,
     })
 }
 
@@ -1103,12 +1137,24 @@ fn fetch_bare_rn_frameworks(
     cache_dir: &Path,
     frameworks_dir: &Path,
     config: BuildConfiguration,
+    output_format: OutputFormat,
     env: &EnvSnapshot,
 ) -> Result<CoreFrameworkPaths, XdevError> {
+    emit_build_phase(
+        output_format,
+        "[2/4] Fetching React Native and Hermes XCFrameworks...",
+    );
     let base_url = resolve_maven_base_url(env.xdev_maven_base_url.as_deref());
     let specs = maven_artifact_urls_with_base(&base_url, rn_version, hermes_version, config);
     let policy = artifact_fetch_policy(env);
-    let fetched = fetch_maven_artifact_set(&specs, cache_dir, frameworks_dir, config, &policy)?;
+    let fetched = fetch_maven_artifact_set_with_progress(
+        &specs,
+        cache_dir,
+        frameworks_dir,
+        config,
+        &policy,
+        output_format == OutputFormat::Human,
+    )?;
     Ok(CoreFrameworkPaths {
         react: fetched.react_core.0,
         react_dependencies: fetched.react_dependencies.0,

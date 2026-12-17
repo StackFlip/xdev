@@ -1788,41 +1788,135 @@ fn setup_bare_rn_sim_project(root: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
-    let dir = TempDir::new().unwrap();
-    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(dir.path()).unwrap();
+fn spawn_mock_http_status(
+    body: &'static [u8],
+) -> io::Result<(
+    u16,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+)> {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    listener.set_nonblocking(true)?;
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let srv = std::thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    let mut req = [0_u8; 512];
+                    drop(s.read(&mut req));
+                    drop(s.write_all(header.as_bytes()));
+                    drop(s.write_all(body));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    Ok((port, stop, srv))
+}
+
+#[cfg(target_os = "linux")]
+struct BareRnSimTestFixture {
+    simctl: PathBuf,
+    bin_dir: PathBuf,
+    home_dir: PathBuf,
+    state_dir: PathBuf,
+    sdk_bundle: PathBuf,
+    xtool_log: PathBuf,
+    cache_dir: PathBuf,
+    proj: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+fn create_bare_rn_sim_fixture(root: &Path) -> io::Result<BareRnSimTestFixture> {
+    let (simctl, bin_dir, home_dir, state_dir) = install_mock_simctl_fixture(root)?;
     let (sdk_bundle, xtool_log) = create_linux_sim_toolchain(
-        dir.path(),
+        root,
         &bin_dir,
         "BareSim",
         "dev.stackflip.baresim",
         "main.jsbundle",
-    )
-    .unwrap();
-    let cache_dir = dir.path().join("maven_cache");
-    fs::create_dir_all(&cache_dir).unwrap();
-    populate_offline_rn_maven_cache(&cache_dir, "0.86.0", "0.86.0").unwrap();
+    )?;
+    let cache_dir = root.join("maven_cache");
+    fs::create_dir_all(&cache_dir)?;
+    populate_offline_rn_maven_cache(&cache_dir, "0.86.0", "0.86.0")?;
     write_executable(
         &bin_dir.join("node"),
         "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"--version\" ]; then echo 'v22.0.0'; exit 0; fi\nexit 0\n",
-    )
-    .unwrap();
-    let proj = setup_bare_rn_sim_project(dir.path()).unwrap();
+    )?;
+    let proj = setup_bare_rn_sim_project(root)?;
+    Ok(BareRnSimTestFixture {
+        simctl,
+        bin_dir,
+        home_dir,
+        state_dir,
+        sdk_bundle,
+        xtool_log,
+        cache_dir,
+        proj,
+    })
+}
 
+#[cfg(target_os = "linux")]
+fn run_bare_rn_with_status_server(
+    fx: &BareRnSimTestFixture,
+    status_body: &'static [u8],
+) -> io::Result<(u16, Output)> {
     let extra = [
-        ("XDEV_CACHE_DIR", cache_dir.to_str().unwrap()),
+        (
+            "XDEV_CACHE_DIR",
+            fx.cache_dir
+                .to_str()
+                .ok_or_else(|| io::Error::other("non-utf8 cache_dir"))?,
+        ),
         ("XDEV_OFFLINE", "1"),
     ];
+    let (metro_port, stop, metro_srv) = spawn_mock_http_status(status_body)?;
+    let port_s = metro_port.to_string();
+    let proj_s = fx
+        .proj
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-utf8 proj"))?;
     let args = [
         "run:ios",
-        proj.to_str().unwrap(),
+        proj_s,
         "--simulator",
         "--arch",
         "x86_64",
+        "-p",
+        &port_s,
         "--json",
     ];
-    let out = run_sim_build_cmd(&bin_dir, &home_dir, &simctl, &sdk_bundle, &extra, &args).unwrap();
+    let out = run_sim_build_cmd(
+        &fx.bin_dir,
+        &fx.home_dir,
+        &fx.simctl,
+        &fx.sdk_bundle,
+        &extra,
+        &args,
+    );
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    drop(metro_srv.join());
+    Ok((metro_port, out?))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
+    let dir = TempDir::new().unwrap();
+    let fx = create_bare_rn_sim_fixture(dir.path()).unwrap();
+    let (metro_port, out) =
+        run_bare_rn_with_status_server(&fx, b"packager-status:running").unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -1834,6 +1928,10 @@ fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
     assert_eq!(j["target_triple"], "x86_64-apple-ios-simulator");
     assert_eq!(j["installed"], true);
     assert_eq!(j["simulator_pid"], 9012);
+    assert_eq!(j["js_bundle_mode"], "metro");
+    assert_eq!(j["metro_ready"], true);
+    assert_eq!(j["metro_status"], "ready");
+    assert_eq!(j["metro_port"], metro_port);
     assert!(
         !Path::new(j["app_bundle_path"].as_str().unwrap())
             .join("main.jsbundle")
@@ -1841,12 +1939,12 @@ fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
     );
 
     let cache_env = xdev_runtime::toolchain::EnvSnapshot {
-        xdev_cache_dir: Some(cache_dir),
+        xdev_cache_dir: Some(fx.cache_dir),
         ..xdev_runtime::toolchain::EnvSnapshot::default()
     };
     let app_sim_dir =
-        xdev_runtime::build_common::resolve_build_root(&proj, &cache_env).join("app-sim-x86_64");
-    assert!(!proj.join(".xdev").exists());
+        xdev_runtime::build_common::resolve_build_root(&fx.proj, &cache_env).join("app-sim-x86_64");
+    assert!(!fx.proj.join(".xdev").exists());
     assert!(app_sim_dir.join("Resources/ip.txt").is_file());
     assert!(!app_sim_dir.join("Resources/main.jsbundle").exists());
     assert!(
@@ -1855,11 +1953,70 @@ fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
             .contains("-adhoc_codesign")
     );
     assert!(
-        fs::read_to_string(&xtool_log)
+        fs::read_to_string(&fx.xtool_log)
             .unwrap()
             .contains("dev build --configuration debug --triple x86_64-apple-ios-simulator")
     );
-    let calls = fs::read_to_string(state_dir.join("calls.log")).unwrap();
+    let calls = fs::read_to_string(fx.state_dir.join("calls.log")).unwrap();
     assert!(calls.contains(&format!("install {IPHONE_26_UDID}")));
     assert!(calls.contains(&format!("launch {IPHONE_26_UDID} dev.stackflip.baresim")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_ios_linux_bare_rn_requires_compatible_metro_unless_no_bundler() {
+    let dir = TempDir::new().unwrap();
+    let fx = create_bare_rn_sim_fixture(dir.path()).unwrap();
+    let (bad_port, no_metro_out) = run_bare_rn_with_status_server(&fx, b"not-metro").unwrap();
+    assert!(!no_metro_out.status.success());
+    assert_eq!(no_metro_out.stderr, [] as [u8; 0]);
+    let no_metro_json: serde_json::Value = serde_json::from_slice(&no_metro_out.stdout).unwrap();
+    assert!(
+        no_metro_json
+            .to_string()
+            .contains(&format!("xdev start --port {bad_port}")),
+        "{no_metro_json}"
+    );
+    assert!(
+        no_metro_json.to_string().contains("--no-bundler"),
+        "{no_metro_json}"
+    );
+
+    write_executable(
+        &fx.proj.join("node_modules/.bin/react-native"),
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"config\" ]; then echo '{\"dependencies\":{}}'; exit 0; fi\nif [ \"${1:-}\" = \"bundle\" ]; then\n  while [ $# -gt 0 ]; do\n    if [ \"$1\" = \"--bundle-output\" ]; then mkdir -p \"$(dirname \"$2\")\"; printf 'stub' > \"$2\"; shift 2; else shift; fi\n  done\n  exit 0\nfi\nexit 0\n",
+    )
+    .unwrap();
+    let extra = [
+        ("XDEV_CACHE_DIR", fx.cache_dir.to_str().unwrap()),
+        ("XDEV_OFFLINE", "1"),
+    ];
+    let embedded_args = [
+        "run:ios",
+        fx.proj.to_str().unwrap(),
+        "--simulator",
+        "--arch",
+        "x86_64",
+        "--no-bundler",
+        "--json",
+    ];
+    let embedded_out = run_sim_build_cmd(
+        &fx.bin_dir,
+        &fx.home_dir,
+        &fx.simctl,
+        &fx.sdk_bundle,
+        &extra,
+        &embedded_args,
+    )
+    .unwrap();
+    assert!(
+        embedded_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&embedded_out.stdout)
+    );
+    assert_eq!(embedded_out.stderr, [] as [u8; 0]);
+    let ej: serde_json::Value = serde_json::from_slice(&embedded_out.stdout).unwrap();
+    assert_eq!(ej["js_bundle_mode"], "embedded");
+    assert_eq!(ej["metro_ready"], false);
+    assert_eq!(ej["metro_status"], "embedded");
 }

@@ -6,9 +6,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use plist::Value;
 use sha2::{Digest, Sha256};
@@ -22,7 +23,7 @@ use xdev_core::macho::{
 };
 use xdev_core::model::{
     BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
-    MetroHostMode, ProjectKind, RebundlePolicy, RunIosOptions,
+    MetroHostMode, OutputFormat, ProjectKind, RebundlePolicy, RunIosOptions,
 };
 use xdev_core::overlay::{SafeOutputRoot, StagingDir, retry_interrupted};
 use xdev_core::pbxproj::{PbxProjectMetadata, read_pbxproj};
@@ -304,38 +305,120 @@ pub(crate) fn cache_matches_sdk_version(
         == Some(expected)
 }
 
+/// Failure detail returned when best-effort simulator discovery cannot yield a target.
+#[derive(Debug)]
+pub enum SimTargetLookupError {
+    /// `simctl` was missing, unreadable, or failed to return a valid device inventory.
+    SimctlFailed(XdevError),
+    /// `simctl` returned an inventory, but no simulator matched the selector or filters.
+    DeviceLookupFailed {
+        /// Simulator inventory returned by `simctl list --json`.
+        inventory: Box<SimFullInventory>,
+        /// Matching error emitted by [`resolve_sim_device`].
+        err: XdevError,
+    },
+}
+
 /// Resolves the target Apple build slice (`DeviceArm64`, `SimulatorX86_64`, or `SimulatorArm64`)
 /// and optional simulator installation handle for any Linux `xdev run:ios` build.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] when `--arch universal` is passed for simulator builds, when explicit
-/// simulator installation lacks `simctl` or a matching device, or when `--device` auto-discovery
-/// finds neither an available simulator nor an attached USB device for installation.
+/// Returns [`XdevError`] when `--arch universal` is passed for simulator builds, explicit
+/// simulator installation lacks `simctl` or a matching device, an explicit `--device` matches
+/// neither an attached USB device nor an available simulator, or `--device` auto-discovery finds
+/// neither an available simulator nor an attached USB device for installation.
 pub fn resolve_linux_build_target(
     options: &RunIosOptions,
     should_install: bool,
     env: &EnvSnapshot,
 ) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
+    let mut stderr = std::io::stderr();
+    resolve_linux_build_target_with_stderr(options, should_install, env, &mut stderr)
+}
+
+/// [`resolve_linux_build_target`] variant writing target-selection diagnostics and `simctl`
+/// fallback warnings to `stderr`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] under the same conditions as [`resolve_linux_build_target`].
+pub fn resolve_linux_build_target_with_stderr(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
     if is_simulator_run_ios(options) {
-        return resolve_explicit_simulator_target(options, should_install, env);
+        return resolve_explicit_simulator_target_with_stderr(options, should_install, env, stderr);
     }
     match &options.device {
         DeviceSelector::GenericBuildOnly => Ok((LinuxBuildTarget::DeviceArm64, None)),
         DeviceSelector::Named(name) => {
-            if usb_device_udid_attached(env, name) {
+            resolve_named_device_target(options, name, should_install, env, stderr)
+        }
+        DeviceSelector::Auto => resolve_auto_device_target(options, should_install, env, stderr),
+    }
+}
+
+fn resolve_named_device_target(
+    options: &RunIosOptions,
+    name: &str,
+    should_install: bool,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
+    let usb_devices = probe_usb_devices_best_effort(env);
+    if let Some(usb) = usb_devices
+        .iter()
+        .find(|dev| dev.udid.eq_ignore_ascii_case(name))
+    {
+        emit_selected_usb(options.output_format, &usb.udid, stderr);
+        return Ok((LinuxBuildTarget::DeviceArm64, None));
+    }
+    match try_resolve_sim_target(options, should_install, env) {
+        Ok((target, sim_install, device)) => {
+            emit_selected_simulator(options.output_format, &device, stderr);
+            Ok((target, sim_install))
+        }
+        Err(SimTargetLookupError::DeviceLookupFailed { inventory, err }) => Err(
+            format_unmatched_device_error(name, &err, Some(inventory.as_ref()), &usb_devices),
+        ),
+        Err(SimTargetLookupError::SimctlFailed(err)) => Err(
+            format_unmatched_device_simctl_failed_error(name, &err, &usb_devices),
+        ),
+    }
+}
+
+fn resolve_auto_device_target(
+    options: &RunIosOptions,
+    should_install: bool,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
+    match try_resolve_sim_target(options, should_install, env) {
+        Ok((target, sim_install, device)) => {
+            emit_selected_simulator(options.output_format, &device, stderr);
+            Ok((target, sim_install))
+        }
+        Err(lookup_err) => {
+            let usb_devices = probe_usb_devices_best_effort(env);
+            if let SimTargetLookupError::SimctlFailed(err) = &lookup_err {
+                let target_desc = if usb_devices.is_empty() && !should_install {
+                    "generic arm64 device build"
+                } else {
+                    "USB device discovery"
+                };
+                drop(writeln!(
+                    stderr,
+                    "warning: simulator lookup via simctl failed ({err}); falling back to {target_desc}"
+                ));
+            }
+            if let Some(usb) = usb_devices.first() {
+                emit_selected_usb(options.output_format, &usb.udid, stderr);
                 return Ok((LinuxBuildTarget::DeviceArm64, None));
             }
-            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
-                return Ok(sim_resolved);
-            }
-            Ok((LinuxBuildTarget::DeviceArm64, None))
-        }
-        DeviceSelector::Auto => {
-            if let Some(sim_resolved) = try_resolve_sim_target(options, should_install, env) {
-                return Ok(sim_resolved);
-            }
-            if !should_install || !probe_usb_devices_best_effort(env).is_empty() {
+            if !should_install {
                 return Ok((LinuxBuildTarget::DeviceArm64, None));
             }
             Err(XdevError::new(
@@ -349,10 +432,11 @@ pub fn resolve_linux_build_target(
     }
 }
 
-fn resolve_explicit_simulator_target(
+fn resolve_explicit_simulator_target_with_stderr(
     options: &RunIosOptions,
     should_install: bool,
     env: &EnvSnapshot,
+    stderr: &mut dyn Write,
 ) -> Result<(LinuxBuildTarget, Option<SimInstallTarget>), XdevError> {
     if options.sim_arch == Some(SimArch::Universal) {
         return Err(XdevError::new(
@@ -374,22 +458,182 @@ fn resolve_explicit_simulator_target(
 
     let backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
     let inventory = backend.list_inventory()?;
-    let device = resolve_sim_device_for_host(&inventory, options)?;
+    let device = match resolve_sim_device_for_host(&inventory, options) {
+        Ok(device) => device,
+        Err(err) => {
+            if let DeviceSelector::Named(name) = &options.device {
+                return Err(format_unmatched_device_error(
+                    name,
+                    &err,
+                    Some(&inventory),
+                    &[],
+                ));
+            }
+            return Err(err);
+        }
+    };
+    emit_selected_simulator(options.output_format, &device, stderr);
     let target = sim_target_for_device(&device);
     Ok((target, Some(SimInstallTarget { backend, device })))
 }
 
-fn try_resolve_sim_target(
+pub(crate) fn try_resolve_sim_target(
     options: &RunIosOptions,
     should_install: bool,
     env: &EnvSnapshot,
-) -> Option<(LinuxBuildTarget, Option<SimInstallTarget>)> {
-    let backend = SimctlBackend::discover(HostPlatform::Linux, env).ok()?;
-    let inventory = backend.list_inventory().ok()?;
-    let device = resolve_sim_device_for_host(&inventory, options).ok()?;
+) -> Result<
+    (
+        LinuxBuildTarget,
+        Option<SimInstallTarget>,
+        ResolvedSimDevice,
+    ),
+    SimTargetLookupError,
+> {
+    let backend = SimctlBackend::discover(HostPlatform::Linux, env)
+        .map_err(SimTargetLookupError::SimctlFailed)?;
+    let inventory = backend
+        .list_inventory()
+        .map_err(SimTargetLookupError::SimctlFailed)?;
+    let device = resolve_sim_device_for_host(&inventory, options).map_err(|err| {
+        SimTargetLookupError::DeviceLookupFailed {
+            inventory: Box::new(inventory.clone()),
+            err,
+        }
+    })?;
     let target = sim_target_for_device(&device);
-    let sim_install = should_install.then_some(SimInstallTarget { backend, device });
-    Some((target, sim_install))
+    let sim_install = if should_install {
+        Some(SimInstallTarget {
+            backend,
+            device: device.clone(),
+        })
+    } else {
+        None
+    };
+    Ok((target, sim_install, device))
+}
+
+/// Prints the selected simulator device (`Using simulator "<name>" (<udid>)`) to `stderr` in
+/// human-output mode.
+pub fn emit_selected_simulator(
+    output_format: OutputFormat,
+    device: &ResolvedSimDevice,
+    stderr: &mut dyn Write,
+) {
+    if output_format == OutputFormat::Human {
+        drop(writeln!(
+            stderr,
+            "Using simulator \"{}\" ({})",
+            device.device.name, device.device.udid
+        ));
+    }
+}
+
+/// Prints the selected USB device (`Using USB device <udid>`) to `stderr` in human-output mode.
+pub fn emit_selected_usb(output_format: OutputFormat, udid: &str, stderr: &mut dyn Write) {
+    if output_format == OutputFormat::Human {
+        drop(writeln!(stderr, "Using USB device {udid}"));
+    }
+}
+
+/// Formats available simulators from `inventory` into a compact comma-separated summary.
+#[must_use]
+pub fn format_available_simulators(inventory: Option<&SimFullInventory>) -> String {
+    const DISPLAY_MAX: usize = 12;
+    let Some(inventory) = inventory else {
+        return "none".to_owned();
+    };
+    let available: Vec<String> = inventory
+        .devices
+        .values()
+        .flatten()
+        .filter(|dev| dev.is_available)
+        .map(|dev| format!("\"{}\" ({}, {})", dev.name, dev.udid, dev.state))
+        .collect();
+    if available.is_empty() {
+        return "none".to_owned();
+    }
+    if available.len() > DISPLAY_MAX {
+        let mut shown: Vec<String> = available.iter().take(DISPLAY_MAX).cloned().collect();
+        shown.push(format!("... ({} total)", available.len()));
+        return shown.join(", ");
+    }
+    available.join(", ")
+}
+
+/// Formats attached USB iOS devices into a compact comma-separated summary.
+#[must_use]
+pub fn format_connected_usb_devices(usb_devices: &[UsbDevice]) -> String {
+    const DISPLAY_MAX: usize = 12;
+    if usb_devices.is_empty() {
+        return "none".to_owned();
+    }
+    let items: Vec<String> = usb_devices
+        .iter()
+        .take(DISPLAY_MAX)
+        .map(|dev| format!("{} ({})", dev.udid, dev.connection_type))
+        .collect();
+    if usb_devices.len() > DISPLAY_MAX {
+        return format!("{}, ... ({} total)", items.join(", "), usb_devices.len());
+    }
+    items.join(", ")
+}
+
+/// Builds an actionable fail-fast error listing available simulators and connected USB devices when
+/// an explicit `--device` selector fails to match.
+#[must_use]
+pub fn format_unmatched_device_error(
+    selector: &str,
+    sim_err: &XdevError,
+    inventory: Option<&SimFullInventory>,
+    usb_devices: &[UsbDevice],
+) -> XdevError {
+    let sims = format_available_simulators(inventory);
+    let usb = format_connected_usb_devices(usb_devices);
+    let code = if sim_err.code() == ErrorCode::InvalidArgument {
+        ErrorCode::InvalidArgument
+    } else {
+        ErrorCode::ProjectNotFound
+    };
+    let base_msg = if sim_err.code() == ErrorCode::InvalidArgument {
+        sim_err.message().to_owned()
+    } else {
+        format!(
+            "requested device `{selector}` was not found as a connected USB device or available simulator"
+        )
+    };
+    let hint = sim_err.hint().map_or_else(
+        || "run `xdev sim list` or `xdev devices`, or pass `--device generic`".to_owned(),
+        |existing| {
+            format!("{existing}; run `xdev sim list` or `xdev devices`, or pass `--device generic`")
+        },
+    );
+    XdevError::new(
+        code,
+        format!("{base_msg} (available simulators: {sims}; connected USB devices: {usb})"),
+    )
+    .with_hint(hint)
+}
+
+/// Builds an actionable fail-fast error when an explicit `--device` selector did not match any
+/// connected USB device and simulator lookup via `simctl` also failed.
+#[must_use]
+pub fn format_unmatched_device_simctl_failed_error(
+    selector: &str,
+    simctl_err: &XdevError,
+    usb_devices: &[UsbDevice],
+) -> XdevError {
+    let usb = format_connected_usb_devices(usb_devices);
+    let hint = simctl_err.hint().map_or_else(
+        || "connect the device over USB (`xdev devices`), repair `simctl` (`xdev doctor`), or pass `--device generic`".to_owned(),
+        |existing| format!("{existing}; connect the device over USB (`xdev devices`) or pass `--device generic`"),
+    );
+    XdevError::new(
+        simctl_err.code(),
+        format!(
+            "requested device `{selector}` did not match any connected USB device (connected USB devices: {usb}), and simulator lookup failed: {simctl_err}"
+        ),
+    )
+    .with_hint(hint)
 }
 
 const fn sim_target_for_device(device: &ResolvedSimDevice) -> LinuxBuildTarget {
@@ -407,7 +651,7 @@ const fn default_host_sim_target() -> LinuxBuildTarget {
     }
 }
 
-fn resolve_sim_device_for_host(
+pub(crate) fn resolve_sim_device_for_host(
     inventory: &SimFullInventory,
     options: &RunIosOptions,
 ) -> Result<ResolvedSimDevice, XdevError> {
@@ -446,14 +690,82 @@ pub(crate) fn configured_subdir(base: &str, configuration: BuildConfiguration) -
 
 // Codegen, overlay and index paths are shared by all targets in one build root.
 pub(crate) fn lock_build(root: &SafeOutputRoot) -> Result<fs::File, XdevError> {
+    let mut stderr = std::io::stderr();
+    lock_build_with_stderr(root, &mut stderr)
+}
+
+pub(crate) fn read_lock_holder_pid(path: &Path) -> String {
+    let Ok(bytes) = read_bounded_bytes(path, 128) else {
+        return "unknown".to_owned();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    let token = trimmed
+        .strip_prefix("pid=")
+        .unwrap_or(trimmed)
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+    if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
+        token.to_owned()
+    } else {
+        "unknown".to_owned()
+    }
+}
+
+pub(crate) fn lock_build_with_stderr(
+    root: &SafeOutputRoot,
+    stderr: &mut dyn Write,
+) -> Result<fs::File, XdevError> {
     let path = root.assert_contained(Path::new("native-build.lock"))?;
-    let file = fs::OpenOptions::new()
+    if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("symlinked build lock file: {}", path.display()),
+        ));
+    }
+    let mut file = fs::OpenOptions::new()
         .create(true)
-        .truncate(false)
+        .read(true)
         .write(true)
+        .truncate(false)
         .open(&path)
         .map_err(|err| XdevError::io(&path, &err))?;
-    retry_interrupted(|| file.lock()).map_err(|err| XdevError::io(&path, &err))?;
+
+    let mut acquired = false;
+    for _ in 0..8 {
+        match file.try_lock() {
+            Ok(()) => {
+                acquired = true;
+                break;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                let pid = read_lock_holder_pid(&path);
+                drop(writeln!(
+                    stderr,
+                    "waiting for build lock {} (held by PID {pid})...",
+                    path.display()
+                ));
+                drop(stderr.flush());
+                retry_interrupted(|| file.lock()).map_err(|err| XdevError::io(&path, &err))?;
+                acquired = true;
+                break;
+            }
+            Err(fs::TryLockError::Error(err)) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(fs::TryLockError::Error(err)) => return Err(XdevError::io(&path, &err)),
+        }
+    }
+    if !acquired {
+        retry_interrupted(|| file.lock()).map_err(|err| XdevError::io(&path, &err))?;
+    }
+
+    let pid_line = format!("{}\n", std::process::id());
+    file.set_len(0).map_err(|err| XdevError::io(&path, &err))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| XdevError::io(&path, &err))?;
+    file.write_all(pid_line.as_bytes())
+        .map_err(|err| XdevError::io(&path, &err))?;
+    file.flush().map_err(|err| XdevError::io(&path, &err))?;
     Ok(file)
 }
 
@@ -878,7 +1190,7 @@ pub fn default_fingerprint_context(
 const INSTALL_RETRIES_MAX: u32 = 2;
 
 /// Resolves the shared `xdev` cache base directory without falling back to `build_root`.
-fn resolve_cache_base(env: &EnvSnapshot) -> Option<PathBuf> {
+pub(crate) fn resolve_cache_base(env: &EnvSnapshot) -> Option<PathBuf> {
     if let Some(explicit) = &env.xdev_cache_dir {
         return Some(explicit.clone());
     }
@@ -1087,6 +1399,18 @@ pub const fn xtool_configuration_flag(config: BuildConfiguration) -> &'static st
     }
 }
 
+const BUILD_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
+const BUILD_POLL_SLEEP: Duration = Duration::from_millis(50);
+
+/// Emits a concise phase banner on `stderr` in human CLI output mode (no-op in `--json` mode).
+pub(crate) fn emit_build_phase(output_format: OutputFormat, message: &str) {
+    if output_format == OutputFormat::Human {
+        let mut err = std::io::stderr().lock();
+        drop(writeln!(err, "==> {message}"));
+        drop(err.flush());
+    }
+}
+
 /// Runs `program` forwarding stdout to parent stderr and failing on non-zero exit status.
 ///
 /// # Errors
@@ -1098,6 +1422,31 @@ pub fn run_checked_cmd(
     cwd: &Path,
     extra_env: &[(&str, &str)],
 ) -> Result<(), XdevError> {
+    let mut stderr = std::io::stderr();
+    run_checked_cmd_with_progress(
+        program,
+        args,
+        cwd,
+        extra_env,
+        None,
+        BUILD_HEARTBEAT_INTERVAL,
+        &mut stderr,
+    )
+}
+
+pub(crate) fn run_checked_cmd_with_progress(
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    extra_env: &[(&str, &str)],
+    progress_label: Option<&str>,
+    heartbeat_interval: Duration,
+    stderr: &mut dyn Write,
+) -> Result<(), XdevError> {
+    if let Some(label) = progress_label {
+        drop(writeln!(stderr, "==> {label}..."));
+        drop(stderr.flush());
+    }
     let mut cmd = Command::new(program);
     cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN");
     cmd.args(args)
@@ -1108,19 +1457,71 @@ pub fn run_checked_cmd(
     for (key, val) in extra_env {
         cmd.env(key, val);
     }
-    let status = cmd.status().map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
             format!("failed running {}: {err}", program.display()),
         )
     })?;
+    let started = Instant::now();
+    let status = wait_child_with_heartbeat(
+        &mut child,
+        program,
+        progress_label,
+        heartbeat_interval,
+        started,
+        stderr,
+    )?;
     if !status.success() {
         return Err(XdevError::new(
             ErrorCode::IoError,
             format!("{} exited with status {status}", program.display()),
         ));
     }
+    if let Some(label) = progress_label {
+        let elapsed_tenths = started.elapsed().as_millis() / 100;
+        drop(writeln!(
+            stderr,
+            "[{label}] completed in {}.{}s",
+            elapsed_tenths / 10,
+            elapsed_tenths % 10
+        ));
+        drop(stderr.flush());
+    }
     Ok(())
+}
+
+fn wait_child_with_heartbeat(
+    child: &mut std::process::Child,
+    program: &Path,
+    progress_label: Option<&str>,
+    heartbeat_interval: Duration,
+    started: Instant,
+    stderr: &mut dyn Write,
+) -> Result<std::process::ExitStatus, XdevError> {
+    let mut last_beat = started;
+    loop {
+        if let Some(status) = retry_interrupted(|| child.try_wait()).map_err(|err| {
+            XdevError::new(
+                ErrorCode::IoError,
+                format!("failed waiting on {}: {err}", program.display()),
+            )
+        })? {
+            return Ok(status);
+        }
+        if let Some(label) = progress_label
+            && last_beat.elapsed() >= heartbeat_interval
+        {
+            let secs = started.elapsed().as_secs();
+            drop(writeln!(
+                stderr,
+                "[{label}] still running ({secs}s elapsed)..."
+            ));
+            drop(stderr.flush());
+            last_beat = Instant::now();
+        }
+        std::thread::sleep(BUILD_POLL_SLEEP);
+    }
 }
 
 /// Captures raw stdout bytes from `program`, returning an error on spawn failure or non-zero exit.
@@ -1424,10 +1825,31 @@ fn run_xtool_checked_with_stamp(
     cfg: &str,
     triple: Option<&str>,
 ) -> Result<(), XdevError> {
+    run_xtool_checked_with_stamp_progress(xtool_bin, args, pkg_dir, swift_path, cfg, triple, None)
+}
+
+fn run_xtool_checked_with_stamp_progress(
+    xtool_bin: &Path,
+    args: &[&str],
+    pkg_dir: &Path,
+    swift_path: &str,
+    cfg: &str,
+    triple: Option<&str>,
+    progress_label: Option<&str>,
+) -> Result<(), XdevError> {
     ensure_build_nofile_limit();
     let stamp = compute_xcbuilddata_stamp(swift_path, cfg, triple);
     invalidate_stale_xcbuilddata(pkg_dir, &stamp)?;
-    let res = run_checked_cmd(xtool_bin, args, pkg_dir, &[("PATH", swift_path)]);
+    let mut stderr = std::io::stderr();
+    let res = run_checked_cmd_with_progress(
+        xtool_bin,
+        args,
+        pkg_dir,
+        &[("PATH", swift_path)],
+        progress_label,
+        BUILD_HEARTBEAT_INTERVAL,
+        &mut stderr,
+    );
     match res {
         Ok(()) => record_xcbuilddata_stamp(pkg_dir, &stamp),
         Err(err) => {
@@ -1515,13 +1937,51 @@ pub fn run_xtool_build_for_triple(
     config: BuildConfiguration,
     triple: Option<&str>,
 ) -> Result<(), XdevError> {
+    run_xtool_build_for_triple_with_output(
+        xtool_bin,
+        pkg_dir,
+        swift_path,
+        config,
+        triple,
+        OutputFormat::Json,
+    )
+}
+
+/// Output-aware variant of [`run_xtool_build_for_triple`] that streams phase banners and
+/// progress heartbeats to `stderr` when `output_format == OutputFormat::Human`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if compilation or linking fails.
+pub fn run_xtool_build_for_triple_with_output(
+    xtool_bin: &Path,
+    pkg_dir: &Path,
+    swift_path: &str,
+    config: BuildConfiguration,
+    triple: Option<&str>,
+    output_format: OutputFormat,
+) -> Result<(), XdevError> {
     let cfg = xtool_configuration_flag(config);
     let mut args = vec!["dev", "build", "--configuration", cfg];
     if let Some(triple_str) = triple {
         args.push("--triple");
         args.push(triple_str);
     }
-    run_xtool_checked_with_stamp(xtool_bin, &args, pkg_dir, swift_path, cfg, triple)
+    let label = (output_format == OutputFormat::Human).then(|| {
+        format!(
+            "xtool dev build ({cfg}, {})",
+            triple.unwrap_or("arm64-apple-ios")
+        )
+    });
+    run_xtool_checked_with_stamp_progress(
+        xtool_bin,
+        &args,
+        pkg_dir,
+        swift_path,
+        cfg,
+        triple,
+        label.as_deref(),
+    )
 }
 
 /// Installs an `.app` bundle or `.ipa` archive onto the selected device via `xtool install`.
@@ -2363,7 +2823,7 @@ pub fn copy_root_swift_if_needed(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use xdev_core::model::{InstallPolicy, OutputFormat};
+    use xdev_core::model::InstallPolicy;
 
     use super::*;
 
@@ -3670,5 +4130,260 @@ mod tests {
         symlink(&a, &link).unwrap();
         assert_eq!(project_cache_key(&link), key_a);
         assert_eq!(project_cache_key(&a.join(".")), key_a);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_build_reports_holder_pid_on_contention_and_writes_new_pid() {
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(dir.path()).unwrap();
+        let lock_path = root.path().join("native-build.lock");
+        let mut holder = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+        holder.write_all(b"424242\n").unwrap();
+        holder.flush().unwrap();
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(holder);
+        });
+
+        let mut stderr = Vec::new();
+        let acquired = lock_build_with_stderr(&root, &mut stderr).unwrap();
+        releaser.join().unwrap();
+
+        let msg = String::from_utf8(stderr).unwrap();
+        assert!(
+            msg.contains("waiting for build lock") && msg.contains("(held by PID 424242)..."),
+            "{msg}"
+        );
+        drop(acquired);
+        let recorded = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(recorded.trim(), std::process::id().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_checked_cmd_with_progress_streams_heartbeat_and_completion() {
+        let dir = TempDir::new().unwrap();
+        let mut stderr = Vec::new();
+        run_checked_cmd_with_progress(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 0.08"],
+            dir.path(),
+            &[],
+            Some("swift build (debug)"),
+            Duration::from_millis(25),
+            &mut stderr,
+        )
+        .unwrap();
+        let out = String::from_utf8(stderr).unwrap();
+        assert!(out.contains("==> swift build (debug)..."), "{out}");
+        assert!(out.contains("[swift build (debug)] still running"), "{out}");
+        assert!(out.contains("[swift build (debug)] completed in"), "{out}");
+    }
+
+    #[cfg(unix)]
+    fn write_mock_simctl_with_script(dir: &Path, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join("mock-simctl");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn write_mock_simctl_inventory(dir: &Path) -> PathBuf {
+        let json = r#"{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-2","name":"iOS 26.2","version":"26.2","isAvailable":true,"supportedArchitectures":["x86_64","arm64"]}],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-2":[{"udid":"SIM-UDID-17E","name":"iPhone 17e","state":"Booted","isAvailable":true}]}}"#;
+        write_mock_simctl_with_script(dir, &format!("printf '%s\\n' '{json}'"))
+    }
+
+    #[cfg(unix)]
+    fn spawn_mock_usbmuxd_list(
+        sock_path: &Path,
+        udids: &[&str],
+        accepts: usize,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(sock_path).unwrap();
+        let udids: Vec<String> = udids.iter().map(|s| (*s).to_owned()).collect();
+        std::thread::spawn(move || {
+            for _ in 0..accepts {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut hdr = [0u8; 16];
+                stream.read_exact(&mut hdr).unwrap();
+                let total_len =
+                    usize::try_from(u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]])).unwrap();
+                let mut body = vec![0u8; total_len.saturating_sub(16)];
+                stream.read_exact(&mut body).unwrap();
+
+                let mut entries = Vec::new();
+                for (idx, udid) in udids.iter().enumerate() {
+                    let mut props = plist::Dictionary::new();
+                    props.insert("SerialNumber".to_owned(), Value::String(udid.clone()));
+                    props.insert("ConnectionType".to_owned(), Value::String("USB".to_owned()));
+                    let mut dev = plist::Dictionary::new();
+                    dev.insert(
+                        "DeviceID".to_owned(),
+                        Value::Integer(i64::try_from(idx.saturating_add(1)).unwrap().into()),
+                    );
+                    dev.insert("Properties".to_owned(), Value::Dictionary(props));
+                    entries.push(Value::Dictionary(dev));
+                }
+                let mut resp = plist::Dictionary::new();
+                resp.insert("DeviceList".to_owned(), Value::Array(entries));
+                let frame = crate::usbmux::encode_usbmux_plist_packet(1, &resp).unwrap();
+                stream.write_all(&frame).unwrap();
+                stream.flush().unwrap();
+            }
+        })
+    }
+
+    fn base_target_test_options(dir: &Path) -> RunIosOptions {
+        RunIosOptions {
+            project_dir: dir.to_path_buf(),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: 8081,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Start,
+            rebundle: RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: OutputFormat::Human,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_device_unmatched_fails_fast_listing_simulators_and_usb() {
+        let dir = TempDir::new().unwrap();
+        let simctl = write_mock_simctl_inventory(dir.path());
+        let sock = dir.path().join("usbmuxd.sock");
+        let server = spawn_mock_usbmuxd_list(&sock, &["00008120-USB-REAL"], 1);
+        let env = EnvSnapshot {
+            xtoolbox_simctl: Some(simctl),
+            usbmuxd_socket_address: Some(format!("UNIX:{}", sock.display())),
+            ..EnvSnapshot::default()
+        };
+        let mut opts = base_target_test_options(dir.path());
+        opts.device = DeviceSelector::Named("NonExistent Phone".to_owned());
+
+        let mut stderr = Vec::new();
+        let err =
+            resolve_linux_build_target_with_stderr(&opts, true, &env, &mut stderr).unwrap_err();
+        server.join().unwrap();
+
+        assert_eq!(err.code(), ErrorCode::ProjectNotFound);
+        assert!(err.message().contains("NonExistent Phone"), "{err}");
+        assert!(err.message().contains("iPhone 17e"), "{err}");
+        assert!(err.message().contains("SIM-UDID-17E"), "{err}");
+        assert!(err.message().contains("00008120-USB-REAL"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn named_device_fails_fast_when_simctl_unavailable_and_usb_unmatched() {
+        let dir = TempDir::new().unwrap();
+        let sock = dir.path().join("usbmuxd.sock");
+        let server = spawn_mock_usbmuxd_list(&sock, &["00008120-USB-REAL"], 1);
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some(format!("UNIX:{}", sock.display())),
+            ..EnvSnapshot::default()
+        };
+        let mut opts = base_target_test_options(dir.path());
+        opts.device = DeviceSelector::Named("Missing Phone".to_owned());
+
+        let mut stderr = Vec::new();
+        let err =
+            resolve_linux_build_target_with_stderr(&opts, false, &env, &mut stderr).unwrap_err();
+        server.join().unwrap();
+
+        assert!(err.message().contains("Missing Phone"), "{err}");
+        assert!(err.message().contains("00008120-USB-REAL"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_device_warns_when_simctl_fails_and_prints_selected_target() {
+        let dir = TempDir::new().unwrap();
+        let failing_simctl =
+            write_mock_simctl_with_script(dir.path(), "echo 'boom simctl' >&2; exit 2");
+        let sock = dir.path().join("usbmuxd.sock");
+        let server = spawn_mock_usbmuxd_list(&sock, &["00008120-USB-FALLBACK"], 2);
+        let env_broken = EnvSnapshot {
+            xtoolbox_simctl: Some(failing_simctl),
+            usbmuxd_socket_address: Some(format!("UNIX:{}", sock.display())),
+            ..EnvSnapshot::default()
+        };
+        let opts = base_target_test_options(dir.path());
+        let mut stderr_fallback = Vec::new();
+        let (usb_target, usb_sim) =
+            resolve_linux_build_target_with_stderr(&opts, true, &env_broken, &mut stderr_fallback)
+                .unwrap();
+        assert_eq!(usb_target, LinuxBuildTarget::DeviceArm64);
+        assert!(usb_sim.is_none());
+        let fallback_msg = String::from_utf8(stderr_fallback).unwrap();
+        assert!(fallback_msg.contains("warning:"), "{fallback_msg}");
+        assert!(fallback_msg.contains("simctl"), "{fallback_msg}");
+        assert!(
+            fallback_msg.contains("Using USB device 00008120-USB-FALLBACK"),
+            "{fallback_msg}"
+        );
+
+        let mut usb_named_opts = opts.clone();
+        usb_named_opts.device = DeviceSelector::Named("00008120-usb-fallback".to_owned());
+        usb_named_opts.output_format = OutputFormat::Json;
+        let mut json_stderr = Vec::new();
+        let (json_usb_target, _) = resolve_linux_build_target_with_stderr(
+            &usb_named_opts,
+            true,
+            &env_broken,
+            &mut json_stderr,
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(json_usb_target, LinuxBuildTarget::DeviceArm64);
+        assert_eq!(json_stderr, [] as [u8; 0]);
+
+        let good_simctl = write_mock_simctl_inventory(dir.path());
+        let env_sim = EnvSnapshot {
+            xtoolbox_simctl: Some(good_simctl),
+            ..EnvSnapshot::default()
+        };
+        let mut sim_stderr = Vec::new();
+        let (sim_target, sim_install) =
+            resolve_linux_build_target_with_stderr(&opts, true, &env_sim, &mut sim_stderr).unwrap();
+        assert_eq!(
+            sim_target,
+            if cfg!(target_arch = "x86_64") {
+                LinuxBuildTarget::SimulatorX86_64
+            } else {
+                LinuxBuildTarget::SimulatorArm64
+            }
+        );
+        assert!(sim_install.is_some());
+        let sim_msg = String::from_utf8(sim_stderr).unwrap();
+        assert!(
+            sim_msg.contains("Using simulator \"iPhone 17e\" (SIM-UDID-17E)"),
+            "{sim_msg}"
+        );
     }
 }

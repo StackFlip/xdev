@@ -45,6 +45,40 @@ pub const SIMCTL_LOG_LINES_MAX: usize = 10_000;
 /// Maximum streamed log byte volume collected per `stream_logs` invocation (`4 MiB`).
 pub const SIMCTL_LOG_BYTES_MAX: usize = 4 * 1024 * 1024;
 
+/// Startup and final pipe-drain slack added above `--timeout` when waiting for `log stream`.
+pub const LOG_STREAM_STARTUP_DRAIN_SLACK: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy)]
+struct LogStreamBudget {
+    timeout_secs: u64,
+    max_lines: usize,
+    drain_slack: Duration,
+}
+
+fn emit_stream_log_warnings(
+    report: &SimLogReport,
+    device: &str,
+    stream_timeout_secs: u64,
+    parent_wait: Duration,
+    line_cap: usize,
+    stderr: &mut dyn std::io::Write,
+) {
+    if report.timed_out {
+        drop(writeln!(
+            stderr,
+            "warning: simulator log stream for `{device}` timed out after {}s ({stream_timeout_secs}s stream timeout + drain slack); returning {} collected line(s)",
+            parent_wait.as_secs(),
+            report.lines.len()
+        ));
+    }
+    if report.truncated {
+        drop(writeln!(
+            stderr,
+            "warning: simulator log stream for `{device}` was truncated at the {line_cap}-line / {SIMCTL_LOG_BYTES_MAX}-byte cap"
+        ));
+    }
+}
+
 /// Maximum stderr bytes buffered from a `simctl` subprocess (`1 MiB`).
 const SIMCTL_STDERR_BYTES_MAX: usize = 1_048_576;
 
@@ -579,6 +613,12 @@ impl SimctlBackend {
     /// # Errors
     ///
     /// Returns [`XdevError`] when `simctl` cannot spawn or exits non-zero before timeout.
+    /// Streams bounded simulator logs via `simctl spawn <device> log stream`, printing any
+    /// timeout or truncation warnings to `stderr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] when spawning `simctl` or reading its pipes fails.
     pub fn stream_logs(
         &self,
         device: &str,
@@ -587,20 +627,74 @@ impl SimctlBackend {
         timeout_secs: u64,
         max_lines: usize,
     ) -> Result<SimLogReport, XdevError> {
-        let bounded_timeout = if timeout_secs == 0 {
+        let mut stderr = std::io::stderr();
+        self.stream_logs_with_stderr(
+            device,
+            predicate,
+            style,
+            timeout_secs,
+            max_lines,
+            Some(&mut stderr),
+        )
+    }
+
+    /// Streams bounded simulator logs via `simctl spawn <device> log stream` with an optional
+    /// diagnostic `stderr` sink for timeout/truncation warnings (omitted in `--json` mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] when spawning `simctl` or reading its pipes fails.
+    pub fn stream_logs_with_stderr(
+        &self,
+        device: &str,
+        predicate: Option<&str>,
+        style: Option<&str>,
+        timeout_secs: u64,
+        max_lines: usize,
+        stderr: Option<&mut dyn std::io::Write>,
+    ) -> Result<SimLogReport, XdevError> {
+        self.stream_logs_with_budget(
+            device,
+            predicate,
+            style,
+            LogStreamBudget {
+                timeout_secs,
+                max_lines,
+                drain_slack: LOG_STREAM_STARTUP_DRAIN_SLACK,
+            },
+            stderr,
+        )
+    }
+
+    fn stream_logs_with_budget(
+        &self,
+        device: &str,
+        predicate: Option<&str>,
+        style: Option<&str>,
+        budget: LogStreamBudget,
+        stderr: Option<&mut dyn std::io::Write>,
+    ) -> Result<SimLogReport, XdevError> {
+        let bounded_timeout = if budget.timeout_secs == 0 {
             DEFAULT_LOG_STREAM_TIMEOUT_SECS
         } else {
-            timeout_secs.min(LOG_STREAM_TIMEOUT_SECS_MAX)
+            budget.timeout_secs.min(LOG_STREAM_TIMEOUT_SECS_MAX)
         };
-        let line_cap = max_lines.clamp(1, SIMCTL_LOG_LINES_MAX);
+        let line_cap = budget.max_lines.clamp(1, SIMCTL_LOG_LINES_MAX);
         let full_args = self.plan_log_stream_args(device, predicate, style, Some(bounded_timeout));
         let child = self.spawn_piped(&full_args, &BTreeMap::new())?;
-        collect_streamed_logs(
-            child,
-            device,
-            line_cap,
-            Duration::from_secs(bounded_timeout),
-        )
+        let parent_wait = Duration::from_secs(bounded_timeout).saturating_add(budget.drain_slack);
+        let report = collect_streamed_logs(child, device, line_cap, parent_wait)?;
+        if let Some(err_out) = stderr {
+            emit_stream_log_warnings(
+                &report,
+                device,
+                bounded_timeout,
+                parent_wait,
+                line_cap,
+                err_out,
+            );
+        }
+        Ok(report)
     }
 
     /// Executes an `XCTest` / `XCUITest` bundle on a resolved simulator with optional coverage
@@ -1940,5 +2034,99 @@ mod tests {
         assert_eq!(b3.program, path_xtoolbox);
         assert_eq!(b3.driver, SimctlDriverFlavor::Xtoolbox);
         assert_eq!(b3.base_args, vec!["simctl"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_logs_applies_drain_slack_for_flushing_logs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let flush_bin = dir.path().join("simctl-flush");
+        fs::write(
+            &flush_bin,
+            "#!/bin/sh\nsleep 1.1\nprintf 'flushed-line\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&flush_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let flush_backend = SimctlBackend::discover(
+            HostPlatform::Linux,
+            &EnvSnapshot {
+                xtoolbox_simctl: Some(flush_bin),
+                ..EnvSnapshot::default()
+            },
+        )
+        .unwrap();
+        let mut flush_err = Vec::new();
+        let flush_report = flush_backend
+            .stream_logs_with_stderr("SIM-1", None, None, 1, 20, Some(&mut flush_err))
+            .unwrap();
+        assert!(!flush_report.timed_out);
+        assert!(!flush_report.truncated);
+        assert_eq!(flush_report.lines, vec!["flushed-line"]);
+        assert_eq!(flush_err, [] as [u8; 0]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_logs_warns_on_timeout_and_truncation() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let slow_bin = dir.path().join("simctl-slow");
+        fs::write(
+            &slow_bin,
+            "#!/bin/sh\nprintf 'first\\n'\n/bin/sleep 5 & wait\n",
+        )
+        .unwrap();
+        fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let slow_backend = SimctlBackend::discover(
+            HostPlatform::Linux,
+            &EnvSnapshot {
+                xtoolbox_simctl: Some(slow_bin),
+                ..EnvSnapshot::default()
+            },
+        )
+        .unwrap();
+        let mut slow_err = Vec::new();
+        let slow_report = slow_backend
+            .stream_logs_with_budget(
+                "SIM-1",
+                None,
+                None,
+                LogStreamBudget {
+                    timeout_secs: 1,
+                    max_lines: 20,
+                    drain_slack: Duration::from_millis(50),
+                },
+                Some(&mut slow_err),
+            )
+            .unwrap();
+        assert!(slow_report.timed_out);
+        let slow_msg = String::from_utf8(slow_err).unwrap();
+        assert!(slow_msg.contains("warning:"), "{slow_msg}");
+        assert!(slow_msg.contains("timed out"), "{slow_msg}");
+
+        let noisy_bin = dir.path().join("simctl-noisy");
+        fs::write(&noisy_bin, "#!/bin/sh\nprintf 'a\\nb\\nc\\nd\\ne\\n'\n").unwrap();
+        fs::set_permissions(&noisy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let noisy_backend = SimctlBackend::discover(
+            HostPlatform::Linux,
+            &EnvSnapshot {
+                xtoolbox_simctl: Some(noisy_bin),
+                ..EnvSnapshot::default()
+            },
+        )
+        .unwrap();
+        let mut noisy_err = Vec::new();
+        let noisy_report = noisy_backend
+            .stream_logs_with_stderr("SIM-1", None, None, 1, 2, Some(&mut noisy_err))
+            .unwrap();
+        assert!(noisy_report.truncated);
+        assert_eq!(noisy_report.lines.len(), 2);
+        let noisy_msg = String::from_utf8(noisy_err).unwrap();
+        assert!(noisy_msg.contains("warning:"), "{noisy_msg}");
+        assert!(noisy_msg.contains("truncated"), "{noisy_msg}");
     }
 }

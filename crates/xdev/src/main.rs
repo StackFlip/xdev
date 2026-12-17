@@ -35,8 +35,8 @@ use xdev_runtime::debug::DebugEnvConfig;
 use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
 use xdev_runtime::expo_shim::{ExpoShimEnv, ExpoShimRunContext, run_expo_shim};
 use xdev_runtime::metro::{
-    ManagedDevServer, ensure_dev_server_ready_before_launch, run_dev_client_fast_path,
-    run_linux_start,
+    ManagedDevServer, ensure_dev_server_ready_before_launch, ensure_metro_before_build,
+    requires_verified_metro, run_dev_client_fast_path, run_linux_start, verify_live_metro_ready,
 };
 use xdev_runtime::nitro_shim::{NitroShimEnv, NitroShimRunContext, run_nitro_shim};
 use xdev_runtime::nitro_ui::run_linux_nitro_ui_build_with_hook;
@@ -304,9 +304,11 @@ fn prerequisite_command(err: &XdevError) -> Option<&'static str> {
         ),
         _ if message.starts_with("Darwin SDK bundle is missing") => Some(remedy::SDK),
         _ if message.starts_with("xtool not found") => Some(remedy::XTOOL),
-        _ if message.starts_with("failed connecting to usbmuxd") => Some(remedy::USBMUXD),
+        _ if message.starts_with("failed connecting to usbmuxd") => {
+            Some(remedy::host_usbmuxd_remedy())
+        }
         _ if message.starts_with("dynamic podspec requires ruby") => {
-            Some("sudo apt-get install ruby")
+            Some(remedy::host_ruby_remedy())
         }
         _ if message.starts_with("no node_modules found")
             || message.starts_with("unable to resolve npm package")
@@ -834,7 +836,11 @@ fn run_linux_ios_build_and_metro(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    if let Err(err) = ensure_metro_before_build(summary.kind, options) {
+        return emit_error(&err, options.output_format, stdout, stderr);
+    }
     let auto_metro = should_auto_start_metro(summary.kind, options);
+    let require_metro = requires_verified_metro(summary.kind, options);
     let mut managed_metro: Option<ManagedDevServer> = None;
     let build_exit = match summary.kind {
         ProjectKind::Expo | ProjectKind::NitroUi | ProjectKind::BareReactNative => {
@@ -851,11 +857,14 @@ fn run_linux_ios_build_and_metro(
                             eco_ctx.xdev_exe,
                             stderr,
                         )?;
+                    } else if require_metro {
+                        verify_live_metro_ready(options.port)?;
                     }
                     Ok(())
                 };
+                let need_hook = auto_metro || require_metro;
                 let before_launch: Option<BeforeLaunchHook<'_>> =
-                    auto_metro.then_some(&mut launch_hook);
+                    need_hook.then_some(&mut launch_hook);
                 run_linux_metro_kind_build(
                     summary.kind,
                     options,

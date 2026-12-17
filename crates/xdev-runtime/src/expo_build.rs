@@ -24,7 +24,8 @@ use xdev_core::macho::{
     verify_fabric_components,
 };
 use xdev_core::model::{
-    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
+    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, OutputFormat, ProjectKind,
+    RunIosOptions,
 };
 use xdev_core::overlay::{
     SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge, relative_path,
@@ -34,8 +35,8 @@ use xdev_core::overlay::{
 use xdev_core::plist_util::{build_bundle_info_plist, build_xcframework_info_plist_for_slice};
 
 use crate::artifacts::{
-    extract_tar_gz_safely, fetch_maven_artifact_set, maven_artifact_urls_with_base,
-    resolve_hermes_version, resolve_maven_base_url,
+    extract_tar_gz_safely_with_progress, fetch_maven_artifact_set_with_progress,
+    maven_artifact_urls_with_base, resolve_hermes_version, resolve_maven_base_url,
 };
 pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
@@ -43,14 +44,15 @@ use crate::build_common::{
     cache_app_path, cache_matches_live_metro_policy, cache_matches_sdk_version,
     cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
     compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
-    discover_configured_target, ensure_build_nofile_limit, finalize_app_bundle_info_plist,
-    has_binary_info_plist, has_xcbuilddata_dir, install_and_launch_app_with_hook,
-    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
-    lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
-    require_bundle, reset_generated, resolve_build_root, resolve_default_packager_host_for_target,
-    resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
-    run_xtool_build_for_triple, verify_rpath_for_target,
+    discover_configured_target, emit_build_phase, ensure_build_nofile_limit,
+    finalize_app_bundle_info_plist, has_binary_info_plist, has_xcbuilddata_dir,
+    install_and_launch_app_with_hook, install_and_launch_on_simulator,
+    invalidate_stale_xcbuilddata, live_metro_default_url, lock_build, prepare_simulator_app_bundle,
+    prepend_swift_path, record_xcbuilddata_stamp, require_bundle, reset_generated,
+    resolve_build_root, resolve_default_packager_host_for_target, resolve_excluded_expo_modules,
+    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_checked_cmd_with_progress,
+    run_xtool_build_for_triple_with_output, verify_rpath_for_target,
     write_app_package_swift_and_invalidate_resolved, xtool_configuration_flag,
 };
 use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
@@ -62,6 +64,7 @@ use crate::expo_targets::{
     prepare_expo_bootstrap_targets, prepare_expo_module_targets, prepare_rn_library_targets,
     propagate_swift_bridge_flags,
 };
+use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
 /// Structured report emitted after a Stage 1 Linux Expo build (and optional USB install).
@@ -98,6 +101,9 @@ pub struct LinuxExpoBuildReport {
     pub simulator_pid: Option<u32>,
     /// Whether the app was signed and installed onto a USB or simulator device.
     pub installed: bool,
+    /// Metro dev-server readiness surfaced in `--json` reports.
+    #[serde(flatten)]
+    pub metro: MetroReadinessInfo,
 }
 
 #[derive(Clone, Copy)]
@@ -262,6 +268,7 @@ fn build_and_record_expo_app(
         cache_dir,
         frameworks_dir,
         options.configuration,
+        options.output_format,
         env,
     )?;
     let header_bridge = prepare_react_header_bridge(build_root, &base_fw.react)?;
@@ -276,6 +283,7 @@ fn build_and_record_expo_app(
         &header_bridge,
         tc,
         options.configuration,
+        options.output_format,
         target,
         env,
     )?;
@@ -403,6 +411,11 @@ fn reuse_cached_expo_build(
     env: &EnvSnapshot,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
+    let short_fp = hit.fingerprint.get(..8).unwrap_or(&hit.fingerprint);
+    emit_build_phase(
+        options.output_format,
+        &format!("Reusing cached Expo build {} ({short_fp})", hit.app_name),
+    );
     if target.is_simulator() {
         prepare_simulator_app_bundle(
             &hit.app_bundle_path,
@@ -452,6 +465,11 @@ fn reuse_cached_expo_build(
         simulator_name: sim_out.name,
         simulator_pid: sim_out.pid,
         installed: should_install,
+        metro: inspect_metro_readiness(
+            options,
+            should_embed_js_bundle(options, target),
+            should_install,
+        ),
     })
 }
 
@@ -473,6 +491,10 @@ fn prepare_js_and_codegen(
     embed_js_bundle: bool,
     env: &EnvSnapshot,
 ) -> Result<PreparedJsAndCodegen, XdevError> {
+    emit_build_phase(
+        options.output_format,
+        "[1/4] Preparing Expo JS codegen and autolinking...",
+    );
     let excludes = resolve_excluded_expo_modules(options.configuration, options.bundler, env);
     let expo_manifest =
         run_expo_autolinking_resolve(node_bin, &options.project_dir, expo_root, &excludes)?;
@@ -523,16 +545,22 @@ fn fetch_maven_core_frameworks(
     cache_dir: &Path,
     frameworks_dir: &Path,
     config: BuildConfiguration,
+    output_format: OutputFormat,
     env: &EnvSnapshot,
 ) -> Result<CoreFrameworkPaths, XdevError> {
+    emit_build_phase(
+        output_format,
+        "[2/4] Fetching React Native and Hermes XCFrameworks...",
+    );
     let base_url = resolve_maven_base_url(env.xdev_maven_base_url.as_deref());
     let maven_specs = maven_artifact_urls_with_base(&base_url, rn_version, hermes_version, config);
-    let fetched = fetch_maven_artifact_set(
+    let fetched = fetch_maven_artifact_set_with_progress(
         &maven_specs,
         cache_dir,
         frameworks_dir,
         config,
         &artifact_fetch_policy(env),
+        output_format == OutputFormat::Human,
     )?;
     Ok(CoreFrameworkPaths {
         react: fetched.react_core.0,
@@ -620,6 +648,7 @@ fn assemble_and_compile_app(
         tc,
         env,
         options.configuration,
+        options.output_format,
         target,
     )?;
     verify_and_install_built_app(
@@ -645,8 +674,16 @@ fn compile_expo_with_xtool(
     tc: ExpoToolchain<'_>,
     env: &EnvSnapshot,
     config: BuildConfiguration,
+    output_format: OutputFormat,
     target: LinuxBuildTarget,
 ) -> Result<String, XdevError> {
+    emit_build_phase(
+        output_format,
+        &format!(
+            "[3/4] Compiling native Expo app via xtool ({})...",
+            target.triple()
+        ),
+    );
     let swift_path_env = build_swift_tool_path(
         build_root,
         tc.swift_bin,
@@ -655,12 +692,13 @@ fn compile_expo_with_xtool(
         Some(tc.sdk.bundle_root.as_path()),
     )?;
     reset_generated(app_root, "xtool")?;
-    run_xtool_build_for_triple(
+    run_xtool_build_for_triple_with_output(
         tc.xtool_bin,
         app_root.path(),
         &swift_path_env,
         config,
         target.is_simulator().then_some(target.triple()),
+        output_format,
     )?;
     Ok(swift_path_env)
 }
@@ -1049,6 +1087,10 @@ fn verify_and_install_built_app(
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
+    emit_build_phase(
+        options.output_format,
+        &format!("[4/4] Verifying Mach-O gates and preparing {app_name}..."),
+    );
     if target.is_simulator() {
         prepare_simulator_app_bundle(
             &built_app_path,
@@ -1100,6 +1142,11 @@ fn verify_and_install_built_app(
         simulator_name: sim_out.name,
         simulator_pid: sim_out.pid,
         installed: should_install,
+        metro: inspect_metro_readiness(
+            options,
+            should_embed_js_bundle(options, target),
+            should_install,
+        ),
     })
 }
 
@@ -1192,6 +1239,7 @@ fn extract_optional_core_prebuild(
     flavor: &str,
     core_ver: &str,
     name: &str,
+    output_format: OutputFormat,
 ) -> Result<Option<PathBuf>, XdevError> {
     let archive = core_pkg
         .join("prebuilds/output")
@@ -1203,9 +1251,40 @@ fn extract_optional_core_prebuild(
     let extract_dir = frameworks_dir.join(format!("{name}-{core_ver}-{flavor}"));
     let xcfw = extract_dir.join(format!("{name}.xcframework"));
     if !xcfw.join("Info.plist").is_file() {
-        extract_tar_gz_safely(&archive, &extract_dir)?;
+        extract_tar_gz_safely_with_progress(
+            &archive,
+            &extract_dir,
+            name,
+            output_format == OutputFormat::Human,
+        )?;
     }
     Ok(Some(xcfw))
+}
+
+fn extract_expo_core_prebuilds(
+    core_pkg: &Path,
+    frameworks_dir: &Path,
+    flavor: &str,
+    output_format: OutputFormat,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), XdevError> {
+    let core_ver = read_package_version(core_pkg).unwrap_or_else(|_| "0.0.0".to_owned());
+    let core = extract_optional_core_prebuild(
+        core_pkg,
+        frameworks_dir,
+        flavor,
+        &core_ver,
+        "ExpoModulesCore",
+        output_format,
+    )?;
+    let worklets = extract_optional_core_prebuild(
+        core_pkg,
+        frameworks_dir,
+        flavor,
+        &core_ver,
+        "ExpoModulesWorklets",
+        output_format,
+    )?;
+    Ok((core, worklets))
 }
 
 #[expect(
@@ -1223,6 +1302,7 @@ fn build_and_verify_expo_core(
     bridge: &xdev_core::overlay::ReactHeaderBridge,
     tc: ExpoToolchain<'_>,
     config: BuildConfiguration,
+    output_format: OutputFormat,
     target: LinuxBuildTarget,
     env: &EnvSnapshot,
 ) -> Result<ExpoCoreArtifacts, XdevError> {
@@ -1232,21 +1312,8 @@ fn build_and_verify_expo_core(
     };
     let core_pkg =
         resolve_node_package_root(tc.node_bin, expo_root, "expo-modules-core/package.json")?;
-    let core_ver = read_package_version(&core_pkg).unwrap_or_else(|_| "0.0.0".to_owned());
-    let core_xcfw = extract_optional_core_prebuild(
-        &core_pkg,
-        frameworks_dir,
-        flavor,
-        &core_ver,
-        "ExpoModulesCore",
-    )?;
-    let worklets_xcfw = extract_optional_core_prebuild(
-        &core_pkg,
-        frameworks_dir,
-        flavor,
-        &core_ver,
-        "ExpoModulesWorklets",
-    )?;
+    let (core_xcfw, worklets_xcfw) =
+        extract_expo_core_prebuilds(&core_pkg, frameworks_dir, flavor, output_format)?;
 
     let Ok(jsi_pkg) =
         resolve_node_package_root(tc.node_bin, &core_pkg, "expo-modules-jsi/package.json").or_else(
@@ -1285,8 +1352,18 @@ fn build_and_verify_expo_core(
             .is_file()
     {
         compile_expo_jsi_xcframework(
-            build_root, &jsi_pkg, &jsi_xcfw, rn_root, rn_minor, base_fw, bridge, tc, config,
-            target, env,
+            build_root,
+            &jsi_pkg,
+            &jsi_xcfw,
+            rn_root,
+            rn_minor,
+            base_fw,
+            bridge,
+            tc,
+            config,
+            output_format,
+            target,
+            env,
         )?;
     }
 
@@ -1408,6 +1485,7 @@ fn compile_expo_jsi_xcframework(
     bridge: &xdev_core::overlay::ReactHeaderBridge,
     tc: ExpoToolchain<'_>,
     config: BuildConfiguration,
+    output_format: OutputFormat,
     target: LinuxBuildTarget,
     env: &EnvSnapshot,
 ) -> Result<(), XdevError> {
@@ -1442,7 +1520,7 @@ fn compile_expo_jsi_xcframework(
         target,
     )?;
 
-    run_expo_jsi_swiftbuild(build_root, &pkg_dir, tc, config, target, env)?;
+    run_expo_jsi_swiftbuild(build_root, &pkg_dir, tc, config, output_format, target, env)?;
 
     relink_expo_jsi_dylib(&pkg_dir, &products_dir, tc.sdk, target)?;
     package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw, target)
@@ -1453,6 +1531,7 @@ fn run_expo_jsi_swiftbuild(
     pkg_dir: &SafeOutputRoot,
     tc: ExpoToolchain<'_>,
     config: BuildConfiguration,
+    output_format: OutputFormat,
     target: LinuxBuildTarget,
     env: &EnvSnapshot,
 ) -> Result<(), XdevError> {
@@ -1475,7 +1554,10 @@ fn run_expo_jsi_swiftbuild(
     let stamp_input = format!("{combined_path}\0{extra_platforms_str}");
     let stamp = compute_xcbuilddata_stamp(&stamp_input, cfg, Some(target.triple()));
     invalidate_stale_xcbuilddata(pkg_dir.path(), &stamp)?;
-    let res = run_checked_cmd(
+    let label = (output_format == OutputFormat::Human)
+        .then(|| format!("swift build ExpoModulesJSI ({cfg}, {})", target.triple()));
+    let mut stderr = std::io::stderr();
+    let res = run_checked_cmd_with_progress(
         tc.swift_bin,
         &[
             "build",
@@ -1493,6 +1575,9 @@ fn run_expo_jsi_swiftbuild(
             ("PATH", &combined_path),
             ("XCODE_EXTRA_PLATFORM_FOLDERS", extra_platforms_str.as_ref()),
         ],
+        label.as_deref(),
+        std::time::Duration::from_secs(15),
+        &mut stderr,
     );
     match res {
         Ok(()) => record_xcbuilddata_stamp(pkg_dir.path(), &stamp),
@@ -2327,7 +2412,7 @@ mod tests {
     #[cfg(unix)]
     use tempfile::TempDir;
     #[cfg(unix)]
-    use xdev_core::model::{BuildCachePolicy, DEFAULT_METRO_PORT, OutputFormat, RebundlePolicy};
+    use xdev_core::model::{BuildCachePolicy, DEFAULT_METRO_PORT, RebundlePolicy};
 
     use super::*;
     use crate::build_common::resolve_linux_build_target as resolve_expo_build_target;

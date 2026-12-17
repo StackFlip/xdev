@@ -29,7 +29,8 @@ use crate::bare_rn::run_linux_bare_rn_build;
 use crate::build_common::{copy_app_bundle_to, resolve_build_root, resolve_shared_cache_dir};
 use crate::expo_build::run_linux_expo_build;
 use crate::nitro_ui::run_linux_nitro_ui_build;
-use crate::toolchain::{EnvSnapshot, ToolchainProbe};
+use crate::nitro_ui::shell_single_quote;
+use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
 
 /// Maximum number of concurrent test shards accepted by [`run_sharded_tests`].
 pub const TEST_SHARDS_MAX: usize = 32;
@@ -134,7 +135,8 @@ pub fn run_release_build(
     let (pkg, validation) = package_release(&bundle_to_pack, &ipa_path, options)?;
 
     if options.upload {
-        invoke_xtoolbox_upload(&ipa_path, env, remote_env)?;
+        invoke_xtoolbox_upload(&pkg.ipa_path, env, remote_env, options.output_format)
+            .map_err(|err| annotate_upload_failure_with_ipa(&err, &pkg.ipa_path))?;
     }
 
     let resolved_bundle_id = validation
@@ -440,10 +442,43 @@ pub fn resolve_xtoolbox_bin(env: &EnvSnapshot, remote_env: &RemoteCacheEnv) -> O
     None
 }
 
+/// Formats a copy-paste-safe manual `xtoolbox upload <ipa-path>` retry command.
+#[must_use]
+pub fn format_xtoolbox_upload_command(ipa_path: &Path) -> String {
+    let raw = ipa_path.to_string_lossy();
+    let shell_safe = !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'));
+    let arg = if shell_safe {
+        raw.into_owned()
+    } else {
+        shell_single_quote(&raw)
+    };
+    format!("xtoolbox upload {arg}")
+}
+
+fn annotate_upload_failure_with_ipa(err: &XdevError, ipa_path: &Path) -> XdevError {
+    let retry_cmd = format_xtoolbox_upload_command(ipa_path);
+    let message = format!(
+        "{}; completed IPA preserved at {}",
+        err.message(),
+        ipa_path.display()
+    );
+    let hint = match err.hint() {
+        Some(existing) if !existing.is_empty() => {
+            format!("retry upload with `{retry_cmd}`; {existing}")
+        }
+        _ => format!("retry upload with `{retry_cmd}`"),
+    };
+    XdevError::new(err.code(), message).with_hint(hint)
+}
+
 fn invoke_xtoolbox_upload(
     ipa_path: &Path,
     env: &EnvSnapshot,
     remote_env: &RemoteCacheEnv,
+    output_format: OutputFormat,
 ) -> Result<(), XdevError> {
     let xtoolbox_bin = resolve_xtoolbox_bin(env, remote_env).ok_or_else(|| {
         XdevError::new(
@@ -456,9 +491,12 @@ fn invoke_xtoolbox_upload(
     cmd.arg("upload")
         .arg(ipa_path)
         .env_remove("XDEV_REMOTE_CACHE_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdin(Stdio::null());
+    if output_format == OutputFormat::Human {
+        cmd.stdout(child_stderr_stdio()).stderr(Stdio::inherit());
+    } else {
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     if let Some(home) = &env.xtoolbox_home {
         cmd.env("XTOOLBOX_HOME", home);
     }
@@ -1504,5 +1542,28 @@ mod tests {
         let _socket = std::os::unix::net::UnixListener::bind(app.join("socket")).unwrap();
         assert!(prepare_bundle_with_profile(&app, Some(&profile), &build).is_err());
         assert_eq!(fs::read_dir(&build).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn annotate_upload_failure_preserves_ipa_path_and_formats_retry_command() {
+        let plain = Path::new("/tmp/release/Demo.ipa");
+        assert_eq!(
+            format_xtoolbox_upload_command(plain),
+            "xtoolbox upload /tmp/release/Demo.ipa"
+        );
+        let spaced = Path::new("/tmp/my app/Demo.ipa");
+        assert_eq!(
+            format_xtoolbox_upload_command(spaced),
+            "xtoolbox upload '/tmp/my app/Demo.ipa'"
+        );
+        let base = XdevError::new(ErrorCode::IoError, "xtoolbox upload failed (status 1)");
+        let annotated = annotate_upload_failure_with_ipa(&base, plain);
+        assert!(annotated.message().contains("upload failed"));
+        assert!(annotated.message().contains("/tmp/release/Demo.ipa"));
+        assert!(
+            annotated
+                .hint()
+                .is_some_and(|h| h.contains("xtoolbox upload /tmp/release/Demo.ipa"))
+        );
     }
 }

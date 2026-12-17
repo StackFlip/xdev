@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod automation;
 pub mod bare_rn;
 pub mod build_common;
+pub mod cache;
 pub mod darwin_tools;
 pub mod debug;
 pub mod dev_client;

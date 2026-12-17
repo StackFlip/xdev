@@ -928,7 +928,7 @@ USAGE:\n\
   xdev pods <install|plan> [dir] [--json]\n\
   xdev debug <lldb|tailnet|symbolicate|inspector|profile|network|no-xcode> [options]\n\
   xdev build [dir] [--release] [--app-bundle <path>] [--output <ipa>] [--export-method app-store|ad-hoc|development] [--profile <path>] [--upload] [--no-verify] [--dry-run] [--json]\n\
-  xdev cache <status|pull|push> [--triple <t>] [--swift <v>] [--fingerprint <fp>] [--json]\n\
+  xdev cache <status|pull|push|du|clean> [--project <dir>] [--all] [--triple <t>] [--swift <v>] [--fingerprint <fp>] [--json]\n\
   xdev ci init [--output <path>] [--shards <n>] [--remote-cache] [--json]\n\
   xdev schema [--format unified|mcp|gpui] [--json]\n\
   xdev rpc serve [--socket <path>] [--max-requests <n>] [--json]\n\
@@ -1209,6 +1209,40 @@ mod tests {
             parse_command(&args(&["doctor", "a", "b"]), Path::new("/w"))
                 .unwrap_err()
                 .code(),
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn parses_cache_du_and_clean_options_and_rejects_conflicting_flags() {
+        let Command::Cache(du_opts) =
+            parse_command(&args(&["cache", "du", "--json"]), Path::new("/w")).unwrap()
+        else {
+            panic!("expected Cache Du");
+        };
+        assert_eq!(du_opts.action, CacheAction::Du { project_dir: None });
+        assert_eq!(du_opts.output_format, OutputFormat::Json);
+
+        let Command::Cache(clean_all) =
+            parse_command(&args(&["cache", "clean", "--all"]), Path::new("/w")).unwrap()
+        else {
+            panic!("expected Cache Clean");
+        };
+        assert_eq!(
+            clean_all.action,
+            CacheAction::Clean {
+                project_dir: None,
+                all: true,
+            }
+        );
+
+        assert_eq!(
+            parse_command(
+                &args(&["cache", "clean", "--all", "--project", "/tmp/a"]),
+                Path::new("/w")
+            )
+            .unwrap_err()
+            .code(),
             ErrorCode::InvalidArgument
         );
     }

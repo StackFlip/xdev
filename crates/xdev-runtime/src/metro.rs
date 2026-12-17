@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::{
-    BundleMode, BundlerPolicy, CacheResetPolicy, HostPlatform, MetroHostMode, MinifyPolicy,
-    NetworkMode, OutputFormat, ProjectKind, RunIosOptions, StartOptions, StartPlatforms,
-    StartRuntimeTarget, TransportScheme,
+    BuildConfiguration, BundleMode, BundlerPolicy, CacheResetPolicy, DeviceSelector, HostPlatform,
+    InstallPolicy, MetroHostMode, MinifyPolicy, NetworkMode, OutputFormat, ProjectKind,
+    RunIosOptions, StartOptions, StartPlatforms, StartRuntimeTarget, TransportScheme,
 };
 
 use crate::build_common::{discover_ios_app_target, find_file_in_ancestor_node_modules};
@@ -475,14 +475,151 @@ pub fn build_linux_start_plan(
     plan_linux_dev_server(kind, options, node_bin, bun_bin, &advertise_host)
 }
 
-/// Ensures a Metro/NitroUI dev server is listening and serving `/status` before app launch.
-///
-/// Returns `Ok(None)` when Metro (or another server) is already listening on `options.port`,
-/// or `Ok(Some(server))` when a new background dev server was started and verified ready.
+/// Structured Metro dev-server readiness surfaced in `--json` build reports.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MetroReadinessInfo {
+    /// JS bundle delivery mode (`"embedded"` or `"metro"`).
+    pub js_bundle_mode: String,
+    /// `true` when a compatible Metro `/status` listener was verified ready.
+    pub metro_ready: bool,
+    /// Readiness status (`"ready"`, `"embedded"`, `"skipped_no_install"`, `"listening_other"`, or `"not_listening"`).
+    pub metro_status: String,
+    /// Target Metro port when JS bundle embedding is skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metro_port: Option<u16>,
+}
+
+/// Returns `true` when `kind` + `options` skips embedding the JS bundle and will install/launch
+/// onto a simulator or USB device requiring a live compatible Metro server.
+#[must_use]
+pub const fn requires_verified_metro(kind: ProjectKind, options: &RunIosOptions) -> bool {
+    matches!(kind, ProjectKind::Expo | ProjectKind::BareReactNative)
+        && matches!(options.configuration, BuildConfiguration::Debug)
+        && matches!(options.install, InstallPolicy::Install)
+        && matches!(options.bundler, BundlerPolicy::Start)
+        && !matches!(options.device, DeviceSelector::GenericBuildOnly)
+}
+
+/// Computes [`MetroReadinessInfo`] for an Expo or Bare React Native build report.
+#[must_use]
+pub fn inspect_metro_readiness(
+    options: &RunIosOptions,
+    embed_js_bundle: bool,
+    should_install: bool,
+) -> MetroReadinessInfo {
+    if embed_js_bundle {
+        return MetroReadinessInfo {
+            js_bundle_mode: "embedded".to_owned(),
+            metro_ready: false,
+            metro_status: "embedded".to_owned(),
+            metro_port: None,
+        };
+    }
+    match probe_metro_status(options.port, Duration::from_millis(150)) {
+        MetroStatusProbe::Ready => MetroReadinessInfo {
+            js_bundle_mode: "metro".to_owned(),
+            metro_ready: true,
+            metro_status: "ready".to_owned(),
+            metro_port: Some(options.port),
+        },
+        MetroStatusProbe::ListeningOther(_) => MetroReadinessInfo {
+            js_bundle_mode: "metro".to_owned(),
+            metro_ready: false,
+            metro_status: if should_install {
+                "listening_other".to_owned()
+            } else {
+                "skipped_no_install".to_owned()
+            },
+            metro_port: Some(options.port),
+        },
+        MetroStatusProbe::NotListening => MetroReadinessInfo {
+            js_bundle_mode: "metro".to_owned(),
+            metro_ready: false,
+            metro_status: if should_install {
+                "not_listening".to_owned()
+            } else {
+                "skipped_no_install".to_owned()
+            },
+            metro_port: Some(options.port),
+        },
+    }
+}
+
+fn incompatible_metro_port_error(port: u16, status: &str) -> XdevError {
+    XdevError::new(
+        ErrorCode::InvalidArgument,
+        format!(
+            "port {port} is already in use ({status}) instead of a compatible Metro dev server while JS bundle embedding is skipped"
+        ),
+    )
+    .with_hint(format!(
+        "stop the conflicting process or run `xdev start --port {port}`, or pass `--no-bundler` to embed an offline JS bundle"
+    ))
+}
+
+/// Verifies that a compatible Metro dev server (`/status` -> `packager-status:running`) is
+/// listening on `port` when JS bundle embedding is skipped without Metro auto-start.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if planning, spawning, or readiness polling fails.
+/// Returns [`XdevError`] naming `xdev start --port <port>` and `--no-bundler` if nothing or a
+/// non-Metro listener answers on `port`.
+pub fn verify_live_metro_ready(port: u16) -> Result<(), XdevError> {
+    match probe_metro_status(port, Duration::from_millis(150)) {
+        MetroStatusProbe::Ready => Ok(()),
+        MetroStatusProbe::NotListening => Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "no compatible Metro dev server is running on port {port} while JS bundle embedding is skipped"
+            ),
+        )
+        .with_hint(format!(
+            "start Metro first (`xdev start --port {port}`), or pass `--no-bundler` to embed an offline JS bundle"
+        ))),
+        MetroStatusProbe::ListeningOther(status) => Err(incompatible_metro_port_error(port, &status)),
+    }
+}
+
+/// Pre-build Metro gate invoked by `xdev run:ios` before launching multi-minute native builds.
+///
+/// - When [`requires_verified_metro`] is `false` (for example Release, `--no-bundler`,
+///   `--no-install`, `--device generic`, or non-Metro projects), returns `Ok(())`.
+/// - Under `--json` (auto-start disabled), requires a live compatible Metro server right now.
+/// - Under Human output (auto-start allowed), rejects an incompatible listener on `options.port`
+///   early so users do not build for minutes only to fail before launch.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] naming `xdev start --port <port>` and `--no-bundler` when Metro
+/// prerequisites are violated.
+pub fn ensure_metro_before_build(
+    kind: ProjectKind,
+    options: &RunIosOptions,
+) -> Result<(), XdevError> {
+    if !requires_verified_metro(kind, options) {
+        return Ok(());
+    }
+    if options.output_format == OutputFormat::Json {
+        return verify_live_metro_ready(options.port);
+    }
+    if let MetroStatusProbe::ListeningOther(status) =
+        probe_metro_status(options.port, Duration::from_millis(150))
+    {
+        return Err(incompatible_metro_port_error(options.port, &status));
+    }
+    Ok(())
+}
+
+/// Ensures a Metro/NitroUI dev server is listening and serving `/status` before app launch.
+///
+/// Returns `Ok(None)` when a compatible Metro dev server (or `NitroUi` listener) is already
+/// listening on `options.port`, or `Ok(Some(server))` when a new background dev server was
+/// started and verified ready.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if planning, spawning, readiness polling fails, or `options.port` is held
+/// by an incompatible listener.
 #[expect(
     clippy::too_many_arguments,
     reason = "coordinates dev server probe, spawn, readiness poll, and Bonjour advertisement"
@@ -510,12 +647,7 @@ pub fn ensure_dev_server_ready_before_launch(
         }
         MetroStatusProbe::ListeningOther(_) if kind == ProjectKind::NitroUi => return Ok(None),
         MetroStatusProbe::ListeningOther(status) => {
-            drop(writeln!(
-                stderr,
-                "warning: port {} already in use ({status}); skipping Metro auto-start",
-                options.port
-            ));
-            return Ok(None);
+            return Err(incompatible_metro_port_error(options.port, &status));
         }
         MetroStatusProbe::NotListening => {}
     }
@@ -624,9 +756,8 @@ fn dev_shim_device_hint_from_run_ios(options: &RunIosOptions) -> String {
         return "simulator".to_owned();
     }
     match &options.device {
-        xdev_core::model::DeviceSelector::Named(name) => name.clone(),
-        xdev_core::model::DeviceSelector::Auto
-        | xdev_core::model::DeviceSelector::GenericBuildOnly => "auto".to_owned(),
+        DeviceSelector::Named(name) => name.clone(),
+        DeviceSelector::Auto | DeviceSelector::GenericBuildOnly => "auto".to_owned(),
     }
 }
 
@@ -2140,5 +2271,113 @@ mod tests {
             resolve_node_cli_script(missing_dir, "react-native/cli.js"),
             missing_dir.join("node_modules/react-native/cli.js")
         );
+    }
+
+    fn spawn_http_status_mock(
+        body: &'static [u8],
+    ) -> (
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_srv = std::sync::Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let server = thread::spawn(move || {
+            while !stop_srv.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        drop(stream.write_all(resp.as_bytes()));
+                        drop(stream.write_all(body));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, stop, server)
+    }
+
+    #[test]
+    fn requires_verified_metro_enforces_compatible_listener_and_allows_no_bundler() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let probe = test_probe_with_socket(dir.path().join("sock"));
+        let env = EnvSnapshot::default();
+        let (port, stop, server) = spawn_http_status_mock(b"other-http");
+
+        let mut opts = RunIosOptions {
+            project_dir: dir.path().to_path_buf(),
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: xdev_core::model::BuildCachePolicy::Reuse,
+            install: InstallPolicy::Install,
+            bundler: BundlerPolicy::Start,
+            rebundle: xdev_core::model::RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: OutputFormat::Json,
+        };
+        let err = ensure_metro_before_build(ProjectKind::Expo, &opts).unwrap_err();
+        assert!(err.message().contains(&port.to_string()), "{err}");
+        assert!(
+            err.hint()
+                .is_some_and(|h| h.contains(&format!("xdev start --port {port}"))
+                    && h.contains("--no-bundler")),
+            "{err}"
+        );
+
+        let mut human_opts = opts.clone();
+        human_opts.output_format = OutputFormat::Human;
+        let launch_err = ensure_dev_server_ready_before_launch(
+            ProjectKind::BareReactNative,
+            &human_opts,
+            false,
+            None,
+            &probe,
+            &env,
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+        assert!(
+            launch_err
+                .hint()
+                .is_some_and(|h| h.contains("--no-bundler"))
+        );
+
+        assert!(
+            ensure_dev_server_ready_before_launch(
+                ProjectKind::NitroUi,
+                &human_opts,
+                false,
+                None,
+                &probe,
+                &env,
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        opts.bundler = BundlerPolicy::Skip;
+        assert!(ensure_metro_before_build(ProjectKind::Expo, &opts).is_ok());
+
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        server.join().unwrap();
     }
 }

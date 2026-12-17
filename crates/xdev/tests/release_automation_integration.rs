@@ -915,3 +915,109 @@ fn failed_upload_does_not_echo_child_credentials() {
     assert!(!json.to_string().contains("opaque"));
     assert_eq!(out.stderr, b"");
 }
+
+#[test]
+fn human_upload_forwards_live_stderr_and_failure_keeps_ipa_and_retry_cmd() {
+    let dir = TempDir::new().unwrap();
+    let app = create_valid_app_bundle(dir.path(), "Demo").unwrap();
+    fs::write(app.join("embedded.mobileprovision"), b"profile").unwrap();
+    let ipa_out = dir.path().join("dist/Demo.ipa");
+    let tool = dir.path().join("xtoolbox");
+    fs::write(
+        &tool,
+        "#!/bin/sh\necho 'uploading Demo.ipa 50%...' >&2\necho 'simulated network drop' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(xdev_bin())
+        .args(["build", "--release", "--app-bundle"])
+        .arg(&app)
+        .args(["--output"])
+        .arg(&ipa_out)
+        .args(["--upload"])
+        .env_clear()
+        .env("PATH", dir.path())
+        .env("HOME", dir.path())
+        .env("XTOOLBOX_BIN", &tool)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(ipa_out.is_file(), "completed IPA should remain on disk");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("uploading Demo.ipa 50%..."), "{stderr}");
+    assert!(stderr.contains(&ipa_out.display().to_string()), "{stderr}");
+    assert!(
+        stderr.contains(&format!("xtoolbox upload {}", ipa_out.display())),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn cache_du_and_clean_cli_report_breakdown_and_reclaim_unlocked_entries() {
+    let dir = TempDir::new().unwrap();
+    let proj = dir.path().join("my-app");
+    fs::create_dir_all(&proj).unwrap();
+    let cache_dir = dir.path().join("cache-xdev");
+    fs::create_dir_all(cache_dir.join("frameworks")).unwrap();
+    fs::write(cache_dir.join("frameworks/Hermes.bin"), vec![1u8; 2048]).unwrap();
+    let env_snap = xdev_runtime::toolchain::EnvSnapshot {
+        xdev_cache_dir: Some(cache_dir.clone()),
+        ..xdev_runtime::toolchain::EnvSnapshot::default()
+    };
+    let build_dir = xdev_runtime::build_common::resolve_build_root(&proj, &env_snap);
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::write(build_dir.join("blob.o"), vec![2u8; 1024]).unwrap();
+
+    let du_human = Command::new(xdev_bin())
+        .args(["cache", "du"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDEV_CACHE_DIR", &cache_dir)
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(du_human.status.success());
+    let du_text = String::from_utf8(du_human.stdout).unwrap();
+    assert!(du_text.contains("shared xcframeworks"), "{du_text}");
+    assert!(du_text.contains("total xdev cache:"), "{du_text}");
+
+    let du_json = Command::new(xdev_bin())
+        .args(["cache", "du", "--json"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDEV_CACHE_DIR", &cache_dir)
+        .current_dir(&proj)
+        .output()
+        .unwrap();
+    assert!(du_json.status.success());
+    assert_eq!(du_json.stderr, [] as [u8; 0]);
+    let du_val: serde_json::Value = serde_json::from_slice(&du_json.stdout).unwrap();
+    assert_eq!(du_val["xdev_total_bytes"], 3072);
+
+    let clean_proj = Command::new(xdev_bin())
+        .args(["cache", "clean", "--project"])
+        .arg(&proj)
+        .arg("--json")
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDEV_CACHE_DIR", &cache_dir)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(clean_proj.status.success());
+    assert!(!build_dir.exists());
+    assert!(cache_dir.join("frameworks/Hermes.bin").is_file());
+
+    let clean_all = Command::new(xdev_bin())
+        .args(["cache", "clean", "--all", "--json"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDEV_CACHE_DIR", &cache_dir)
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(clean_all.status.success());
+    assert_eq!(clean_all.stderr, [] as [u8; 0]);
+    assert!(!cache_dir.join("frameworks").exists());
+}

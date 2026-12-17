@@ -16,15 +16,17 @@ use std::time::Duration;
 
 use serde_json::json;
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::model::{DEFAULT_METRO_PORT, DeviceSelector, HostPlatform};
+use xdev_core::model::{DEFAULT_METRO_PORT, DeviceSelector, HostPlatform, OutputFormat};
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::encode_xml_plist;
 use xdev_core::simctl::{
-    SimArch, SimctlExitClass, args_launch, args_terminate, resolve_sim_device,
+    SimArch, SimFullInventory, SimctlExitClass, args_launch, args_terminate,
+    parse_simctl_inventory_json, resolve_sim_device,
 };
 
 use crate::build_common::{
-    UsbLaunchOutcome, prepend_swift_path, probe_usb_devices_best_effort,
+    UsbLaunchOutcome, emit_selected_simulator, emit_selected_usb, format_unmatched_device_error,
+    format_unmatched_device_simctl_failed_error, prepend_swift_path, probe_usb_devices_best_effort,
     resolve_xtool_bundle_identifier, run_xtool_install, try_xtool_launch_quiet, validate_app_name,
 };
 use crate::nitro_ui::{shell_single_quote, write_executable_shim};
@@ -535,6 +537,50 @@ fn run_simctl_list(
     run_simctl_list_with_usb(args, ctx, clean_env, &usb_devices, stdout, stderr)
 }
 
+enum SimctlListQueryError {
+    Failed(XdevError),
+    NoAvailableIphone {
+        output: Box<std::process::Output>,
+        inventory: Option<Box<SimFullInventory>>,
+    },
+}
+
+fn try_query_simctl_list(
+    args: &[String],
+    clean_env: &EnvSnapshot,
+) -> Result<(std::process::Output, Option<SimFullInventory>), SimctlListQueryError> {
+    let backend = SimctlBackend::discover(HostPlatform::Linux, clean_env)
+        .map_err(SimctlListQueryError::Failed)?;
+    let out =
+        exec_simctl_backend(&backend, args, clean_env).map_err(SimctlListQueryError::Failed)?;
+    if !out.status.success() {
+        let stderr_text = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr_text.trim();
+        let msg = if detail.is_empty() {
+            format!("simctl list exited with status {:?}", out.status.code())
+        } else {
+            format!("simctl list failed: {detail}")
+        };
+        return Err(SimctlListQueryError::Failed(XdevError::new(
+            ErrorCode::IoError,
+            msg,
+        )));
+    }
+    let is_json = args.iter().any(|a| a == "--json");
+    let inventory = if is_json {
+        parse_simctl_inventory_json(&out.stdout).ok()
+    } else {
+        None
+    };
+    if is_json && !has_available_iphone(&out.stdout) {
+        return Err(SimctlListQueryError::NoAvailableIphone {
+            output: Box::new(out),
+            inventory: inventory.map(Box::new),
+        });
+    }
+    Ok((out, inventory))
+}
+
 fn run_simctl_list_with_usb(
     args: &[String],
     ctx: &NitroShimRunContext<'_>,
@@ -550,39 +596,154 @@ fn run_simctl_list_with_usb(
         .map_or("auto", str::trim);
     let hint_lower = hint.to_ascii_lowercase();
     let force_simulator = hint_lower == "simulator";
-    if !force_simulator
-        && hint_lower != "auto"
-        && !hint.is_empty()
-        && let Some(usb) = find_matching_usb(usb_devices, hint)
-    {
+    let is_explicit_hint = !force_simulator && hint_lower != "auto" && !hint.is_empty();
+    if is_explicit_hint && let Some(usb) = find_matching_usb(usb_devices, hint) {
+        emit_selected_usb(OutputFormat::Human, &usb.udid, stderr);
         return write_synthetic_usb_list(&usb.udid, stdout);
     }
 
-    if let Ok(backend) = SimctlBackend::discover(HostPlatform::Linux, clean_env)
-        && let Ok(out) = exec_simctl_backend(&backend, args, clean_env)
-        && out.status.success()
-        && (!args.iter().any(|a| a == "--json") || has_available_iphone(&out.stdout))
-    {
-        return forward_process_output(&out, stdout, stderr);
+    let query_result = try_query_simctl_list(args, clean_env);
+    if is_explicit_hint {
+        return finish_explicit_simctl_list(hint, query_result, usb_devices, stdout, stderr);
     }
-
     if force_simulator {
-        drop(writeln!(
-            stderr,
-            "no available iPhone simulator found for '--simulator' (run 'xdev sim list')"
-        ));
-        return 1;
+        return finish_forced_simulator_list(query_result, stdout, stderr);
     }
+    finish_auto_simctl_list(query_result, usb_devices, stdout, stderr)
+}
 
-    if let Some(usb) = usb_devices.first() {
-        return write_synthetic_usb_list(&usb.udid, stdout);
+fn finish_explicit_simctl_list(
+    hint: &str,
+    query_result: Result<(std::process::Output, Option<SimFullInventory>), SimctlListQueryError>,
+    usb_devices: &[UsbDevice],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match query_result {
+        Ok((out, Some(inv))) => {
+            match resolve_sim_device(&inv, &DeviceSelector::Named(hint.to_owned()), None, None) {
+                Ok(resolved) => {
+                    emit_selected_simulator(OutputFormat::Human, &resolved, stderr);
+                    forward_process_output(&out, stdout, stderr)
+                }
+                Err(err) => {
+                    let full = format_unmatched_device_error(hint, &err, Some(&inv), usb_devices);
+                    drop(writeln!(stderr, "{full}"));
+                    1
+                }
+            }
+        }
+        Err(SimctlListQueryError::NoAvailableIphone {
+            output: out,
+            inventory: Some(inv),
+        }) => {
+            match resolve_sim_device(
+                inv.as_ref(),
+                &DeviceSelector::Named(hint.to_owned()),
+                None,
+                None,
+            ) {
+                Ok(resolved) => {
+                    emit_selected_simulator(OutputFormat::Human, &resolved, stderr);
+                    forward_process_output(&out, stdout, stderr)
+                }
+                Err(err) => {
+                    let full =
+                        format_unmatched_device_error(hint, &err, Some(inv.as_ref()), usb_devices);
+                    drop(writeln!(stderr, "{full}"));
+                    1
+                }
+            }
+        }
+        Ok((out, None)) => forward_process_output(&out, stdout, stderr),
+        Err(SimctlListQueryError::NoAvailableIphone {
+            inventory: None, ..
+        }) => {
+            let err = XdevError::new(
+                ErrorCode::ProjectNotFound,
+                format!("simulator device not found: `{hint}`"),
+            );
+            let full = format_unmatched_device_error(hint, &err, None, usb_devices);
+            drop(writeln!(stderr, "{full}"));
+            1
+        }
+        Err(SimctlListQueryError::Failed(err)) => {
+            let full = format_unmatched_device_simctl_failed_error(hint, &err, usb_devices);
+            drop(writeln!(stderr, "{full}"));
+            1
+        }
     }
+}
 
-    drop(writeln!(
-        stderr,
-        "no available iOS simulator or connected USB iOS device found (run 'xdev devices' or 'xdev sim list')"
-    ));
-    1
+fn finish_forced_simulator_list(
+    query_result: Result<(std::process::Output, Option<SimFullInventory>), SimctlListQueryError>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match query_result {
+        Ok((out, inventory)) => {
+            if let Some(inv) = inventory.as_ref()
+                && let Ok(resolved) = resolve_sim_device(inv, &DeviceSelector::Auto, None, None)
+            {
+                emit_selected_simulator(OutputFormat::Human, &resolved, stderr);
+            }
+            forward_process_output(&out, stdout, stderr)
+        }
+        Err(SimctlListQueryError::Failed(err)) => {
+            drop(writeln!(
+                stderr,
+                "no available iPhone simulator found for '--simulator' ({err}; run 'xdev sim list')"
+            ));
+            1
+        }
+        Err(SimctlListQueryError::NoAvailableIphone { .. }) => {
+            drop(writeln!(
+                stderr,
+                "no available iPhone simulator found for '--simulator' (run 'xdev sim list')"
+            ));
+            1
+        }
+    }
+}
+
+fn finish_auto_simctl_list(
+    query_result: Result<(std::process::Output, Option<SimFullInventory>), SimctlListQueryError>,
+    usb_devices: &[UsbDevice],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match query_result {
+        Ok((out, inventory)) => {
+            if let Some(inv) = inventory.as_ref()
+                && let Ok(resolved) = resolve_sim_device(inv, &DeviceSelector::Auto, None, None)
+            {
+                emit_selected_simulator(OutputFormat::Human, &resolved, stderr);
+            }
+            forward_process_output(&out, stdout, stderr)
+        }
+        Err(err) => {
+            if let SimctlListQueryError::Failed(sim_err) = &err {
+                let tail = if usb_devices.is_empty() {
+                    ""
+                } else {
+                    "; falling back to USB device discovery"
+                };
+                drop(writeln!(
+                    stderr,
+                    "warning: simulator lookup via simctl failed ({sim_err}){tail}"
+                ));
+            }
+            if let Some(usb) = usb_devices.first() {
+                emit_selected_usb(OutputFormat::Human, &usb.udid, stderr);
+                return write_synthetic_usb_list(&usb.udid, stdout);
+            }
+            drop(writeln!(
+                stderr,
+                "no available iOS simulator or connected USB iOS device found (run 'xdev devices' or 'xdev sim list')"
+            ));
+            1
+        }
+    }
 }
 
 fn find_matching_usb<'a>(devices: &'a [UsbDevice], hint: &str) -> Option<&'a UsbDevice> {
@@ -2060,5 +2221,123 @@ mod tests {
         assert_eq!(buf, b"\n\n\n");
         let mut fail = FailPipe;
         assert_eq!(stream_log_heartbeat(&mut fail, Duration::ZERO, None), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simctl_list_fails_fast_on_unmatched_explicit_hint() {
+        let dir = TempDir::new().unwrap();
+        let (clean, usb, list_args) = simctl_list_fixture(dir.path());
+        let no_sim_env = EnvSnapshot {
+            path: String::new(),
+            xtoolbox_simctl: None,
+            ..clean.clone()
+        };
+
+        let bad_hint_env = NitroShimEnv {
+            device_hint: Some("NonExistentPhone".to_owned()),
+            ..NitroShimEnv::default()
+        };
+        let mut bad_out = Vec::new();
+        let mut bad_err = Vec::new();
+        let code_bad = run_simctl_list_with_usb(
+            &list_args,
+            &NitroShimRunContext {
+                cwd: dir.path(),
+                env: &clean,
+                shim_env: &bad_hint_env,
+                xdev_exe: None,
+            },
+            &clean,
+            &usb,
+            &mut bad_out,
+            &mut bad_err,
+        );
+        assert_eq!(code_bad, 1);
+        assert_eq!(bad_out, [] as [u8; 0]);
+        let bad_err_s = String::from_utf8(bad_err).unwrap();
+        assert!(bad_err_s.contains("NonExistentPhone"), "{bad_err_s}");
+        assert!(bad_err_s.contains("SIM-UDID-1"), "{bad_err_s}");
+        assert!(bad_err_s.contains("00008132-TESTIPAD"), "{bad_err_s}");
+
+        let mut missing_sim_err = Vec::new();
+        let code_missing_sim = run_simctl_list_with_usb(
+            &list_args,
+            &NitroShimRunContext {
+                cwd: dir.path(),
+                env: &no_sim_env,
+                shim_env: &bad_hint_env,
+                xdev_exe: None,
+            },
+            &no_sim_env,
+            &usb,
+            &mut Vec::new(),
+            &mut missing_sim_err,
+        );
+        assert_eq!(code_missing_sim, 1);
+        let missing_err_s = String::from_utf8(missing_sim_err).unwrap();
+        assert!(
+            missing_err_s.contains("00008132-TESTIPAD"),
+            "{missing_err_s}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn simctl_list_warns_on_auto_simctl_failure_and_logs_selected_target() {
+        let dir = TempDir::new().unwrap();
+        let (clean, usb, list_args) = simctl_list_fixture(dir.path());
+        let no_sim_env = EnvSnapshot {
+            path: String::new(),
+            xtoolbox_simctl: None,
+            ..clean.clone()
+        };
+        let auto_shim = NitroShimEnv {
+            device_hint: Some("auto".to_owned()),
+            ..NitroShimEnv::default()
+        };
+        let mut warn_err = Vec::new();
+        let mut warn_out = Vec::new();
+        let code_auto = run_simctl_list_with_usb(
+            &list_args,
+            &NitroShimRunContext {
+                cwd: dir.path(),
+                env: &no_sim_env,
+                shim_env: &auto_shim,
+                xdev_exe: None,
+            },
+            &no_sim_env,
+            &usb,
+            &mut warn_out,
+            &mut warn_err,
+        );
+        assert_eq!(code_auto, 0);
+        let warn_s = String::from_utf8(warn_err).unwrap();
+        assert!(warn_s.contains("warning:"), "{warn_s}");
+        assert!(
+            warn_s.contains("Using USB device 00008132-TESTIPAD"),
+            "{warn_s}"
+        );
+
+        let mut sim_err = Vec::new();
+        let code_sim = run_simctl_list_with_usb(
+            &list_args,
+            &NitroShimRunContext {
+                cwd: dir.path(),
+                env: &clean,
+                shim_env: &auto_shim,
+                xdev_exe: None,
+            },
+            &clean,
+            &usb,
+            &mut Vec::new(),
+            &mut sim_err,
+        );
+        assert_eq!(code_sim, 0);
+        let sim_s = String::from_utf8(sim_err).unwrap();
+        assert!(
+            sim_s.contains("Using simulator \"iPhone 17e\" (SIM-UDID-1)"),
+            "{sim_s}"
+        );
     }
 }

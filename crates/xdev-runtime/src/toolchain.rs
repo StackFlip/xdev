@@ -231,8 +231,26 @@ impl ToolchainProbe {
 
 /// Shell commands shared by doctor and build diagnostics. Keep user data out of commands.
 pub mod remedy {
-    /// Install the user's extracted release binary in a user-owned directory.
-    pub const XTOOLBOX: &str = r#"printf 'Trusted xtoolbox binary path: ' && IFS= read -r bin && install -Dm755 -- "$bin" "$HOME/.local/bin/xtoolbox" && export PATH="$HOME/.local/bin:$PATH""#;
+    use std::fs::File;
+    use std::io::Read as _;
+
+    /// Linux distribution package-manager family detected from `/etc/os-release`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LinuxDistroFamily {
+        /// Arch Linux and derivatives (`pacman`).
+        Arch,
+        /// Fedora / RHEL / Rocky / `AlmaLinux` (`dnf`).
+        Fedora,
+        /// Debian / Ubuntu / Pop!_OS / Linux Mint (`apt-get`).
+        DebianUbuntu,
+        /// openSUSE / SLES (`zypper`).
+        OpenSuse,
+        /// Unrecognized or non-standard Linux distribution.
+        Unknown,
+    }
+
+    /// Install the user's release binary via the official installer script.
+    pub const XTOOLBOX: &str = "curl -fsSL https://xtoolbox.dev/install.sh | sh";
     /// Swift toolchain including C++ interoperability headers.
     pub const SWIFT: &str = "xtoolbox install swift";
     /// Signing and device deployment tool.
@@ -260,6 +278,123 @@ pub mod remedy {
     pub const RUST: &str = r#"curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env""#;
     /// .NET SDK and iOS workload.
     pub const DOTNET: &str = "mise use --global dotnet@latest && dotnet workload install ios";
+
+    fn classify_distro_token(token: &str) -> Option<LinuxDistroFamily> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "arch" | "archarm" | "manjaro" | "endeavouros" | "cachyos" | "garuda" | "artix" => {
+                Some(LinuxDistroFamily::Arch)
+            }
+            "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "nobara" => {
+                Some(LinuxDistroFamily::Fedora)
+            }
+            "debian" | "ubuntu" | "pop" | "linuxmint" | "elementary" | "kali" | "neon"
+            | "zorin" => Some(LinuxDistroFamily::DebianUbuntu),
+            "opensuse" | "opensuse-tumbleweed" | "opensuse-leap" | "sles" | "suse" => {
+                Some(LinuxDistroFamily::OpenSuse)
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses `/etc/os-release` `ID` and `ID_LIKE` fields into a [`LinuxDistroFamily`].
+    #[must_use]
+    pub fn parse_os_release_distro(contents: &str) -> LinuxDistroFamily {
+        let mut id_val: Option<String> = None;
+        let mut id_like_val: Option<String> = None;
+        for raw_line in contents.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, val)) = line.split_once('=') else {
+                continue;
+            };
+            let cleaned = val
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .to_owned();
+            if key.trim() == "ID" {
+                id_val = Some(cleaned);
+            } else if key.trim() == "ID_LIKE" {
+                id_like_val = Some(cleaned);
+            }
+        }
+        if let Some(id) = id_val.as_deref()
+            && let Some(family) = classify_distro_token(id)
+        {
+            return family;
+        }
+        if let Some(id_like) = id_like_val.as_deref() {
+            for token in id_like.split_whitespace() {
+                if let Some(family) = classify_distro_token(token) {
+                    return family;
+                }
+            }
+        }
+        LinuxDistroFamily::Unknown
+    }
+
+    /// Detects the host Linux distribution family from `/etc/os-release`.
+    #[must_use]
+    pub fn detect_host_distro() -> LinuxDistroFamily {
+        const OS_RELEASE_BYTES_MAX: u64 = 65_536;
+        let Ok(file) = File::open("/etc/os-release") else {
+            return LinuxDistroFamily::Unknown;
+        };
+        let mut contents = String::new();
+        if file
+            .take(OS_RELEASE_BYTES_MAX)
+            .read_to_string(&mut contents)
+            .is_err()
+        {
+            return LinuxDistroFamily::Unknown;
+        }
+        parse_os_release_distro(&contents)
+    }
+
+    /// Returns the distro-appropriate `usbmuxd` install + systemd start command.
+    #[must_use]
+    pub const fn usbmuxd_for_distro(distro: LinuxDistroFamily) -> &'static str {
+        match distro {
+            LinuxDistroFamily::Arch => {
+                "sudo pacman -S --needed usbmuxd && sudo systemctl start usbmuxd"
+            }
+            LinuxDistroFamily::Fedora => "sudo dnf install usbmuxd && sudo systemctl start usbmuxd",
+            LinuxDistroFamily::DebianUbuntu => {
+                "sudo apt-get install usbmuxd && sudo systemctl start usbmuxd"
+            }
+            LinuxDistroFamily::OpenSuse => {
+                "sudo zypper install usbmuxd && sudo systemctl start usbmuxd"
+            }
+            LinuxDistroFamily::Unknown => {
+                "install usbmuxd via your package manager && sudo systemctl start usbmuxd"
+            }
+        }
+    }
+
+    /// Returns the distro-appropriate `ruby` installation command.
+    #[must_use]
+    pub const fn ruby_for_distro(distro: LinuxDistroFamily) -> &'static str {
+        match distro {
+            LinuxDistroFamily::Arch => "sudo pacman -S --needed ruby",
+            LinuxDistroFamily::Fedora => "sudo dnf install ruby",
+            LinuxDistroFamily::DebianUbuntu => "sudo apt-get install ruby",
+            LinuxDistroFamily::OpenSuse => "sudo zypper install ruby",
+            LinuxDistroFamily::Unknown => "install ruby via your package manager",
+        }
+    }
+
+    /// Detects the host Linux distribution and returns the matching `usbmuxd` command.
+    #[must_use]
+    pub fn host_usbmuxd_remedy() -> &'static str {
+        usbmuxd_for_distro(detect_host_distro())
+    }
+
+    /// Detects the host Linux distribution and returns the matching `ruby` command.
+    #[must_use]
+    pub fn host_ruby_remedy() -> &'static str {
+        ruby_for_distro(detect_host_distro())
+    }
 }
 
 /// One missing prerequisite. Optional entries cover additional deployment modes.
@@ -329,7 +464,7 @@ impl DoctorReport {
                 "ruby",
                 report.probe.ruby_bin.is_some(),
                 true,
-                "sudo apt-get install ruby",
+                remedy::host_ruby_remedy(),
             );
         }
         if let Some(project) = project {
@@ -402,7 +537,7 @@ impl DoctorReport {
             "usbmuxd",
             self.probe.usbmuxd_available,
             false,
-            remedy::USBMUXD,
+            remedy::host_usbmuxd_remedy(),
         );
     }
 
@@ -1313,5 +1448,51 @@ mod tests {
         assert!(!executable(&bad));
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(installed_rust_targets(&bad, dir.path()).is_none());
+    }
+
+    #[test]
+    fn distro_remedies_cover_arch_fedora_debian_opensuse_and_non_interactive_xtoolbox() {
+        use remedy::{
+            LinuxDistroFamily, XTOOLBOX, parse_os_release_distro, ruby_for_distro,
+            usbmuxd_for_distro,
+        };
+
+        assert_eq!(XTOOLBOX, "curl -fsSL https://xtoolbox.dev/install.sh | sh");
+        assert_eq!(
+            parse_os_release_distro("ID=arch\nPRETTY_NAME=\"Arch Linux\"\n"),
+            LinuxDistroFamily::Arch
+        );
+        assert_eq!(
+            parse_os_release_distro("ID=cachyos\nID_LIKE=arch\n"),
+            LinuxDistroFamily::Arch
+        );
+        assert_eq!(
+            parse_os_release_distro("ID=\"fedora\"\nVERSION_ID=41\n"),
+            LinuxDistroFamily::Fedora
+        );
+        assert_eq!(
+            parse_os_release_distro("ID=pop\nID_LIKE=\"ubuntu debian\"\n"),
+            LinuxDistroFamily::DebianUbuntu
+        );
+        assert_eq!(
+            parse_os_release_distro("ID=\"opensuse-tumbleweed\"\nID_LIKE=\"opensuse suse\"\n"),
+            LinuxDistroFamily::OpenSuse
+        );
+        assert_eq!(
+            parse_os_release_distro("ID=nixos\n"),
+            LinuxDistroFamily::Unknown
+        );
+
+        assert!(usbmuxd_for_distro(LinuxDistroFamily::Arch).contains("pacman -S --needed usbmuxd"));
+        assert!(ruby_for_distro(LinuxDistroFamily::Arch).contains("pacman -S --needed ruby"));
+        assert!(usbmuxd_for_distro(LinuxDistroFamily::Fedora).contains("dnf install usbmuxd"));
+        assert!(ruby_for_distro(LinuxDistroFamily::Fedora).contains("dnf install ruby"));
+        assert!(
+            usbmuxd_for_distro(LinuxDistroFamily::DebianUbuntu).contains("apt-get install usbmuxd")
+        );
+        assert!(ruby_for_distro(LinuxDistroFamily::DebianUbuntu).contains("apt-get install ruby"));
+        assert!(usbmuxd_for_distro(LinuxDistroFamily::OpenSuse).contains("zypper install usbmuxd"));
+        assert!(ruby_for_distro(LinuxDistroFamily::OpenSuse).contains("zypper install ruby"));
+        assert!(usbmuxd_for_distro(LinuxDistroFamily::Unknown).contains("systemctl start usbmuxd"));
     }
 }

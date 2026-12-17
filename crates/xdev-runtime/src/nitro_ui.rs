@@ -25,11 +25,11 @@ use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 use crate::build_common::{
     BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
     cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
-    configured_subdir, copy_app_bundle_to, finalize_app_bundle_info_plist,
+    configured_subdir, copy_app_bundle_to, emit_build_phase, finalize_app_bundle_info_plist,
     install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
     resolve_default_packager_host_for_target, resolve_linux_build_target, run_checked_cmd,
-    run_xtool_build_for_triple, run_xtool_dev_run, verify_rpath_for_target,
+    run_xtool_build_for_triple_with_output, run_xtool_dev_run, verify_rpath_for_target,
 };
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 
@@ -376,6 +376,7 @@ fn prepare_nitro_build_session<'a>(
 ) -> Result<NitroBuildSession<'a>, XdevError> {
     let (bun_bin, swift_bin, xtool_bin) = require_nitro_tools(probe)?;
     let app_cfg = read_nitro_ui_app_config(&options.project_dir)?;
+    emit_build_phase(options.output_format, "[1/3] Preparing NitroUI project...");
     run_nitro_prepare(&bun_bin, &options.project_dir)?;
     let xcodeproj_path = options.project_dir.join(&app_cfg.ios.project);
     let xcode = resolve_nitro_xcode_metadata(&xcodeproj_path, &app_cfg, options.configuration)?;
@@ -930,17 +931,29 @@ fn compile_and_install_nitro_app(
 ) -> Result<(PathBuf, RpathAuditReport, SimLaunchOutcome), XdevError> {
     reset_generated(wrapper_root, "xtool")?;
     let triple_opt = target.is_simulator().then(|| target.triple());
-    run_xtool_build_for_triple(
+    emit_build_phase(
+        options.output_format,
+        &format!(
+            "[2/3] Compiling NitroUI app via xtool ({})...",
+            target.triple()
+        ),
+    );
+    run_xtool_build_for_triple_with_output(
         xtool_bin,
         wrapper_root.path(),
         swift_path,
         options.configuration,
         triple_opt,
+        options.output_format,
     )?;
     let built_app_path = wrapper_root
         .path()
         .join("xtool")
         .join(format!("{app_name}.app"));
+    emit_build_phase(
+        options.output_format,
+        &format!("[3/3] Verifying Mach-O gates and preparing {app_name}..."),
+    );
     if dev_server_url.is_some() {
         strip_stale_nitro_hbc_in_app(&built_app_path)?;
     }
@@ -1069,6 +1082,11 @@ fn reuse_cached_nitro_build(
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<NitroUiBuildReport, XdevError> {
+    let short_fp = hit.fingerprint.get(..8).unwrap_or(&hit.fingerprint);
+    emit_build_phase(
+        options.output_format,
+        &format!("Reusing cached NitroUI build {} ({short_fp})", hit.app_name),
+    );
     if target.is_simulator() {
         if dev_server_url.is_some() {
             strip_stale_nitro_hbc_in_app(&hit.app_bundle_path)?;
@@ -1742,6 +1760,7 @@ fn stage_nitro_info_plist(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
+    use xdev_core::model::OutputFormat;
 
     use super::*;
 
@@ -1872,7 +1891,7 @@ mod tests {
             simulator: true,
             sim_os: None,
             sim_arch: None,
-            output_format: xdev_core::model::OutputFormat::Json,
+            output_format: OutputFormat::Json,
         };
         let staged = prepare_nitro_runtime_resources(
             &opts,
@@ -2122,7 +2141,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
-            output_format: xdev_core::model::OutputFormat::Json,
+            output_format: OutputFormat::Json,
         };
         assert_eq!(
             prepare_nitro_runtime_resources(&opts, &wrapper, &bun, &EnvSnapshot::default())
@@ -2325,7 +2344,7 @@ printf '<svg/>' > "$cat_dir/nitro_image_demo.imageset/image.svg"
             simulator: false,
             sim_os: None,
             sim_arch: None,
-            output_format: xdev_core::model::OutputFormat::Json,
+            output_format: OutputFormat::Json,
         };
         let staged =
             prepare_nitro_runtime_resources(&opts, &wrapper, &bun, &EnvSnapshot::default())

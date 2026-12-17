@@ -14,6 +14,9 @@ use xdev_core::release::{ReleaseBuildOptions, RemoteCacheKey, render_setup_xsim_
 use xdev_runtime::automation::{
     RpcServeOptions, XdevRpcState, serve_mcp_stdio, serve_xdev_rpc_socket,
 };
+use xdev_runtime::cache::{
+    clean_caches, inspect_cache_du, write_human_cache_clean, write_human_cache_du,
+};
 use xdev_runtime::release::{
     ReleaseBuildMode, RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build,
     write_atomic_bytes,
@@ -54,7 +57,13 @@ pub(crate) fn run_build_command(
 fn release_hint(err: XdevError) -> XdevError {
     let message = err.message();
     if message.starts_with("xtoolbox executable not found") {
-        return err.with_hint(xdev_runtime::toolchain::remedy::XTOOLBOX);
+        let combined = match err.hint() {
+            Some(existing) if !existing.is_empty() => {
+                format!("{}; {existing}", xdev_runtime::toolchain::remedy::XTOOLBOX)
+            }
+            _ => xdev_runtime::toolchain::remedy::XTOOLBOX.to_owned(),
+        };
+        return err.with_hint(combined);
     }
     if message.starts_with("provisioning profile not found")
         || message.ends_with("/embedded.mobileprovision")
@@ -70,8 +79,52 @@ fn release_hint(err: XdevError) -> XdevError {
     err
 }
 
-/// Executes `xdev cache <status|pull|push>`.
+/// Executes `xdev cache <status|pull|push|du|clean>`.
 pub(crate) fn run_cache_command(
+    options: &CacheCommandOptions,
+    cwd: &Path,
+    env: &EnvSnapshot,
+    remote_env: &RemoteCacheEnv,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match &options.action {
+        CacheAction::Du { project_dir } => match inspect_cache_du(
+            cwd,
+            env,
+            project_dir.as_deref(),
+            options.cache_dir.as_deref(),
+        ) {
+            Ok(rep) => emit_report_or_human(
+                serde_json::to_string_pretty(&rep),
+                options.output_format,
+                stdout,
+                |out| write_human_cache_du(&rep, out),
+            ),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        CacheAction::Clean { project_dir, all } => match clean_caches(
+            cwd,
+            env,
+            project_dir.as_deref(),
+            *all,
+            options.cache_dir.as_deref(),
+        ) {
+            Ok(rep) => emit_report_or_human(
+                serde_json::to_string_pretty(&rep),
+                options.output_format,
+                stdout,
+                |out| write_human_cache_clean(&rep, out),
+            ),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
+        CacheAction::Status | CacheAction::Pull { .. } | CacheAction::Push { .. } => {
+            run_remote_cache_command(options, cwd, env, remote_env, stdout, stderr)
+        }
+    }
+}
+
+fn run_remote_cache_command(
     options: &CacheCommandOptions,
     cwd: &Path,
     env: &EnvSnapshot,
@@ -147,7 +200,24 @@ pub(crate) fn run_cache_command(
             ),
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
         },
+        CacheAction::Du { .. } | CacheAction::Clean { .. } => EXIT_ERROR,
     }
+}
+
+fn emit_report_or_human(
+    json_res: Result<String, serde_json::Error>,
+    output_format: OutputFormat,
+    stdout: &mut dyn Write,
+    render_human: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> u8 {
+    let res = match output_format {
+        OutputFormat::Json => json_res.map_or_else(
+            |_| Err(io::Error::other("json encode error")),
+            |json| writeln!(stdout, "{json}"),
+        ),
+        OutputFormat::Human => render_human(stdout),
+    };
+    if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }
 
 /// Executes `xdev ci init`.
