@@ -590,6 +590,26 @@ pub fn plan_cocoapods_macos_passthrough(
     })
 }
 
+/// Resolves the directory whose cache key should anchor `xdev xcodebuild` artifacts.
+///
+/// When `-workspace` or `-project` targets a container outside `cwd`, key the cache by that
+/// container's parent directory rather than whichever directory `xcodebuild` happened to be
+/// invoked from.
+fn xcodebuild_cache_anchor(project_dir: &Path, parsed: &XcodebuildCommand) -> PathBuf {
+    let Some(explicit) = parsed.workspace.as_deref().or(parsed.project.as_deref()) else {
+        return project_dir.to_path_buf();
+    };
+    let resolved = if explicit.is_absolute() {
+        explicit.to_path_buf()
+    } else {
+        project_dir.join(explicit)
+    };
+    resolved
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| project_dir.to_path_buf(), Path::to_path_buf)
+}
+
 /// Runs the Linux `xcodebuild` stand-in: handles `-version`, `-showsdks`, `-list`, and
 /// `-showBuildSettings` in pure Rust, and invokes Apple `SwiftBuild` (`swbuild`) for builds.
 ///
@@ -604,7 +624,8 @@ pub fn run_xcodebuild_standin(
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<XcodebuildRunResult, XdevError> {
-    let build_root = resolve_build_root(project_dir, env);
+    let cache_anchor = xcodebuild_cache_anchor(project_dir, parsed);
+    let build_root = resolve_build_root(&cache_anchor, env);
     match parsed.mode {
         XcodebuildMode::Version => Ok(run_xcodebuild_version(probe)),
         XcodebuildMode::ShowSdks => Ok(run_xcodebuild_show_sdks(probe)),

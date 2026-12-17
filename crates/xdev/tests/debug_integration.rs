@@ -14,6 +14,21 @@ fn xdev_bin() -> &'static str {
     env!("CARGO_BIN_EXE_xdev")
 }
 
+fn resolved_test_build_root(
+    project_dir: &Path,
+    home: Option<&Path>,
+    xdg_cache: Option<&Path>,
+) -> PathBuf {
+    xdev_runtime::build_common::resolve_build_root(
+        project_dir,
+        &xdev_runtime::toolchain::EnvSnapshot {
+            home: home.map(Path::to_path_buf),
+            xdg_cache_home: xdg_cache.map(Path::to_path_buf),
+            ..xdev_runtime::toolchain::EnvSnapshot::default()
+        },
+    )
+}
+
 fn write_exec(path: &Path, body: &str) -> io::Result<()> {
     fs::write(path, body)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
@@ -128,6 +143,41 @@ fn build_synthetic_arm64_macho(uuid: [u8; 16], text_vm_addr: u64, syms: &[(&str,
     out
 }
 
+fn run_mock_lldb_usb_attach(
+    home: &Path,
+    proj: &Path,
+    xdg_cache: &Path,
+    mock_lldb: &Path,
+    py_home: &Path,
+) -> io::Result<std::process::Output> {
+    let mut cmd = Command::new(xdev_bin());
+    for var in [
+        "XDEV_BUILD_DIR",
+        "XDEV_CACHE_DIR",
+        "XTOOLBOX_HOME",
+        "XTOOLBOX_CACHE_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    let exe = proj.join("Demo.app/Demo");
+    cmd.args(["debug", "lldb"])
+        .arg(proj)
+        .args([
+            "--target",
+            "usb",
+            "--bundle-id",
+            "com.stackflip.demo",
+            "--executable",
+        ])
+        .arg(exe)
+        .args(["--pid", "777", "--cmd", "bt", "--batch", "--json"])
+        .env("XDEV_LLDB", mock_lldb)
+        .env("XDEV_PRIVATE_PYTHON_HOME", py_home)
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", xdg_cache)
+        .output()
+}
+
 #[test]
 fn lldb_attach_injects_isolated_private_libpython() {
     let dir = TempDir::new().unwrap();
@@ -151,31 +201,12 @@ echo 'lldb attached ok'\n",
     )
     .unwrap();
 
-    let out = Command::new(xdev_bin())
-        .args([
-            "debug",
-            "lldb",
-            proj.to_str().unwrap(),
-            "--target",
-            "usb",
-            "--bundle-id",
-            "com.stackflip.demo",
-            "--executable",
-            proj.join("Demo.app/Demo").to_str().unwrap(),
-            "--pid",
-            "777",
-            "--cmd",
-            "bt",
-            "--batch",
-            "--json",
-        ])
-        .env("XDEV_LLDB", &mock_lldb)
-        .env("XDEV_PRIVATE_PYTHON_HOME", &py_home)
-        .output()
-        .unwrap();
+    let xdg_cache = dir.path().join("xdg-cache");
+    let out =
+        run_mock_lldb_usb_attach(dir.path(), &proj, &xdg_cache, &mock_lldb, &py_home).unwrap();
     assert!(
         out.status.success(),
-        "stderr={}",
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(out.stderr, [] as [u8; 0]);
@@ -183,25 +214,29 @@ echo 'lldb attached ok'\n",
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["executed"], true);
     let script_path = PathBuf::from(parsed["plan"]["init_script_path"].as_str().unwrap());
-    let expected_root = fs::canonicalize(proj.join(".xdev/build")).unwrap();
+    let expected_root = fs::canonicalize(resolved_test_build_root(
+        &proj,
+        Some(dir.path()),
+        Some(&xdg_cache),
+    ))
+    .unwrap();
     assert!(script_path.starts_with(&expected_root));
+    assert!(!proj.join(".xdev").exists());
     assert!(
         fs::read_to_string(&script_path)
             .unwrap()
             .contains("process attach --pid 777")
     );
 
+    let expected_lib = py_home.join("lib");
     assert_eq!(
         parsed["plan"]["isolated_env"]["LD_LIBRARY_PATH"].as_str(),
-        Some(py_home.join("lib").to_string_lossy().as_ref())
+        Some(expected_lib.to_string_lossy().as_ref())
     );
     let invoked = fs::read_to_string(&log_file).unwrap();
     assert!(invoked.contains(&format!("PYTHONHOME={}", py_home.display())));
     #[cfg(target_os = "linux")]
-    assert!(invoked.contains(&format!(
-        "LD_LIBRARY_PATH={}",
-        py_home.join("lib").display()
-    )));
+    assert!(invoked.contains(&format!("LD_LIBRARY_PATH={}", expected_lib.display())));
     assert!(invoked.contains("PYTHONNOUSERSITE=1"));
 }
 
@@ -579,8 +614,10 @@ fi\n",
     assert_eq!(prof_out.stderr, [] as [u8; 0]);
     let prof_json: serde_json::Value = serde_json::from_slice(&prof_out.stdout).unwrap();
     let svg_path = PathBuf::from(prof_json["plan"]["svg_output_path"].as_str().unwrap());
-    let expected_root = fs::canonicalize(proj.join(".xdev/build")).unwrap();
+    let expected_root =
+        fs::canonicalize(resolved_test_build_root(&proj, Some(dir.path()), None)).unwrap();
     assert!(svg_path.starts_with(&expected_root));
+    assert!(!proj.join(".xdev").exists());
     let svg = fs::read_to_string(&svg_path).unwrap();
     assert!(svg.contains("<svg"));
     assert!(svg.contains("render&lt;View&gt;&amp;1"));
@@ -699,6 +736,12 @@ install-name:    '/usr/lib/libSystem.B.dylib'
             "--json",
         ])
         .env("XDEV_NO_XCODE_STUBS_DIR", &stubs_dir)
+        .env("HOME", dir.path())
+        .env("XDG_CACHE_HOME", dir.path().join("xdg-cache"))
+        .env_remove("XDEV_BUILD_DIR")
+        .env_remove("XDEV_CACHE_DIR")
+        .env_remove("XTOOLBOX_HOME")
+        .env_remove("XTOOLBOX_CACHE_DIR")
         .output()
         .unwrap();
     assert!(ok.status.success());
@@ -708,8 +751,14 @@ install-name:    '/usr/lib/libSystem.B.dylib'
     assert_eq!(parsed["executed"], true);
     assert_eq!(parsed["manifest"]["sdk_mode"], "no_xcode_experimental");
     let sysroot = PathBuf::from(parsed["manifest"]["sysroot_dir"].as_str().unwrap());
-    let expected_root = fs::canonicalize(proj.join(".xdev/build")).unwrap();
+    let expected_root = fs::canonicalize(resolved_test_build_root(
+        &proj,
+        Some(dir.path()),
+        Some(&dir.path().join("xdg-cache")),
+    ))
+    .unwrap();
     assert!(sysroot.starts_with(&expected_root));
+    assert!(!proj.join(".xdev").exists());
     assert!(
         sysroot
             .join("System/Library/Frameworks/UIKit.framework/UIKit.tbd")
@@ -850,6 +899,11 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
             "debug/from-folded.svg",
         ])
         .env("HOME", dir.path())
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDEV_BUILD_DIR")
+        .env_remove("XDEV_CACHE_DIR")
+        .env_remove("XTOOLBOX_HOME")
+        .env_remove("XTOOLBOX_CACHE_DIR")
         .output()
         .unwrap();
     assert!(profile_out.status.success());
@@ -858,7 +912,13 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
             .unwrap()
             .contains("samples: 10")
     );
-    assert!(proj.join(".xdev/build/debug/from-folded.svg").is_file());
+    let expected_profile_root = resolved_test_build_root(&proj, Some(dir.path()), None);
+    assert!(
+        expected_profile_root
+            .join("debug/from-folded.svg")
+            .is_file()
+    );
+    assert!(!proj.join(".xdev").exists());
 
     let rules_file = dir.path().join("rules.json");
     fs::write(
@@ -1233,17 +1293,18 @@ echo attached
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["plan"]["simctl_debugserver"]["action"], "attach");
         assert_eq!(report["output_lines"], json!(["attached"]));
-        let script =
-            fs::read_to_string(dir.path().join(".xdev/build/debug/lldb-init.lldb")).unwrap();
+        let expected_root = resolved_test_build_root(dir.path(), Some(dir.path()), None);
+        let script = fs::read_to_string(expected_root.join("debug/lldb-init.lldb")).unwrap();
         assert!(script.contains("settings set target.default-arch arm64"));
         assert!(script.contains("gdb-remote 127.0.0.1:2380"));
+        assert!(!dir.path().join(".xdev").exists());
         assert!(!dir.path().join("unexpected").exists());
     }
 
     #[test]
     fn config_script_stays_inside_build_root_and_dry_run_is_read_only() {
         let dir = TempDir::new().unwrap();
-        let root = dir.path().join(".xdev/build");
+        let root = resolved_test_build_root(dir.path(), Some(dir.path()), None);
         let simctl = dir.path().join("simctl");
         write_exec(
             &simctl,
@@ -1334,5 +1395,91 @@ echo '{"commands":["script"]}'
         assert_eq!(malformed.stderr, [] as [u8; 0]);
         let error: Value = serde_json::from_slice(&malformed.stdout).unwrap();
         assert_eq!(error["code"], "invalid_manifest");
+    }
+
+    #[test]
+    fn default_xdg_cache_writes_outside_project_and_marks_cachedir_tag() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("app");
+        let xdg_cache = dir.path().join("xdg-cache");
+        fs::create_dir_all(&proj).unwrap();
+
+        let folded = dir.path().join("in.folded");
+        fs::write(&folded, "root;work 10\n").unwrap();
+
+        let out = isolated_debug(dir.path())
+            .env("XDG_CACHE_HOME", &xdg_cache)
+            .args([
+                "debug",
+                "profile",
+                proj.to_str().unwrap(),
+                "--input-folded",
+                folded.to_str().unwrap(),
+                "--svg-out",
+                "debug/out.svg",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let svg_path = PathBuf::from(report["plan"]["svg_output_path"].as_str().unwrap());
+        let expected_root = fs::canonicalize(resolved_test_build_root(
+            &proj,
+            Some(dir.path()),
+            Some(&xdg_cache),
+        ))
+        .unwrap();
+        assert!(svg_path.starts_with(&expected_root));
+        assert!(svg_path.is_file());
+        assert!(!proj.join(".xdev").exists());
+
+        let base_tag = fs::read_to_string(xdg_cache.join("xdev/CACHEDIR.TAG")).unwrap();
+        assert!(base_tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+        let proj_cache = expected_root.parent().unwrap();
+        let proj_tag = fs::read_to_string(proj_cache.join("CACHEDIR.TAG")).unwrap();
+        assert!(proj_tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+    }
+
+    #[test]
+    fn explicit_in_repo_build_dir_writes_gitignore_and_keeps_git_status_clean() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let git_init = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(git_init.status.success());
+
+        let folded = dir.path().join("in.folded");
+        fs::write(&folded, "root;work 10\n").unwrap();
+
+        let in_repo_build = repo.join(".xdev/build");
+        let out = isolated_debug(dir.path())
+            .env("XDEV_BUILD_DIR", &in_repo_build)
+            .args([
+                "debug",
+                "profile",
+                repo.to_str().unwrap(),
+                "--input-folded",
+                folded.to_str().unwrap(),
+                "--svg-out",
+                "debug/out.svg",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(repo.join(".xdev/.gitignore").is_file());
+        assert!(repo.join(".xdev/CACHEDIR.TAG").is_file());
+        assert!(repo.join(".xdev/build/debug/out.svg").is_file());
+
+        let status = Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert_eq!(String::from_utf8_lossy(&status.stdout), "");
     }
 }

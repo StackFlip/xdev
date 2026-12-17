@@ -1128,8 +1128,11 @@ def run_gate3(xdev_bin: Path, env: dict[str, str], ctx: dict, results: list[dict
             env,
         )
         svg_path = Path(prof["plan"]["svg_output_path"])
-        if not svg_path.is_file() or (hook_proj / ".xdev" / "build").resolve() not in svg_path.resolve().parents:
+        xdg_projects = (root / "xdg-cache" / "xdev" / "projects").resolve()
+        if not svg_path.is_file() or xdg_projects not in svg_path.resolve().parents:
             raise AssertionError(f"unexpected profile svg_path: {svg_path}")
+        if (hook_proj / ".xdev").exists():
+            raise AssertionError(f"isolation violation: .xdev created inside {hook_proj}")
         svg_txt = svg_path.read_text(encoding="utf-8")
         if "<svg" not in svg_txt or "render&lt;View&gt;&amp;1" not in svg_txt or "<script" in svg_txt:
             raise AssertionError("flamegraph SVG missing escaped content or contains script")
@@ -1224,10 +1227,12 @@ def run_gate3(xdev_bin: Path, env: dict[str, str], ctx: dict, results: list[dict
         )
         manifest = nx_rep.get("manifest", {})
         sysroot = Path(str(manifest.get("sysroot_dir", "")))
+        xdg_projects = (root / "xdg-cache" / "xdev" / "projects").resolve()
         if (
             nx_rep.get("executed") is not True
             or manifest.get("sdk_mode") != "no_xcode_experimental"
-            or (nx_proj / ".xdev" / "build").resolve() not in sysroot.resolve().parents
+            or xdg_projects not in sysroot.resolve().parents
+            or (nx_proj / ".xdev").exists()
             or not (sysroot / "System" / "Library" / "Frameworks" / "UIKit.framework" / "UIKit.tbd").exists()
         ):
             raise AssertionError(f"unexpected no-xcode report: {nx_rep}")

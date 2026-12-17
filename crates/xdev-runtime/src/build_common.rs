@@ -877,12 +877,108 @@ pub fn default_fingerprint_context(
 /// Number of attempts for transient USB `xtool install` calls.
 const INSTALL_RETRIES_MAX: u32 = 2;
 
-/// Resolves the project's isolated build directory (`XDEV_BUILD_DIR` or `<project_dir>/.xdev/build`).
+/// Resolves the shared `xdev` cache base directory without falling back to `build_root`.
+fn resolve_cache_base(env: &EnvSnapshot) -> Option<PathBuf> {
+    if let Some(explicit) = &env.xdev_cache_dir {
+        return Some(explicit.clone());
+    }
+    if let Some(xtb_cache) = &env.xtoolbox_cache_dir {
+        return Some(xtb_cache.join("xdev"));
+    }
+    if let Some(xdg_cache) = &env.xdg_cache_home {
+        return Some(xdg_cache.join("xdev"));
+    }
+    if let Some(xtb) = &env.xtoolbox_home {
+        return Some(xtb.join("cache/xdev"));
+    }
+    if let Some(home) = &env.home {
+        return Some(home.join(".cache/xdev"));
+    }
+    None
+}
+
+/// Derives a collision-resistant cache directory key (`<slug>-<16-hex>`) for `project_dir`.
+///
+/// Canonicalizes `project_dir` when possible so relative or symlinked invocations share the same
+/// build cache slot while identically named directories at different paths remain isolated.
+#[must_use]
+/// Converts the low 4 bits of a byte into a lowercase hexadecimal digit.
+const fn hex_nibble(nibble: u8) -> char {
+    match nibble & 0x0f {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        9 => '9',
+        10 => 'a',
+        11 => 'b',
+        12 => 'c',
+        13 => 'd',
+        14 => 'e',
+        _ => 'f',
+    }
+}
+
+pub fn project_cache_key(project_dir: &Path) -> String {
+    let canonical = fs::canonicalize(project_dir).unwrap_or_else(|_| project_dir.to_path_buf());
+    let raw_name = canonical
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in raw_name.chars() {
+        if slug.len() >= 32 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && slug.len() < 31 {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug.push_str("project");
+    }
+
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    let mut hex16 = String::with_capacity(16);
+    for &byte in digest.iter().take(8) {
+        hex16.push(hex_nibble(byte >> 4));
+        hex16.push(hex_nibble(byte));
+    }
+    format!("{slug}-{hex16}")
+}
+
+/// Resolves the project's isolated build directory.
+///
+/// Precedence:
+/// 1. `XDEV_BUILD_DIR`
+/// 2. `<cache_base>/projects/<project_cache_key>/build` (where `<cache_base>` follows
+///    `XDEV_CACHE_DIR` -> `XTOOLBOX_CACHE_DIR/xdev` -> `XDG_CACHE_HOME/xdev` ->
+///    `XTOOLBOX_HOME/cache/xdev` -> `HOME/.cache/xdev`)
+/// 3. `<project_dir>/.xdev/build` fallback when no build or cache env is configured
 #[must_use]
 pub fn resolve_build_root(project_dir: &Path, env: &EnvSnapshot) -> PathBuf {
-    env.xdev_build_dir
-        .clone()
-        .unwrap_or_else(|| project_dir.join(".xdev/build"))
+    if let Some(explicit) = &env.xdev_build_dir {
+        return explicit.clone();
+    }
+    if let Some(cache_base) = resolve_cache_base(env) {
+        return cache_base
+            .join("projects")
+            .join(project_cache_key(project_dir))
+            .join("build");
+    }
+    project_dir.join(".xdev/build")
 }
 
 /// Resolves the shared cross-project download/extraction cache directory.
@@ -896,22 +992,7 @@ pub fn resolve_build_root(project_dir: &Path, env: &EnvSnapshot) -> PathBuf {
 /// 6. `<build_root>/cache`
 #[must_use]
 pub fn resolve_shared_cache_dir(env: &EnvSnapshot, build_root: &Path) -> PathBuf {
-    if let Some(explicit) = &env.xdev_cache_dir {
-        return explicit.clone();
-    }
-    if let Some(xtb_cache) = &env.xtoolbox_cache_dir {
-        return xtb_cache.join("xdev");
-    }
-    if let Some(xdg_cache) = &env.xdg_cache_home {
-        return xdg_cache.join("xdev");
-    }
-    if let Some(xtb) = &env.xtoolbox_home {
-        return xtb.join("cache/xdev");
-    }
-    if let Some(home) = &env.home {
-        return home.join(".cache/xdev");
-    }
-    build_root.join("cache")
+    resolve_cache_base(env).unwrap_or_else(|| build_root.join("cache"))
 }
 
 /// Returns the shared extracted XCFramework directory beneath [`resolve_shared_cache_dir`].
@@ -3483,5 +3564,108 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn resolve_build_root_prefers_xdg_cache_per_project_with_fallback() {
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("mobile");
+        fs::create_dir_all(&proj).unwrap();
+        let key = project_cache_key(&proj);
+
+        let fallback = resolve_build_root(&proj, &EnvSnapshot::default());
+        assert_eq!(fallback, proj.join(".xdev/build"));
+
+        let home_env = EnvSnapshot {
+            home: Some(dir.path().join("home")),
+            ..EnvSnapshot::default()
+        };
+        assert_eq!(
+            resolve_build_root(&proj, &home_env),
+            dir.path()
+                .join("home/.cache/xdev/projects")
+                .join(&key)
+                .join("build")
+        );
+
+        let xtb_env = EnvSnapshot {
+            xtoolbox_home: Some(dir.path().join("xtb")),
+            ..home_env
+        };
+        assert_eq!(
+            resolve_build_root(&proj, &xtb_env),
+            dir.path()
+                .join("xtb/cache/xdev/projects")
+                .join(&key)
+                .join("build")
+        );
+
+        let xdg_env = EnvSnapshot {
+            xdg_cache_home: Some(dir.path().join("xdg")),
+            ..xtb_env
+        };
+        assert_eq!(
+            resolve_build_root(&proj, &xdg_env),
+            dir.path()
+                .join("xdg/xdev/projects")
+                .join(&key)
+                .join("build")
+        );
+
+        let xtb_cache_env = EnvSnapshot {
+            xtoolbox_cache_dir: Some(dir.path().join("xtb-cache")),
+            ..xdg_env
+        };
+        assert_eq!(
+            resolve_build_root(&proj, &xtb_cache_env),
+            dir.path()
+                .join("xtb-cache/xdev/projects")
+                .join(&key)
+                .join("build")
+        );
+
+        let cache_override_env = EnvSnapshot {
+            xdev_cache_dir: Some(dir.path().join("custom-cache")),
+            ..xtb_cache_env
+        };
+        assert_eq!(
+            resolve_build_root(&proj, &cache_override_env),
+            dir.path()
+                .join("custom-cache/projects")
+                .join(&key)
+                .join("build")
+        );
+
+        let build_override_env = EnvSnapshot {
+            xdev_build_dir: Some(proj.join(".xdev/build")),
+            ..cache_override_env
+        };
+        assert_eq!(
+            resolve_build_root(&proj, &build_override_env),
+            proj.join(".xdev/build")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_cache_key_disambiguates_same_basename_and_normalizes_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let a = dir.path().join("a/mobile");
+        let b = dir.path().join("b/mobile");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+
+        let key_a = project_cache_key(&a);
+        let key_b = project_cache_key(&b);
+        assert!(key_a.starts_with("mobile-"));
+        assert!(key_b.starts_with("mobile-"));
+        assert_ne!(key_a, key_b);
+
+        let link = dir.path().join("alias");
+        symlink(&a, &link).unwrap();
+        assert_eq!(project_cache_key(&link), key_a);
+        assert_eq!(project_cache_key(&a.join(".")), key_a);
     }
 }

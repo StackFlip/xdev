@@ -17,6 +17,7 @@ mod tests {
         BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
         InstallPolicy, OutputFormat, ProjectKind, RebundlePolicy, RunIosOptions,
     };
+    use xdev_runtime::build_common::resolve_build_root;
     use xdev_runtime::ecosystem::{
         plan_carthage_macos_passthrough, plan_cocoapods_macos_passthrough,
         plan_fastlane_macos_passthrough, plan_xcodebuild_macos_passthrough,
@@ -96,6 +97,17 @@ mod tests {
             }
             cmd.output().unwrap()
         }
+    }
+
+    fn hermetic_build_root(env: &HermeticEnv, project_dir: &Path) -> PathBuf {
+        resolve_build_root(
+            project_dir,
+            &EnvSnapshot {
+                home: Some(env.root.path().join("home")),
+                xdg_cache_home: Some(env.root.path().join("xdg-cache")),
+                ..EnvSnapshot::default()
+            },
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -566,9 +578,18 @@ mod tests {
             ],
         );
         assert_eq!(build_res["executed_swbuild"], true);
+        let build_root = hermetic_build_root(&env, &proj);
         let logged = fs::read_to_string(&swb_log).unwrap();
         assert!(logged.contains("darwin.artifactbundle"));
-        assert!(logged.contains(".xdev/build/shims/swiftbuild"));
+        assert!(
+            logged.contains(
+                &build_root
+                    .join("shims/swiftbuild")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(!proj.join(".xdev").exists());
     }
 
     #[cfg(target_os = "linux")]
@@ -632,10 +653,16 @@ mod tests {
             true
         );
 
+        let build_root = hermetic_build_root(&env, &proj);
         let recorded = fs::read_to_string(&log).unwrap();
-        assert!(recorded.contains(".xdev/build/shims/fastlane/xcodebuild"));
-        assert!(recorded.contains(".xdev/build/shims/carthage/xcrun"));
-        assert!(recorded.contains(".xdev/build/shims/cocoapods/plutil"));
+        for rel in [
+            "shims/fastlane/xcodebuild",
+            "shims/carthage/xcrun",
+            "shims/cocoapods/plutil",
+        ] {
+            assert!(recorded.contains(&build_root.join(rel).to_string_lossy().into_owned()));
+        }
+        assert!(!proj.join(".xdev").exists());
         assert!(!proj.join("node_modules").exists());
     }
 
@@ -719,7 +746,9 @@ PLIST
         assert_eq!(first["bundle_identifier"], "dev.example.tide");
         assert_eq!(first["rpath_audit"]["binaries_checked"], 1);
         let app = Path::new(first["artifact_path"].as_str().unwrap());
-        assert!(app.starts_with(dir.join(".xdev/build")));
+        let build_root = hermetic_build_root(&env, &dir);
+        assert!(app.starts_with(&build_root));
+        assert!(!dir.join(".xdev").exists());
         assert!(app.join("Tide").is_file());
         assert_eq!(run_json_ok(&env, &args)["cache_hit"], true);
         let fp = run_json_ok(&env, &["fingerprint", dir.to_str().unwrap(), "--json"]);
@@ -1224,10 +1253,13 @@ fi
         );
         assert_eq!(dr["kind"], "dotnet_ios");
         assert_eq!(dr["rpath_audit"]["binaries_checked"], 1);
+        let build_root = hermetic_build_root(&env, &dn);
         assert!(
-            dn.join(".xdev/build/shims/dotnet/Xcode.app/Contents/Info.plist")
+            build_root
+                .join("shims/dotnet/Xcode.app/Contents/Info.plist")
                 .is_file()
         );
+        assert!(!dn.join(".xdev").exists());
     }
 
     #[test]
@@ -1333,7 +1365,7 @@ fi
         assert_eq!(pod_inst.cwd, proj.join("ios"));
         assert!(plan_cocoapods_macos_passthrough(proj, PodsAction::Plan).is_err());
 
-        assert!(!proj.join(".xdev/build/shims").exists());
+        assert!(!proj.join(".xdev").exists());
     }
 
     #[test]

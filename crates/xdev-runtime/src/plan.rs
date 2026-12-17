@@ -89,10 +89,7 @@ pub fn plan_project_build(
     let project = detect_project(project_dir, host)?;
     let fp_ctx = default_fingerprint_context(project_dir, project.kind, configuration, probe, env);
     let fingerprint = compute_native_fingerprint(project_dir, &fp_ctx)?;
-    let build_dir = env
-        .xdev_build_dir
-        .clone()
-        .unwrap_or_else(|| project_dir.join(".xdev/build"));
+    let build_dir = crate::build_common::resolve_build_root(project_dir, env);
     let cache_path = build_dir.join("fingerprint-cache.json");
     let cache_hit = configuration == BuildConfiguration::Debug
         && NativeBuildCache::load_or_empty(&cache_path)

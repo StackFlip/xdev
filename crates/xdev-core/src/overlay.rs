@@ -4,6 +4,7 @@
 //! symlinks can never follow a symlink into `node_modules/` or user source files.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -25,6 +26,94 @@ pub fn retry_interrupted<T>(mut operation: impl FnMut() -> io::Result<T>) -> io:
         }
     }
     operation()
+}
+
+/// Default `.gitignore` written inside `<project_dir>/.xdev/` when created by `xdev`.
+pub const XDEV_GITIGNORE_CONTENT: &str =
+    "# Automatically created by xdev.\n*\n!podspecs.lock.json\n";
+
+/// Standard `Cache Directory Tag` (`CACHEDIR.TAG`) written inside cache roots created by `xdev`.
+pub const CACHEDIR_TAG_CONTENT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by xdev.\n\
+# For information about cache directory tags, see:\n\
+#   https://bford.info/cachedir/\n";
+
+/// Writes `content` to `<dir>/<file_name>` only if it does not yet exist, refusing symlinks.
+fn write_marker_if_absent(dir: &Path, file_name: &str, content: &str) -> Result<(), XdevError> {
+    let dir_meta = fs::symlink_metadata(dir).map_err(|err| XdevError::io(dir, &err))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("refusing non-directory marker parent: {}", dir.display()),
+        ));
+    }
+    let path = dir.join(file_name);
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => file
+            .write_all(content.as_bytes())
+            .map_err(|err| XdevError::io(&path, &err)),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let existing =
+                fs::symlink_metadata(&path).map_err(|meta_err| XdevError::io(&path, &meta_err))?;
+            if existing.file_type().is_symlink() {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("refusing symlink at marker path: {}", path.display()),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(XdevError::io(&path, &err)),
+    }
+}
+
+/// Ensures `cache_dir` contains a standard `CACHEDIR.TAG` marker if not already present.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `cache_dir` or `CACHEDIR.TAG` is a symlink or cannot be written.
+pub fn ensure_cachedir_tag(cache_dir: &Path) -> Result<(), XdevError> {
+    write_marker_if_absent(cache_dir, "CACHEDIR.TAG", CACHEDIR_TAG_CONTENT)
+}
+
+/// Ensures `<xdev_dir>/.gitignore` and `<xdev_dir>/CACHEDIR.TAG` exist, leaving any custom
+/// existing files untouched.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if `xdev_dir` or either marker path is a symlink or cannot be written.
+pub fn ensure_xdev_dir_markers(xdev_dir: &Path) -> Result<(), XdevError> {
+    write_marker_if_absent(xdev_dir, ".gitignore", XDEV_GITIGNORE_CONTENT)?;
+    ensure_cachedir_tag(xdev_dir)
+}
+
+/// Populates `.gitignore` and `CACHEDIR.TAG` markers on recognized `.xdev` or per-project cache ancestors.
+fn mark_known_cache_ancestors(canonical_root: &Path) -> Result<(), XdevError> {
+    if let Some(xdev_dir) = canonical_root
+        .ancestors()
+        .find(|p| p.file_name() == Some(OsStr::new(".xdev")))
+    {
+        ensure_xdev_dir_markers(xdev_dir)?;
+        return Ok(());
+    }
+    for proj_dir in canonical_root.ancestors() {
+        if let Some(projects_dir) = proj_dir.parent()
+            && projects_dir.file_name() == Some(OsStr::new("projects"))
+        {
+            ensure_cachedir_tag(proj_dir)?;
+            if let Some(cache_base) = projects_dir.parent()
+                && fs::symlink_metadata(cache_base)
+                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            {
+                ensure_cachedir_tag(cache_base)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // Resolve aliases without following the final directory entry.
@@ -291,6 +380,7 @@ impl SafeOutputRoot {
         }
         fs::create_dir_all(root).map_err(|err| XdevError::io(root, &err))?;
         let canonical_root = fs::canonicalize(root).map_err(|err| XdevError::io(root, &err))?;
+        mark_known_cache_ancestors(&canonical_root)?;
         Ok(Self { canonical_root })
     }
 
@@ -1345,5 +1435,66 @@ mod tests {
         assert!(pkg.contains("swiftSettings: [.swiftLanguageMode(.v5)],"));
         assert!(!pkg.contains(".unsafeFlags([])"));
         assert!(pkg.contains("linkerSettings: [.unsafeFlags([\"-Xlinker\",\"-ObjC\"])]"));
+    }
+
+    #[test]
+    fn open_or_create_writes_xdev_markers_and_preserves_custom_gitignore() {
+        let dir = TempDir::new().unwrap();
+        let build_dir = dir.path().join(".xdev/build");
+        let _root = SafeOutputRoot::open_or_create(&build_dir).unwrap();
+
+        let gitignore_path = dir.path().join(".xdev/.gitignore");
+        let tag_path = dir.path().join(".xdev/CACHEDIR.TAG");
+        let gitignore = fs::read_to_string(&gitignore_path).unwrap();
+        assert!(gitignore.contains("\n*\n"));
+        assert!(gitignore.contains("!podspecs.lock.json"));
+        let tag = fs::read_to_string(&tag_path).unwrap();
+        assert!(tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+
+        // Existing custom .gitignore must never be clobbered on subsequent runs.
+        fs::write(&gitignore_path, "# custom\nbuild/\n").unwrap();
+        let _root_again = SafeOutputRoot::open_or_create(&build_dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(&gitignore_path).unwrap(),
+            "# custom\nbuild/\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_or_create_rejects_symlink_xdev_markers() {
+        use std::os::unix::fs::symlink;
+
+        let dir_gi = TempDir::new().unwrap();
+        fs::create_dir_all(dir_gi.path().join(".xdev")).unwrap();
+        let decoy = dir_gi.path().join("decoy");
+        fs::write(&decoy, "secret").unwrap();
+        symlink(&decoy, dir_gi.path().join(".xdev/.gitignore")).unwrap();
+        let err = SafeOutputRoot::open_or_create(&dir_gi.path().join(".xdev/build")).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+
+        let dir_tag = TempDir::new().unwrap();
+        fs::create_dir_all(dir_tag.path().join(".xdev")).unwrap();
+        let decoy_tag = dir_tag.path().join("decoy");
+        fs::write(&decoy_tag, "secret").unwrap();
+        symlink(&decoy_tag, dir_tag.path().join(".xdev/CACHEDIR.TAG")).unwrap();
+        let err_tag =
+            SafeOutputRoot::open_or_create(&dir_tag.path().join(".xdev/build")).unwrap_err();
+        assert_eq!(err_tag.code(), ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn open_or_create_writes_cachedir_tag_for_xdg_project_cache() {
+        let dir = TempDir::new().unwrap();
+        let cache_base = dir.path().join("cache");
+        let proj_cache = cache_base.join("projects/demo-0123456789abcdef");
+        let _root = SafeOutputRoot::open_or_create(&proj_cache.join("build")).unwrap();
+
+        let base_tag = fs::read_to_string(cache_base.join("CACHEDIR.TAG")).unwrap();
+        let proj_tag = fs::read_to_string(proj_cache.join("CACHEDIR.TAG")).unwrap();
+        assert!(base_tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+        assert!(proj_tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
+        assert!(!cache_base.join(".gitignore").exists());
+        assert!(!proj_cache.join(".gitignore").exists());
     }
 }

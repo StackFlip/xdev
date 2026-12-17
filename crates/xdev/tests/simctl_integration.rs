@@ -103,6 +103,8 @@ fn run_xdev_isolated_with_usbmuxd(
         .env("HOME", home_dir)
         .env("USBMUXD_SOCKET_ADDRESS", usbmuxd_sock)
         .env_remove("XDEV_BUILD_DIR")
+        .env_remove("XDEV_CACHE_DIR")
+        .env_remove("XDG_CACHE_HOME")
         .env_remove("XTOOLBOX_HOME")
         .env_remove("XTOOLBOX_DATA_DIR")
         .env_remove("XTOOLBOX_CACHE_DIR")
@@ -905,8 +907,16 @@ fn swift_executable_synthesizes_a_contained_plan_and_parses_stdout() {
     assert!(plan.contains("IsSwiftTesting"));
     assert!(plan.contains("TestHostPath"));
     assert!(plan.contains("SwiftTests"));
+    let build_root = xdev_runtime::build_common::resolve_build_root(
+        dir.path(),
+        &xdev_runtime::toolchain::EnvSnapshot {
+            home: Some(home),
+            ..xdev_runtime::toolchain::EnvSnapshot::default()
+        },
+    );
     let calls = fs::read_to_string(state.join("calls.log")).unwrap();
-    assert!(calls.contains("/.xdev/build/test-plans/"));
+    assert!(calls.contains(&format!("{}/test-plans/", build_root.display())));
+    assert!(!dir.path().join(".xdev").exists());
     assert!(calls.contains(".xctestrun --json"));
 }
 
@@ -1558,7 +1568,13 @@ fn run_sim_build_cmd(
         .env("USBMUXD_SOCKET_ADDRESS", home_dir.join("missing.sock"))
         .env("XTOOLBOX_SIMCTL", simctl)
         .env("XTOOLBOX_DARWIN_SDK", sdk_bundle)
-        .env("REACT_NATIVE_PACKAGER_HOSTNAME", "127.0.0.1");
+        .env("REACT_NATIVE_PACKAGER_HOSTNAME", "127.0.0.1")
+        .env_remove("XDEV_BUILD_DIR")
+        .env_remove("XDEV_CACHE_DIR")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XTOOLBOX_HOME")
+        .env_remove("XTOOLBOX_DATA_DIR")
+        .env_remove("XTOOLBOX_CACHE_DIR");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1630,8 +1646,15 @@ fn run_ios_linux_nitro_ui_simulator_installs_and_passes_dev_server_url() {
             .exists()
     );
 
-    let pkg =
-        fs::read_to_string(proj.join(".xdev/build/nitro-ui-sim-x86_64/Package.swift")).unwrap();
+    let build_root = xdev_runtime::build_common::resolve_build_root(
+        &proj,
+        &xdev_runtime::toolchain::EnvSnapshot {
+            home: Some(home_dir.clone()),
+            ..xdev_runtime::toolchain::EnvSnapshot::default()
+        },
+    );
+    let pkg = fs::read_to_string(build_root.join("nitro-ui-sim-x86_64/Package.swift")).unwrap();
+    assert!(!proj.join(".xdev").exists());
     assert!(pkg.contains("-adhoc_codesign"));
     assert!(
         fs::read_to_string(&xtool_log)
@@ -1817,7 +1840,13 @@ fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
             .exists()
     );
 
-    let app_sim_dir = proj.join(".xdev/build/app-sim-x86_64");
+    let cache_env = xdev_runtime::toolchain::EnvSnapshot {
+        xdev_cache_dir: Some(cache_dir),
+        ..xdev_runtime::toolchain::EnvSnapshot::default()
+    };
+    let app_sim_dir =
+        xdev_runtime::build_common::resolve_build_root(&proj, &cache_env).join("app-sim-x86_64");
+    assert!(!proj.join(".xdev").exists());
     assert!(app_sim_dir.join("Resources/ip.txt").is_file());
     assert!(!app_sim_dir.join("Resources/main.jsbundle").exists());
     assert!(

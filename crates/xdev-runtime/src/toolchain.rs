@@ -75,7 +75,8 @@ pub struct EnvSnapshot {
     pub packager_hostname: Option<String>,
     /// Optional `XDEV_EXCLUDE_EXPO` comma-separated exclusion override.
     pub exclude_expo: Option<String>,
-    /// Optional `XDEV_BUILD_DIR` override (defaults to `<project_dir>/.xdev/build`).
+    /// Optional `XDEV_BUILD_DIR` override (defaults to `$XDG_CACHE_HOME/xdev/projects/<key>/build`,
+    /// falling back to `<project_dir>/.xdev/build`).
     pub xdev_build_dir: Option<PathBuf>,
     /// Optional `XDEV_CACHE_DIR` override for shared Maven / framework downloads.
     pub xdev_cache_dir: Option<PathBuf>,
@@ -437,11 +438,12 @@ impl DoctorReport {
             ProjectKind::DotnetIos => {
                 self.check("dotnet", tools.dotnet.is_some(), true, remedy::DOTNET);
                 if linux {
+                    let build_root = crate::build_common::resolve_build_root(dir, env);
                     let plan = xdev_core::ecosystem::inspect_dotnet_ios_plan(
                         dir,
                         BuildConfiguration::Release,
                         false,
-                        &dir.join(".xdev/build/shims/dotnet/Xcode.app"),
+                        &build_root.join("shims/dotnet/Xcode.app"),
                     )?;
                     self.check(
                         "native_aot",

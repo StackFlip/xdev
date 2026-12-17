@@ -884,6 +884,9 @@ fn prepare_socket_parent(socket_path: &Path) -> Result<fs::File, XdevError> {
             ),
         ));
     }
+    if parent.file_name() == Some(std::ffi::OsStr::new(".xdev")) {
+        xdev_core::overlay::ensure_xdev_dir_markers(parent)?;
+    }
     fs::File::open(parent).map_err(|err| XdevError::io(parent, &err))
 }
 
