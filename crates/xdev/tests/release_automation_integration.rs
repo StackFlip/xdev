@@ -1021,3 +1021,45 @@ fn cache_du_and_clean_cli_report_breakdown_and_reclaim_unlocked_entries() {
     assert_eq!(clean_all.stderr, [] as [u8; 0]);
     assert!(!cache_dir.join("frameworks").exists());
 }
+
+#[test]
+fn human_release_build_emits_timing_summary_while_json_stays_silent() {
+    let dir = TempDir::new().unwrap();
+    let app = create_valid_app_bundle(dir.path(), "Demo").unwrap();
+    fs::write(app.join("embedded.mobileprovision"), b"profile").unwrap();
+    let ipa_human = dir.path().join("dist/Demo-human.ipa");
+    let ipa_json = dir.path().join("dist/Demo-json.ipa");
+
+    let human = Command::new(xdev_bin())
+        .args(["build", "--release", "--app-bundle"])
+        .arg(&app)
+        .args(["--output"])
+        .arg(&ipa_human)
+        .env_clear()
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(human.status.success(), "{human:?}");
+    let human_err = String::from_utf8(human.stderr).unwrap();
+    assert!(
+        human_err.contains("Timing: build ")
+            && human_err.contains(" | archive ")
+            && human_err.contains(" | total "),
+        "{human_err}"
+    );
+
+    let json = Command::new(xdev_bin())
+        .args(["build", "--release", "--app-bundle"])
+        .arg(&app)
+        .args(["--output"])
+        .arg(&ipa_json)
+        .arg("--json")
+        .env_clear()
+        .env("HOME", dir.path())
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(json.status.success());
+    assert_eq!(json.stderr, [] as [u8; 0]);
+}

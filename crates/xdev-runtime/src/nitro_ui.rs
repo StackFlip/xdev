@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{
@@ -23,8 +24,8 @@ use xdev_core::plist_util::{prepare_ios_info_plist, stamp_ios_sdk_info_plist};
 use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
 use crate::build_common::{
-    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
-    cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
+    BeforeLaunchHook, BuildPhaseTimings, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
+    cache_app_path, cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
     configured_subdir, copy_app_bundle_to, emit_build_phase, finalize_app_bundle_info_plist,
     install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
@@ -412,7 +413,7 @@ fn prepare_nitro_build_session<'a>(
         target,
         sim_install,
         fingerprint,
-        swift_path: prepare_nitro_swift_path(
+        swift_path: prepare_nitro_swift_path_cached(
             &root,
             swift_bin,
             probe.swift_cpp_include.as_deref(),
@@ -422,6 +423,7 @@ fn prepare_nitro_build_session<'a>(
                 .darwin_sdk
                 .as_ref()
                 .map(|sdk| sdk.bundle_root.as_path()),
+            crate::build_common::resolve_cache_base(env).as_deref(),
         )?,
         should_install,
         dev_server_url: nitro_dev_server_url(options, packager_host.as_deref()),
@@ -441,6 +443,7 @@ pub fn run_linux_nitro_ui_build_with_hook(
     env: &EnvSnapshot,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<NitroUiBuildReport, XdevError> {
+    let mut timings = BuildPhaseTimings::new();
     let _lock = lock_build(&SafeOutputRoot::open_or_create(&resolve_build_root(
         &options.project_dir,
         env,
@@ -461,7 +464,8 @@ pub fn run_linux_nitro_ui_build_with_hook(
         )
         && (session.target.is_simulator() || !hit.app_bundle_path.join("main.hbc").exists())
     {
-        reuse_cached_nitro_build(
+        let t_pkg = Instant::now();
+        let cached = reuse_cached_nitro_build(
             options,
             hit,
             session.target,
@@ -471,9 +475,11 @@ pub fn run_linux_nitro_ui_build_with_hook(
             session.dev_server_url.as_deref(),
             session.should_install,
             before_launch,
-        )?
+        )?;
+        timings.package = t_pkg.elapsed();
+        cached
     } else {
-        build_fresh_nitro_ui(options, &mut session, env, before_launch)?
+        build_fresh_nitro_ui(options, &mut session, env, before_launch, &mut timings)?
     };
     if options.configuration == BuildConfiguration::Debug
         && options.bundler == BundlerPolicy::Start
@@ -486,6 +492,7 @@ pub fn run_linux_nitro_ui_build_with_hook(
             &report.app_bundle_path,
         ));
     }
+    timings.emit_if_human(options.output_format);
     Ok(report)
 }
 
@@ -540,7 +547,9 @@ fn build_fresh_nitro_ui(
     session: &mut NitroBuildSession<'_>,
     env: &EnvSnapshot,
     before_launch: Option<BeforeLaunchHook<'_>>,
+    timings: &mut BuildPhaseTimings,
 ) -> Result<NitroUiBuildReport, XdevError> {
+    let t_codegen = Instant::now();
     let wrapper_root = SafeOutputRoot::open_or_create(&session.wrapper_dir)?;
     let resource_entries =
         prepare_nitro_runtime_resources(options, &wrapper_root, &session.bun_bin, env)?;
@@ -553,6 +562,7 @@ fn build_fresh_nitro_ui(
         &resource_entries,
         session.darwin_sdk_version.as_deref(),
     )?;
+    timings.codegen = t_codegen.elapsed();
 
     let (app_bundle_path, rpath_audit, sim_out) = compile_and_install_nitro_app(
         options,
@@ -568,6 +578,7 @@ fn build_fresh_nitro_ui(
         session.dev_server_url.as_deref(),
         session.should_install,
         before_launch,
+        timings,
     )?;
     record_nitro_cache(
         &mut session.cache,
@@ -928,6 +939,7 @@ fn compile_and_install_nitro_app(
     dev_server_url: Option<&str>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
+    timings: &mut BuildPhaseTimings,
 ) -> Result<(PathBuf, RpathAuditReport, SimLaunchOutcome), XdevError> {
     reset_generated(wrapper_root, "xtool")?;
     let triple_opt = target.is_simulator().then(|| target.triple());
@@ -938,6 +950,7 @@ fn compile_and_install_nitro_app(
             target.triple()
         ),
     );
+    let t_swift = Instant::now();
     run_xtool_build_for_triple_with_output(
         xtool_bin,
         wrapper_root.path(),
@@ -946,6 +959,8 @@ fn compile_and_install_nitro_app(
         triple_opt,
         options.output_format,
     )?;
+    timings.swift = t_swift.elapsed();
+    let t_pkg = Instant::now();
     let built_app_path = wrapper_root
         .path()
         .join("xtool")
@@ -981,6 +996,7 @@ fn compile_and_install_nitro_app(
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
+    timings.package = t_pkg.elapsed();
     Ok((app_bundle_path, rpath_audit, sim_out))
 }
 
@@ -1504,13 +1520,14 @@ pub(crate) fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
-fn prepare_nitro_swift_path(
+fn prepare_nitro_swift_path_cached(
     build_root: &SafeOutputRoot,
     swift_bin: &Path,
     swift_cpp_include: Option<&Path>,
     existing_path: &str,
     xdev_exe: Option<&Path>,
     darwin_sdk_root: Option<&Path>,
+    cache_base: Option<&Path>,
 ) -> Result<String, XdevError> {
     crate::darwin_tools::build_swift_tool_path_with_options(
         build_root,
@@ -1522,7 +1539,28 @@ fn prepare_nitro_swift_path(
             swift_cpp_include,
             swift_objc_guard_dir: None,
             wrapper_subdir: "nitro-ui",
+            cache_base,
         },
+    )
+}
+
+#[cfg(test)]
+fn prepare_nitro_swift_path(
+    build_root: &SafeOutputRoot,
+    swift_bin: &Path,
+    swift_cpp_include: Option<&Path>,
+    existing_path: &str,
+    xdev_exe: Option<&Path>,
+    darwin_sdk_root: Option<&Path>,
+) -> Result<String, XdevError> {
+    prepare_nitro_swift_path_cached(
+        build_root,
+        swift_bin,
+        swift_cpp_include,
+        existing_path,
+        xdev_exe,
+        darwin_sdk_root,
+        None,
     )
 }
 

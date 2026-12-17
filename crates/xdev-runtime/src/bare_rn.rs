@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use xdev_core::autolinking::{RnAutolinkingManifest, parse_rn_autolinking};
 use xdev_core::error::{ErrorCode, XdevError};
@@ -35,17 +36,21 @@ use crate::artifacts::{
     resolve_maven_base_url,
 };
 use crate::build_common::{
-    BeforeLaunchHook, DiscoveredIosTarget, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
-    artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
+    BeforeLaunchHook, BuildPhaseTimings, DiscoveredIosTarget, LinuxBuildTarget, SimInstallTarget,
+    SimLaunchOutcome, artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
     cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
     capture_checked_cmd, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
     discover_configured_target, emit_build_phase, finalize_app_bundle_info_plist,
     install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
-    resolve_default_packager_host_for_target, resolve_linux_build_target,
+    resolve_cache_base, resolve_default_packager_host_for_target, resolve_linux_build_target,
     resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
     run_checked_cmd, run_xtool_build_for_triple_with_output, should_embed_js_bundle,
     verify_rpath_for_target, write_app_package_swift_and_invalidate_resolved,
+};
+use crate::codegen_cache::{
+    CodegenCacheRecord, CodegenStampInput, CodegenTargetKind, compute_codegen_input_stamp,
+    store_codegen_cache, try_load_valid_codegen_cache,
 };
 use crate::darwin_tools::{SwiftToolPathOptions, build_swift_tool_path_with_options};
 use crate::expo_resources::{
@@ -218,6 +223,7 @@ struct BareRnToolchain<'a> {
     xdev_exe: Option<&'a Path>,
     darwin_sdk_root: Option<&'a Path>,
     darwin_sdk_version: Option<&'a str>,
+    cache_base: Option<PathBuf>,
 }
 
 struct StagedBareRnPackage {
@@ -240,6 +246,7 @@ fn build_bare_rn_swift_path(
             swift_cpp_include: Some(toolchain.swift_cpp_inc),
             swift_objc_guard_dir,
             wrapper_subdir: "bare-rn",
+            cache_base: toolchain.cache_base.as_deref(),
         },
     )
 }
@@ -257,6 +264,7 @@ pub fn run_linux_bare_rn_build_with_hook(
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
     let (swift_bin, swift_cpp_inc, xtool_bin, node_bin) = require_bare_rn_tools(probe)?;
+    let mut timings = BuildPhaseTimings::new();
     let (build_root, cache_dir, frameworks_dir, fp_cache_path) =
         open_bare_rn_build_dirs(&options.project_dir, env)?;
     let should_install = options.install == InstallPolicy::Install
@@ -292,7 +300,8 @@ pub fn run_linux_bare_rn_build_with_hook(
             toolchain.darwin_sdk_version,
         )
     {
-        return reuse_cached_bare_rn_build(
+        let t_pkg = Instant::now();
+        let report = reuse_cached_bare_rn_build(
             options,
             hit,
             target,
@@ -301,7 +310,10 @@ pub fn run_linux_bare_rn_build_with_hook(
             &swift_path,
             should_install,
             before_launch,
-        );
+        )?;
+        timings.package = t_pkg.elapsed();
+        timings.emit_if_human(options.output_format);
+        return Ok(report);
     }
 
     build_and_record_bare_rn(
@@ -320,6 +332,7 @@ pub fn run_linux_bare_rn_build_with_hook(
         &swift_path,
         should_install,
         before_launch,
+        &mut timings,
     )
 }
 
@@ -341,6 +354,7 @@ fn build_bare_rn_toolchain<'a>(
         xdev_exe: env.xdev_exe.as_deref(),
         darwin_sdk_root: probe.darwin_sdk.as_ref().map(|s| s.bundle_root.as_path()),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.as_str()),
+        cache_base: resolve_cache_base(env),
     }
 }
 
@@ -366,6 +380,59 @@ fn bare_rn_cache_matches(
         )
 }
 
+fn prepare_bare_rn_codegen(
+    options: &RunIosOptions,
+    build_root: &SafeOutputRoot,
+    node_bin: &Path,
+    rn_root: &Path,
+) -> Result<(RnAutolinkingManifest, PathBuf), XdevError> {
+    let codegen_dir = build_root.path().join("codegen");
+    let stamp = compute_codegen_input_stamp(&CodegenStampInput {
+        project_dir: &options.project_dir,
+        kind: CodegenTargetKind::BareReactNative,
+        rn_root,
+        expo_root: None,
+        excludes: &[],
+    });
+    if can_reuse_native_build_cache(options)
+        && let Some(hit) = try_load_valid_codegen_cache(
+            build_root,
+            &codegen_dir,
+            CodegenTargetKind::BareReactNative,
+            &stamp,
+        )
+    {
+        emit_build_phase(
+            options.output_format,
+            "[1/4] Reusing cached React Native codegen and autolinking...",
+        );
+        return Ok((hit.rn_manifest, codegen_dir));
+    }
+
+    emit_build_phase(
+        options.output_format,
+        "[1/4] Preparing React Native codegen and autolinking...",
+    );
+    let (rn_manifest, rn_raw) = run_rn_cli_config(node_bin, &options.project_dir)?;
+    reset_generated(build_root, "codegen")?;
+    run_bare_rn_codegen(
+        node_bin,
+        &options.project_dir,
+        rn_root,
+        &codegen_dir,
+        &rn_raw,
+    )?;
+    let record = CodegenCacheRecord::new(
+        CodegenTargetKind::BareReactNative,
+        stamp,
+        rn_manifest.clone(),
+        None,
+        None,
+    );
+    store_codegen_cache(build_root, &record)?;
+    Ok((rn_manifest, codegen_dir))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "runs bare RN preparation, Maven fetch, and SwiftPM build under 70 lines"
@@ -386,6 +453,7 @@ fn build_and_record_bare_rn(
     swift_path: &str,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
+    timings: &mut BuildPhaseTimings,
 ) -> Result<BareRnBuildReport, XdevError> {
     let rn_root = resolve_node_package_root(
         toolchain.node_bin,
@@ -396,22 +464,11 @@ fn build_and_record_bare_rn(
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
     let hermes_version = resolve_hermes_version(&rn_root)?;
 
-    emit_build_phase(
-        options.output_format,
-        "[1/4] Preparing React Native codegen and autolinking...",
-    );
-    let (rn_manifest, rn_raw) = run_rn_cli_config(toolchain.node_bin, &options.project_dir)?;
-    reset_generated(build_root, "codegen")?;
+    let t_codegen = Instant::now();
+    let (rn_manifest, codegen_dir) =
+        prepare_bare_rn_codegen(options, build_root, toolchain.node_bin, &rn_root)?;
     reset_generated(build_root, "main.jsbundle")?;
     reset_generated(build_root, "bundle-assets")?;
-    let codegen_dir = build_root.path().join("codegen");
-    run_bare_rn_codegen(
-        toolchain.node_bin,
-        &options.project_dir,
-        &rn_root,
-        &codegen_dir,
-        &rn_raw,
-    )?;
 
     let embed_js = should_embed_js_bundle(options, target);
     let js_bundle = build_root.path().join("main.jsbundle");
@@ -425,7 +482,9 @@ fn build_and_record_bare_rn(
             &assets_dir,
         )?;
     }
+    timings.codegen = t_codegen.elapsed();
 
+    let t_artifacts = Instant::now();
     let core_fw = fetch_bare_rn_frameworks(
         &rn_version,
         &hermes_version,
@@ -436,6 +495,7 @@ fn build_and_record_bare_rn(
         env,
     )?;
     let header_bridge = prepare_react_header_bridge(build_root, &core_fw.react)?;
+    timings.artifacts = t_artifacts.elapsed();
 
     let mut report = assemble_and_build_bare_rn(
         options,
@@ -457,9 +517,11 @@ fn build_and_record_bare_rn(
         packager_host,
         should_install,
         before_launch,
+        timings,
     )?;
     fingerprint.clone_into(&mut report.fingerprint);
     record_bare_rn_cache(fp_cache, fp_cache_path, &report)?;
+    timings.emit_if_human(options.output_format);
     Ok(report)
 }
 
@@ -487,7 +549,9 @@ fn assemble_and_build_bare_rn(
     packager_host: Option<&str>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
+    timings: &mut BuildPhaseTimings,
 ) -> Result<BareRnBuildReport, XdevError> {
+    let t_stage = Instant::now();
     let app_root = build_root.open_subdir(&configured_subdir(
         target.app_subdir(),
         options.configuration,
@@ -542,6 +606,7 @@ fn assemble_and_build_bare_rn(
         .map(|guard_dir| build_bare_rn_swift_path(build_root, toolchain, Some(guard_dir)))
         .transpose()?;
     let effective_swift_path = guard_swift_path.as_deref().unwrap_or(swift_path);
+    timings.package = timings.package.saturating_add(t_stage.elapsed());
 
     compile_verify_and_install_bare_rn(
         options,
@@ -557,6 +622,7 @@ fn assemble_and_build_bare_rn(
         effective_swift_path,
         should_install,
         before_launch,
+        timings,
     )
 }
 
@@ -695,6 +761,21 @@ fn merge_bare_rn_targets(
     Ok(merged)
 }
 
+fn finalize_and_verify_bare_rn_app(
+    app_root: &SafeOutputRoot,
+    built_app_path: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+    embed_js: bool,
+) -> Result<(RpathAuditReport, Option<FabricAuditReport>), XdevError> {
+    if target.is_simulator() {
+        prepare_simulator_app_bundle(built_app_path, app_name, target, !embed_js)?;
+    } else {
+        finalize_app_bundle_info_plist(built_app_path)?;
+    }
+    verify_bare_rn_gates(app_root, built_app_path, app_name, target)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "runs xtool build, simulator signing, Mach-O gates, and simctl/USB install"
@@ -713,6 +794,7 @@ fn compile_verify_and_install_bare_rn(
     swift_path: &str,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
+    timings: &mut BuildPhaseTimings,
 ) -> Result<BareRnBuildReport, XdevError> {
     let triple_opt = target.is_simulator().then(|| target.triple());
     emit_build_phase(
@@ -723,6 +805,7 @@ fn compile_verify_and_install_bare_rn(
         ),
     );
     reset_generated(app_root, "xtool")?;
+    let t_swift = Instant::now();
     run_xtool_build_for_triple_with_output(
         xtool_bin,
         app_root.path(),
@@ -731,6 +814,8 @@ fn compile_verify_and_install_bare_rn(
         triple_opt,
         options.output_format,
     )?;
+    timings.swift = t_swift.elapsed();
+    let t_pkg = Instant::now();
     let built_app_path = app_root
         .path()
         .join("xtool")
@@ -740,13 +825,8 @@ fn compile_verify_and_install_bare_rn(
         &format!("[4/4] Verifying Mach-O gates and preparing {app_name}..."),
     );
     let embed_js = should_embed_js_bundle(options, target);
-    if target.is_simulator() {
-        prepare_simulator_app_bundle(&built_app_path, app_name, target, !embed_js)?;
-    } else {
-        finalize_app_bundle_info_plist(&built_app_path)?;
-    }
     let (rpath_audit, fabric_audit) =
-        verify_bare_rn_gates(app_root, &built_app_path, app_name, target)?;
+        finalize_and_verify_bare_rn_app(app_root, &built_app_path, app_name, target, embed_js)?;
     let app_bundle_path = cache_app_path(build_root.path(), fingerprint, app_name)?;
     copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
     let sim_out = install_bare_rn_artifact(
@@ -763,6 +843,7 @@ fn compile_verify_and_install_bare_rn(
     if let Some(out_path) = &options.output {
         copy_app_bundle_to(&app_bundle_path, out_path)?;
     }
+    timings.package = timings.package.saturating_add(t_pkg.elapsed());
     let metro = inspect_metro_readiness(options, embed_js, should_install);
 
     Ok(BareRnBuildReport {

@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
+use sha2::{Digest, Sha256};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::overlay::SafeOutputRoot;
 
@@ -27,14 +29,33 @@ const MAX_SDK_METADATA_BYTES: u64 = 1024 * 1024;
 const MAX_SWIFTINTERFACE_HEADER_BYTES: usize = 4096;
 const MAX_STAMP_FILE_BYTES: u64 = 64 * 1024;
 const MAX_SWIFTMODULE_ENTRIES: usize = 64;
+const SDK_COMPAT_CACHE_SCHEMA_VERSION: u32 = 1;
+const SDK_COMPAT_CACHE_SUBDIR: &str = "sdk-compat";
+const MAX_SDK_COMPAT_CACHE_BYTES: u64 = 16 * 1024;
 
 /// Discovered `iOS` SDK version and underlying Swift compiler version for a Darwin SDK bundle.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SdkSwiftCompatInfo {
     /// Apple `iOS` SDK version string read from `SDKSettings.json` (for example `"26.5"`).
     pub sdk_version: String,
     /// Effective `(major, minor)` Swift compiler version shipped with the active SDK.
     pub sdk_swift_version: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct SdkMetadataStamp {
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct CachedSdkCompatRecord {
+    schema_version: u32,
+    sdk_root: String,
+    settings: SdkMetadataStamp,
+    swift_sdk_manifest: Option<SdkMetadataStamp>,
+    compat: SdkSwiftCompatInfo,
 }
 
 /// Parses a `major[.minor[.patch]]` numeric version string into `(major, minor)`.
@@ -227,6 +248,131 @@ fn probe_swiftinterface_version_in_sdk(sdk_root: &Path) -> Option<(u32, u32)> {
     None
 }
 
+fn probe_sdk_root_compat(sdk_root: &Path) -> Option<SdkSwiftCompatInfo> {
+    let sdk_version = read_sdk_version_from_settings(sdk_root)?;
+    let swiftinterface_ver = probe_swiftinterface_version_in_sdk(sdk_root);
+    let sdk_swift_version = swiftinterface_ver.or_else(|| {
+        parse_major_minor(&sdk_version).and_then(infer_sdk_swift_ceiling_from_ios_version)
+    });
+    Some(SdkSwiftCompatInfo {
+        sdk_version,
+        sdk_swift_version,
+    })
+}
+
+fn read_metadata_stamp(path: &Path) -> Option<SdkMetadataStamp> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_SDK_METADATA_BYTES {
+        return None;
+    }
+    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(SdkMetadataStamp {
+        len: meta.len(),
+        mtime_secs: modified.as_secs(),
+        mtime_nanos: modified.subsec_nanos(),
+    })
+}
+
+const fn hex_digit(nibble: u8) -> char {
+    match nibble & 0x0f {
+        0 => '0',
+        1 => '1',
+        2 => '2',
+        3 => '3',
+        4 => '4',
+        5 => '5',
+        6 => '6',
+        7 => '7',
+        8 => '8',
+        9 => '9',
+        10 => 'a',
+        11 => 'b',
+        12 => 'c',
+        13 => 'd',
+        14 => 'e',
+        _ => 'f',
+    }
+}
+
+fn sdk_compat_cache_key(canonical_bundle: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"xdev-sdk-compat-v1\0");
+    hasher.update(canonical_bundle.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for &byte in digest.iter().take(8) {
+        hex.push(hex_digit(byte >> 4));
+        hex.push(hex_digit(byte));
+    }
+    format!("{hex}.json")
+}
+
+fn find_first_sdk_root_with_stamp(darwin_sdk_root: &Path) -> Option<(PathBuf, SdkMetadataStamp)> {
+    for sdk_root in collect_sdk_root_candidates(darwin_sdk_root) {
+        if let Some(stamp) = read_metadata_stamp(&sdk_root.join("SDKSettings.json")) {
+            let canonical_sdk = fs::canonicalize(&sdk_root).unwrap_or(sdk_root);
+            return Some((canonical_sdk, stamp));
+        }
+    }
+    None
+}
+
+fn load_cached_sdk_compat(
+    cache_base: &Path,
+    cache_file_name: &str,
+    canonical_sdk: &Path,
+    settings_stamp: &SdkMetadataStamp,
+    swift_sdk_stamp: Option<&SdkMetadataStamp>,
+) -> Option<SdkSwiftCompatInfo> {
+    let base_root = SafeOutputRoot::open_or_create(cache_base).ok()?;
+    let subdir_root = base_root
+        .open_subdir(Path::new(SDK_COMPAT_CACHE_SUBDIR))
+        .ok()?;
+    let entry_path = subdir_root.path().join(cache_file_name);
+    let bytes = read_bounded_regular_file(&entry_path, MAX_SDK_COMPAT_CACHE_BYTES)?;
+    let record: CachedSdkCompatRecord = serde_json::from_slice(&bytes).ok()?;
+    if record.schema_version != SDK_COMPAT_CACHE_SCHEMA_VERSION {
+        return None;
+    }
+    if Path::new(&record.sdk_root) != canonical_sdk
+        || &record.settings != settings_stamp
+        || record.swift_sdk_manifest.as_ref() != swift_sdk_stamp
+    {
+        return None;
+    }
+    Some(record.compat)
+}
+
+fn store_cached_sdk_compat(
+    cache_base: &Path,
+    cache_file_name: &str,
+    canonical_sdk: &Path,
+    settings_stamp: &SdkMetadataStamp,
+    swift_sdk_stamp: Option<&SdkMetadataStamp>,
+    compat: &SdkSwiftCompatInfo,
+) {
+    let Ok(base_root) = SafeOutputRoot::open_or_create(cache_base) else {
+        return;
+    };
+    let Ok(subdir_root) = base_root.open_subdir(Path::new(SDK_COMPAT_CACHE_SUBDIR)) else {
+        return;
+    };
+    let record = CachedSdkCompatRecord {
+        schema_version: SDK_COMPAT_CACHE_SCHEMA_VERSION,
+        sdk_root: canonical_sdk.to_string_lossy().into_owned(),
+        settings: settings_stamp.clone(),
+        swift_sdk_manifest: swift_sdk_stamp.cloned(),
+        compat: compat.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&record) else {
+        return;
+    };
+    drop(crate::release::write_atomic_bytes(
+        &subdir_root.path().join(cache_file_name),
+        &bytes,
+    ));
+}
+
 /// Inspects a `darwin.artifactbundle` root directory for its active `iOS` SDK version and
 /// underlying Swift compiler version.
 #[must_use]
@@ -235,17 +381,56 @@ pub fn probe_darwin_sdk_compat(darwin_sdk_root: &Path) -> Option<SdkSwiftCompatI
         return None;
     }
     for sdk_root in collect_sdk_root_candidates(darwin_sdk_root) {
-        let Some(sdk_version) = read_sdk_version_from_settings(&sdk_root) else {
-            continue;
-        };
-        let swiftinterface_ver = probe_swiftinterface_version_in_sdk(&sdk_root);
-        let sdk_swift_version = swiftinterface_ver.or_else(|| {
-            parse_major_minor(&sdk_version).and_then(infer_sdk_swift_ceiling_from_ios_version)
-        });
-        return Some(SdkSwiftCompatInfo {
-            sdk_version,
-            sdk_swift_version,
-        });
+        if let Some(compat) = probe_sdk_root_compat(&sdk_root) {
+            return Some(compat);
+        }
+    }
+    None
+}
+
+/// Probes `darwin_sdk_root` with an XDG cache slot under `cache_base` keyed by the canonical SDK
+/// path and `SDKSettings.json` size and mtime, skipping `.swiftinterface` header scans on hits.
+#[must_use]
+pub fn probe_darwin_sdk_compat_cached(
+    darwin_sdk_root: &Path,
+    cache_base: Option<&Path>,
+) -> Option<SdkSwiftCompatInfo> {
+    let Some(cache_dir) = cache_base else {
+        return probe_darwin_sdk_compat(darwin_sdk_root);
+    };
+    if !darwin_sdk_root.is_dir() {
+        return None;
+    }
+    let canonical_bundle =
+        fs::canonicalize(darwin_sdk_root).unwrap_or_else(|_| darwin_sdk_root.to_path_buf());
+    let swift_sdk_stamp = read_metadata_stamp(&darwin_sdk_root.join("swift-sdk.json"));
+    let cache_file_name = sdk_compat_cache_key(&canonical_bundle);
+    if let Some((canonical_sdk, settings_stamp)) = find_first_sdk_root_with_stamp(darwin_sdk_root)
+        && let Some(hit) = load_cached_sdk_compat(
+            cache_dir,
+            &cache_file_name,
+            &canonical_sdk,
+            &settings_stamp,
+            swift_sdk_stamp.as_ref(),
+        )
+    {
+        return Some(hit);
+    }
+    for sdk_root in collect_sdk_root_candidates(darwin_sdk_root) {
+        if let Some(compat) = probe_sdk_root_compat(&sdk_root)
+            && let Some(settings_stamp) = read_metadata_stamp(&sdk_root.join("SDKSettings.json"))
+        {
+            let canonical_sdk = fs::canonicalize(&sdk_root).unwrap_or(sdk_root);
+            store_cached_sdk_compat(
+                cache_dir,
+                &cache_file_name,
+                &canonical_sdk,
+                &settings_stamp,
+                swift_sdk_stamp.as_ref(),
+                &compat,
+            );
+            return Some(compat);
+        }
     }
     None
 }
@@ -962,5 +1147,65 @@ mod tests {
         assert!(outside_dir.exists());
         assert!(outside_swift.is_file());
         assert!(!stamp_path.exists());
+    }
+
+    #[test]
+    fn caches_darwin_sdk_compat_in_xdg_cache_and_invalidates_on_settings_change() {
+        let dir = TempDir::new().unwrap();
+        let cache_base = dir.path().join("xdg-cache/xdev");
+        let sdk_bundle = dir.path().join("darwin.artifactbundle");
+        let ios_sdk =
+            sdk_bundle.join("Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk");
+        let uikit_dir =
+            ios_sdk.join("System/Library/Frameworks/UIKit.framework/Modules/UIKit.swiftmodule");
+        fs::create_dir_all(&uikit_dir).unwrap();
+        let settings_path = ios_sdk.join("SDKSettings.json");
+        fs::write(&settings_path, r#"{"Version":"26.5"}"#).unwrap();
+        let iface = uikit_dir.join("arm64e-apple-ios.swiftinterface");
+        fs::write(
+            &iface,
+            "// swift-interface-format-version: 1.0\n// swift-compiler-version: Apple Swift version 6.3.2\n",
+        )
+        .unwrap();
+
+        let cold = probe_darwin_sdk_compat_cached(&sdk_bundle, Some(&cache_base)).unwrap();
+        assert_eq!(
+            cold,
+            SdkSwiftCompatInfo {
+                sdk_version: "26.5".to_owned(),
+                sdk_swift_version: Some((6, 3)),
+            }
+        );
+
+        let cache_entries: Vec<PathBuf> = fs::read_dir(cache_base.join("sdk-compat"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|entry| entry.path()))
+            .collect();
+        assert_eq!(cache_entries.len(), 1);
+
+        // Overwrite .swiftinterface with a conflicting compiler version while keeping
+        // SDKSettings.json unchanged; cache hit must return cached Swift 6.3 without scanning.
+        fs::write(
+            &iface,
+            "// swift-interface-format-version: 1.0\n// swift-compiler-version: Apple Swift version 6.2.1\n",
+        )
+        .unwrap();
+        let warm = probe_darwin_sdk_compat_cached(&sdk_bundle, Some(&cache_base)).unwrap();
+        assert_eq!(warm, cold);
+
+        // Changing SDKSettings.json size invalidates the cache entry and re-probes headers.
+        fs::write(
+            &settings_path,
+            r#"{"Version":"26.5","CanonicalName":"iphoneos26.5"}"#,
+        )
+        .unwrap();
+        let refreshed = probe_darwin_sdk_compat_cached(&sdk_bundle, Some(&cache_base)).unwrap();
+        assert_eq!(
+            refreshed,
+            SdkSwiftCompatInfo {
+                sdk_version: "26.5".to_owned(),
+                sdk_swift_version: Some((6, 2)),
+            }
+        );
     }
 }

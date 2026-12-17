@@ -26,7 +26,9 @@ use xdev_core::release::{
 };
 
 use crate::bare_rn::run_linux_bare_rn_build;
-use crate::build_common::{copy_app_bundle_to, resolve_build_root, resolve_shared_cache_dir};
+use crate::build_common::{
+    copy_app_bundle_to, format_duration_compact, resolve_build_root, resolve_shared_cache_dir,
+};
 use crate::expo_build::run_linux_expo_build;
 use crate::nitro_ui::run_linux_nitro_ui_build;
 use crate::nitro_ui::shell_single_quote;
@@ -118,7 +120,12 @@ pub fn run_release_build(
         return plan_dry_run_release_build(options, probe.host, &build_root);
     }
 
+    let total_started = Instant::now();
+    let t_build = Instant::now();
     let (app_name, bundle_id, built_app) = resolve_or_build_app_bundle(options, probe, env)?;
+    let build_dur = t_build.elapsed();
+
+    let t_archive = Instant::now();
     let (bundle_to_pack, _stage_guard) = prepare_bundle_with_profile(
         &built_app,
         options.provisioning_profile.as_deref(),
@@ -133,10 +140,34 @@ pub fn run_release_build(
     };
     xdev_core::overlay::artifact_destination(&built_app, &ipa_path)?;
     let (pkg, validation) = package_release(&bundle_to_pack, &ipa_path, options)?;
+    let archive_dur = t_archive.elapsed();
 
+    let mut upload_dur: Option<Duration> = None;
     if options.upload {
+        let t_upload = Instant::now();
         invoke_xtoolbox_upload(&pkg.ipa_path, env, remote_env, options.output_format)
             .map_err(|err| annotate_upload_failure_with_ipa(&err, &pkg.ipa_path))?;
+        upload_dur = Some(t_upload.elapsed());
+    }
+
+    if options.output_format == OutputFormat::Human {
+        let total = format_duration_compact(total_started.elapsed());
+        let b_str = format_duration_compact(build_dur);
+        let a_str = format_duration_compact(archive_dur);
+        let mut err = std::io::stderr().lock();
+        if let Some(u) = upload_dur {
+            let u_str = format_duration_compact(u);
+            drop(writeln!(
+                err,
+                "Timing: build {b_str} | archive {a_str} | upload {u_str} | total {total}"
+            ));
+        } else {
+            drop(writeln!(
+                err,
+                "Timing: build {b_str} | archive {a_str} | total {total}"
+            ));
+        }
+        drop(err.flush());
     }
 
     let resolved_bundle_id = validation
@@ -281,7 +312,7 @@ fn resolve_or_build_app_bundle(
         simulator: false,
         sim_os: None,
         sim_arch: None,
-        output_format: OutputFormat::Json,
+        output_format: options.output_format,
     };
     dispatch_linux_release_build(summary.kind, &run_opts, probe, env)
 }

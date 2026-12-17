@@ -31,10 +31,12 @@ use crate::build_common::{
     cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
     copy_app_bundle_to, default_fingerprint_context, ensure_build_nofile_limit,
     install_and_launch_app, install_and_launch_on_simulator, lock_build,
-    prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root,
+    prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root, resolve_cache_base,
     resolve_linux_build_target, run_xtool_build_for_triple_with_output, validate_app_name,
 };
-use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
+use crate::darwin_tools::{
+    build_swift_tool_path_cached, prepare_darwin_platform_overlay_for_build,
+};
 use crate::passthrough::PassthroughInvocation;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, executable, remedy};
 
@@ -826,8 +828,9 @@ pub fn run_linux_swift_package_build(
         return Ok(hit);
     }
     let (xtool, base_swift_path) = xtool_build_tools(probe, env)?;
+    let sdk_cache_base = resolve_cache_base(env);
     let swift_path = if let Some(swift_bin) = probe.swift_bin.as_deref() {
-        build_swift_tool_path(
+        build_swift_tool_path_cached(
             &root,
             swift_bin,
             &env.path,
@@ -836,6 +839,7 @@ pub fn run_linux_swift_package_build(
                 .darwin_sdk
                 .as_ref()
                 .map(|sdk| sdk.bundle_root.as_path()),
+            sdk_cache_base.as_deref(),
         )?
     } else {
         base_swift_path
@@ -2788,14 +2792,17 @@ mod tests {
             shims.path_env,
             format!("{}:{}", shims.shim_dir.display(), env.path)
         );
-        assert!(
-            !Command::new(cc)
-                .env_clear()
-                .env("PATH", &bin)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let mut cc_status = Command::new(&cc).env_clear().env("PATH", &bin).status();
+        for _ in 0..8 {
+            match cc_status {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    cc_status = Command::new(&cc).env_clear().env("PATH", &bin).status();
+                }
+                _ => break,
+            }
+        }
+        assert!(!cc_status.unwrap().success());
     }
 
     #[test]

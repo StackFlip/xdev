@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
@@ -40,22 +41,28 @@ use crate::artifacts::{
 };
 pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
-    BeforeLaunchHook, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, artifact_fetch_policy,
-    cache_app_path, cache_matches_live_metro_policy, cache_matches_sdk_version,
-    cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd,
-    compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
-    discover_configured_target, emit_build_phase, ensure_build_nofile_limit,
-    finalize_app_bundle_info_plist, has_binary_info_plist, has_xcbuilddata_dir,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator,
+    BeforeLaunchHook, BuildPhaseTimings, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
+    artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
+    cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
+    capture_checked_cmd, compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to,
+    copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
+    ensure_build_nofile_limit, finalize_app_bundle_info_plist, has_binary_info_plist,
+    has_xcbuilddata_dir, install_and_launch_app_with_hook, install_and_launch_on_simulator,
     invalidate_stale_xcbuilddata, live_metro_default_url, lock_build, prepare_simulator_app_bundle,
     prepend_swift_path, record_xcbuilddata_stamp, require_bundle, reset_generated,
-    resolve_build_root, resolve_default_packager_host_for_target, resolve_excluded_expo_modules,
-    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
-    resolve_shared_frameworks_dir, run_checked_cmd, run_checked_cmd_with_progress,
-    run_xtool_build_for_triple_with_output, verify_rpath_for_target,
+    resolve_build_root, resolve_cache_base, resolve_default_packager_host_for_target,
+    resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
+    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
+    run_checked_cmd_with_progress, run_xtool_build_for_triple_with_output, verify_rpath_for_target,
     write_app_package_swift_and_invalidate_resolved, xtool_configuration_flag,
 };
-use crate::darwin_tools::{build_swift_tool_path, prepare_darwin_platform_overlay_for_build};
+use crate::codegen_cache::{
+    CodegenCacheRecord, CodegenStampInput, CodegenTargetKind, compute_codegen_input_stamp,
+    store_codegen_cache, try_load_valid_codegen_cache,
+};
+use crate::darwin_tools::{
+    build_swift_tool_path_cached, prepare_darwin_platform_overlay_for_build,
+};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, PodAliasDiscoveryContext,
@@ -155,12 +162,15 @@ pub fn run_linux_expo_build_with_hook(
     env: &EnvSnapshot,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
+    let mut timings = BuildPhaseTimings::new();
     let tc = build_expo_toolchain(probe)?;
     let (build_root, cache_dir, frameworks_dir, fp_cache_path) =
         open_expo_build_dirs(&options.project_dir, env)?;
     let (expo_root, rn_root, autolinking_root) =
         resolve_expo_and_rn_roots(tc.node_bin, &options.project_dir)?;
+    let t_prebuild = Instant::now();
     ensure_ios_prebuild(tc.node_bin, &options.project_dir, &expo_root)?;
+    timings.codegen = timings.codegen.saturating_add(t_prebuild.elapsed());
 
     let should_install = options.install == InstallPolicy::Install
         && options.device != DeviceSelector::GenericBuildOnly;
@@ -182,28 +192,25 @@ pub fn run_linux_expo_build_with_hook(
     )?;
     let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
-    let need_signed_cache = should_install && !target.is_simulator();
-    let expected_sdk = tc.sdk.sdk_version.as_str();
-    if can_reuse_native_build_cache(options)
-        && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
-        && expo_cache_matches(
-            hit,
-            build_root.path(),
-            options,
-            target,
-            packager_host.as_deref(),
-            Some(expected_sdk),
-        )
-    {
-        return reuse_cached_expo_build(
+    if let Some(hit) = lookup_reusable_expo_hit(
+        options,
+        &fp_cache,
+        &fingerprint,
+        should_install,
+        target,
+        build_root.path(),
+        packager_host.as_deref(),
+        tc.sdk.sdk_version.as_str(),
+    ) {
+        return finish_cached_expo_build(
             options,
             hit,
             target,
             sim_install.as_ref(),
-            tc.xtool_bin,
-            tc.swift_bin,
+            tc,
             env,
             before_launch,
+            &mut timings,
         );
     }
 
@@ -224,7 +231,128 @@ pub fn run_linux_expo_build_with_hook(
         &fingerprint,
         packager_host.as_deref(),
         before_launch,
+        &mut timings,
     )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks all native cache validity preconditions cleanly in one helper"
+)]
+fn lookup_reusable_expo_hit<'a>(
+    options: &RunIosOptions,
+    fp_cache: &'a NativeBuildCache,
+    fingerprint: &str,
+    should_install: bool,
+    target: LinuxBuildTarget,
+    build_dir: &Path,
+    packager_host: Option<&str>,
+    expected_sdk: &str,
+) -> Option<&'a CachedBuildEntry> {
+    let need_signed_cache = should_install && !target.is_simulator();
+    if !can_reuse_native_build_cache(options) {
+        return None;
+    }
+    let hit = fp_cache.lookup_valid_for(fingerprint, need_signed_cache)?;
+    expo_cache_matches(
+        hit,
+        build_dir,
+        options,
+        target,
+        packager_host,
+        Some(expected_sdk),
+    )
+    .then_some(hit)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs cached Expo bundle install/launch and records package timing"
+)]
+fn finish_cached_expo_build(
+    options: &RunIosOptions,
+    hit: &CachedBuildEntry,
+    target: LinuxBuildTarget,
+    sim_install: Option<&SimInstallTarget>,
+    tc: ExpoToolchain<'_>,
+    env: &EnvSnapshot,
+    before_launch: Option<BeforeLaunchHook<'_>>,
+    timings: &mut BuildPhaseTimings,
+) -> Result<LinuxExpoBuildReport, XdevError> {
+    let t_pkg = Instant::now();
+    let report = reuse_cached_expo_build(
+        options,
+        hit,
+        target,
+        sim_install,
+        tc.xtool_bin,
+        tc.swift_bin,
+        env,
+        before_launch,
+    )?;
+    timings.package = t_pkg.elapsed();
+    timings.emit_if_human(options.output_format);
+    Ok(report)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fetches Maven and prepares ExpoCore XCFrameworks cleanly"
+)]
+fn fetch_and_prepare_expo_frameworks(
+    build_root: &SafeOutputRoot,
+    cache_dir: &Path,
+    frameworks_dir: &Path,
+    expo_root: &Path,
+    rn_root: &Path,
+    rn_version: &str,
+    rn_minor: &str,
+    hermes_version: &str,
+    tc: ExpoToolchain<'_>,
+    options: &RunIosOptions,
+    target: LinuxBuildTarget,
+    env: &EnvSnapshot,
+) -> Result<
+    (
+        CoreFrameworkPaths,
+        xdev_core::overlay::ReactHeaderBridge,
+        Option<ExpoJsiAbiReport>,
+    ),
+    XdevError,
+> {
+    let base_fw = fetch_maven_core_frameworks(
+        rn_version,
+        hermes_version,
+        cache_dir,
+        frameworks_dir,
+        options.configuration,
+        options.output_format,
+        env,
+    )?;
+    let header_bridge = prepare_react_header_bridge(build_root, &base_fw.react)?;
+    let expo_core = build_and_verify_expo_core(
+        build_root,
+        frameworks_dir,
+        expo_root,
+        rn_root,
+        rn_version,
+        rn_minor,
+        &base_fw,
+        &header_bridge,
+        tc,
+        options.configuration,
+        options.output_format,
+        target,
+        env,
+    )?;
+    let jsi_abi = expo_core.jsi_abi;
+    let core_frameworks = CoreFrameworkPaths {
+        expo_jsi: expo_core.jsi_xcfw,
+        expo_core: expo_core.core_xcfw,
+        expo_worklets: expo_core.worklets_xcfw,
+        ..base_fw
+    };
+    Ok((core_frameworks, header_bridge, jsi_abi))
 }
 
 #[expect(
@@ -248,11 +376,13 @@ fn build_and_record_expo_app(
     fingerprint: &str,
     packager_host: Option<&str>,
     before_launch: Option<BeforeLaunchHook<'_>>,
+    timings: &mut BuildPhaseTimings,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
     let rn_version = read_package_version(rn_root)?;
     let rn_minor = rn_version.split('.').nth(1).unwrap_or("0").to_owned();
     let hermes_version = resolve_hermes_version(rn_root)?;
     let embed_js_bundle = should_embed_js_bundle(options, target);
+    let t_codegen = Instant::now();
     let js_stage = prepare_js_and_codegen(
         tc.node_bin,
         build_root,
@@ -262,37 +392,25 @@ fn build_and_record_expo_app(
         embed_js_bundle,
         env,
     )?;
-    let base_fw = fetch_maven_core_frameworks(
-        &rn_version,
-        &hermes_version,
-        cache_dir,
-        frameworks_dir,
-        options.configuration,
-        options.output_format,
-        env,
-    )?;
-    let header_bridge = prepare_react_header_bridge(build_root, &base_fw.react)?;
-    let expo_core = build_and_verify_expo_core(
+    timings.codegen = timings.codegen.saturating_add(t_codegen.elapsed());
+
+    let t_artifacts = Instant::now();
+    let (core_frameworks, header_bridge, jsi_abi) = fetch_and_prepare_expo_frameworks(
         build_root,
+        cache_dir,
         frameworks_dir,
         expo_root,
         rn_root,
         &rn_version,
         &rn_minor,
-        &base_fw,
-        &header_bridge,
+        &hermes_version,
         tc,
-        options.configuration,
-        options.output_format,
+        options,
         target,
         env,
     )?;
-    let core_frameworks = CoreFrameworkPaths {
-        expo_jsi: expo_core.jsi_xcfw,
-        expo_core: expo_core.core_xcfw,
-        expo_worklets: expo_core.worklets_xcfw,
-        ..base_fw
-    };
+    timings.artifacts = t_artifacts.elapsed();
+
     let mut report = assemble_and_compile_app(
         options,
         build_root,
@@ -308,11 +426,13 @@ fn build_and_record_expo_app(
         sim_install,
         fingerprint,
         packager_host,
-        expo_core.jsi_abi,
+        jsi_abi,
         before_launch,
         env,
+        timings,
     )?;
     record_expo_fingerprint(fp_cache, fp_cache_path, fingerprint, target, &mut report)?;
+    timings.emit_if_human(options.output_format);
     Ok(report)
 }
 
@@ -482,6 +602,65 @@ struct PreparedJsAndCodegen {
     js_entry_path: Option<PathBuf>,
 }
 
+fn run_fresh_expo_codegen(
+    node_bin: &Path,
+    build_root: &SafeOutputRoot,
+    codegen_dir: &Path,
+    input: &CodegenStampInput<'_>,
+    stamp: &str,
+) -> Result<
+    (
+        ExpoAutolinkingManifest,
+        RnAutolinkingManifest,
+        Option<PathBuf>,
+    ),
+    XdevError,
+> {
+    let expo_root = input
+        .expo_root
+        .ok_or_else(|| XdevError::new(ErrorCode::ProjectNotFound, "expo package root missing"))?;
+    let project_dir = input.project_dir;
+    let excludes = input.excludes;
+    let (expo_manifest, (rn_manifest, rn_manifest_raw)) = std::thread::scope(|scope| {
+        let expo_handle = scope
+            .spawn(|| run_expo_autolinking_resolve(node_bin, project_dir, expo_root, excludes));
+        let rn_handle = scope.spawn(|| run_rn_autolinking_config(node_bin, project_dir, expo_root));
+        let expo_res = expo_handle.join().unwrap_or_else(|_| {
+            Err(XdevError::new(
+                ErrorCode::IoError,
+                "expo autolinking thread panicked",
+            ))
+        })?;
+        let rn_res = rn_handle.join().unwrap_or_else(|_| {
+            Err(XdevError::new(
+                ErrorCode::IoError,
+                "react-native autolinking thread panicked",
+            ))
+        })?;
+        Ok::<_, XdevError>((expo_res, rn_res))
+    })?;
+
+    reset_generated(build_root, "codegen")?;
+    run_rn_codegen(
+        node_bin,
+        project_dir,
+        input.rn_root,
+        codegen_dir,
+        &rn_manifest_raw,
+    )?;
+    run_linux_expo_provider_gen(node_bin, project_dir, codegen_dir, &expo_manifest)?;
+    let js_entry_path = resolve_js_entry_file(node_bin, project_dir);
+    let record = CodegenCacheRecord::new(
+        CodegenTargetKind::Expo,
+        stamp.to_owned(),
+        rn_manifest.clone(),
+        Some(expo_manifest.clone()),
+        js_entry_path.clone(),
+    );
+    store_codegen_cache(build_root, &record)?;
+    Ok((expo_manifest, rn_manifest, js_entry_path))
+}
+
 fn prepare_js_and_codegen(
     node_bin: &Path,
     build_root: &SafeOutputRoot,
@@ -491,30 +670,36 @@ fn prepare_js_and_codegen(
     embed_js_bundle: bool,
     env: &EnvSnapshot,
 ) -> Result<PreparedJsAndCodegen, XdevError> {
-    emit_build_phase(
-        options.output_format,
-        "[1/4] Preparing Expo JS codegen and autolinking...",
-    );
     let excludes = resolve_excluded_expo_modules(options.configuration, options.bundler, env);
-    let expo_manifest =
-        run_expo_autolinking_resolve(node_bin, &options.project_dir, expo_root, &excludes)?;
-    let (rn_manifest, rn_manifest_raw) =
-        run_rn_autolinking_config(node_bin, &options.project_dir, expo_root)?;
+    let codegen_dir = build_root.path().join("codegen");
+    let stamp_input = CodegenStampInput {
+        project_dir: &options.project_dir,
+        kind: CodegenTargetKind::Expo,
+        rn_root,
+        expo_root: Some(expo_root),
+        excludes: &excludes,
+    };
+    let stamp = compute_codegen_input_stamp(&stamp_input);
+    let (expo_manifest, rn_manifest, js_entry_path) = if can_reuse_native_build_cache(options)
+        && let Some(hit) =
+            try_load_valid_codegen_cache(build_root, &codegen_dir, CodegenTargetKind::Expo, &stamp)
+        && let Some(expo_manifest) = hit.expo_manifest
+    {
+        emit_build_phase(
+            options.output_format,
+            "[1/4] Reusing cached Expo JS codegen and autolinking...",
+        );
+        (expo_manifest, hit.rn_manifest, hit.js_entry_path)
+    } else {
+        emit_build_phase(
+            options.output_format,
+            "[1/4] Preparing Expo JS codegen and autolinking...",
+        );
+        run_fresh_expo_codegen(node_bin, build_root, &codegen_dir, &stamp_input, &stamp)?
+    };
 
-    reset_generated(build_root, "codegen")?;
     reset_generated(build_root, "main.jsbundle")?;
     reset_generated(build_root, "bundle-assets")?;
-    let codegen_dir = build_root.path().join("codegen");
-    run_rn_codegen(
-        node_bin,
-        &options.project_dir,
-        rn_root,
-        &codegen_dir,
-        &rn_manifest_raw,
-    )?;
-    run_linux_expo_provider_gen(node_bin, &options.project_dir, &codegen_dir, &expo_manifest)?;
-
-    let js_entry_path = resolve_js_entry_file(node_bin, &options.project_dir);
     let js_bundle_path = build_root.path().join("main.jsbundle");
     let bundle_assets_dir = build_root.path().join("bundle-assets");
     if embed_js_bundle {
@@ -574,6 +759,68 @@ fn fetch_maven_core_frameworks(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "resolves app target metadata and stages all Expo/RN manifests under 70 lines"
+)]
+fn prepare_and_stage_expo_app(
+    options: &RunIosOptions,
+    app_root: &SafeOutputRoot,
+    frameworks_dir: &Path,
+    project_ios: &Path,
+    js_stage: &PreparedJsAndCodegen,
+    expo_root: &Path,
+    autolinking_root: Option<&Path>,
+    core_frameworks: &CoreFrameworkPaths,
+    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
+    tc: ExpoToolchain<'_>,
+    rn_minor: &str,
+    target: LinuxBuildTarget,
+    packager_host: Option<&str>,
+) -> Result<(String, String), XdevError> {
+    let (app_name, app_ios_src, pbx_bundle_id, deployment_target) = discover_app_target(
+        project_ios,
+        options.scheme.as_deref(),
+        options.configuration,
+    )?;
+    let expo_public_cfg = read_expo_public_config(tc.node_bin, &options.project_dir, expo_root);
+    let bundle_id = resolve_effective_bundle_id(expo_public_cfg.as_ref(), pbx_bundle_id);
+    let merged = build_merged_expo_targets(
+        &options.project_dir,
+        app_root,
+        frameworks_dir,
+        project_ios,
+        js_stage,
+        expo_root,
+        autolinking_root,
+        core_frameworks,
+        header_bridge,
+        tc,
+        rn_minor,
+        options.configuration,
+        target,
+    )?;
+    stage_all_expo_manifests(
+        options,
+        app_root,
+        &app_ios_src,
+        &app_name,
+        &bundle_id,
+        &deployment_target,
+        expo_root,
+        expo_public_cfg.as_ref(),
+        js_stage,
+        core_frameworks,
+        header_bridge,
+        merged,
+        tc.node_bin,
+        target,
+        packager_host,
+        &tc.sdk.sdk_version,
+    )?;
+    Ok((app_name, bundle_id))
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "top-level assembly coordinator taking explicit typed paths without global state"
 )]
 fn assemble_and_compile_app(
@@ -594,22 +841,16 @@ fn assemble_and_compile_app(
     jsi_abi: Option<ExpoJsiAbiReport>,
     before_launch: Option<BeforeLaunchHook<'_>>,
     env: &EnvSnapshot,
+    timings: &mut BuildPhaseTimings,
 ) -> Result<LinuxExpoBuildReport, XdevError> {
+    let t_stage = Instant::now();
     let app_root = build_root.open_subdir(&configured_subdir(
         target.app_subdir(),
         options.configuration,
     ))?;
     let project_ios = options.project_dir.join("ios");
-    let (app_name, app_ios_src, pbx_bundle_id, deployment_target) = discover_app_target(
-        &project_ios,
-        options.scheme.as_deref(),
-        options.configuration,
-    )?;
-    let expo_public_cfg = read_expo_public_config(tc.node_bin, &options.project_dir, expo_root);
-    let bundle_id = resolve_effective_bundle_id(expo_public_cfg.as_ref(), pbx_bundle_id);
-
-    let merged = build_merged_expo_targets(
-        &options.project_dir,
+    let (app_name, bundle_id) = prepare_and_stage_expo_app(
+        options,
         &app_root,
         frameworks_dir,
         &project_ios,
@@ -620,28 +861,12 @@ fn assemble_and_compile_app(
         header_bridge,
         tc,
         rn_minor,
-        options.configuration,
-        target,
-    )?;
-    stage_all_expo_manifests(
-        options,
-        &app_root,
-        &app_ios_src,
-        &app_name,
-        &bundle_id,
-        &deployment_target,
-        expo_root,
-        expo_public_cfg.as_ref(),
-        js_stage,
-        core_frameworks,
-        header_bridge,
-        merged,
-        tc.node_bin,
         target,
         packager_host,
-        &tc.sdk.sdk_version,
     )?;
+    timings.package = timings.package.saturating_add(t_stage.elapsed());
 
+    let t_swift = Instant::now();
     let swift_path_env = compile_expo_with_xtool(
         build_root,
         &app_root,
@@ -651,7 +876,10 @@ fn assemble_and_compile_app(
         options.output_format,
         target,
     )?;
-    verify_and_install_built_app(
+    timings.swift = t_swift.elapsed();
+
+    let t_verify = Instant::now();
+    let report = verify_and_install_built_app(
         options,
         build_root,
         &app_root,
@@ -665,7 +893,9 @@ fn assemble_and_compile_app(
         packager_host,
         jsi_abi,
         before_launch,
-    )
+    )?;
+    timings.package = timings.package.saturating_add(t_verify.elapsed());
+    Ok(report)
 }
 
 fn compile_expo_with_xtool(
@@ -684,12 +914,14 @@ fn compile_expo_with_xtool(
             target.triple()
         ),
     );
-    let swift_path_env = build_swift_tool_path(
+    let sdk_cache_base = resolve_cache_base(env);
+    let swift_path_env = build_swift_tool_path_cached(
         build_root,
         tc.swift_bin,
         &env.path,
         env.xdev_exe.as_deref(),
         Some(tc.sdk.bundle_root.as_path()),
+        sdk_cache_base.as_deref(),
     )?;
     reset_generated(app_root, "xtool")?;
     run_xtool_build_for_triple_with_output(
@@ -1268,23 +1500,41 @@ fn extract_expo_core_prebuilds(
     output_format: OutputFormat,
 ) -> Result<(Option<PathBuf>, Option<PathBuf>), XdevError> {
     let core_ver = read_package_version(core_pkg).unwrap_or_else(|_| "0.0.0".to_owned());
-    let core = extract_optional_core_prebuild(
-        core_pkg,
-        frameworks_dir,
-        flavor,
-        &core_ver,
-        "ExpoModulesCore",
-        output_format,
-    )?;
-    let worklets = extract_optional_core_prebuild(
-        core_pkg,
-        frameworks_dir,
-        flavor,
-        &core_ver,
-        "ExpoModulesWorklets",
-        output_format,
-    )?;
-    Ok((core, worklets))
+    std::thread::scope(|scope| {
+        let core_handle = scope.spawn(|| {
+            extract_optional_core_prebuild(
+                core_pkg,
+                frameworks_dir,
+                flavor,
+                &core_ver,
+                "ExpoModulesCore",
+                output_format,
+            )
+        });
+        let worklets_handle = scope.spawn(|| {
+            extract_optional_core_prebuild(
+                core_pkg,
+                frameworks_dir,
+                flavor,
+                &core_ver,
+                "ExpoModulesWorklets",
+                output_format,
+            )
+        });
+        let core = core_handle.join().unwrap_or_else(|_| {
+            Err(XdevError::new(
+                ErrorCode::IoError,
+                "ExpoModulesCore extraction thread panicked",
+            ))
+        })?;
+        let worklets = worklets_handle.join().unwrap_or_else(|_| {
+            Err(XdevError::new(
+                ErrorCode::IoError,
+                "ExpoModulesWorklets extraction thread panicked",
+            ))
+        })?;
+        Ok((core, worklets))
+    })
 }
 
 #[expect(
@@ -2943,5 +3193,150 @@ exports.findModulesAsync = async ({ appRoot }) => ({
                 fs::read_to_string(codegen_dir.join("ExpoModulesProvider.swift")).unwrap();
             assert!(written.contains(expected_token), "{name}: {written}");
         }
+    }
+
+    #[cfg(unix)]
+    fn setup_mock_expo_codegen_fixture(
+        root: &Path,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let proj = root.join("demo");
+        let expo_root = proj.join("node_modules/expo");
+        let rn_root = proj.join("node_modules/react-native");
+        let al_bin = proj.join("node_modules/expo-modules-autolinking/bin");
+        let rn_scripts = rn_root.join("scripts");
+        fs::create_dir_all(&expo_root).unwrap();
+        fs::create_dir_all(&al_bin).unwrap();
+        fs::create_dir_all(&rn_scripts).unwrap();
+        fs::write(
+            proj.join("package.json"),
+            r#"{"name":"demo","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            expo_root.join("package.json"),
+            r#"{"name":"expo","version":"58.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            rn_root.join("package.json"),
+            r#"{"name":"react-native","version":"0.88.2"}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join("node_modules/expo-modules-autolinking/package.json"),
+            r#"{"name":"expo-modules-autolinking","version":"58.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(al_bin.join("expo-modules-autolinking.js"), "// stub\n").unwrap();
+        fs::write(
+            rn_scripts.join("generate-codegen-artifacts.js"),
+            "// stub\n",
+        )
+        .unwrap();
+        let log_path = root.join("node.log");
+        let mock_node = root.join("mock-node");
+        let quoted_log = log_path.to_string_lossy().replace('\'', "'\\''");
+        let script = [
+            "#!/bin/sh",
+            "set -eu",
+            &format!("printf '%s\\n' \"$*\" >> '{quoted_log}'"),
+            "if [ \"${1:-}\" = \"-e\" ]; then",
+            "  if [ \"$#\" -ge 4 ]; then",
+            "    printf '%s\\n' '// generated provider' > \"$4\"",
+            "  fi",
+            "  exit 0",
+            "fi",
+            "case \"$*\" in",
+            "  *' resolve '*) printf '%s\\n' '{\"modules\":[]}' ;;",
+            "  *' react-native-config '*) printf '%s\\n' '{\"dependencies\":{}}' ;;",
+            "  *'generate-codegen-artifacts.js'*) mkdir -p -- \"$7/build/generated/ios\" ;;",
+            "esac",
+            "",
+        ]
+        .join("\n");
+        fs::write(&mock_node, script).unwrap();
+        fs::set_permissions(&mock_node, fs::Permissions::from_mode(0o755)).unwrap();
+        (proj, expo_root, rn_root, mock_node, log_path)
+    }
+
+    #[cfg(unix)]
+    fn codegen_test_opts(project_dir: PathBuf) -> RunIosOptions {
+        RunIosOptions {
+            project_dir,
+            configuration: BuildConfiguration::Debug,
+            device: DeviceSelector::Auto,
+            port: DEFAULT_METRO_PORT,
+            scheme: None,
+            binary: None,
+            output: None,
+            dev_client_ipa: None,
+            build_cache: BuildCachePolicy::Reuse,
+            install: InstallPolicy::SkipInstall,
+            bundler: BundlerPolicy::Start,
+            rebundle: RebundlePolicy::Default,
+            simulator: false,
+            sim_os: None,
+            sim_arch: None,
+            output_format: OutputFormat::Json,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_js_and_codegen_reuses_codegen_stamp_and_honors_bypass() {
+        let dir = TempDir::new().unwrap();
+        let (proj, expo_root, rn_root, mock_node, log_path) =
+            setup_mock_expo_codegen_fixture(dir.path());
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let mut opts = codegen_test_opts(proj);
+        let env = EnvSnapshot::default();
+
+        // Cold run invokes Node autolinking + codegen + provider gen.
+        let cold = prepare_js_and_codegen(
+            &mock_node,
+            &build_root,
+            &expo_root,
+            &rn_root,
+            &opts,
+            false,
+            &env,
+        )
+        .unwrap();
+        assert!(cold.codegen_dir.join("ExpoModulesProvider.swift").is_file());
+        let cold_count = fs::read_to_string(&log_path).unwrap().lines().count();
+        assert!(cold_count >= 4, "expected >=4 node calls, got {cold_count}");
+
+        // Warm run reuses codegen stamp with ZERO node invocations!
+        fs::write(&log_path, "").unwrap();
+        let warm = prepare_js_and_codegen(
+            &mock_node,
+            &build_root,
+            &expo_root,
+            &rn_root,
+            &opts,
+            false,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(warm.expo_manifest, cold.expo_manifest);
+        assert_eq!(warm.rn_manifest, cold.rn_manifest);
+        assert_eq!(fs::read_to_string(&log_path).unwrap().trim(), "");
+
+        // --no-build-cache bypasses the codegen skip fast-path.
+        opts.build_cache = BuildCachePolicy::Bypass;
+        let _bypassed = prepare_js_and_codegen(
+            &mock_node,
+            &build_root,
+            &expo_root,
+            &rn_root,
+            &opts,
+            false,
+            &env,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&log_path).unwrap().lines().count(),
+            cold_count
+        );
     }
 }

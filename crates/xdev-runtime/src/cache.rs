@@ -906,6 +906,7 @@ mod tests {
         assert!(cache_dir.join("frameworks/React.xcframework/bin").is_file());
         assert_eq!(clean_all.skipped_locked.len(), 2);
 
+        lock_b.unlock().unwrap();
         drop(lock_b);
         let clean_unlocked = clean_caches(&proj_a, &env, None, true, None).unwrap();
         assert_eq!(clean_unlocked.skipped_locked, Vec::<CacheCleanSkip>::new());

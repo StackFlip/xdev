@@ -21,7 +21,7 @@ use crate::nitro_ui::{
     SvgRasterizer, find_svg_rasterizer, rasterize_svg_to_png, shell_single_quote,
     write_executable_shim,
 };
-use crate::swift_sdk_compat::{SdkSwiftCompatInfo, probe_darwin_sdk_compat};
+use crate::swift_sdk_compat::{SdkSwiftCompatInfo, probe_darwin_sdk_compat_cached};
 use crate::toolchain::{EnvSnapshot, find_executable_in_env};
 
 const DARWIN_TOOLS_SHIM_SUBDIR: &str = "darwin-tools";
@@ -49,6 +49,8 @@ pub struct SwiftToolPathOptions<'a> {
     pub swift_objc_guard_dir: Option<&'a Path>,
     /// Subdirectory under `<build_root>/shims/` storing the `swift` and `swift-build` wrappers.
     pub wrapper_subdir: &'a str,
+    /// Optional XDG `xdev` cache directory (`resolve_cache_base`) for caching SDK compat probes.
+    pub cache_base: Option<&'a Path>,
 }
 
 /// Materializes `actool`, `ibtool`, and `xcstringstool` shims inside
@@ -598,7 +600,9 @@ pub fn build_swift_tool_path_with_options(
                 prepare_darwin_platform_overlay(build_root, sdk_root, &tools_dir, Some(exe))?;
         }
     }
-    let sdk_compat = opts.darwin_sdk_root.and_then(probe_darwin_sdk_compat);
+    let sdk_compat = opts
+        .darwin_sdk_root
+        .and_then(|sdk| probe_darwin_sdk_compat_cached(sdk, opts.cache_base));
     if overlay_platforms.is_none()
         && opts.swift_cpp_include.is_none()
         && opts.swift_objc_guard_dir.is_none()
@@ -620,6 +624,35 @@ pub fn build_swift_tool_path_with_options(
     }
 }
 
+/// Builds the `PATH` value for `xtool` / `SwiftBuild` subprocesses using an explicit XDG
+/// `cache_base` to cache Darwin SDK Swift compatibility probes across builds.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if materializing the Darwin tool shims or platform overlay fails.
+pub fn build_swift_tool_path_cached(
+    build_root: &SafeOutputRoot,
+    swift_bin: &Path,
+    existing_path: &str,
+    xdev_exe: Option<&Path>,
+    darwin_sdk_root: Option<&Path>,
+    cache_base: Option<&Path>,
+) -> Result<String, XdevError> {
+    build_swift_tool_path_with_options(
+        build_root,
+        &SwiftToolPathOptions {
+            swift_bin,
+            existing_path,
+            xdev_exe,
+            darwin_sdk_root,
+            swift_cpp_include: None,
+            swift_objc_guard_dir: None,
+            wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
+            cache_base,
+        },
+    )
+}
+
 /// Builds the `PATH` value for `xtool` / `SwiftBuild` subprocesses: `<swift_bin_dir>` first,
 /// `existing_path` middle, `<build_root>/shims/darwin-tools` appended when `xdev_exe` is known,
 /// and an isolated `swift` wrapper prepended when `darwin_sdk_root` provides `Developer/Platforms`.
@@ -634,17 +667,13 @@ pub fn build_swift_tool_path(
     xdev_exe: Option<&Path>,
     darwin_sdk_root: Option<&Path>,
 ) -> Result<String, XdevError> {
-    build_swift_tool_path_with_options(
+    build_swift_tool_path_cached(
         build_root,
-        &SwiftToolPathOptions {
-            swift_bin,
-            existing_path,
-            xdev_exe,
-            darwin_sdk_root,
-            swift_cpp_include: None,
-            swift_objc_guard_dir: None,
-            wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
-        },
+        swift_bin,
+        existing_path,
+        xdev_exe,
+        darwin_sdk_root,
+        None,
     )
 }
 
@@ -1208,6 +1237,7 @@ mod tests {
             swift_cpp_include: None,
             swift_objc_guard_dir: None,
             wrapper_subdir: SWIFT_WRAPPER_SHIM_SUBDIR,
+            cache_base: None,
         };
         let wrapper_dir =
             write_swift_wrapper_shims(&build_root, "/usr/bin", &opts, None, None).unwrap();
@@ -1276,6 +1306,7 @@ mod tests {
             swift_cpp_include: None,
             swift_objc_guard_dir: Some(&guard_dir),
             wrapper_subdir: "objc-guard-test",
+            cache_base: None,
         };
         let path_env = build_swift_tool_path_with_options(&build_root, &opts).unwrap();
         let wrapper_dir = build_root.path().join("shims/objc-guard-test");
@@ -1353,6 +1384,7 @@ mod tests {
             swift_cpp_include: None,
             swift_objc_guard_dir: None,
             wrapper_subdir: "adapt-checkouts-test",
+            cache_base: None,
         };
         let path_env = build_swift_tool_path_with_options(&build_root, &opts).unwrap();
         let wrapper_dir = build_root.path().join("shims/adapt-checkouts-test");
@@ -1363,7 +1395,17 @@ mod tests {
     #[cfg(unix)]
     fn run_logged_shim_call(shim: &Path, log_file: &Path, args: &[&str]) -> Vec<String> {
         fs::write(log_file, "").unwrap();
-        assert!(Command::new(shim).args(args).status().unwrap().success());
+        let mut status = Command::new(shim).args(args).status();
+        for _ in 0..8 {
+            match status {
+                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    status = Command::new(shim).args(args).status();
+                }
+                _ => break,
+            }
+        }
+        assert!(status.unwrap().success());
         fs::read_to_string(log_file)
             .unwrap()
             .lines()

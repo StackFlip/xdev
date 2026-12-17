@@ -30,6 +30,12 @@ const PACKAGE_JSON_BYTES_MAX: u64 = 4 * 1024 * 1024;
 /// Fixed streaming read buffer for hashing files (32 KiB, heap-allocated).
 const HASH_BUFFER_BYTES: usize = 32 * 1024;
 
+/// Minimum collected native input files required to fan out per-file hashing across worker threads.
+const PARALLEL_HASH_MIN_FILES: usize = 16;
+
+/// Maximum bounded worker threads spawned when parallelizing native fingerprint file hashing.
+const FINGERPRINT_HASH_WORKERS_MAX: usize = 8;
+
 /// Native-affecting keys extracted canonically from `package.json`.
 const NATIVE_PACKAGE_JSON_KEYS: [&str; 11] = [
     "dependencies",
@@ -299,16 +305,18 @@ pub fn compute_native_fingerprint(
     hash_context_header(&mut hasher, ctx);
 
     let files = collect_native_input_files(project_dir, ctx.kind, &ctx.extra_native_dirs)?;
-    let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
     let mut files_hashed = 0usize;
     let pkg_json = project_dir.join("package.json");
     if pkg_json.is_file() {
+        let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
         hash_package_json_native_subset(&mut hasher, &pkg_json, &mut buf)?;
         files_hashed = files_hashed.saturating_add(1);
     }
-    for (rel_key, abs_path) in &files {
+    let digests = digest_files_parallel(&files)?;
+    for ((rel_key, _), (len, digest)) in files.iter().zip(digests) {
         hash_tagged_str(&mut hasher, "file", rel_key);
-        hash_file_contents(&mut hasher, abs_path, &mut buf)?;
+        hasher.update(len.to_le_bytes());
+        hasher.update(digest);
         files_hashed = files_hashed.saturating_add(1);
     }
 
@@ -791,22 +799,82 @@ fn hash_tagged_str(hasher: &mut Sha256, tag: &str, value: &str) {
     hasher.update([0xffu8]);
 }
 
-fn hash_file_contents(hasher: &mut Sha256, path: &Path, buf: &mut [u8]) -> Result<(), XdevError> {
+fn digest_single_file(path: &Path, buf: &mut [u8]) -> Result<(u64, [u8; 32]), XdevError> {
     let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
     let len = file
         .metadata()
         .map_err(|err| XdevError::io(path, &err))?
         .len();
-    hasher.update(len.to_le_bytes());
+    let mut file_hasher = Sha256::new();
     loop {
         let read = retry_interrupted(|| file.read(buf)).map_err(|err| XdevError::io(path, &err))?;
         if read == 0 {
             break;
         }
         if let Some(slice) = buf.get(..read) {
-            hasher.update(slice);
+            file_hasher.update(slice);
         }
     }
+    Ok((len, file_hasher.finalize().into()))
+}
+
+type FileDigestResult = Result<Vec<(u64, [u8; 32])>, XdevError>;
+
+fn parallel_hash_workers(file_count: usize) -> usize {
+    if file_count < PARALLEL_HASH_MIN_FILES {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    avail.clamp(1, FINGERPRINT_HASH_WORKERS_MAX).min(file_count)
+}
+
+fn digest_files_parallel(files: &[(String, PathBuf)]) -> Result<Vec<(u64, [u8; 32])>, XdevError> {
+    let workers = parallel_hash_workers(files.len());
+    if workers <= 1 {
+        let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
+        return files
+            .iter()
+            .map(|(_, path)| digest_single_file(path, &mut buf))
+            .collect();
+    }
+    let chunk_size = files.len().div_ceil(workers);
+    let chunk_results: Vec<FileDigestResult> = std::thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(chunk_size)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (_, path) in chunk {
+                        out.push(digest_single_file(path, &mut buf)?);
+                    }
+                    Ok(out)
+                })
+            })
+            .collect();
+        let mut joined = Vec::with_capacity(handles.len());
+        for handle in handles {
+            let chunk_res = handle.join().unwrap_or_else(|_| {
+                Err(XdevError::new(
+                    ErrorCode::IoError,
+                    "native fingerprint worker thread terminated unexpectedly",
+                ))
+            });
+            joined.push(chunk_res);
+        }
+        joined
+    });
+    let mut ordered = Vec::with_capacity(files.len());
+    for chunk in chunk_results {
+        ordered.extend(chunk?);
+    }
+    Ok(ordered)
+}
+
+fn hash_file_contents(hasher: &mut Sha256, path: &Path, buf: &mut [u8]) -> Result<(), XdevError> {
+    let (len, digest) = digest_single_file(path, buf)?;
+    hasher.update(len.to_le_bytes());
+    hasher.update(digest);
     Ok(())
 }
 
@@ -1147,5 +1215,38 @@ mod tests {
         .unwrap();
         let rs2 = compute_native_fingerprint(&rs_ws, &rs_ctx).unwrap();
         assert_ne!(rs1.sha256, rs2.sha256);
+    }
+
+    #[test]
+    fn parallel_native_file_hashing_matches_single_file_determinism_above_threshold() {
+        let dir = TempDir::new().unwrap();
+        let ios_dir = dir.path().join("ios/Sources");
+        fs::create_dir_all(&ios_dir).unwrap();
+        for idx in 0..32usize {
+            fs::write(
+                ios_dir.join(format!("File{idx:02}.swift")),
+                format!("public let value{idx} = {idx}\n"),
+            )
+            .unwrap();
+        }
+        let ctx = minimal_ctx(ProjectKind::Expo);
+        let fp1 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        let fp2 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_eq!(fp1.files_hashed, 32);
+        assert_eq!(fp1.sha256, fp2.sha256);
+
+        let files =
+            collect_native_input_files(dir.path(), ctx.kind, &ctx.extra_native_dirs).unwrap();
+        let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
+        let seq: Vec<_> = files
+            .iter()
+            .map(|(_, path)| digest_single_file(path, &mut buf).unwrap())
+            .collect();
+        let par = digest_files_parallel(&files).unwrap();
+        assert_eq!(par, seq);
+
+        fs::write(ios_dir.join("File19.swift"), "public let value19 = 999\n").unwrap();
+        let fp3 = compute_native_fingerprint(dir.path(), &ctx).unwrap();
+        assert_ne!(fp3.sha256, fp1.sha256);
     }
 }

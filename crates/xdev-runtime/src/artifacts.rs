@@ -480,11 +480,36 @@ fn ensure_artifact_locked(
             )
             .with_hint("unset XDEV_OFFLINE or populate the artifact cache before building"));
         }
-        download_and_verify(&spec.url, archive_path, &spec.name, progress)?;
+        let sha256_hex = download_and_verify(&spec.url, archive_path, &spec.name, progress)?;
+        return finish_artifact_extract(
+            spec,
+            archive_path,
+            frameworks_dir,
+            flavor,
+            sha256_hex,
+            progress,
+        );
     }
 
     let sha256_hex = verify_cached_or_upstream_archive(spec, archive_path, sha_sidecar, policy)?;
+    finish_artifact_extract(
+        spec,
+        archive_path,
+        frameworks_dir,
+        flavor,
+        sha256_hex,
+        progress,
+    )
+}
 
+fn finish_artifact_extract(
+    spec: &MavenArtifactSpec,
+    archive_path: &Path,
+    frameworks_dir: &Path,
+    flavor: &str,
+    sha256_hex: String,
+    progress: &mut Option<&mut dyn Write>,
+) -> Result<(PathBuf, String), XdevError> {
     let short_sha = sha256_hex.get(..16).unwrap_or(&sha256_hex);
     let extract_root = frameworks_dir.join(format!(
         "{}-{}-{flavor}-{short_sha}",
@@ -968,10 +993,60 @@ enum ExpectedDigest {
 }
 
 enum DownloadOutcome {
-    Complete,
+    Complete(Option<StreamDigests>),
     ResetPartial,
     Retryable(XdevError),
     Fatal(XdevError),
+}
+
+struct StreamDigests {
+    sha256: String,
+    sha1: Option<String>,
+}
+
+struct StreamDigester {
+    sha256: Sha256,
+    sha1: Option<Sha1Hasher>,
+}
+
+impl StreamDigester {
+    fn new(needs_sha1: bool) -> Self {
+        Self {
+            sha256: Sha256::new(),
+            sha1: needs_sha1.then(Sha1Hasher::new),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.sha256.update(bytes);
+        if let Some(sha1) = &mut self.sha1 {
+            sha1.update(bytes);
+        }
+    }
+
+    fn finalize(self) -> StreamDigests {
+        StreamDigests {
+            sha256: hex_lower(&self.sha256.finalize()),
+            sha1: self.sha1.map(Sha1Hasher::finalize),
+        }
+    }
+}
+
+fn hash_file_single_pass(path: &Path, needs_sha1: bool) -> Result<StreamDigests, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let mut digester = StreamDigester::new(needs_sha1);
+    let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
+    loop {
+        let read =
+            retry_interrupted(|| file.read(&mut buf)).map_err(|err| XdevError::io(path, &err))?;
+        if read == 0 {
+            break;
+        }
+        if let Some(slice) = buf.get(..read) {
+            digester.update(slice);
+        }
+    }
+    Ok(digester.finalize())
 }
 
 fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -994,16 +1069,18 @@ fn download_and_verify(
     final_path: &Path,
     label: &str,
     progress: &mut Option<&mut dyn Write>,
-) -> Result<(), XdevError> {
+) -> Result<String, XdevError> {
     let agent = build_http_agent();
     let expected = fetch_expected_digest(&agent, url)?;
+    let needs_sha1 = matches!(expected, ExpectedDigest::Sha1(_));
     let part_path = append_suffix(final_path, ".part");
-    download_with_resume_loop(
+    let streamed_digests = download_with_resume_loop(
         &agent,
         url,
         final_path,
         &part_path,
         label,
+        needs_sha1,
         progress,
         PROGRESS_REPORT_INTERVAL,
     )?;
@@ -1014,12 +1091,14 @@ fn download_and_verify(
             &format!("[{label}] verifying SHA-256 for {name}..."),
         );
     }
-    verify_digest_or_cleanup(&part_path, &expected)?;
-    let sha256_hex = hash_file_streaming(&part_path)?;
+    let sha256_hex = match streamed_digests {
+        Some(digests) => verify_streamed_digests_or_cleanup(&part_path, &expected, digests)?,
+        None => verify_resume_single_pass_or_cleanup(&part_path, &expected)?,
+    };
     let sha_sidecar = append_suffix(final_path, ".sha256");
     write_digest(&sha_sidecar, &sha256_hex)?;
     fs::rename(&part_path, final_path).map_err(|err| XdevError::io(final_path, &err))?;
-    Ok(())
+    Ok(sha256_hex)
 }
 
 fn fetch_expected_digest(agent: &ureq::Agent, url: &str) -> Result<ExpectedDigest, XdevError> {
@@ -1084,13 +1163,44 @@ fn try_fetch_digest_sidecar(
     ))
 }
 
+fn verify_streamed_digests_or_cleanup(
+    part_path: &Path,
+    expected: &ExpectedDigest,
+    digests: StreamDigests,
+) -> Result<String, XdevError> {
+    let (algo, want, got) = match expected {
+        ExpectedDigest::Sha256(w) => ("sha256", w.as_str(), digests.sha256.as_str()),
+        ExpectedDigest::Sha1(w) => ("sha1", w.as_str(), digests.sha1.as_deref().unwrap_or("")),
+    };
+    if got != want {
+        drop(fs::remove_file(part_path));
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!(
+                "{algo} checksum mismatch for {}: expected {want}, got {got}",
+                part_path.display()
+            ),
+        ));
+    }
+    Ok(digests.sha256)
+}
+
+fn verify_resume_single_pass_or_cleanup(
+    part_path: &Path,
+    expected: &ExpectedDigest,
+) -> Result<String, XdevError> {
+    let needs_sha1 = matches!(expected, ExpectedDigest::Sha1(_));
+    let digests = hash_file_single_pass(part_path, needs_sha1)?;
+    verify_streamed_digests_or_cleanup(part_path, expected, digests)
+}
+
 fn verify_digest_or_cleanup(part_path: &Path, expected: &ExpectedDigest) -> Result<(), XdevError> {
     let (algo, want, got) = match expected {
         ExpectedDigest::Sha256(w) => ("sha256", w.as_str(), hash_file_streaming(part_path)?),
         ExpectedDigest::Sha1(w) => ("sha1", w.as_str(), sha1_file_streaming(part_path)?),
     };
     if got != want {
-        let _ = fs::remove_file(part_path).ok();
+        drop(fs::remove_file(part_path));
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
             format!(
@@ -1102,22 +1212,27 @@ fn verify_digest_or_cleanup(part_path: &Path, expected: &ExpectedDigest) -> Resu
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "orchestrates HTTP resume loop with single-pass digest configuration and progress sink"
+)]
 fn download_with_resume_loop(
     agent: &ureq::Agent,
     url: &str,
     final_path: &Path,
     part_path: &Path,
     label: &str,
+    needs_sha1: bool,
     progress: &mut Option<&mut dyn Write>,
     report_interval: Duration,
-) -> Result<(), XdevError> {
+) -> Result<Option<StreamDigests>, XdevError> {
     let mut last_error = String::new();
     let mut reset_used = false;
     let display_name = archive_display_name(final_path);
     for attempt in 0..DOWNLOAD_RETRIES_MAX {
         let existing_bytes = fs::metadata(part_path).map_or(0, |m| m.len());
         if existing_bytes > ARTIFACT_ARCHIVE_BYTES_MAX {
-            let _ = fs::remove_file(part_path).ok();
+            drop(fs::remove_file(part_path));
             return Err(XdevError::new(
                 ErrorCode::ManifestTooLarge,
                 format!("partial download exceeds {ARTIFACT_ARCHIVE_BYTES_MAX} bytes"),
@@ -1131,10 +1246,11 @@ fn download_with_resume_loop(
             existing_bytes,
             &display_name,
             label,
+            needs_sha1,
             progress,
             report_interval,
         ) {
-            DownloadOutcome::Complete => return Ok(()),
+            DownloadOutcome::Complete(digests) => return Ok(digests),
             DownloadOutcome::ResetPartial if !reset_used => {
                 reset_used = true;
                 let _ = fs::remove_file(part_path).ok();
@@ -1165,7 +1281,7 @@ fn download_with_resume_loop(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "single HTTP range attempt carrying progress sink and archive display metadata"
+    reason = "single HTTP range attempt carrying progress sink, archive metadata, and optional sha1 digester"
 )]
 fn download_once(
     agent: &ureq::Agent,
@@ -1174,6 +1290,7 @@ fn download_once(
     existing_bytes: u64,
     display_name: &str,
     label: &str,
+    needs_sha1: bool,
     progress: &mut Option<&mut dyn Write>,
     report_interval: Duration,
 ) -> DownloadOutcome {
@@ -1233,9 +1350,10 @@ fn download_once(
         display_name,
         label,
         report_interval,
+        needs_sha1,
     };
     match stream_response_body(response, &ctx, progress) {
-        Ok(()) => DownloadOutcome::Complete,
+        Ok(digests) => DownloadOutcome::Complete(digests),
         Err(err) if err.code() == ErrorCode::ManifestTooLarge => DownloadOutcome::Fatal(err),
         Err(err) => DownloadOutcome::Retryable(err),
     }
@@ -1288,6 +1406,7 @@ struct DownloadStreamContext<'a> {
     display_name: &'a str,
     label: &'a str,
     report_interval: Duration,
+    needs_sha1: bool,
 }
 
 fn emit_download_start(
@@ -1376,7 +1495,7 @@ fn stream_response_body(
     response: ureq::http::Response<ureq::Body>,
     ctx: &DownloadStreamContext<'_>,
     progress: &mut Option<&mut dyn Write>,
-) -> Result<(), XdevError> {
+) -> Result<Option<StreamDigests>, XdevError> {
     let written: u64 = if ctx.resuming { ctx.existing_bytes } else { 0 };
     if let Some(len) = ctx.expected_len
         && written.saturating_add(len) > ARTIFACT_ARCHIVE_BYTES_MAX
@@ -1397,8 +1516,16 @@ fn stream_response_body(
             .map_err(|err| XdevError::io(ctx.part_path, &err))?;
     }
 
-    let (received, elapsed) =
-        copy_response_chunks(response, ctx, &mut file, written, total_bytes, progress)?;
+    let mut digester = (!ctx.resuming).then(|| StreamDigester::new(ctx.needs_sha1));
+    let (received, elapsed) = copy_response_chunks(
+        response,
+        ctx,
+        &mut file,
+        written,
+        total_bytes,
+        digester.as_mut(),
+        progress,
+    )?;
     if let Some(want_len) = ctx.expected_len
         && received != want_len
     {
@@ -1416,7 +1543,8 @@ fn stream_response_body(
         received,
         elapsed,
     );
-    retry_interrupted(|| file.sync_all()).map_err(|err| XdevError::io(ctx.part_path, &err))
+    retry_interrupted(|| file.sync_all()).map_err(|err| XdevError::io(ctx.part_path, &err))?;
+    Ok(digester.map(StreamDigester::finalize))
 }
 
 fn copy_response_chunks(
@@ -1425,6 +1553,7 @@ fn copy_response_chunks(
     file: &mut File,
     initial_written: u64,
     total_bytes: Option<u64>,
+    mut digester: Option<&mut StreamDigester>,
     progress: &mut Option<&mut dyn Write>,
 ) -> Result<(u64, Duration), XdevError> {
     emit_download_start(ctx, total_bytes, progress);
@@ -1452,6 +1581,9 @@ fn copy_response_chunks(
         if let Some(slice) = buf.get(..read) {
             file.write_all(slice)
                 .map_err(|err| XdevError::io(ctx.part_path, &err))?;
+            if let Some(active) = digester.as_deref_mut() {
+                active.update(slice);
+            }
         }
         if progress.is_some() && last_report.elapsed() >= ctx.report_interval {
             emit_download_tick(
@@ -1468,67 +1600,107 @@ fn copy_response_chunks(
     Ok((received, started.elapsed()))
 }
 
+struct Sha1Hasher {
+    state: [u32; 5],
+    block: [u8; 64],
+    block_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha1Hasher {
+    const fn new() -> Self {
+        Self {
+            state: [
+                0x6745_2301,
+                0xefcd_ab89,
+                0x98ba_dcfe,
+                0x1032_5476,
+                0xc3d2_e1f0,
+            ],
+            block: [0u8; 64],
+            block_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        while !data.is_empty() {
+            if self.block_len == 0
+                && data.len() >= 64
+                && let (Some(head), Some(rest)) = (data.get(..64), data.get(64..))
+                && let Ok(arr) = <[u8; 64]>::try_from(head)
+            {
+                sha1_compress(&mut self.state, &arr);
+                data = rest;
+                continue;
+            }
+            let space = 64usize.saturating_sub(self.block_len);
+            let take = space.min(data.len());
+            if let (Some(dst), Some(src)) = (
+                self.block.get_mut(self.block_len..self.block_len + take),
+                data.get(..take),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            self.block_len = self.block_len.saturating_add(take);
+            data = data.get(take..).unwrap_or(&[]);
+            if self.block_len == 64 {
+                sha1_compress(&mut self.state, &self.block);
+                self.block_len = 0;
+            }
+        }
+    }
+
+    fn finalize(mut self) -> String {
+        if let Some(slot) = self.block.get_mut(self.block_len) {
+            *slot = 0x80;
+        }
+        self.block_len += 1;
+        if self.block_len > 56 {
+            for slot in self.block.get_mut(self.block_len..).unwrap_or(&mut []) {
+                *slot = 0;
+            }
+            sha1_compress(&mut self.state, &self.block);
+            self.block = [0u8; 64];
+        } else {
+            for slot in self.block.get_mut(self.block_len..56).unwrap_or(&mut []) {
+                *slot = 0;
+            }
+        }
+        let bit_len = self.total_bytes.saturating_mul(8).to_be_bytes();
+        if let Some(tail) = self.block.get_mut(56..64) {
+            tail.copy_from_slice(&bit_len);
+        }
+        sha1_compress(&mut self.state, &self.block);
+
+        let mut digest = [0u8; 20];
+        for (i, word) in self.state.iter().enumerate() {
+            if let Some(chunk) = digest.get_mut(i * 4..i * 4 + 4) {
+                chunk.copy_from_slice(&word.to_be_bytes());
+            }
+        }
+        hex_lower(&digest)
+    }
+}
+
 fn sha1_file_streaming(path: &Path) -> Result<String, XdevError> {
     let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
-    let mut state: [u32; 5] = [
-        0x6745_2301,
-        0xefcd_ab89,
-        0x98ba_dcfe,
-        0x1032_5476,
-        0xc3d2_e1f0,
-    ];
-    let mut block = [0u8; 64];
-    let mut block_len = 0usize;
-    let mut total_bytes: u64 = 0;
+    let mut hasher = Sha1Hasher::new();
     let mut io_buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
-
     loop {
         let read = retry_interrupted(|| file.read(&mut io_buf))
             .map_err(|err| XdevError::io(path, &err))?;
         if read == 0 {
             break;
         }
-        total_bytes = total_bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-        for &byte in io_buf.get(..read).unwrap_or(&[]) {
-            if let Some(slot) = block.get_mut(block_len) {
-                *slot = byte;
-            }
-            block_len += 1;
-            if block_len == 64 {
-                sha1_compress(&mut state, &block);
-                block_len = 0;
-            }
+        if let Some(slice) = io_buf.get(..read) {
+            hasher.update(slice);
         }
     }
-
-    if let Some(slot) = block.get_mut(block_len) {
-        *slot = 0x80;
-    }
-    block_len += 1;
-    if block_len > 56 {
-        for slot in block.get_mut(block_len..).unwrap_or(&mut []) {
-            *slot = 0;
-        }
-        sha1_compress(&mut state, &block);
-        block = [0u8; 64];
-    } else {
-        for slot in block.get_mut(block_len..56).unwrap_or(&mut []) {
-            *slot = 0;
-        }
-    }
-    let bit_len = total_bytes.saturating_mul(8).to_be_bytes();
-    if let Some(tail) = block.get_mut(56..64) {
-        tail.copy_from_slice(&bit_len);
-    }
-    sha1_compress(&mut state, &block);
-
-    let mut digest = [0u8; 20];
-    for (i, word) in state.iter().enumerate() {
-        if let Some(chunk) = digest.get_mut(i * 4..i * 4 + 4) {
-            chunk.copy_from_slice(&word.to_be_bytes());
-        }
-    }
-    Ok(hex_lower(&digest))
+    Ok(hasher.finalize())
 }
 
 fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
@@ -2352,5 +2524,75 @@ mod tests {
             format_speed_mib_per_sec(10 * 1024 * 1024, Duration::from_secs(2)),
             "5.0 MiB/s"
         );
+    }
+
+    #[test]
+    fn single_pass_download_sha1_verifies_writes_sha256_sidecar_and_rejects_mismatch() {
+        let dir = TempDir::new().unwrap();
+        let src_tar = dir.path().join("src.tar.gz");
+        build_tar_gz(&src_tar, &[("Demo.xcframework/Info.plist", b"<plist/>")]);
+        let archive = fs::read(&src_tar).unwrap();
+        let sha1_hex = sha1_file_streaming(&src_tar).unwrap();
+        let want_sha256 = hash_file_streaming(&src_tar).unwrap();
+
+        let (base, srv) = spawn_mock_http_server(
+            move |req| {
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains(".sha256") {
+                    return (404, vec![], Vec::new());
+                }
+                if first_line.contains(".sha1") {
+                    return (200, vec![], sha1_hex.as_bytes().to_vec());
+                }
+                (200, vec![], archive.clone())
+            },
+            3,
+        );
+        let url = format!("{base}/hermes-ios.tar.gz");
+        let dest = dir.path().join("cache/hermes-ios.tar.gz");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let mut sink = None;
+        let got_sha256 = download_and_verify(&url, &dest, "hermes", &mut sink).unwrap();
+        srv.join().unwrap();
+        assert_eq!(got_sha256, want_sha256);
+        assert_eq!(
+            fs::read_to_string(append_suffix(&dest, ".sha256"))
+                .unwrap()
+                .trim(),
+            want_sha256
+        );
+        assert!(dest.is_file());
+
+        // Mismatched SHA-1 cleans up .part cleanly without creating final archive.
+        let (bad_base, bad_srv) = spawn_mock_http_server(
+            move |req| {
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains(".sha256") {
+                    return (404, vec![], Vec::new());
+                }
+                if first_line.contains(".sha1") {
+                    return (
+                        200,
+                        vec![],
+                        b"0000000000000000000000000000000000000000".to_vec(),
+                    );
+                }
+                (200, vec![], b"corrupt-payload".to_vec())
+            },
+            3,
+        );
+        let bad_dest = dir.path().join("cache/bad.tar.gz");
+        let mut bad_sink = None;
+        let err = download_and_verify(
+            &format!("{bad_base}/bad.tar.gz"),
+            &bad_dest,
+            "bad",
+            &mut bad_sink,
+        )
+        .unwrap_err();
+        bad_srv.join().unwrap();
+        assert_eq!(err.code(), ErrorCode::InvalidManifest);
+        assert!(!bad_dest.exists());
+        assert!(!append_suffix(&bad_dest, ".part").exists());
     }
 }

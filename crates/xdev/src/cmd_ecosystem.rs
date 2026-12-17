@@ -214,6 +214,7 @@ pub(crate) fn run_linux_ecosystem_run_ios(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    let started = std::time::Instant::now();
     let result = match kind {
         ProjectKind::SwiftPackage => run_linux_swift_package_build(options, probe, ctx.env),
         ProjectKind::XcodeProject => {
@@ -232,7 +233,16 @@ pub(crate) fn run_linux_ecosystem_run_ios(
     };
 
     match result {
-        Ok(report) => emit_ecosystem_build_report(&report, options.output_format, stdout),
+        Ok(report) => {
+            if options.output_format == OutputFormat::Human {
+                drop(writeln!(
+                    stderr,
+                    "Timing: total {}",
+                    xdev_runtime::build_common::format_duration_compact(started.elapsed())
+                ));
+            }
+            emit_ecosystem_build_report(&report, options.output_format, stdout)
+        }
         Err(err) => emit_error(&err, options.output_format, stdout, stderr),
     }
 }

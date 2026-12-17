@@ -1411,6 +1411,66 @@ pub(crate) fn emit_build_phase(output_format: OutputFormat, message: &str) {
     }
 }
 
+/// Formats a [`Duration`] into a concise human-readable token (`42ms`, `1.2s`, `1m 12s`).
+#[must_use]
+pub fn format_duration_compact(duration: Duration) -> String {
+    let secs = duration.as_secs();
+    if secs >= 60 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        return format!("{mins}m {rem}s");
+    }
+    if secs >= 1 {
+        let tenths = (duration.as_millis() % 1_000) / 100;
+        return format!("{secs}.{tenths}s");
+    }
+    format!("{}ms", duration.as_millis())
+}
+
+/// Tracks per-phase durations across `xdev run:ios` and `xdev build` pipelines.
+#[derive(Debug, Clone)]
+pub(crate) struct BuildPhaseTimings {
+    started: Instant,
+    pub codegen: Duration,
+    pub artifacts: Duration,
+    pub swift: Duration,
+    pub package: Duration,
+}
+
+impl BuildPhaseTimings {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            codegen: Duration::ZERO,
+            artifacts: Duration::ZERO,
+            swift: Duration::ZERO,
+            package: Duration::ZERO,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn format_summary_line(&self) -> String {
+        let total = self.started.elapsed();
+        format!(
+            "Timing: codegen {} | artifacts {} | swift {} | package {} | total {}",
+            format_duration_compact(self.codegen),
+            format_duration_compact(self.artifacts),
+            format_duration_compact(self.swift),
+            format_duration_compact(self.package),
+            format_duration_compact(total),
+        )
+    }
+
+    pub(crate) fn emit_if_human(&self, output_format: OutputFormat) {
+        if output_format == OutputFormat::Human {
+            let mut err = std::io::stderr().lock();
+            drop(writeln!(err, "{}", self.format_summary_line()));
+            drop(err.flush());
+        }
+    }
+}
+
 /// Runs `program` forwarding stdout to parent stderr and failing on non-zero exit status.
 ///
 /// # Errors
@@ -4384,6 +4444,29 @@ mod tests {
         assert!(
             sim_msg.contains("Using simulator \"iPhone 17e\" (SIM-UDID-17E)"),
             "{sim_msg}"
+        );
+    }
+
+    #[test]
+    fn build_phase_timings_formats_compact_durations_cleanly() {
+        assert_eq!(format_duration_compact(Duration::from_millis(0)), "0ms");
+        assert_eq!(format_duration_compact(Duration::from_millis(42)), "42ms");
+        assert_eq!(format_duration_compact(Duration::from_millis(1250)), "1.2s");
+        assert_eq!(format_duration_compact(Duration::from_secs(75)), "1m 15s");
+
+        let timings = BuildPhaseTimings {
+            started: Instant::now(),
+            codegen: Duration::from_millis(250),
+            artifacts: Duration::from_millis(1500),
+            swift: Duration::from_secs(65),
+            package: Duration::from_millis(90),
+        };
+        let line = timings.format_summary_line();
+        assert!(
+            line.starts_with(
+                "Timing: codegen 250ms | artifacts 1.5s | swift 1m 5s | package 90ms | total "
+            ),
+            "{line}"
         );
     }
 }
