@@ -614,6 +614,9 @@ mod first_run {
                 "--release",
                 "--app-bundle",
                 "Demo.app",
+                // The retry hint includes the IPA path. Keep it independent of TMPDIR.
+                "--output",
+                "release/Demo.ipa",
                 "--no-verify",
                 "--upload",
             ]),
