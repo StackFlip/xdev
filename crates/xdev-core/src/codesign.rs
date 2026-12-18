@@ -1,17 +1,20 @@
 //! Clean-room pure-Rust Mach-O 64-bit ad-hoc `LC_CODE_SIGNATURE` signer.
 //!
 //! Ensures simulator `.app` executables and embedded frameworks/dylibs carry valid
-//! linker-style ad-hoc code signatures (`CS_ADHOC | CS_LINKER_SIGNED`, SHA-256 page digests,
-//! 112-byte fixed `CS_CodeDirectory` header) matching the target architecture without external tools.
+//! ad-hoc code signatures (`CS_ADHOC` with embedded XML/DER simulator entitlements for
+//! main app executables when `CFBundleIdentifier` is present in `Info.plist`, and
+//! `CS_ADHOC | CS_LINKER_SIGNED` for bare binaries/frameworks) matching the target
+//! architecture without external tools.
 
 use std::fs::{self, DirEntry, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorCode, XdevError};
 use crate::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64, inspect_macho_file_for_cputype};
+use crate::plist_util::{INFO_PLIST_BYTES_MAX, encode_xml_plist};
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
 const MH_EXECUTE: u32 = 0x0000_0002;
@@ -23,14 +26,52 @@ const LC_CODE_SIGNATURE: u32 = 0x0000_001d;
 
 const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
+const CSMAGIC_EMBEDDED_DER_ENTITLEMENTS: u32 = 0xfade_7172;
+const CSSLOT_CODEDIRECTORY: u32 = 0;
+const CSSLOT_ENTITLEMENTS: u32 = 5;
+const CSSLOT_DER_ENTITLEMENTS: u32 = 7;
 const CD_VERSION_EXEC_SEG: u32 = 0x0002_0400;
+const CS_ADHOC: u32 = 0x0000_0002;
 const CS_ADHOC_LINKER_SIGNED: u32 = 0x0002_0002;
 const CD_FIXED_HEADER_LEN: usize = 112;
 const CD_FIXED_HEADER_LEN_U32: u32 = 112;
-const SUPERBLOB_HEADER_LEN: usize = 20;
+const SUPERBLOB_BASE_HEADER_LEN: usize = 12;
+const SUPERBLOB_INDEX_LEN: usize = 8;
+const SUPERBLOB_COUNT_MAX: usize = 64;
+const LOAD_COMMANDS_BYTES_MAX: usize = 8 * 1024 * 1024;
+const IDENT_READ_MAX: usize = 4096;
+const CS_SHA256_LEN: usize = 32;
 const CODE_PAGE_SIZE: usize = 4096;
 const CODE_PAGE_SHIFT: u8 = 12;
 const STRIP_WALK_ENTRIES_MAX: usize = 250_000;
+const SIMULATOR_TEAM_PREFIX: &str = "0000000000";
+
+/// Default iOS Simulator ad-hoc entitlements embedded into an app's main executable so
+/// `securityd` grants Keychain access (`SecItem` APIs) and debug attach (`get-task-allow`)
+/// without `-34018` (`errSecMissingEntitlement`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulatorEntitlements {
+    /// `application-identifier` value (for example `"0000000000.com.example.app"`).
+    pub application_identifier: String,
+    /// `keychain-access-groups` list (for example `["0000000000.com.example.app"]`).
+    pub keychain_access_groups: Vec<String>,
+    /// `get-task-allow` boolean entitlement.
+    pub get_task_allow: bool,
+}
+
+impl SimulatorEntitlements {
+    /// Builds the standard iOS Simulator ad-hoc entitlement set for `bundle_id`.
+    #[must_use]
+    pub fn for_bundle_id(bundle_id: &str) -> Self {
+        let app_id = format!("{SIMULATOR_TEAM_PREFIX}.{bundle_id}");
+        Self {
+            application_identifier: app_id.clone(),
+            keychain_access_groups: vec![app_id],
+            get_task_allow: true,
+        }
+    }
+}
 
 /// Summary returned by [`adhoc_sign_app_bundle`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -56,14 +97,38 @@ struct LinkeditLoc {
 }
 
 #[derive(Debug, Clone, Copy)]
+struct CodeSigLoc {
+    cmd_offset: usize,
+    dataoff: usize,
+    datasize: usize,
+    has_simulator_entitlements: bool,
+    ident_matches: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct ThinLayout {
     filetype: u32,
     ncmds: u32,
     sizeofcmds: u32,
-    has_code_signature: bool,
+    code_signature: Option<CodeSigLoc>,
     text_range: Option<(u64, u64)>,
     linkedit: Option<LinkeditLoc>,
     min_section_off: usize,
+    max_non_linkedit_end: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SigPatch {
+    cmd_offset: usize,
+    is_replacing: bool,
+    sig_off_u32: u32,
+    sig_size_u32: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CodeDirBlobs<'a> {
+    xml_entitlements: Option<&'a [u8]>,
+    der_entitlements: Option<&'a [u8]>,
 }
 
 /// Ensures every Mach-O executable and embedded framework/dylib in `app_bundle_dir` has an
@@ -71,7 +136,9 @@ struct ThinLayout {
 ///
 /// Only mutates files strictly inside `app_bundle_dir`. Strips build-only framework artifacts via
 /// [`strip_embedded_framework_dev_files`], thins all universal fat binaries to the single
-/// `target_cputype` slice in place, and ad-hoc signs any slice lacking `LC_CODE_SIGNATURE`.
+/// `target_cputype` slice in place, and embeds [`SimulatorEntitlements`] (XML slot 5 + DER slot 7)
+/// on the main executable when `Info.plist` defines `CFBundleIdentifier` (replacing any bare
+/// linker signature in place). Embedded frameworks and dylibs remain signed without app entitlements.
 ///
 /// # Errors
 ///
@@ -92,30 +159,64 @@ pub fn adhoc_sign_app_bundle(
         ));
     }
 
-    let mut targets = vec![(executable_name.to_owned(), main_bin)];
-    let frameworks_dir = app_bundle_dir.join("Frameworks");
-    if frameworks_dir.is_dir() {
-        collect_bundle_frameworks(&frameworks_dir, &mut targets)?;
-    }
+    let bundle_id = read_bundle_identifier(app_bundle_dir, &canonical_bundle)?;
+    let main_entitlements = bundle_id
+        .as_deref()
+        .map(SimulatorEntitlements::for_bundle_id);
+    let main_ident = bundle_id.as_deref().unwrap_or(executable_name);
 
     let mut report = AdhocSignReport {
         stripped_entries,
         bytes_saved: stripped_bytes,
         ..AdhocSignReport::default()
     };
-    for (ident, path) in &targets {
-        assert_inside_bundle(&canonical_bundle, path)?;
-        let (signed, thinned, saved) = ensure_file_adhoc_signed(path, ident, Some(target_cputype))?;
-        report.binaries_checked = report.binaries_checked.saturating_add(1);
-        if signed {
-            report.binaries_signed = report.binaries_signed.saturating_add(1);
+    sign_bundle_target(
+        &canonical_bundle,
+        &main_bin,
+        main_ident,
+        target_cputype,
+        main_entitlements.as_ref(),
+        &mut report,
+    )?;
+
+    let frameworks_dir = app_bundle_dir.join("Frameworks");
+    if frameworks_dir.is_dir() {
+        let mut frameworks = Vec::new();
+        collect_bundle_frameworks(&frameworks_dir, &mut frameworks)?;
+        for (ident, path) in &frameworks {
+            sign_bundle_target(
+                &canonical_bundle,
+                path,
+                ident,
+                target_cputype,
+                None,
+                &mut report,
+            )?;
         }
-        if thinned {
-            report.thinned_binaries = report.thinned_binaries.saturating_add(1);
-        }
-        report.bytes_saved = report.bytes_saved.saturating_add(saved);
     }
     Ok(report)
+}
+
+fn sign_bundle_target(
+    canonical_bundle: &Path,
+    path: &Path,
+    ident: &str,
+    target_cputype: u32,
+    entitlements: Option<&SimulatorEntitlements>,
+    report: &mut AdhocSignReport,
+) -> Result<(), XdevError> {
+    assert_inside_bundle(canonical_bundle, path)?;
+    let (signed, thinned, saved) =
+        ensure_file_adhoc_signed(path, ident, Some(target_cputype), entitlements)?;
+    report.binaries_checked = report.binaries_checked.saturating_add(1);
+    if signed {
+        report.binaries_signed = report.binaries_signed.saturating_add(1);
+    }
+    if thinned {
+        report.thinned_binaries = report.thinned_binaries.saturating_add(1);
+    }
+    report.bytes_saved = report.bytes_saved.saturating_add(saved);
+    Ok(())
 }
 
 /// Strips build-only framework artifacts (`Headers`, `PrivateHeaders`, `Modules`, `_CodeSignature`,
@@ -168,29 +269,71 @@ pub fn strip_embedded_framework_dev_files(
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] when `bytes` is not a valid 64-bit Mach-O / fat archive, lacks the
-/// requested `target_cputype`, has no `__LINKEDIT` segment, or lacks header command padding.
+/// Returns [`XdevError`] when `identifier` is invalid, `bytes` is not a valid 64-bit Mach-O /
+/// fat archive, lacks `target_cputype`, has no `__LINKEDIT` segment, or lacks header command
+/// padding.
 pub fn adhoc_sign_macho_bytes(
     bytes: &[u8],
     identifier: &str,
     target_cputype: Option<u32>,
 ) -> Result<(Vec<u8>, bool, bool), XdevError> {
+    adhoc_sign_macho_bytes_with_entitlements(bytes, identifier, target_cputype, None)
+}
+
+/// Ad-hoc signs thin 64-bit Mach-O bytes or thins a universal fat archive to `target_cputype`,
+/// optionally embedding [`SimulatorEntitlements`] (XML slot 5 and DER slot 7) and replacing an
+/// existing bare `LC_CODE_SIGNATURE` in place when entitlements or identifier differ.
+///
+/// Returns `(output_bytes, was_signed, was_thinned)`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `identifier` is invalid, `bytes` is not a valid 64-bit Mach-O /
+/// fat archive, lacks `target_cputype`, has no `__LINKEDIT` segment, has a non-trailing existing
+/// `LC_CODE_SIGNATURE`, or lacks header command padding when adding a new `LC_CODE_SIGNATURE`.
+pub fn adhoc_sign_macho_bytes_with_entitlements(
+    bytes: &[u8],
+    identifier: &str,
+    target_cputype: Option<u32>,
+    entitlements: Option<&SimulatorEntitlements>,
+) -> Result<(Vec<u8>, bool, bool), XdevError> {
+    validate_identifier(identifier)?;
     if read_be_u32(bytes, 0).ok() == Some(FAT_MAGIC_BE) {
         let slice = extract_fat_slice(bytes, target_cputype)?;
-        let layout = scan_thin_macho(slice, target_cputype)?;
-        if layout.has_code_signature {
-            return Ok((slice.to_vec(), false, true));
-        }
-        let signed = append_adhoc_signature(slice, &layout, identifier)?;
-        return Ok((signed, true, true));
+        let (signed, was_signed) =
+            sign_thin_slice(slice, identifier, target_cputype, entitlements)?;
+        return Ok((signed, was_signed, true));
     }
 
-    let layout = scan_thin_macho(bytes, target_cputype)?;
-    if layout.has_code_signature {
-        return Ok((bytes.to_vec(), false, false));
+    let (signed, was_signed) = sign_thin_slice(bytes, identifier, target_cputype, entitlements)?;
+    Ok((signed, was_signed, false))
+}
+
+fn validate_identifier(identifier: &str) -> Result<(), XdevError> {
+    if identifier.is_empty() || identifier.contains('\0') {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "codesign identifier must be non-empty and contain no NUL bytes",
+        ));
     }
-    let signed = append_adhoc_signature(bytes, &layout, identifier)?;
-    Ok((signed, true, false))
+    Ok(())
+}
+
+fn sign_thin_slice(
+    bytes: &[u8],
+    identifier: &str,
+    target_cputype: Option<u32>,
+    entitlements: Option<&SimulatorEntitlements>,
+) -> Result<(Vec<u8>, bool), XdevError> {
+    let layout = scan_thin_macho(bytes, identifier, target_cputype)?;
+    let already_ok = layout.code_signature.is_some_and(|sig| {
+        entitlements.is_none() || (sig.has_simulator_entitlements && sig.ident_matches)
+    });
+    if already_ok {
+        return Ok((bytes.to_vec(), false));
+    }
+    let signed = write_adhoc_signature(bytes, &layout, identifier, entitlements)?;
+    Ok((signed, true))
 }
 
 fn canonicalize_bundle(app_bundle_dir: &Path) -> Result<PathBuf, XdevError> {
@@ -344,17 +487,67 @@ fn assert_inside_bundle(canonical_bundle: &Path, target: &Path) -> Result<(), Xd
     Ok(())
 }
 
+fn read_bundle_identifier(
+    app_bundle_dir: &Path,
+    canonical_bundle: &Path,
+) -> Result<Option<String>, XdevError> {
+    let plist_path = app_bundle_dir.join("Info.plist");
+    let meta = match fs::symlink_metadata(&plist_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(XdevError::io(&plist_path, &err)),
+    };
+    assert_inside_bundle(canonical_bundle, &plist_path)?;
+    let file_meta = if meta.file_type().is_symlink() {
+        fs::metadata(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?
+    } else {
+        meta
+    };
+    if !file_meta.is_file() {
+        return Ok(None);
+    }
+    let max_bytes = u64::try_from(INFO_PLIST_BYTES_MAX).unwrap_or(u64::MAX);
+    if file_meta.len() > max_bytes {
+        return Err(XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("Info.plist exceeds {INFO_PLIST_BYTES_MAX} bytes"),
+        ));
+    }
+    let raw = fs::read(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?;
+    let value = plist::Value::from_reader(Cursor::new(&raw)).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("failed parsing {}: {err}", plist_path.display()),
+        )
+    })?;
+    let bundle_id = value
+        .as_dictionary()
+        .and_then(|dict| dict.get("CFBundleIdentifier"))
+        .and_then(plist::Value::as_string)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && !id.contains('\0'))
+        .map(str::to_owned);
+    Ok(bundle_id)
+}
+
 fn ensure_file_adhoc_signed(
     path: &Path,
     identifier: &str,
     target_cputype: Option<u32>,
+    entitlements: Option<&SimulatorEntitlements>,
 ) -> Result<(bool, bool, u64), XdevError> {
-    if is_already_signed_thin_macho(path, target_cputype)? {
+    let already_ok = if entitlements.is_some() {
+        is_already_signed_with_entitlements(path, identifier, target_cputype)?
+    } else {
+        is_already_signed_thin_macho(path, target_cputype)?
+    };
+    if already_ok {
         ensure_executable_mode(path)?;
         return Ok((false, false, 0));
     }
     let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
-    let (updated, signed, thinned) = adhoc_sign_macho_bytes(&raw, identifier, target_cputype)?;
+    let (updated, signed, thinned) =
+        adhoc_sign_macho_bytes_with_entitlements(&raw, identifier, target_cputype, entitlements)?;
     if signed || thinned {
         write_atomic_executable(path, &updated)?;
     } else {
@@ -386,6 +579,196 @@ fn is_already_signed_thin_macho(
     }
     let info = inspect_macho_file_for_cputype(path, target_cputype, false)?;
     Ok(info.has_code_signature && target_cputype.is_none_or(|req| info.cputype == req))
+}
+
+/// Bounded seek-based check for whether an existing thin Mach-O already contains `SuperBlob`
+/// slots `0`, `5`, and `7` with a `CodeDirectory` identifier matching `identifier`.
+fn is_already_signed_with_entitlements(
+    path: &Path,
+    identifier: &str,
+    target_cputype: Option<u32>,
+) -> Result<bool, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let mut header = [0u8; 32];
+    if !read_exact_or_eof(&mut file, path, &mut header)? {
+        return Ok(false);
+    }
+    if read_le_u32(&header, 0).ok() != Some(MH_MAGIC_64) {
+        return Ok(false);
+    }
+    let cputype = read_le_u32(&header, 4)?;
+    if target_cputype.is_some_and(|req| cputype != req) {
+        return Ok(false);
+    }
+    let ncmds = read_le_u32(&header, 16)?;
+    let sizeofcmds = usize::try_from(read_le_u32(&header, 20)?).unwrap_or(usize::MAX);
+    if sizeofcmds > LOAD_COMMANDS_BYTES_MAX {
+        return Ok(false);
+    }
+    let mut cmds_buf = vec![0u8; sizeofcmds];
+    if !read_exact_or_eof(&mut file, path, &mut cmds_buf)? {
+        return Ok(false);
+    }
+    let Some(dataoff) = find_codesig_dataoff(&cmds_buf, ncmds) else {
+        return Ok(false);
+    };
+    read_entitlement_superblob_slots(&mut file, path, dataoff, identifier)
+}
+
+fn read_exact_or_eof(file: &mut File, path: &Path, buf: &mut [u8]) -> Result<bool, XdevError> {
+    match file.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::UnexpectedEof => Ok(false),
+        Err(err) => Err(XdevError::io(path, &err)),
+    }
+}
+
+fn find_codesig_dataoff(cmds_buf: &[u8], ncmds: u32) -> Option<u64> {
+    let mut cursor = 0usize;
+    for _ in 0..ncmds {
+        let cmd = read_le_u32(cmds_buf, cursor).ok()?;
+        let cmdsize =
+            usize::try_from(read_le_u32(cmds_buf, cursor.saturating_add(4)).ok()?).ok()?;
+        if cmdsize < 8 || cursor.saturating_add(cmdsize) > cmds_buf.len() {
+            return None;
+        }
+        if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 {
+            let dataoff = read_le_u32(cmds_buf, cursor.saturating_add(8)).ok()?;
+            let datasize = read_le_u32(cmds_buf, cursor.saturating_add(12)).ok()?;
+            if datasize > 0 {
+                return Some(u64::from(dataoff));
+            }
+        }
+        cursor = cursor.saturating_add(cmdsize);
+    }
+    None
+}
+
+fn read_entitlement_superblob_slots(
+    file: &mut File,
+    path: &Path,
+    dataoff: u64,
+    identifier: &str,
+) -> Result<bool, XdevError> {
+    file.seek(SeekFrom::Start(dataoff))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut sb_hdr = [0u8; SUPERBLOB_BASE_HEADER_LEN];
+    if !read_exact_or_eof(file, path, &mut sb_hdr)? {
+        return Ok(false);
+    }
+    if read_be_u32(&sb_hdr, 0).ok() != Some(CSMAGIC_EMBEDDED_SIGNATURE) {
+        return Ok(false);
+    }
+    let count = usize::try_from(read_be_u32(&sb_hdr, 8).unwrap_or(0)).unwrap_or(0);
+    if count == 0 || count > SUPERBLOB_COUNT_MAX {
+        return Ok(false);
+    }
+    let mut index = vec![0u8; count.saturating_mul(SUPERBLOB_INDEX_LEN)];
+    if !read_exact_or_eof(file, path, &mut index)? {
+        return Ok(false);
+    }
+    let (cd_off, xml_off, der_off) = parse_superblob_offsets(&index, count);
+    let (Some(cd_rel), Some(xml_rel), Some(der_rel)) = (cd_off, xml_off, der_off) else {
+        return Ok(false);
+    };
+    if !check_blob_magic(
+        file,
+        path,
+        dataoff.checked_add(u64::from(xml_rel)),
+        CSMAGIC_EMBEDDED_ENTITLEMENTS,
+    )? {
+        return Ok(false);
+    }
+    if !check_blob_magic(
+        file,
+        path,
+        dataoff.checked_add(u64::from(der_rel)),
+        CSMAGIC_EMBEDDED_DER_ENTITLEMENTS,
+    )? {
+        return Ok(false);
+    }
+    check_codedir_ident(
+        file,
+        path,
+        dataoff.checked_add(u64::from(cd_rel)),
+        identifier,
+    )
+}
+
+fn parse_superblob_offsets(index: &[u8], count: usize) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let mut cd_off = None;
+    let mut xml_off = None;
+    let mut der_off = None;
+    for idx in 0..count {
+        let base = idx.saturating_mul(SUPERBLOB_INDEX_LEN);
+        let Ok(slot_type) = read_be_u32(index, base) else {
+            break;
+        };
+        let Ok(slot_off) = read_be_u32(index, base.saturating_add(4)) else {
+            break;
+        };
+        match slot_type {
+            CSSLOT_CODEDIRECTORY => cd_off = Some(slot_off),
+            CSSLOT_ENTITLEMENTS => xml_off = Some(slot_off),
+            CSSLOT_DER_ENTITLEMENTS => der_off = Some(slot_off),
+            _ => {}
+        }
+    }
+    (cd_off, xml_off, der_off)
+}
+
+fn check_blob_magic(
+    file: &mut File,
+    path: &Path,
+    abs_offset: Option<u64>,
+    expected_magic: u32,
+) -> Result<bool, XdevError> {
+    let Some(off) = abs_offset else {
+        return Ok(false);
+    };
+    file.seek(SeekFrom::Start(off))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut magic_buf = [0u8; 4];
+    if !read_exact_or_eof(file, path, &mut magic_buf)? {
+        return Ok(false);
+    }
+    Ok(u32::from_be_bytes(magic_buf) == expected_magic)
+}
+
+fn check_codedir_ident(
+    file: &mut File,
+    path: &Path,
+    cd_offset: Option<u64>,
+    identifier: &str,
+) -> Result<bool, XdevError> {
+    let Some(cd_abs) = cd_offset else {
+        return Ok(false);
+    };
+    if identifier.len() > IDENT_READ_MAX {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(cd_abs))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut cd_hdr = [0u8; 24];
+    if !read_exact_or_eof(file, path, &mut cd_hdr)? {
+        return Ok(false);
+    }
+    if read_be_u32(&cd_hdr, 0).ok() != Some(CSMAGIC_CODEDIRECTORY) {
+        return Ok(false);
+    }
+    let Ok(ident_rel) = read_be_u32(&cd_hdr, 20) else {
+        return Ok(false);
+    };
+    let Some(ident_abs) = cd_abs.checked_add(u64::from(ident_rel)) else {
+        return Ok(false);
+    };
+    file.seek(SeekFrom::Start(ident_abs))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut ident_buf = vec![0u8; identifier.len().saturating_add(1)];
+    if !read_exact_or_eof(file, path, &mut ident_buf)? {
+        return Ok(false);
+    }
+    Ok(ident_buf.strip_prefix(identifier.as_bytes()) == Some(&[0]))
 }
 
 fn write_atomic_executable(path: &Path, bytes: &[u8]) -> Result<(), XdevError> {
@@ -457,7 +840,11 @@ fn extract_fat_slice(bytes: &[u8], target_cputype: Option<u32>) -> Result<&[u8],
     })
 }
 
-fn scan_thin_macho(bytes: &[u8], expected_cputype: Option<u32>) -> Result<ThinLayout, XdevError> {
+fn scan_thin_macho(
+    bytes: &[u8],
+    expected_ident: &str,
+    expected_cputype: Option<u32>,
+) -> Result<ThinLayout, XdevError> {
     let magic = read_le_u32(bytes, 0)?;
     if magic != MH_MAGIC_64 {
         return Err(XdevError::new(
@@ -493,12 +880,13 @@ fn scan_thin_macho(bytes: &[u8], expected_cputype: Option<u32>) -> Result<ThinLa
         filetype,
         ncmds,
         sizeofcmds,
-        has_code_signature: false,
+        code_signature: None,
         text_range: None,
         linkedit: None,
         min_section_off: bytes.len(),
+        max_non_linkedit_end: 0,
     };
-    scan_load_commands(bytes, ncmds, cmds_end, &mut layout)?;
+    scan_load_commands(bytes, ncmds, cmds_end, expected_ident, &mut layout)?;
     Ok(layout)
 }
 
@@ -506,6 +894,7 @@ fn scan_load_commands(
     bytes: &[u8],
     ncmds: u32,
     cmds_end: usize,
+    expected_ident: &str,
     layout: &mut ThinLayout,
 ) -> Result<(), XdevError> {
     let mut cursor = 32usize;
@@ -524,14 +913,92 @@ fn scan_load_commands(
                 "invalid Mach-O load command size",
             ));
         }
-        if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 && read_le_u32(bytes, cursor + 12)? > 0 {
-            layout.has_code_signature = true;
+        if cmd == LC_CODE_SIGNATURE && cmdsize >= 16 {
+            let dataoff = usize::try_from(read_le_u32(bytes, cursor + 8)?).unwrap_or(usize::MAX);
+            let datasize = usize::try_from(read_le_u32(bytes, cursor + 12)?).unwrap_or(0);
+            if datasize > 0 {
+                let (has_simulator_entitlements, ident_matches) =
+                    inspect_superblob_slots(bytes, dataoff, datasize, expected_ident);
+                layout.code_signature = Some(CodeSigLoc {
+                    cmd_offset: cursor,
+                    dataoff,
+                    datasize,
+                    has_simulator_entitlements,
+                    ident_matches,
+                });
+            }
         } else if cmd == LC_SEGMENT_64 && cmdsize >= 72 {
             scan_segment_64(bytes, cursor, cmdsize, layout)?;
         }
         cursor = cursor.saturating_add(cmdsize);
     }
     Ok(())
+}
+
+fn inspect_superblob_slots(
+    bytes: &[u8],
+    dataoff: usize,
+    datasize: usize,
+    expected_ident: &str,
+) -> (bool, bool) {
+    let Some(sb) = dataoff
+        .checked_add(datasize)
+        .and_then(|end| bytes.get(dataoff..end))
+    else {
+        return (false, false);
+    };
+    if read_be_u32(sb, 0).ok() != Some(CSMAGIC_EMBEDDED_SIGNATURE) {
+        return (false, false);
+    }
+    let count = usize::try_from(read_be_u32(sb, 8).unwrap_or(0))
+        .unwrap_or(0)
+        .min(SUPERBLOB_COUNT_MAX);
+    let mut has_cd = false;
+    let mut has_xml = false;
+    let mut has_der = false;
+    let mut ident_matches = false;
+    for idx in 0..count {
+        let entry_off =
+            SUPERBLOB_BASE_HEADER_LEN.saturating_add(idx.saturating_mul(SUPERBLOB_INDEX_LEN));
+        let (Ok(slot_type), Ok(slot_off_u32)) = (
+            read_be_u32(sb, entry_off),
+            read_be_u32(sb, entry_off.saturating_add(4)),
+        ) else {
+            break;
+        };
+        let slot_off = usize::try_from(slot_off_u32).unwrap_or(usize::MAX);
+        match slot_type {
+            CSSLOT_CODEDIRECTORY => {
+                if read_be_u32(sb, slot_off).ok() == Some(CSMAGIC_CODEDIRECTORY) {
+                    has_cd = true;
+                    ident_matches = superblob_cd_ident_matches(sb, slot_off, expected_ident);
+                }
+            }
+            CSSLOT_ENTITLEMENTS => {
+                has_xml = read_be_u32(sb, slot_off).ok() == Some(CSMAGIC_EMBEDDED_ENTITLEMENTS);
+            }
+            CSSLOT_DER_ENTITLEMENTS => {
+                has_der = read_be_u32(sb, slot_off).ok() == Some(CSMAGIC_EMBEDDED_DER_ENTITLEMENTS);
+            }
+            _ => {}
+        }
+    }
+    (has_cd && has_xml && has_der, ident_matches)
+}
+
+fn superblob_cd_ident_matches(sb: &[u8], cd_off: usize, expected_ident: &str) -> bool {
+    let Ok(ident_off_u32) = read_be_u32(sb, cd_off.saturating_add(20)) else {
+        return false;
+    };
+    let Some(abs_ident) = usize::try_from(ident_off_u32)
+        .ok()
+        .and_then(|rel| cd_off.checked_add(rel))
+    else {
+        return false;
+    };
+    sb.get(abs_ident..)
+        .and_then(|tail| tail.strip_prefix(expected_ident.as_bytes()))
+        .is_some_and(|rest| rest.first() == Some(&0))
 }
 
 fn scan_segment_64(
@@ -559,6 +1026,11 @@ fn scan_segment_64(
             filesize,
         });
     }
+    if segname != b"__LINKEDIT" && filesize > 0 {
+        layout.max_non_linkedit_end = layout
+            .max_non_linkedit_end
+            .max(fileoff.saturating_add(filesize));
+    }
 
     let nsects = usize::try_from(read_le_u32(bytes, cursor + 64)?).unwrap_or(0);
     for idx in 0..nsects {
@@ -576,10 +1048,23 @@ fn scan_segment_64(
     Ok(())
 }
 
-fn append_adhoc_signature(
+struct CodeRegion<'a> {
+    base_bytes: &'a [u8],
+    sig_offset: usize,
+    cmd_offset: usize,
+    is_replacing: bool,
+}
+
+struct EntitlementBlobs {
+    xml: Vec<u8>,
+    der: Vec<u8>,
+}
+
+fn write_adhoc_signature(
     bytes: &[u8],
     layout: &ThinLayout,
     identifier: &str,
+    entitlements: Option<&SimulatorEntitlements>,
 ) -> Result<Vec<u8>, XdevError> {
     let linkedit = layout.linkedit.ok_or_else(|| {
         XdevError::new(
@@ -587,6 +1072,104 @@ fn append_adhoc_signature(
             format!("Mach-O missing __LINKEDIT segment for {identifier}"),
         )
     })?;
+    let region = prepare_code_region(bytes, layout, linkedit, identifier)?;
+
+    let opt_blobs = build_optional_entitlement_blobs(entitlements)?;
+    let blobs = opt_blobs.as_ref().map_or(
+        CodeDirBlobs {
+            xml_entitlements: None,
+            der_entitlements: None,
+        },
+        |b| CodeDirBlobs {
+            xml_entitlements: Some(&b.xml),
+            der_entitlements: Some(&b.der),
+        },
+    );
+    let n_special =
+        usize::from(blobs.xml_entitlements.is_some() && blobs.der_entitlements.is_some())
+            .saturating_mul(usize::try_from(CSSLOT_DER_ENTITLEMENTS).unwrap_or(0));
+    let n_code_slots = region.sig_offset.div_ceil(CODE_PAGE_SIZE);
+    let hash_offset = CD_FIXED_HEADER_LEN
+        .saturating_add(identifier.len().saturating_add(1))
+        .saturating_add(n_special.saturating_mul(CS_SHA256_LEN));
+    let cd_len = hash_offset.saturating_add(n_code_slots.saturating_mul(CS_SHA256_LEN));
+    let superblob_len = compute_superblob_len(cd_len, blobs);
+
+    let sig_off_u32 = u32::try_from(region.sig_offset)
+        .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "Mach-O binary exceeds 4 GiB"))?;
+    let sig_size_u32 = u32::try_from(superblob_len)
+        .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "CodeDirectory exceeds 4 GiB"))?;
+
+    let mut out = Vec::with_capacity(region.sig_offset.saturating_add(superblob_len));
+    out.extend_from_slice(region.base_bytes);
+    out.resize(region.sig_offset, 0);
+
+    let patch = SigPatch {
+        cmd_offset: region.cmd_offset,
+        is_replacing: region.is_replacing,
+        sig_off_u32,
+        sig_size_u32,
+    };
+    patch_header_for_codesign(&mut out, layout, linkedit, patch)?;
+    let cd_blob = build_code_directory(&out, layout, identifier, region.sig_offset, blobs)?;
+    write_superblob(&mut out, superblob_len, &cd_blob, blobs)?;
+    Ok(out)
+}
+
+fn prepare_code_region<'a>(
+    bytes: &'a [u8],
+    layout: &ThinLayout,
+    linkedit: LinkeditLoc,
+    identifier: &str,
+) -> Result<CodeRegion<'a>, XdevError> {
+    if let Some(existing) = layout.code_signature {
+        let dataoff_u64 = u64::try_from(existing.dataoff).map_err(|_| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                "LC_CODE_SIGNATURE offset overflow",
+            )
+        })?;
+        if dataoff_u64 < linkedit.fileoff || dataoff_u64 < layout.max_non_linkedit_end {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("LC_CODE_SIGNATURE precedes __LINKEDIT data in {identifier}"),
+            ));
+        }
+        let sig_end = existing
+            .dataoff
+            .checked_add(existing.datasize)
+            .ok_or_else(|| {
+                XdevError::new(
+                    ErrorCode::InvalidManifest,
+                    "LC_CODE_SIGNATURE bounds overflow",
+                )
+            })?;
+        let Some(tail) = bytes.get(sig_end..) else {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "LC_CODE_SIGNATURE extends past EOF",
+            ));
+        };
+        if tail.len() >= 16 || tail.iter().any(|&b| b != 0) {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("existing LC_CODE_SIGNATURE is not trailing in {identifier}"),
+            ));
+        }
+        let base_bytes = bytes.get(..existing.dataoff).ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                "LC_CODE_SIGNATURE out of bounds",
+            )
+        })?;
+        return Ok(CodeRegion {
+            base_bytes,
+            sig_offset: align_up(base_bytes.len(), 16),
+            cmd_offset: existing.cmd_offset,
+            is_replacing: true,
+        });
+    }
+
     let cmds_end = 32usize.saturating_add(usize::try_from(layout.sizeofcmds).unwrap_or(usize::MAX));
     let Some(pad_slice) = bytes.get(cmds_end..cmds_end.saturating_add(16)) else {
         return Err(XdevError::new(
@@ -604,59 +1187,174 @@ fn append_adhoc_signature(
     let linkedit_end =
         usize::try_from(linkedit.fileoff.saturating_add(linkedit.filesize)).unwrap_or(bytes.len());
     let sig_offset = align_up(bytes.len().max(linkedit_end), 16);
-    let n_code_slots = sig_offset.div_ceil(CODE_PAGE_SIZE);
-    let ident_len = identifier.len().saturating_add(1);
-    let hash_offset = CD_FIXED_HEADER_LEN.saturating_add(ident_len);
-    let cd_len = hash_offset.saturating_add(n_code_slots.saturating_mul(32));
-    let superblob_len = SUPERBLOB_HEADER_LEN.saturating_add(cd_len);
+    Ok(CodeRegion {
+        base_bytes: bytes,
+        sig_offset,
+        cmd_offset: cmds_end,
+        is_replacing: false,
+    })
+}
 
-    let sig_off_u32 = u32::try_from(sig_offset)
-        .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "Mach-O binary exceeds 4 GiB"))?;
-    let sig_size_u32 = u32::try_from(superblob_len)
-        .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "CodeDirectory exceeds 4 GiB"))?;
+fn build_optional_entitlement_blobs(
+    entitlements: Option<&SimulatorEntitlements>,
+) -> Result<Option<EntitlementBlobs>, XdevError> {
+    let Some(ent) = entitlements else {
+        return Ok(None);
+    };
+    Ok(Some(EntitlementBlobs {
+        xml: build_xml_entitlements_blob(ent)?,
+        der: build_der_entitlements_blob(ent)?,
+    }))
+}
 
-    let mut out = Vec::with_capacity(sig_offset.saturating_add(superblob_len));
-    out.extend_from_slice(bytes);
-    out.resize(sig_offset, 0);
+fn build_xml_entitlements_blob(entitlements: &SimulatorEntitlements) -> Result<Vec<u8>, XdevError> {
+    let mut dict = plist::Dictionary::new();
+    dict.insert(
+        "application-identifier".to_owned(),
+        plist::Value::String(entitlements.application_identifier.clone()),
+    );
+    dict.insert(
+        "get-task-allow".to_owned(),
+        plist::Value::Boolean(entitlements.get_task_allow),
+    );
+    let groups = entitlements
+        .keychain_access_groups
+        .iter()
+        .cloned()
+        .map(plist::Value::String)
+        .collect();
+    dict.insert(
+        "keychain-access-groups".to_owned(),
+        plist::Value::Array(groups),
+    );
+    let xml = encode_xml_plist(&plist::Value::Dictionary(dict))?;
+    let total_len = u32::try_from(8usize.saturating_add(xml.len())).map_err(|_| {
+        XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "entitlements XML exceeds 4 GiB",
+        )
+    })?;
+    let mut blob = Vec::with_capacity(8usize.saturating_add(xml.len()));
+    blob.extend_from_slice(&CSMAGIC_EMBEDDED_ENTITLEMENTS.to_be_bytes());
+    blob.extend_from_slice(&total_len.to_be_bytes());
+    blob.extend_from_slice(&xml);
+    Ok(blob)
+}
 
-    // Patch Mach-O header, LC_CODE_SIGNATURE, and __LINKEDIT before hashing code pages.
-    patch_header_for_codesign(
-        &mut out,
-        layout,
-        cmds_end,
-        linkedit,
-        sig_off_u32,
-        sig_size_u32,
-    )?;
-    let cd_blob = build_code_directory(&out, layout, identifier, sig_offset, cd_len)?;
-    write_superblob(&mut out, superblob_len, &cd_blob)?;
-    Ok(out)
+fn build_der_entitlements_blob(entitlements: &SimulatorEntitlements) -> Result<Vec<u8>, XdevError> {
+    // Emit entries sorted by UTF-8 key: application-identifier, get-task-allow, keychain-access-groups.
+    let mut entries = Vec::new();
+    append_der_pair(
+        &mut entries,
+        "application-identifier",
+        &der_utf8(&entitlements.application_identifier),
+    );
+    append_der_pair(
+        &mut entries,
+        "get-task-allow",
+        &der_bool(entitlements.get_task_allow),
+    );
+    let mut groups_body = Vec::new();
+    for group in &entitlements.keychain_access_groups {
+        groups_body.extend_from_slice(&der_utf8(group));
+    }
+    let groups_seq = der_tlv(0x30, &groups_body);
+    append_der_pair(&mut entries, "keychain-access-groups", &groups_seq);
+
+    let dict_tlv = der_tlv(0xb0, &entries);
+    let mut inner = Vec::with_capacity(3usize.saturating_add(dict_tlv.len()));
+    inner.extend_from_slice(&[0x02, 0x01, 0x01]);
+    inner.extend_from_slice(&dict_tlv);
+    let payload = der_tlv(0x70, &inner);
+
+    let total_len = u32::try_from(8usize.saturating_add(payload.len())).map_err(|_| {
+        XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            "entitlements DER exceeds 4 GiB",
+        )
+    })?;
+    let mut blob = Vec::with_capacity(8usize.saturating_add(payload.len()));
+    blob.extend_from_slice(&CSMAGIC_EMBEDDED_DER_ENTITLEMENTS.to_be_bytes());
+    blob.extend_from_slice(&total_len.to_be_bytes());
+    blob.extend_from_slice(&payload);
+    Ok(blob)
+}
+
+fn append_der_pair(out: &mut Vec<u8>, key: &str, value_tlv: &[u8]) {
+    let key_tlv = der_utf8(key);
+    let mut pair = Vec::with_capacity(key_tlv.len().saturating_add(value_tlv.len()));
+    pair.extend_from_slice(&key_tlv);
+    pair.extend_from_slice(value_tlv);
+    out.extend_from_slice(&der_tlv(0x30, &pair));
+}
+
+fn der_utf8(text: &str) -> Vec<u8> {
+    der_tlv(0x0c, text.as_bytes())
+}
+
+const fn der_bool(val: bool) -> [u8; 3] {
+    [0x01, 0x01, if val { 0xff } else { 0x00 }]
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5usize.saturating_add(body.len()));
+    out.push(tag);
+    der_encode_len(&mut out, body.len());
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_encode_len(out: &mut Vec<u8>, len: usize) {
+    if let Ok(short) = u8::try_from(len)
+        && short < 0x80
+    {
+        out.push(short);
+        return;
+    }
+    let be = u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes();
+    let first_nz = be.iter().position(|&b| b != 0).unwrap_or(7);
+    let tail = be.get(first_nz..).unwrap_or(&[]);
+    if let Ok(count) = u8::try_from(tail.len()) {
+        out.push(0x80 | count);
+        out.extend_from_slice(tail);
+    }
+}
+
+fn compute_superblob_len(cd_len: usize, blobs: CodeDirBlobs<'_>) -> usize {
+    if let (Some(xml), Some(der)) = (blobs.xml_entitlements, blobs.der_entitlements) {
+        SUPERBLOB_BASE_HEADER_LEN
+            .saturating_add(3usize.saturating_mul(SUPERBLOB_INDEX_LEN))
+            .saturating_add(cd_len)
+            .saturating_add(xml.len())
+            .saturating_add(der.len())
+    } else {
+        SUPERBLOB_BASE_HEADER_LEN
+            .saturating_add(SUPERBLOB_INDEX_LEN)
+            .saturating_add(cd_len)
+    }
 }
 
 fn patch_header_for_codesign(
     out: &mut [u8],
     layout: &ThinLayout,
-    cmds_end: usize,
     linkedit: LinkeditLoc,
-    sig_off_u32: u32,
-    sig_size_u32: u32,
+    patch: SigPatch,
 ) -> Result<(), XdevError> {
-    let new_ncmds = layout.ncmds.saturating_add(1);
-    let new_sizeofcmds = layout.sizeofcmds.saturating_add(16);
-    write_le_u32(out, 16, new_ncmds)?;
-    write_le_u32(out, 20, new_sizeofcmds)?;
+    if !patch.is_replacing {
+        write_le_u32(out, 16, layout.ncmds.saturating_add(1))?;
+        write_le_u32(out, 20, layout.sizeofcmds.saturating_add(16))?;
+        write_le_u32(out, patch.cmd_offset, LC_CODE_SIGNATURE)?;
+        write_le_u32(out, patch.cmd_offset.saturating_add(4), 16)?;
+    }
+    write_le_u32(out, patch.cmd_offset.saturating_add(8), patch.sig_off_u32)?;
+    write_le_u32(out, patch.cmd_offset.saturating_add(12), patch.sig_size_u32)?;
 
-    write_le_u32(out, cmds_end, LC_CODE_SIGNATURE)?;
-    write_le_u32(out, cmds_end + 4, 16)?;
-    write_le_u32(out, cmds_end + 8, sig_off_u32)?;
-    write_le_u32(out, cmds_end + 12, sig_size_u32)?;
-
-    let new_end = u64::from(sig_off_u32).saturating_add(u64::from(sig_size_u32));
+    let new_end = u64::from(patch.sig_off_u32).saturating_add(u64::from(patch.sig_size_u32));
     let new_filesize = new_end.saturating_sub(linkedit.fileoff);
     let aligned_vmsize = align_up_u64(new_filesize, CODE_PAGE_SIZE as u64);
     let new_vmsize = linkedit.vmsize.max(aligned_vmsize);
-    write_le_u64(out, linkedit.cmd_offset + 32, new_vmsize)?;
-    write_le_u64(out, linkedit.cmd_offset + 48, new_filesize)?;
+    write_le_u64(out, linkedit.cmd_offset.saturating_add(32), new_vmsize)?;
+    write_le_u64(out, linkedit.cmd_offset.saturating_add(48), new_filesize)?;
     Ok(())
 }
 
@@ -665,27 +1363,86 @@ fn build_code_directory(
     layout: &ThinLayout,
     identifier: &str,
     sig_offset: usize,
-    cd_len: usize,
+    blobs: CodeDirBlobs<'_>,
 ) -> Result<Vec<u8>, XdevError> {
+    let ent_pair = blobs.xml_entitlements.zip(blobs.der_entitlements);
+    let n_special = if ent_pair.is_some() {
+        CSSLOT_DER_ENTITLEMENTS
+    } else {
+        0
+    };
+    let flags = if ent_pair.is_some() {
+        CS_ADHOC
+    } else {
+        CS_ADHOC_LINKER_SIGNED
+    };
+    let ident_len = identifier.len().saturating_add(1);
+    let special_bytes = usize::try_from(n_special)
+        .unwrap_or(0)
+        .saturating_mul(CS_SHA256_LEN);
+    let hash_offset_usize = CD_FIXED_HEADER_LEN
+        .saturating_add(ident_len)
+        .saturating_add(special_bytes);
+    let n_code_slots = sig_offset.div_ceil(CODE_PAGE_SIZE);
+    let cd_len = hash_offset_usize.saturating_add(n_code_slots.saturating_mul(CS_SHA256_LEN));
+
     let cd_len_u32 = u32::try_from(cd_len)
         .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "CodeDirectory exceeds 4 GiB"))?;
-    let ident_len = identifier.len().saturating_add(1);
-    let hash_offset = u32::try_from(CD_FIXED_HEADER_LEN.saturating_add(ident_len))
+    let hash_offset = u32::try_from(hash_offset_usize)
         .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "identifier exceeds 4 GiB"))?;
-    let n_code_slots = u32::try_from(sig_offset.div_ceil(CODE_PAGE_SIZE))
+    let n_code_slots_u32 = u32::try_from(n_code_slots)
         .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "page slot count exceeds u32"))?;
-    let (exec_base, exec_limit) = layout.text_range.unwrap_or((0, 0));
-    let exec_flags: u64 = u64::from(layout.filetype == MH_EXECUTE);
 
     let mut cd = Vec::with_capacity(cd_len);
+    write_codedir_header(
+        &mut cd,
+        layout,
+        cd_len_u32,
+        flags,
+        hash_offset,
+        n_special,
+        n_code_slots_u32,
+        sig_offset,
+    );
+    cd.extend_from_slice(identifier.as_bytes());
+    cd.push(0);
+
+    if let Some((xml, der)) = ent_pair {
+        cd.resize(hash_offset_usize, 0);
+        write_special_slot_hash(&mut cd, hash_offset_usize, CSSLOT_ENTITLEMENTS, xml)?;
+        write_special_slot_hash(&mut cd, hash_offset_usize, CSSLOT_DER_ENTITLEMENTS, der)?;
+    }
+    for chunk in code_bytes.chunks(CODE_PAGE_SIZE) {
+        let digest = Sha256::digest(chunk);
+        cd.extend_from_slice(&digest);
+    }
+    Ok(cd)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps directly onto fixed Big-Endian CS_CodeDirectory header fields"
+)]
+fn write_codedir_header(
+    cd: &mut Vec<u8>,
+    layout: &ThinLayout,
+    cd_len_u32: u32,
+    flags: u32,
+    hash_offset: u32,
+    n_special: u32,
+    n_code_slots_u32: u32,
+    sig_offset: usize,
+) {
+    let (exec_base, exec_limit) = layout.text_range.unwrap_or((0, 0));
+    let exec_flags: u64 = u64::from(layout.filetype == MH_EXECUTE);
     cd.extend_from_slice(&CSMAGIC_CODEDIRECTORY.to_be_bytes());
     cd.extend_from_slice(&cd_len_u32.to_be_bytes());
     cd.extend_from_slice(&CD_VERSION_EXEC_SEG.to_be_bytes());
-    cd.extend_from_slice(&CS_ADHOC_LINKER_SIGNED.to_be_bytes());
+    cd.extend_from_slice(&flags.to_be_bytes());
     cd.extend_from_slice(&hash_offset.to_be_bytes());
     cd.extend_from_slice(&CD_FIXED_HEADER_LEN_U32.to_be_bytes());
-    cd.extend_from_slice(&0u32.to_be_bytes()); // nSpecialSlots
-    cd.extend_from_slice(&n_code_slots.to_be_bytes());
+    cd.extend_from_slice(&n_special.to_be_bytes());
+    cd.extend_from_slice(&n_code_slots_u32.to_be_bytes());
     let limit32 = u32::try_from(sig_offset).unwrap_or(u32::MAX);
     cd.extend_from_slice(&limit32.to_be_bytes());
     cd.extend_from_slice(&[32u8, 2u8, 0u8, CODE_PAGE_SHIFT]);
@@ -700,29 +1457,73 @@ fn build_code_directory(
     cd.extend_from_slice(&exec_limit.to_be_bytes());
     cd.extend_from_slice(&exec_flags.to_be_bytes());
     cd.resize(CD_FIXED_HEADER_LEN, 0);
+}
 
-    cd.extend_from_slice(identifier.as_bytes());
-    cd.push(0);
-
-    for chunk in code_bytes.chunks(CODE_PAGE_SIZE) {
-        let digest = Sha256::digest(chunk);
-        cd.extend_from_slice(&digest);
-    }
-    Ok(cd)
+fn write_special_slot_hash(
+    cd: &mut [u8],
+    hash_offset: usize,
+    slot: u32,
+    blob: &[u8],
+) -> Result<(), XdevError> {
+    let slot_bytes = usize::try_from(slot)
+        .unwrap_or(0)
+        .saturating_mul(CS_SHA256_LEN);
+    let slot_start = hash_offset.checked_sub(slot_bytes).ok_or_else(|| {
+        XdevError::new(ErrorCode::InvalidManifest, "special slot offset underflow")
+    })?;
+    let slot_end = slot_start.saturating_add(CS_SHA256_LEN);
+    let dst = cd.get_mut(slot_start..slot_end).ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            "special slot range out of bounds",
+        )
+    })?;
+    dst.copy_from_slice(&Sha256::digest(blob));
+    Ok(())
 }
 
 fn write_superblob(
     out: &mut Vec<u8>,
     superblob_len: usize,
     cd_blob: &[u8],
+    blobs: CodeDirBlobs<'_>,
 ) -> Result<(), XdevError> {
     let sb_len_u32 = u32::try_from(superblob_len)
         .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "SuperBlob exceeds 4 GiB"))?;
     out.extend_from_slice(&CSMAGIC_EMBEDDED_SIGNATURE.to_be_bytes());
     out.extend_from_slice(&sb_len_u32.to_be_bytes());
-    out.extend_from_slice(&1u32.to_be_bytes()); // count
-    out.extend_from_slice(&0u32.to_be_bytes()); // CSSLOT_CODEDIRECTORY
-    out.extend_from_slice(&20u32.to_be_bytes()); // offset of cd_blob
+
+    if let (Some(xml), Some(der)) = (blobs.xml_entitlements, blobs.der_entitlements) {
+        let header_len =
+            SUPERBLOB_BASE_HEADER_LEN.saturating_add(3usize.saturating_mul(SUPERBLOB_INDEX_LEN));
+        let cd_off = u32::try_from(header_len)
+            .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "SuperBlob exceeds 4 GiB"))?;
+        let xml_off = u32::try_from(header_len.saturating_add(cd_blob.len()))
+            .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "SuperBlob exceeds 4 GiB"))?;
+        let der_off = u32::try_from(
+            header_len
+                .saturating_add(cd_blob.len())
+                .saturating_add(xml.len()),
+        )
+        .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "SuperBlob exceeds 4 GiB"))?;
+        out.extend_from_slice(&3u32.to_be_bytes());
+        out.extend_from_slice(&CSSLOT_CODEDIRECTORY.to_be_bytes());
+        out.extend_from_slice(&cd_off.to_be_bytes());
+        out.extend_from_slice(&CSSLOT_ENTITLEMENTS.to_be_bytes());
+        out.extend_from_slice(&xml_off.to_be_bytes());
+        out.extend_from_slice(&CSSLOT_DER_ENTITLEMENTS.to_be_bytes());
+        out.extend_from_slice(&der_off.to_be_bytes());
+        out.extend_from_slice(cd_blob);
+        out.extend_from_slice(xml);
+        out.extend_from_slice(der);
+        return Ok(());
+    }
+
+    let cd_off =
+        u32::try_from(SUPERBLOB_BASE_HEADER_LEN.saturating_add(SUPERBLOB_INDEX_LEN)).unwrap_or(20);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&CSSLOT_CODEDIRECTORY.to_be_bytes());
+    out.extend_from_slice(&cd_off.to_be_bytes());
     out.extend_from_slice(cd_blob);
     Ok(())
 }
@@ -1193,5 +1994,323 @@ mod tests {
         let wrong_arch_err = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_ARM64).unwrap_err();
         assert_eq!(wrong_arch_err.code(), ErrorCode::InvalidManifest);
         assert!(wrong_arch_err.message().contains("architecture mismatch"));
+    }
+
+    fn find_codesig_cmd(macho: &[u8]) -> (usize, usize, usize, usize) {
+        let ncmds = usize::try_from(read_le_u32(macho, 16).unwrap()).unwrap();
+        let sizeofcmds = usize::try_from(read_le_u32(macho, 20).unwrap()).unwrap();
+        let mut cur = 32usize;
+        for _ in 0..ncmds {
+            let cmd = read_le_u32(macho, cur).unwrap();
+            let sz = usize::try_from(read_le_u32(macho, cur + 4).unwrap()).unwrap();
+            if cmd == LC_CODE_SIGNATURE {
+                let off = usize::try_from(read_le_u32(macho, cur + 8).unwrap()).unwrap();
+                let len = usize::try_from(read_le_u32(macho, cur + 12).unwrap()).unwrap();
+                return (ncmds, sizeofcmds, off, len);
+            }
+            cur += sz;
+        }
+        panic!("missing LC_CODE_SIGNATURE");
+    }
+
+    fn extract_superblob_slot(macho: &[u8], sig_off: usize, target_slot: u32) -> &[u8] {
+        assert_eq!(
+            read_be_u32(macho, sig_off).unwrap(),
+            CSMAGIC_EMBEDDED_SIGNATURE
+        );
+        let count = usize::try_from(read_be_u32(macho, sig_off + 8).unwrap()).unwrap();
+        let mut offsets = Vec::with_capacity(count);
+        for idx in 0..count {
+            let base = sig_off + 12 + idx * 8;
+            offsets.push((
+                read_be_u32(macho, base).unwrap(),
+                usize::try_from(read_be_u32(macho, base + 4).unwrap()).unwrap(),
+            ));
+        }
+        let sb_len = usize::try_from(read_be_u32(macho, sig_off + 4).unwrap()).unwrap();
+        let pos = offsets.iter().position(|(s, _)| *s == target_slot).unwrap();
+        let start = sig_off + offsets[pos].1;
+        let end = if pos + 1 < offsets.len() {
+            sig_off + offsets[pos + 1].1
+        } else {
+            sig_off + sb_len
+        };
+        &macho[start..end]
+    }
+
+    fn hex_decode(hex: &str) -> Vec<u8> {
+        let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+        assert_eq!(rem, b"");
+        pairs
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn build_tightly_packed_bare_signed(cputype: u32, ident: &str) -> Vec<u8> {
+        let mut raw = build_synthetic_segment_macho(cputype, false);
+        // Place section 0 right after the 3rd load command (32 + 240 = 272) and write code there.
+        raw[32 + 72 + 48..32 + 72 + 52].copy_from_slice(&272u32.to_le_bytes());
+        let (mut bare, _, _) = adhoc_sign_macho_bytes(&raw, ident, Some(cputype)).unwrap();
+        bare[272] = 0x90;
+        let (re_signed, was_signed, _) =
+            adhoc_sign_macho_bytes(&bare, ident, Some(cputype)).unwrap();
+        assert!(!was_signed);
+        re_signed
+    }
+
+    #[test]
+    fn simulator_der_entitlements_blob_matches_reference_encoding() {
+        let ent = SimulatorEntitlements::for_bundle_id("com.mednmind.medmate-mobile");
+        let der = build_der_entitlements_blob(&ent).unwrap();
+        let expected = hex_decode(
+            "fade7172000000ac7081a1020101b0819b30400c166170706c69636174696f6e2d6964656e7469666965720c26303030303030303030302e636f6d2e6d65646e6d696e642e6d65646d6174652d6d6f62696c6530130c0e6765742d7461736b2d616c6c6f770101ff30420c166b6579636861696e2d6163636573732d67726f75707330280c26303030303030303030302e636f6d2e6d65646e6d696e642e6d65646d6174652d6d6f62696c65",
+        );
+        assert_eq!(der, expected);
+    }
+
+    #[test]
+    fn signs_unsigned_macho_with_xml_and_der_simulator_entitlements() {
+        let unsigned = build_synthetic_segment_macho(CPU_TYPE_X86_64, false);
+        let ent = SimulatorEntitlements::for_bundle_id("com.example.medmate");
+        let (signed, was_signed, was_thinned) = adhoc_sign_macho_bytes_with_entitlements(
+            &unsigned,
+            "com.example.medmate",
+            Some(CPU_TYPE_X86_64),
+            Some(&ent),
+        )
+        .unwrap();
+        assert!(was_signed && !was_thinned);
+
+        let (_, _, sig_off, _) = find_codesig_cmd(&signed);
+        assert_eq!(read_be_u32(&signed, sig_off + 8).unwrap(), 3);
+        let cd = extract_superblob_slot(&signed, sig_off, CSSLOT_CODEDIRECTORY);
+        let xml_blob = extract_superblob_slot(&signed, sig_off, CSSLOT_ENTITLEMENTS);
+        let der_blob = extract_superblob_slot(&signed, sig_off, CSSLOT_DER_ENTITLEMENTS);
+
+        assert_eq!(read_be_u32(cd, 12).unwrap(), CS_ADHOC);
+        assert_eq!(read_be_u32(cd, 24).unwrap(), 7);
+        let hash_off = usize::try_from(read_be_u32(cd, 16).unwrap()).unwrap();
+        let ident_off = usize::try_from(read_be_u32(cd, 20).unwrap()).unwrap();
+        assert!(cd[ident_off..].starts_with(b"com.example.medmate\0"));
+        assert_eq!(
+            &cd[hash_off - 5 * 32..hash_off - 4 * 32],
+            Sha256::digest(xml_blob).as_slice()
+        );
+        assert_eq!(
+            &cd[hash_off - 7 * 32..hash_off - 6 * 32],
+            Sha256::digest(der_blob).as_slice()
+        );
+        for empty_slot in [1usize, 2, 3, 4, 6] {
+            assert_eq!(
+                &cd[hash_off - empty_slot * 32..hash_off - (empty_slot - 1) * 32],
+                &[0u8; 32]
+            );
+        }
+        assert_eq!(
+            &cd[hash_off..hash_off + 32],
+            Sha256::digest(&signed[..CODE_PAGE_SIZE]).as_slice()
+        );
+
+        let parsed = plist::Value::from_reader(Cursor::new(&xml_blob[8..])).unwrap();
+        let dict = parsed.as_dictionary().unwrap();
+        assert_eq!(
+            dict["application-identifier"].as_string(),
+            Some("0000000000.com.example.medmate")
+        );
+        assert_eq!(dict["get-task-allow"].as_boolean(), Some(true));
+        assert_eq!(
+            dict["keychain-access-groups"].as_array().unwrap()[0].as_string(),
+            Some("0000000000.com.example.medmate")
+        );
+
+        let (second, second_signed, _) = adhoc_sign_macho_bytes_with_entitlements(
+            &signed,
+            "com.example.medmate",
+            Some(CPU_TYPE_X86_64),
+            Some(&ent),
+        )
+        .unwrap();
+        assert!(!second_signed);
+        assert_eq!(second, signed);
+    }
+
+    #[test]
+    fn replaces_existing_bare_signature_with_entitlements_without_header_padding() {
+        let bare = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
+        let (orig_ncmds, orig_sizeofcmds, orig_sig_off, _) = find_codesig_cmd(&bare);
+        let ent = SimulatorEntitlements::for_bundle_id("com.mednmind.medmate-mobile");
+        let (upgraded, was_signed, _) = adhoc_sign_macho_bytes_with_entitlements(
+            &bare,
+            "com.mednmind.medmate-mobile",
+            Some(CPU_TYPE_X86_64),
+            Some(&ent),
+        )
+        .unwrap();
+        assert!(was_signed);
+        assert_eq!(upgraded[272], 0x90);
+        let (new_ncmds, new_sizeofcmds, new_sig_off, new_sig_len) = find_codesig_cmd(&upgraded);
+        assert_eq!(new_ncmds, orig_ncmds);
+        assert_eq!(new_sizeofcmds, orig_sizeofcmds);
+        assert_eq!(new_sig_off, orig_sig_off);
+        assert_eq!(new_sig_off + new_sig_len, upgraded.len());
+        let le_filesize = read_le_u64(&upgraded, 32 + 152 + 48).unwrap();
+        assert_eq!(le_filesize, u64::try_from(upgraded.len() - 4096).unwrap());
+        let cd = extract_superblob_slot(&upgraded, new_sig_off, CSSLOT_CODEDIRECTORY);
+        let hash_off = usize::try_from(read_be_u32(cd, 16).unwrap()).unwrap();
+        assert_eq!(
+            &cd[hash_off..hash_off + 32],
+            Sha256::digest(&upgraded[..CODE_PAGE_SIZE]).as_slice()
+        );
+        let (changed_id, changed_signed, _) = adhoc_sign_macho_bytes_with_entitlements(
+            &upgraded,
+            "com.other.bundle",
+            Some(CPU_TYPE_X86_64),
+            Some(&SimulatorEntitlements::for_bundle_id("com.other.bundle")),
+        )
+        .unwrap();
+        assert!(changed_signed);
+        assert_ne!(changed_id, upgraded);
+    }
+
+    #[test]
+    fn app_bundle_signs_main_executable_with_entitlements_from_xml_or_binary_plist() {
+        for binary_plist in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let app = dir.path().join("MedMate.app");
+            let fw = app.join("Frameworks/React.framework");
+            fs::create_dir_all(&fw).unwrap();
+            let bare_app = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
+            let bare_fw = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "React");
+            fs::write(app.join("MedMate"), &bare_app).unwrap();
+            fs::write(fw.join("React"), &bare_fw).unwrap();
+
+            let mut dict = plist::Dictionary::new();
+            dict.insert(
+                "CFBundleIdentifier".to_owned(),
+                plist::Value::String("com.mednmind.medmate-mobile".to_owned()),
+            );
+            let val = plist::Value::Dictionary(dict);
+            let plist_bytes = if binary_plist {
+                crate::plist_util::encode_binary_plist(&val).unwrap()
+            } else {
+                encode_xml_plist(&val).unwrap()
+            };
+            fs::write(app.join("Info.plist"), plist_bytes).unwrap();
+
+            let first = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+            assert_eq!(first.binaries_checked, 2);
+            assert_eq!(first.binaries_signed, 1);
+
+            let main_bytes = fs::read(app.join("MedMate")).unwrap();
+            let (_, _, sig_off, _) = find_codesig_cmd(&main_bytes);
+            assert_eq!(read_be_u32(&main_bytes, sig_off + 8).unwrap(), 3);
+            let _ = extract_superblob_slot(&main_bytes, sig_off, CSSLOT_ENTITLEMENTS);
+            let _ = extract_superblob_slot(&main_bytes, sig_off, CSSLOT_DER_ENTITLEMENTS);
+            assert_eq!(fs::read(fw.join("React")).unwrap(), bare_fw);
+
+            let second = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+            assert_eq!(second.binaries_signed, 0);
+        }
+    }
+
+    #[test]
+    fn negative_space_rejects_invalid_ident_and_corrupt_existing_codesig() {
+        let bare = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
+        let ent = SimulatorEntitlements::for_bundle_id("com.example.&<>");
+        assert_eq!(
+            adhoc_sign_macho_bytes(&bare, "", Some(CPU_TYPE_X86_64))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            adhoc_sign_macho_bytes(&bare, "bad\0id", Some(CPU_TYPE_X86_64))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidArgument
+        );
+
+        let mut trailing_junk = bare.clone();
+        trailing_junk.push(0x42);
+        assert_eq!(
+            adhoc_sign_macho_bytes_with_entitlements(
+                &trailing_junk,
+                "com.example",
+                Some(CPU_TYPE_X86_64),
+                Some(&ent)
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::InvalidManifest
+        );
+
+        let mut bad_offset = bare;
+        let cmd_off = 32 + 152 + 72;
+        bad_offset[cmd_off + 8..cmd_off + 12].copy_from_slice(&4000u32.to_le_bytes());
+        assert_eq!(
+            adhoc_sign_macho_bytes_with_entitlements(
+                &bad_offset,
+                "com.example",
+                Some(CPU_TYPE_X86_64),
+                Some(&ent)
+            )
+            .unwrap_err()
+            .code(),
+            ErrorCode::InvalidManifest
+        );
+
+        // XML special characters in bundle ID round-trip safely through XML & DER slots.
+        let unsigned = build_synthetic_segment_macho(CPU_TYPE_X86_64, false);
+        let (escaped, ok, _) = adhoc_sign_macho_bytes_with_entitlements(
+            &unsigned,
+            "com.example.&<>",
+            Some(CPU_TYPE_X86_64),
+            Some(&ent),
+        )
+        .unwrap();
+        assert!(ok);
+        let (_, _, sig_off, _) = find_codesig_cmd(&escaped);
+        let xml_blob = extract_superblob_slot(&escaped, sig_off, CSSLOT_ENTITLEMENTS);
+        let parsed = plist::Value::from_reader(Cursor::new(&xml_blob[8..])).unwrap();
+        assert_eq!(
+            parsed.as_dictionary().unwrap()["application-identifier"].as_string(),
+            Some("0000000000.com.example.&<>")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn entitlement_signed_bundle_fast_path_preserves_inode_and_fixes_mode() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("MedMate.app");
+        fs::create_dir_all(&app).unwrap();
+        let mut dict = plist::Dictionary::new();
+        dict.insert(
+            "CFBundleIdentifier".to_owned(),
+            plist::Value::String("com.mednmind.medmate-mobile".to_owned()),
+        );
+        fs::write(
+            app.join("Info.plist"),
+            encode_xml_plist(&plist::Value::Dictionary(dict)).unwrap(),
+        )
+        .unwrap();
+        let bare_app = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
+        let app_bin = app.join("MedMate");
+        fs::write(&app_bin, &bare_app).unwrap();
+
+        let first = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+        assert_eq!(first.binaries_signed, 1);
+
+        fs::set_permissions(&app_bin, fs::Permissions::from_mode(0o644)).unwrap();
+        let before = fs::metadata(&app_bin).unwrap();
+        let second = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+        assert_eq!(second.binaries_signed, 0);
+        let after = fs::metadata(&app_bin).unwrap();
+        assert_eq!(before.ino(), after.ino());
+        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+        assert_eq!(after.permissions().mode() & 0o777, 0o755);
     }
 }
