@@ -3038,6 +3038,7 @@ pub fn has_ios_target_section(toml_text: &str) -> bool {
         || toml_text.contains("target_os = 'ios'")
         || toml_text.contains("target_os='ios'")
         || toml_text.contains("aarch64-apple-ios")
+        || toml_text.contains("x86_64-apple-ios")
 }
 
 /// Parses `Cargo.toml` text into [`RustIosCargoMetadata`] using bounded section scanning.

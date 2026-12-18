@@ -1187,6 +1187,7 @@ fn record_nitro_cache(
 
 fn run_nitro_prepare(bun_bin: &Path, project_dir: &Path) -> Result<(), XdevError> {
     run_checked_cmd(bun_bin, &["run", "nitro-ui", "prepare"], project_dir, &[])
+        .map_err(|err| err.with_hint("check that project dependencies include nitro-ui-cli and that `bun run nitro-ui prepare` succeeds in the application directory"))
 }
 
 #[derive(Debug, Clone)]
@@ -1804,6 +1805,15 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn failed_nitro_prepare_explains_cli_prerequisite() {
+        let dir = TempDir::new().unwrap();
+        let err = run_nitro_prepare(Path::new("/bin/false"), dir.path()).unwrap_err();
+        assert!(err.hint().unwrap().contains("nitro-ui prepare"));
+        assert!(!dir.path().join("node_modules").exists());
+    }
+
     #[test]
     fn parses_nitro_ui_app_json_and_renders_swiftpm_wrapper() {
         let dir = TempDir::new().unwrap();
@@ -1923,6 +1933,7 @@ mod tests {
             scheme: None,
             binary: None,
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: xdev_core::model::BuildCachePolicy::Reuse,
             install: InstallPolicy::Install,
@@ -2173,6 +2184,7 @@ mod tests {
             scheme: None,
             binary: None,
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: xdev_core::model::BuildCachePolicy::Reuse,
             install: InstallPolicy::Install,
@@ -2376,6 +2388,7 @@ printf '<svg/>' > "$cat_dir/nitro_image_demo.imageset/image.svg"
             scheme: None,
             binary: None,
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: xdev_core::model::BuildCachePolicy::Reuse,
             install: InstallPolicy::Install,

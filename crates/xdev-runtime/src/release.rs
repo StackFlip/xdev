@@ -304,6 +304,7 @@ fn resolve_or_build_app_bundle(
         scheme: None,
         binary: None,
         output: None,
+        build_dir: None,
         dev_client_ipa: None,
         build_cache: BuildCachePolicy::Reuse,
         install: InstallPolicy::SkipInstall,

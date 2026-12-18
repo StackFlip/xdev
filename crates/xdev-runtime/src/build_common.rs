@@ -878,8 +878,16 @@ pub fn prepare_simulator_app_bundle(
     }
     let raw_plist = read_bounded_bytes(&plist_path, MAX_CACHE_INFO_PLIST_BYTES)
         .map_err(|err| XdevError::io(&plist_path, &err))?;
+    let binary = root.assert_contained(Path::new(app_name))?;
+    let inspection =
+        xdev_core::macho::inspect_macho_file_for_cputype(&binary, Some(target.cputype()), false)?;
+    let stamped = xdev_core::plist_util::stamp_ios_sdk_info_plist(
+        &raw_plist,
+        inspection.sdk_version.as_deref().unwrap_or_default(),
+        true,
+    )?;
     let patched =
-        patch_simulator_app_info_plist(&raw_plist, target == LinuxBuildTarget::SimulatorX86_64)?;
+        patch_simulator_app_info_plist(&stamped, target == LinuxBuildTarget::SimulatorX86_64)?;
     if patched != raw_plist {
         root.write_if_changed(&plist_path, &patched)?;
     }
@@ -2960,6 +2968,7 @@ mod tests {
             scheme: None,
             binary: Some(app_dir.clone()),
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: BuildCachePolicy::Reuse,
             install: InstallPolicy::SkipInstall,
@@ -3001,6 +3010,7 @@ mod tests {
             scheme: None,
             binary: None,
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: BuildCachePolicy::Reuse,
             install: InstallPolicy::Install,
@@ -4405,6 +4415,7 @@ mod tests {
             scheme: None,
             binary: None,
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: BuildCachePolicy::Reuse,
             install: InstallPolicy::Install,

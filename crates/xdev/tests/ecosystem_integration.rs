@@ -399,6 +399,7 @@ mod tests {
             scheme: None,
             binary: None,
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: BuildCachePolicy::Reuse,
             install: InstallPolicy::SkipInstall,
@@ -729,6 +730,100 @@ PLIST
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn build_dir_rejects_redirects_before_generation() {
+        let env = HermeticEnv::new();
+        let project = swift_package_fixture(&env);
+        let alias = env.root.path().join("alias");
+        std::os::unix::fs::symlink(&project, &alias).unwrap();
+        for dir in [alias.join("build"), project.join("node_modules/build")] {
+            let out = env.cmd(&[
+                "run:ios",
+                project.to_str().unwrap(),
+                "--no-install",
+                "--build-dir",
+                dir.to_str().unwrap(),
+                "--json",
+            ]);
+            assert!(!out.status.success());
+            assert!(!dir.exists());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn simulator_rust_no_install_stamps_both_sdk_slices() {
+        for (arch, triple, cpu) in [
+            ("x86_64", "x86_64-apple-ios", 0x0100_0007u32),
+            ("arm64", "aarch64-apple-ios-sim", 0x0100_000c),
+        ] {
+            let env = HermeticEnv::new();
+            let project = env.root.path().join("Sample");
+            fs::create_dir_all(project.join("src")).unwrap();
+            fs::write(project.join("src/main.rs"), "fn main() {}").unwrap();
+            fs::write(project.join("Cargo.toml"),format!("[package]\nname = \"wave\"\nversion = \"1.0.0\"\n[target.{triple}.dependencies]\n")).unwrap();
+            let mut macho = x86_64_macho_with_platform(7);
+            macho
+                .get_mut(4..8)
+                .unwrap()
+                .copy_from_slice(&cpu.to_le_bytes());
+            fs::write(&env.macho_fixture, macho).unwrap();
+            env.write_tool("cargo",&format!("#!/bin/sh\nset -e\nmkdir -p target/{triple}/debug\ncp \"$FIXTURE_MACHO\" target/{triple}/debug/wave\n"));
+            let report = run_json_ok(
+                &env,
+                &[
+                    "run:ios",
+                    project.to_str().unwrap(),
+                    "--simulator",
+                    "--arch",
+                    arch,
+                    "--no-install",
+                    "--json",
+                ],
+            );
+            assert_eq!(report["installed"], false);
+            assert_eq!(report["rpath_audit"]["platform"], "ios_simulator");
+            assert_simulator_sdk(Path::new(report["artifact_path"].as_str().unwrap()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_simulator_sdk(app: &Path) {
+        let plist = plist::Value::from_file(app.join("Info.plist")).unwrap();
+        let dict = plist.as_dictionary().unwrap();
+        assert_eq!(
+            dict.get("DTPlatformVersion")
+                .and_then(plist::Value::as_string),
+            Some("27.0")
+        );
+        assert_eq!(
+            dict.get("DTSDKName").and_then(plist::Value::as_string),
+            Some("iphonesimulator27.0")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_install_honors_isolated_build_dir() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let output = env.root.path().join("isolated build");
+        let args = [
+            "run:ios",
+            dir.to_str().unwrap(),
+            "--device",
+            "generic",
+            "--build-dir",
+            output.to_str().unwrap(),
+            "--no-install",
+            "--json",
+        ];
+        let report = run_json_ok(&env, &args);
+        assert!(Path::new(report["artifact_path"].as_str().unwrap()).starts_with(output));
+        assert!(!hermetic_build_root(&env, &dir).exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn swift_package_device_stages_named_app_and_caches_per_manifest() {
         let env = HermeticEnv::new();
         let dir = swift_package_fixture(&env);
@@ -840,6 +935,7 @@ PLIST
         assert!(log.contains(&format!("install {udid} {app}")));
         assert!(log.contains(&format!("launch {udid} dev.example.tide")));
         assert_eq!(fs::read(dir.join("xtool/Tide.app/Tide")).unwrap(), original);
+        assert_simulator_sdk(Path::new(app));
         assert_ne!(fs::read(Path::new(app).join("Tide")).unwrap(), original);
     }
 

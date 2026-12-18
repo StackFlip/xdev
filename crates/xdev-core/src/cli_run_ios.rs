@@ -39,6 +39,7 @@ pub(crate) fn parse_run_ios_args(
         scheme: None,
         binary: None,
         output: None,
+        build_dir: None,
         dev_client_ipa: None,
         build_cache: BuildCachePolicy::Reuse,
         install: InstallPolicy::Install,
@@ -146,6 +147,10 @@ fn apply_run_ios_value_flag(
                 options.scheme = None;
                 Ok(1)
             }
+        }
+        "--build-dir" => {
+            options.build_dir = Some(PathBuf::from(require_value(flag, next)?));
+            Ok(2)
         }
         "--binary" => {
             let value = require_value(flag, next)?;

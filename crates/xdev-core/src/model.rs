@@ -253,6 +253,9 @@ pub struct RunIosOptions {
     pub binary: Option<PathBuf>,
     /// Optional artifact output path (`-o` / `--output`).
     pub output: Option<PathBuf>,
+    /// Linux build directory override for this invocation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_dir: Option<PathBuf>,
     /// Optional prebuilt Dev Client `.ipa` fast-path (ADR-003, `--dev-client <ipa>`).
     pub dev_client_ipa: Option<PathBuf>,
     /// Native build-cache policy.

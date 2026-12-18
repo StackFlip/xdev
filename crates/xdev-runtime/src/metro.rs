@@ -2323,6 +2323,7 @@ mod tests {
             scheme: None,
             binary: None,
             output: None,
+            build_dir: None,
             dev_client_ipa: None,
             build_cache: xdev_core::model::BuildCachePolicy::Reuse,
             install: InstallPolicy::Install,

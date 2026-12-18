@@ -17,6 +17,7 @@ xdev-core = { path = "../xdev-core" }
 xdev-runtime = { path = "../xdev-runtime" }
 
 [dev-dependencies]
+plist = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 

@@ -817,7 +817,32 @@ fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str, env: &EnvSnapshot) -> O
     let val: serde_json::Value = serde_json::from_slice(&probe_output(&mut cmd)?).ok()?;
     let path_str = val.get("path")?.as_str()?;
     let resolved = PathBuf::from(path_str);
+    if tool == "swift"
+        && let Some(driver) = managed_swift_driver(&resolved)
+    {
+        return Some(driver);
+    }
     executable(&resolved).then_some(resolved)
+}
+
+// Invoke xtoolbox's Swiftly proxy with its private configuration once. Pass the
+// actual driver to downstream builds so SwiftPM also finds the sibling tools.
+fn managed_swift_driver(proxy: &Path) -> Option<PathBuf> {
+    let bin = proxy.parent()?;
+    let home = bin.parent()?.join("home");
+    if !fs::read_link(proxy).ok()?.ends_with("swiftly") || !home.join("config.json").is_file() {
+        return None;
+    }
+    let data = probe_output(
+        Command::new(bin.join("swiftc"))
+            .env("SWIFTLY_HOME_DIR", home)
+            .env("SWIFTLY_BIN_DIR", bin)
+            .arg("-print-target-info"),
+    )?;
+    let info: serde_json::Value = serde_json::from_slice(&data).ok()?;
+    let path = Path::new(info.pointer("/paths/runtimeResourcePath")?.as_str()?);
+    let driver = path.parent()?.parent()?.join("bin/swift");
+    (driver.is_absolute() && executable(&driver)).then_some(driver)
 }
 
 /// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0` floor.
@@ -1175,6 +1200,36 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_swiftly_proxy_with_private_configuration() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let bin = root.join("bin");
+        let real = root.join("usr/bin/swift");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        fs::create_dir_all(root.join("home")).unwrap();
+        let script = bin.join("swiftly");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+test "$SWIFTLY_BIN_DIR/swiftc" = "$0" || exit 1
+test -f "$SWIFTLY_HOME_DIR/config.json" || exit 1
+printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFTLY_BIN_DIR")"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("swiftly", bin.join("swift")).unwrap();
+        symlink("swiftly", bin.join("swiftc")).unwrap();
+        symlink(&script, &real).unwrap();
+        assert_eq!(managed_swift_driver(&bin.join("swift")), None);
+        fs::write(root.join("home/config.json"), "{}").unwrap();
+        assert_eq!(managed_swift_driver(&bin.join("swift")), Some(real));
+    }
 
     #[test]
     fn checks_xtool_version_floor_correctly() {

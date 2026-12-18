@@ -776,6 +776,24 @@ fn write_human_devices(
     Ok(())
 }
 
+fn checked_build_dir(dir: &Path) -> Result<PathBuf, XdevError> {
+    let path = std::path::absolute(dir).map_err(|err| XdevError::io(dir, &err))?;
+    if path
+        .ancestors()
+        .any(|p| p.is_symlink() || p.ends_with("node_modules"))
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || path.parent().is_none()
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "unsafe --build-dir path",
+        ));
+    }
+    Ok(path)
+}
+
 fn run_ios_command(
     options: &RunIosOptions,
     host: HostPlatform,
@@ -784,6 +802,14 @@ fn run_ios_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    let mut runtime = env.clone();
+    if let Some(dir) = &options.build_dir {
+        match checked_build_dir(dir) {
+            Ok(path) => runtime.xdev_build_dir = Some(path),
+            Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
+        }
+    }
+    let env = &runtime;
     if host != HostPlatform::MacOs
         && let Some(binary_path) = &options.binary
     {
