@@ -427,6 +427,9 @@ impl BomStoreBuilder {
 ///
 /// Returns an error string on oversized dimensions or invalid rendition metadata.
 pub fn compile_car(assets: &[CarAsset], opts: &CarCompileOptions) -> Result<CompiledCar, String> {
+    if assets.len() > usize::from(u16::MAX) {
+        return Err("too many assets for nonzero 16-bit identifiers".to_owned());
+    }
     let mut used_ids = BTreeSet::new();
     let mut facets: BTreeMap<String, (u16, u16)> = BTreeMap::new();
     let mut renditions_by_key: BTreeMap<[u8; 18], PreparedRendition> = BTreeMap::new();
@@ -435,6 +438,8 @@ pub fn compile_car(assets: &[CarAsset], opts: &CarCompileOptions) -> Result<Comp
     for asset in assets {
         let name = asset_name(asset);
         let ident = assign_identifier(name, &mut used_ids);
+        // Every key includes this fresh identifier, so the first rendition must grow the map.
+        let before = renditions_by_key.len();
         let facet_part = match asset {
             CarAsset::Color { renditions, .. } => {
                 collect_color_renditions(
@@ -469,15 +474,19 @@ pub fn compile_car(assets: &[CarAsset], opts: &CarCompileOptions) -> Result<Comp
                 PART_APP_ICON
             }
         };
-        if has_renditions_for_ident(&renditions_by_key, ident) {
+        if renditions_by_key.len() > before {
             facets.insert(name.to_owned(), (facet_part, ident));
         }
     }
 
-    let renditions: Vec<PreparedRendition> = renditions_by_key.into_values().collect();
-    let bytes = write_car_bom(&renditions, &facets, &appearances_used, opts)?;
-    let rendition_count =
-        u32::try_from(renditions.len()).map_err(|_| "rendition count overflow".to_owned())?;
+    let rendition_count = u32::try_from(renditions_by_key.len())
+        .map_err(|_| "rendition count overflow".to_owned())?;
+    let bytes = write_car_bom(
+        renditions_by_key.into_values(),
+        &facets,
+        &appearances_used,
+        opts,
+    )?;
     let facet_count = u32::try_from(facets.len()).map_err(|_| "facet count overflow".to_owned())?;
     Ok(CompiledCar {
         bytes,
@@ -513,10 +522,6 @@ fn assign_identifier(name: &str, used: &mut BTreeSet<u16>) -> u16 {
         };
     }
     candidate
-}
-
-fn has_renditions_for_ident(map: &BTreeMap<[u8; 18], PreparedRendition>, ident: u16) -> bool {
-    map.values().any(|r| r.key[6] == ident)
 }
 
 fn encode_rendition_key(
@@ -693,7 +698,7 @@ fn collect_appicon_renditions(
 }
 
 fn write_car_bom(
-    renditions: &[PreparedRendition],
+    renditions: impl ExactSizeIterator<Item = PreparedRendition>,
     facets: &BTreeMap<String, (u16, u16)>,
     appearances_used: &BTreeSet<CarAppearance>,
     opts: &CarCompileOptions,
@@ -1665,6 +1670,43 @@ mod tests {
             },
             sample_app_icon(),
         ]
+    }
+
+    #[test]
+    fn skipped_and_repeated_renditions_do_not_add_facets() {
+        let mut assets = sample_assets();
+        assets.push(CarAsset::Color {
+            name: "NoComponents".into(),
+            renditions: vec![CarColorRendition {
+                appearance: CarAppearance::Any,
+                idiom: CarIdiom::Universal,
+                color_space: CarColorSpace::Srgb,
+                components: Vec::new(),
+                system_reference: None,
+            }],
+        });
+        assets.push(CarAsset::Image {
+            name: "NoImages".into(),
+            renditions: Vec::new(),
+        });
+        let options = CarCompileOptions::default();
+        let expected = compile_car(&sample_assets(), &options).unwrap();
+        if let Some(CarAsset::Color { renditions, .. }) = assets.first_mut() {
+            renditions.extend_from_within(..1);
+        }
+        let actual = compile_car(&assets, &options).unwrap();
+        assert_eq!(actual.bytes, expected.bytes);
+        assert_eq!(actual.facet_count, 3);
+    }
+
+    #[test]
+    fn rejects_more_assets_than_nonzero_identifiers() {
+        let empty = CarAsset::Image {
+            name: String::new(),
+            renditions: Vec::new(),
+        };
+        let assets = vec![empty; usize::from(u16::MAX) + 1];
+        assert!(compile_car(&assets, &CarCompileOptions::default()).is_err());
     }
 
     #[test]
