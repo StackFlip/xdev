@@ -686,7 +686,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "xdev"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "plist",
  "serde_json",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "xdev-core"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "flate2",
  "plist",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "xdev-runtime"
-version = "0.1.0-preview.2"
+version = "0.1.0-preview.3"
 dependencies = [
  "flate2",
  "plist",
