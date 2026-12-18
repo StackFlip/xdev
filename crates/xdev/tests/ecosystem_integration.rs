@@ -17,6 +17,7 @@ mod tests {
         BuildCachePolicy, BuildConfiguration, BundlerPolicy, DeviceSelector, HostPlatform,
         InstallPolicy, OutputFormat, ProjectKind, RebundlePolicy, RunIosOptions,
     };
+    #[cfg(target_os = "linux")]
     use xdev_runtime::build_common::resolve_build_root;
     use xdev_runtime::ecosystem::{
         plan_carthage_macos_passthrough, plan_cocoapods_macos_passthrough,
