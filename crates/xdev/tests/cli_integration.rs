@@ -1531,3 +1531,42 @@ fn native_cache_checks_xdg_before_pruning_any_local_app() {
     assert!(!local.exists());
     assert!(!second.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn native_cache_allows_internal_relative_symlinks_and_rejects_escaping_links() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let project = dir.path().join("proj");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(&outside, "keep").unwrap();
+    let local = project.join(".xdev/build");
+    let app = native_entry(&local, 'a', 1);
+    let fw_versions = app.join("Frameworks/Demo.framework/Versions/A");
+    fs::create_dir_all(&fw_versions).unwrap();
+    fs::write(fw_versions.join("Demo"), b"123456").unwrap();
+    symlink(
+        "Versions/A/Demo",
+        app.join("Frameworks/Demo.framework/Demo"),
+    )
+    .unwrap();
+
+    let status = native_cache_json(&project, &["status"]);
+    assert_eq!(status["native"]["entry_count"], 1);
+    assert_eq!(status["native"]["total_bytes"], 10);
+
+    let bad_link = app.join("Escape");
+    symlink("../../../../outside", &bad_link).unwrap();
+    let rejected = isolated(&project)
+        .args(["cache", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    fs::remove_file(&bad_link).unwrap();
+
+    let pruned = native_cache_json(&project, &["prune", "--keep", "0"]);
+    assert_eq!(pruned["reclaimed_bytes"], 10);
+    assert!(!app.exists());
+    assert!(outside.is_file());
+}

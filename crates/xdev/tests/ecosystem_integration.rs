@@ -56,9 +56,16 @@ mod tests {
         }
 
         fn cmd(&self, args: &[&str]) -> Output {
+            self.cmd_in(None, args)
+        }
+
+        fn cmd_in(&self, dir: Option<&Path>, args: &[&str]) -> Output {
             let path_val = format!("{}:/usr/bin:/bin", self.bin_dir.display());
-            Command::new(xdev_bin())
-                .args(args)
+            let mut cmd = Command::new(xdev_bin());
+            if let Some(cwd) = dir {
+                cmd.current_dir(cwd);
+            }
+            cmd.args(args)
                 .env_clear()
                 .env("HOME", self.root.path().join("home"))
                 .env("XDG_DATA_HOME", self.root.path().join("xdg-data"))
@@ -66,9 +73,8 @@ mod tests {
                 .env("XTOOLBOX_DARWIN_SDK", &self.sdk_bundle)
                 .env("XDEV_OFFLINE", "1")
                 .env("FIXTURE_MACHO", &self.macho_fixture)
-                .env("PATH", path_val)
-                .output()
-                .unwrap()
+                .env("PATH", path_val);
+            cmd.output().unwrap()
         }
 
         #[cfg(target_os = "linux")]
@@ -1222,6 +1228,26 @@ PLIST
             ],
         );
         assert_eq!(fr2["cache_hit"], true);
+
+        let runner = fl.join("build/ios/iphoneos/Runner.app");
+        assert!(runner.is_dir());
+        let status_out = env.cmd_in(Some(&fl), &["cache", "status", "--json"]);
+        assert!(
+            status_out.status.success(),
+            "cache status failed: {}",
+            String::from_utf8_lossy(&status_out.stdout)
+        );
+        let status_json: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        assert_eq!(status_json["native"]["entry_count"], 1);
+        let prune_out = env.cmd_in(Some(&fl), &["cache", "prune", "--keep", "0", "--json"]);
+        assert!(
+            prune_out.status.success(),
+            "cache prune failed: {}",
+            String::from_utf8_lossy(&prune_out.stdout)
+        );
+        let prune_json: Value = serde_json::from_slice(&prune_out.stdout).unwrap();
+        assert!(prune_json["reclaimed_bytes"].as_u64().unwrap() > 0);
+        assert!(runner.is_dir());
     }
 
     #[cfg(target_os = "linux")]

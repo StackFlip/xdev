@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{CachedBuildEntry, NativeBuildCache, fingerprint_app_dir};
 
-use crate::build_common::{resolve_build_root, validate_app_name};
+use crate::build_common::{is_safe_internal_symlink, resolve_build_root, validate_app_name};
 use crate::cache::{BUILD_LOCK_FILENAME, DIR_WALK_DEPTH_MAX, acquire_lock_nonblocking};
 use crate::release::RemoteCacheStatusReport;
 use crate::toolchain::EnvSnapshot;
@@ -270,6 +270,8 @@ fn bundle_size(app: &Path, budget: &mut u32) -> Result<u64, XdevError> {
                 total = total.saturating_add(meta.len());
             } else if meta.is_dir() && !path.ends_with("node_modules") {
                 stack.push((path, depth.saturating_add(1)));
+            } else if meta.file_type().is_symlink() && is_safe_internal_symlink(app, &path)? {
+                // Keep internal framework links accounted for without following targets outside app.
             } else {
                 return Err(unsafe_path(&path));
             }

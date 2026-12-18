@@ -1109,35 +1109,16 @@ pub fn run_linux_xcode_project_build(
     let plan = res.plan.ok_or_else(|| {
         XdevError::new(ErrorCode::IoError, "SwiftBuild did not return a build plan")
     })?;
-    let app_name = plan
-        .selected_scheme
-        .clone()
-        .unwrap_or_else(|| "App".to_owned());
-    let artifact_path = locate_built_app_bundle_for_target(&plan.derived_data_path, target)
-        .unwrap_or_else(|| plan.derived_data_path.clone());
-    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
-        &ArtifactTarget {
-            path: &artifact_path,
-            app_name: &app_name,
-            bundle_id_hint: None,
-            target,
-            sim_install: sim_install.as_ref(),
-        },
-        options,
-        probe,
-        env,
-    )?;
-    record_cache_if_app_bundle(
-        &mut fp_cache,
-        &cache_state.cache_path,
+    let app_name = plan.selected_scheme.unwrap_or_else(|| "App".to_owned());
+    let artifact_path = stage_built_app_bundle(
+        &build_root,
         &cache_state.fingerprint,
         &app_name,
-        None,
-        &artifact_path,
-        installed || target.is_simulator(),
+        &plan.derived_data_path,
+        &plan.derived_data_path,
+        target,
     )?;
-
-    Ok(EcosystemBuildReport {
+    let meta = EcosystemReportMeta {
         kind: ProjectKind::XcodeProject,
         app_name,
         bundle_identifier: None,
@@ -1145,15 +1126,56 @@ pub fn run_linux_xcode_project_build(
         fingerprint: cache_state.fingerprint,
         cache_hit: false,
         shim_dir: build_root.join("shims/swiftbuild"),
-        rpath_audit,
-        target_triple: target.triple().to_owned(),
-        simulator: target.is_simulator(),
-        simulator_udid: sim_out.udid,
-        simulator_name: sim_out.name,
-        simulator_pid: sim_out.pid,
-        installed,
         notes: Vec::new(),
-    })
+    };
+    finish_xcode_project_build(
+        options,
+        meta,
+        &mut fp_cache,
+        &cache_state.cache_path,
+        &(target, sim_install.as_ref()),
+        &(probe, env),
+    )
+}
+
+fn finish_xcode_project_build(
+    options: &RunIosOptions,
+    meta: EcosystemReportMeta,
+    cache: &mut NativeBuildCache,
+    cache_path: &Path,
+    sim: &(LinuxBuildTarget, Option<&SimInstallTarget>),
+    runtime: &(&ToolchainProbe, &EnvSnapshot),
+) -> Result<EcosystemBuildReport, XdevError> {
+    let (target, sim_install) = *sim;
+    let (probe, env) = *runtime;
+    let (rpath_audit, installed, sim_out) = finalize_built_artifact(
+        &ArtifactTarget {
+            path: &meta.artifact_path,
+            app_name: &meta.app_name,
+            bundle_id_hint: None,
+            target,
+            sim_install,
+        },
+        options,
+        probe,
+        env,
+    )?;
+    record_cache_if_app_bundle(
+        cache,
+        cache_path,
+        &meta.fingerprint,
+        &meta.app_name,
+        None,
+        &meta.artifact_path,
+        installed || target.is_simulator(),
+    )?;
+    Ok(make_ecosystem_report(
+        meta,
+        target,
+        rpath_audit,
+        installed,
+        sim_out,
+    ))
 }
 
 fn ensure_generated_swbuild_container(plan: &SwiftBuildPlan) -> Result<(), XdevError> {
@@ -1282,9 +1304,14 @@ fn execute_flutter_build(
         &shims,
         probe,
     )?;
-    let artifact_path =
-        locate_built_app_bundle_for_target(&options.project_dir.join("build"), target)
-            .unwrap_or_else(|| default_flutter_artifact_dir(&options.project_dir, &plan, target));
+    let artifact_path = stage_built_app_bundle(
+        build_root,
+        &cache_state.fingerprint,
+        &plan.app_name,
+        &options.project_dir.join("build"),
+        &default_flutter_artifact_dir(&options.project_dir, &plan, target),
+        target,
+    )?;
     let (rpath_audit, installed, sim_out) = finalize_built_artifact(
         &ArtifactTarget {
             path: &artifact_path,
@@ -2620,6 +2647,26 @@ fn score_app_bundle_for_target(path: &Path, target: LinuxBuildTarget) -> u8 {
             }
         }
     }
+}
+
+fn stage_built_app_bundle(
+    build_root: &Path,
+    fingerprint: &str,
+    app_name: &str,
+    search_root: &Path,
+    fallback: &Path,
+    target: LinuxBuildTarget,
+) -> Result<PathBuf, XdevError> {
+    let built_path = locate_built_app_bundle_for_target(search_root, target);
+    let source = built_path.as_deref().unwrap_or(fallback);
+    if source.extension().and_then(|e| e.to_str()) == Some("app")
+        && source.join("Info.plist").is_file()
+    {
+        let staged = cache_app_path(build_root, fingerprint, app_name)?;
+        copy_app_bundle_to(source, &staged)?;
+        return Ok(staged);
+    }
+    Ok(source.to_path_buf())
 }
 
 fn record_cache_if_app_bundle(

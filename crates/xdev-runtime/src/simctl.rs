@@ -29,7 +29,7 @@ use xdev_core::simctl::{
     plan_simctl_command_args, render_junit_xml, resolve_sim_device,
 };
 
-use crate::build_common::resolve_build_root;
+use crate::build_common::{is_safe_internal_symlink, resolve_build_root};
 use crate::metro::ManagedChild;
 use crate::toolchain::EnvSnapshot;
 use crate::usbmux::retry_interrupted;
@@ -1226,7 +1226,7 @@ pub(crate) fn resolve_dev_client_app(input: &Path) -> Result<Option<PathBuf>, Xd
         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
     {
         let path: PathBuf = input.components().collect();
-        let app = archive_directory(&path, None)?;
+        let app = archive_directory(&path, None, ".app")?;
         validate_archived_app(&app)?;
         return Ok(Some(app));
     }
@@ -1236,9 +1236,9 @@ pub(crate) fn resolve_dev_client_app(input: &Path) -> Result<Option<PathBuf>, Xd
 fn resolve_xcarchive(archive: &Path) -> Result<PathBuf, XdevError> {
     // A trailing slash or "/." would make symlink_metadata follow a linked archive root.
     let root: PathBuf = archive.components().collect();
-    let mut dir = archive_directory(&root, None)?;
+    let mut dir = archive_directory(&root, None, ".xcarchive")?;
     for component in ["Products", "Applications"] {
-        dir = archive_directory(&dir.join(component), Some(&dir))?;
+        dir = archive_directory(&dir.join(component), Some(&dir), ".xcarchive")?;
     }
     let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
     let mut selected = None;
@@ -1256,7 +1256,7 @@ fn resolve_xcarchive(archive: &Path) -> Result<PathBuf, XdevError> {
         {
             continue;
         }
-        let app = archive_directory(&path, Some(&dir))?;
+        let app = archive_directory(&path, Some(&dir), ".xcarchive")?;
         if selected.replace(app).is_some() {
             return Err(XdevError::new(
                 ErrorCode::InvalidArgument,
@@ -1283,7 +1283,11 @@ fn missing_archived_app() -> XdevError {
     )
 }
 
-fn archive_directory(path: &Path, parent: Option<&Path>) -> Result<PathBuf, XdevError> {
+fn archive_directory(
+    path: &Path,
+    parent: Option<&Path>,
+    context: &str,
+) -> Result<PathBuf, XdevError> {
     let meta = fs::symlink_metadata(path).map_err(|err| {
         if parent.is_some() && err.kind() == ErrorKind::NotFound {
             missing_archived_app()
@@ -1295,7 +1299,7 @@ fn archive_directory(path: &Path, parent: Option<&Path>) -> Result<PathBuf, Xdev
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!(
-                "expected a directory, found a symlink or non-directory in .xcarchive: {}",
+                "expected a directory, found a symlink or non-directory in {context}: {}",
                 path.display()
             ),
         ));
@@ -1306,7 +1310,7 @@ fn archive_directory(path: &Path, parent: Option<&Path>) -> Result<PathBuf, Xdev
     if parent.is_some_and(|dir| canonical.parent() != Some(dir)) {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            format!("path escapes .xcarchive directory: {}", path.display()),
+            format!("path escapes {context} directory: {}", path.display()),
         ));
     }
     Ok(canonical)
@@ -1338,10 +1342,7 @@ fn validate_archived_app(app: &Path) -> Result<(), XdevError> {
                 stack.push((entry.path(), depth.saturating_add(1)));
             } else if kind.is_symlink() {
                 let path = entry.path();
-                let target = fs::read_link(&path).map_err(|err| XdevError::io(&path, &err))?;
-                if target.is_absolute()
-                    || !path.canonicalize().is_ok_and(|dest| dest.starts_with(app))
-                {
+                if !is_safe_internal_symlink(app, &path)? {
                     return Err(XdevError::new(
                         ErrorCode::InvalidArgument,
                         format!(

@@ -782,6 +782,22 @@ pub(crate) fn require_bundle(path: &Path) -> Result<(), XdevError> {
     Ok(())
 }
 
+/// Validates that a symlink inside an `.app` bundle uses a relative target staying within `app_root`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if reading the symlink target fails.
+pub(crate) fn is_safe_internal_symlink(
+    app_root: &Path,
+    link_path: &Path,
+) -> Result<bool, XdevError> {
+    let target = fs::read_link(link_path).map_err(|err| XdevError::io(link_path, &err))?;
+    Ok(!target.is_absolute()
+        && link_path
+            .canonicalize()
+            .is_ok_and(|dest| dest.starts_with(app_root)))
+}
+
 pub(crate) fn cache_app_path(
     build_dir: &Path,
     fingerprint: &str,

@@ -792,12 +792,21 @@ fn resolve_managed_binary(
     tool: &str,
     env: &EnvSnapshot,
 ) -> Option<PathBuf> {
-    if let Some(explicit) = override_path
-        && executable(explicit)
-    {
-        return Some(explicit.to_path_buf());
+    if let Some(explicit) = override_path {
+        let resolved = if tool == "swift" {
+            resolve_swift_path(explicit.to_path_buf())
+        } else {
+            executable(explicit).then(|| explicit.to_path_buf())
+        };
+        if resolved.is_some() {
+            return resolved;
+        }
     }
     xtoolbox_bin.and_then(|bin| query_xtoolbox_which(bin, tool, env))
+}
+
+fn resolve_swift_path(path: PathBuf) -> Option<PathBuf> {
+    executable(&path).then(|| managed_swift_driver(&path).unwrap_or(path))
 }
 
 fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str, env: &EnvSnapshot) -> Option<PathBuf> {
@@ -817,10 +826,8 @@ fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str, env: &EnvSnapshot) -> O
     let val: serde_json::Value = serde_json::from_slice(&probe_output(&mut cmd)?).ok()?;
     let path_str = val.get("path")?.as_str()?;
     let resolved = PathBuf::from(path_str);
-    if tool == "swift"
-        && let Some(driver) = managed_swift_driver(&resolved)
-    {
-        return Some(driver);
+    if tool == "swift" {
+        return resolve_swift_path(resolved);
     }
     executable(&resolved).then_some(resolved)
 }
@@ -1033,7 +1040,7 @@ pub(crate) fn find_executable_in_env(env: &EnvSnapshot, name: &str) -> Option<Pa
 }
 
 fn find_swift_binary(search_dirs: &[PathBuf], home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(found) = find_in_dirs(search_dirs, "swift") {
+    if let Some(found) = find_in_dirs(search_dirs, "swift").and_then(resolve_swift_path) {
         return Some(found);
     }
     if let Some(home_dir) = home {
@@ -1228,7 +1235,25 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
         symlink(&script, &real).unwrap();
         assert_eq!(managed_swift_driver(&bin.join("swift")), None);
         fs::write(root.join("home/config.json"), "{}").unwrap();
-        assert_eq!(managed_swift_driver(&bin.join("swift")), Some(real));
+        assert_eq!(managed_swift_driver(&bin.join("swift")), Some(real.clone()));
+
+        let via_override = probe_toolchain(
+            HostPlatform::Linux,
+            &EnvSnapshot {
+                xtoolbox_swift: Some(bin.join("swift")),
+                ..EnvSnapshot::default()
+            },
+        );
+        assert_eq!(via_override.swift_bin.as_ref(), Some(&real));
+
+        let via_path = probe_toolchain(
+            HostPlatform::Linux,
+            &EnvSnapshot {
+                path: bin.to_string_lossy().into_owned(),
+                ..EnvSnapshot::default()
+            },
+        );
+        assert_eq!(via_path.swift_bin.as_ref(), Some(&real));
     }
 
     #[test]
