@@ -345,7 +345,7 @@ fn parse_sim_install(args: &[String]) -> Result<SimCommand, XdevError> {
     let device = require_positional("install", "<device>", pos.first().cloned())?;
     let app_path = PathBuf::from(require_positional(
         "install",
-        "<app-path>",
+        "<app-or-archive>",
         pos.get(1).cloned(),
     )?);
     Ok(SimCommand::Install {

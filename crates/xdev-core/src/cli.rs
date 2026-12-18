@@ -925,7 +925,9 @@ USAGE:\n\
   xdev sim delete <device> [--json]\n\
   xdev sim erase <device> [--json]\n\
   xdev sim bootstatus <device> [-b] [--json]\n\
-  xdev sim <boot|shutdown|clone|pair|unpair|install|launch|logs> ... [--json]\n\
+  xdev sim install <device> <app-or-archive> [--os <os>] [--arch <arch>] [--json]\n\
+      Accepts .app or .xcarchive directories, plus unencrypted .ipa or .zip files on Linux.\n\
+  xdev sim <boot|shutdown|clone|pair|unpair|launch|logs> ... [--json]\n\
   xdev test [dir] [--device <sim>] [--os <os>] [--arch x86_64|arm64] [--xctestrun <path>] [--xctest-bundle <path>] [--only-testing <id>] [--skip-testing <id>] [--result-bundle <dir>] [--coverage] [--profdata-out <path>] [--lcov-out <path>] [--junit-out <path>] [--json]\n\
   xdev xcodebuild [args...]\n\
   xdev fastlane <lane> [dir] [--json]\n\

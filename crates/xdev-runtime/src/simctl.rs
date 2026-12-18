@@ -24,15 +24,18 @@ use xdev_core::simctl::{
     XctestRunSummary, args_boot, args_bootstatus, args_clone, args_create, args_delete, args_erase,
     args_install, args_launch, args_list, args_log_stream, args_macos_log_stream,
     args_macos_xcodebuild_test_without_building, args_pair, args_shutdown, args_spawn, args_unpair,
-    args_xctest_run, is_transient_launch_error, parse_launch_pid, parse_simctl_inventory_json,
-    parse_xctest_output, parse_xsim_xctest_json, plan_simctl_command_args, render_junit_xml,
-    resolve_sim_device,
+    args_xctest_run, is_transient_launch_error, is_xcarchive_input, parse_launch_pid,
+    parse_simctl_inventory_json, parse_xctest_output, parse_xsim_xctest_json,
+    plan_simctl_command_args, render_junit_xml, resolve_sim_device,
 };
 
 use crate::build_common::resolve_build_root;
 use crate::metro::ManagedChild;
 use crate::toolchain::EnvSnapshot;
 use crate::usbmux::retry_interrupted;
+
+/// Limit traversal of nested resources in an archived application.
+const ARCHIVED_APP_DEPTH_MAX: usize = 64;
 
 /// Maximum bounded attempts for transient `simctl launch` errors.
 pub const SIMCTL_LAUNCH_RETRIES_MAX: u32 = 3;
@@ -579,34 +582,52 @@ impl SimctlBackend {
         })
     }
 
-    /// Installs an `.app` directory or, on Linux, an unencrypted `.ipa` or `.zip` archive.
+    /// Install an app, an Xcode archive, or a Linux-supported unencrypted archive.
     ///
     /// # Errors
     ///
     /// Returns [`XdevError`] if the input is missing, unsupported or `simctl install` fails.
     pub fn install_app(&self, device: &str, app_path: &Path) -> Result<(), XdevError> {
-        if !app_path.exists() {
-            return Err(XdevError::new(
-                ErrorCode::ProjectNotFound,
-                format!(
-                    "simulator app bundle does not exist: {}",
-                    app_path.display()
-                ),
-            ));
-        }
+        self.install_product(device, app_path).map(drop)
+    }
+
+    /// Install a simulator product and return the path passed to `simctl install`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the product is missing, ambiguous, unsafe or rejected by `simctl`.
+    pub fn install_product(&self, device: &str, input: &Path) -> Result<PathBuf, XdevError> {
+        let app_path = if is_xcarchive_input(input)? {
+            resolve_xcarchive(input)?
+        } else {
+            input.to_path_buf()
+        };
+        let meta = fs::metadata(&app_path).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                XdevError::new(
+                    ErrorCode::ProjectNotFound,
+                    format!(
+                        "simulator app bundle does not exist: {}",
+                        app_path.display()
+                    ),
+                )
+            } else {
+                XdevError::io(&app_path, &err)
+            }
+        })?;
         let extension = app_path
             .extension()
             .and_then(OsStr::to_str)
             .unwrap_or_default();
-        let bundle = app_path.is_dir() && extension.eq_ignore_ascii_case("app");
+        let bundle = meta.is_dir() && extension.eq_ignore_ascii_case("app");
         let archive = self.driver != SimctlDriverFlavor::Xcrun
-            && app_path.is_file()
+            && meta.is_file()
             && (extension.eq_ignore_ascii_case("ipa") || extension.eq_ignore_ascii_case("zip"));
         if !bundle && !archive {
             let expected = if self.driver == SimctlDriverFlavor::Xcrun {
-                "an .app directory"
+                "an .app or .xcarchive directory"
             } else {
-                "an .app directory or unencrypted .ipa or .zip file"
+                "an .app or .xcarchive directory or unencrypted .ipa or .zip file"
             };
             return Err(XdevError::new(
                 ErrorCode::InvalidArgument,
@@ -617,14 +638,14 @@ impl SimctlBackend {
             ));
         }
         let out = self.run_with_state_retry(
-            &args_install(device, app_path),
+            &args_install(device, &app_path),
             &BTreeMap::new(),
             SIMCTL_STDOUT_BYTES_MAX,
         )?;
         if out.exit_code != 0 {
             return Err(simctl_cmd_error("install", device, &out));
         }
-        Ok(())
+        Ok(app_path)
     }
 
     /// Launches `bundle_id` on `device` with bounded retries on transient `FBSOpenApplicationService`
@@ -1194,6 +1215,134 @@ fn collect_streamed_logs(
         truncated: capture.truncated,
         timed_out: capture.timed_out,
     })
+}
+
+fn resolve_xcarchive(archive: &Path) -> Result<PathBuf, XdevError> {
+    // A trailing slash or "/." would make symlink_metadata follow a linked archive root.
+    let root: PathBuf = archive.components().collect();
+    let mut dir = archive_directory(&root, None)?;
+    for component in ["Products", "Applications"] {
+        dir = archive_directory(&dir.join(component), Some(&dir))?;
+    }
+    let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+    let mut selected = None;
+    for (index, entry) in entries.enumerate() {
+        if index >= BUNDLE_SCAN_ENTRIES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                "too many entries in archive Products/Applications",
+            ));
+        }
+        let path = entry.map_err(|err| XdevError::io(&dir, &err))?.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            continue;
+        }
+        let app = archive_directory(&path, Some(&dir))?;
+        if selected.replace(app).is_some() {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                "multiple .app bundles in .xcarchive Products/Applications",
+            )
+            .with_hint("pass the desired .app directory directly"));
+        }
+    }
+    let app = selected.ok_or_else(missing_archived_app)?;
+    if app.to_str().is_none() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "archived .app path must be UTF-8",
+        ));
+    }
+    validate_archived_app(&app)?;
+    Ok(app)
+}
+
+fn missing_archived_app() -> XdevError {
+    XdevError::new(
+        ErrorCode::InvalidArgument,
+        "no .app bundle in .xcarchive Products/Applications",
+    )
+}
+
+fn archive_directory(path: &Path, parent: Option<&Path>) -> Result<PathBuf, XdevError> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        if parent.is_some() && err.kind() == ErrorKind::NotFound {
+            missing_archived_app()
+        } else {
+            XdevError::io(path, &err)
+        }
+    })?;
+    if !meta.is_dir() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "expected a directory, found a symlink or non-directory in .xcarchive: {}",
+                path.display()
+            ),
+        ));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|err| XdevError::io(path, &err))?;
+    if parent.is_some_and(|dir| canonical.parent() != Some(dir)) {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("path escapes .xcarchive directory: {}", path.display()),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn validate_archived_app(app: &Path) -> Result<(), XdevError> {
+    let mut stack = vec![(app.to_path_buf(), 0_usize)];
+    let mut remaining = BUNDLE_SCAN_ENTRIES_MAX;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > ARCHIVED_APP_DEPTH_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                "archived .app nesting too deep",
+            ));
+        }
+        let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+        for entry in entries {
+            remaining = remaining.checked_sub(1).ok_or_else(|| {
+                XdevError::new(
+                    ErrorCode::ManifestTooLarge,
+                    "too many entries in archived .app",
+                )
+            })?;
+            let entry = entry.map_err(|err| XdevError::io(&dir, &err))?;
+            let kind = entry
+                .file_type()
+                .map_err(|err| XdevError::io(&entry.path(), &err))?;
+            if kind.is_dir() {
+                stack.push((entry.path(), depth.saturating_add(1)));
+            } else if kind.is_symlink() {
+                let path = entry.path();
+                let target = fs::read_link(&path).map_err(|err| XdevError::io(&path, &err))?;
+                if target.is_absolute()
+                    || !path.canonicalize().is_ok_and(|dest| dest.starts_with(app))
+                {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        format!(
+                            "absolute, broken or escaping symlink in archived .app: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            } else if !kind.is_file() {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    "special file in archived .app",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_test_plan(path: &Path) -> bool {
@@ -1927,6 +2076,35 @@ mod tests {
         let staged = prepare_report(&mut path).unwrap();
         assert_eq!(finish_report(staged, Some(&dest)).unwrap(), None);
         assert_eq!(fs::read(dest).unwrap(), b"previous");
+    }
+
+    #[test]
+    fn xcarchive_rejects_linked_roots_products_and_non_directories() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let archive = dir.path().join("Demo.xcarchive");
+        let linked = dir.path().join("Link.xcarchive");
+        fs::create_dir_all(archive.join("Products/Applications")).unwrap();
+        let app = archive.join("Products/Applications/Demo.app");
+        fs::write(&app, b"wrong kind").unwrap();
+        assert!(resolve_xcarchive(&archive).is_err());
+        fs::remove_file(&app).unwrap();
+        fs::create_dir_all(app.join("Frameworks")).unwrap();
+        symlink("Frameworks", app.join("Internal")).unwrap();
+        assert_eq!(
+            resolve_xcarchive(&archive).unwrap(),
+            app.canonicalize().unwrap()
+        );
+        symlink(&archive, &linked).unwrap();
+        assert!(resolve_xcarchive(&linked).is_err());
+        assert!(resolve_xcarchive(&linked.join("")).is_err());
+        assert!(resolve_xcarchive(&linked.join(".")).is_err());
+        fs::remove_file(&linked).unwrap();
+        fs::create_dir(&linked).unwrap();
+        symlink(archive.join("Products"), linked.join("Products")).unwrap();
+        assert!(resolve_xcarchive(&linked).is_err());
+        symlink("../../../../", app.join("Frameworks/Bad")).unwrap();
+        assert!(resolve_xcarchive(&archive).is_err());
     }
 
     #[test]

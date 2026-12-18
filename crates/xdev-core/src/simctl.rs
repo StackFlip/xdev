@@ -1239,6 +1239,32 @@ pub fn args_unpair(pair_udid: &str) -> Vec<String> {
     vec!["unpair".to_owned(), pair_udid.to_owned()]
 }
 
+/// Identify Xcode archives before resolving an install path on the host.
+///
+/// # Errors
+///
+/// Reject parent traversal in paths involving an archive, including paths that
+/// would leave the archive and appear to be a plain app bundle.
+pub fn is_xcarchive_input(path: &Path) -> Result<bool, XdevError> {
+    let archive = |path: &Path| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xcarchive"))
+    };
+    if path
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        && path
+            .components()
+            .any(|part| archive(Path::new(part.as_os_str())))
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "simulator archive paths cannot contain `..`",
+        ));
+    }
+    Ok(archive(path))
+}
+
 /// Builds `simctl install <device> <app-path>`.
 #[must_use]
 pub fn args_install(device: &str, app_path: &Path) -> Vec<String> {
@@ -2075,11 +2101,11 @@ pub enum SimCommand {
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
-    /// `xdev sim install <device> <app-path> [--os <os>] [--arch <arch>] [--json]`
+    /// `xdev sim install <device> <app-or-archive> [--os <os>] [--arch <arch>] [--json]`
     Install {
         /// Target simulator name, UDID, or `"booted"`.
         device: String,
-        /// Path to the `.app` bundle directory.
+        /// An `.app` or `.xcarchive` directory, or a Linux `.ipa` or `.zip` file.
         app_path: PathBuf,
         /// Optional OS filter.
         os: Option<SimOsPlatform>,
@@ -2220,6 +2246,14 @@ mod tests {
             }
         }"#;
         parse_simctl_inventory_json(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn archive_detection_preserves_plain_app_paths_and_rejects_parent_traversal() {
+        assert!(is_xcarchive_input(Path::new("Demo.XCARCHIVE/")).unwrap());
+        assert!(!is_xcarchive_input(Path::new("../Demo.app")).unwrap());
+        assert!(is_xcarchive_input(Path::new("Demo.xcarchive/../Elsewhere.app")).is_err());
+        assert!(is_xcarchive_input(Path::new("../Demo.xcarchive")).is_err());
     }
 
     #[test]

@@ -1185,6 +1185,110 @@ esac
 
 #[cfg(unix)]
 #[test]
+fn xcarchive_install_passes_only_the_canonical_app_to_both_wrappers() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let archive = dir.path().join("Demo Release.xcarchive");
+    let products = archive.join("Products/Applications");
+    let app = create_dummy_app(&products, "My Demo", "dev.demo").unwrap();
+    fs::write(products.join("README"), "ignored").unwrap();
+    fs::create_dir_all(archive.join("Other.app")).unwrap();
+    let app = app.canonicalize().unwrap();
+    for wrapper in ["xtoolbox", "xcrun"] {
+        let path = bin.join(wrapper);
+        write_executable(
+            &path,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = simctl ] || exit 64\nshift\nexec \"{}\" \"$@\"\n",
+                simctl.display()
+            ),
+        )
+        .unwrap();
+        let out = run_xdev_isolated(
+            &[
+                "sim",
+                "install",
+                IPHONE_26_UDID,
+                archive.to_str().unwrap(),
+                "--json",
+            ],
+            Some(&path),
+            &bin,
+            &home,
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{json}");
+        assert_eq!(out.stderr, [] as [u8; 0]);
+        assert_eq!(json["installed"], true);
+        assert_eq!(json["app_path"], app.to_str().unwrap());
+    }
+    let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+    let expected = format!("install {IPHONE_26_UDID} {}", app.display());
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("install "))
+            .collect::<Vec<_>>(),
+        [expected.as_str(), expected.as_str()]
+    );
+}
+
+#[test]
+fn xcarchive_install_rejects_ambiguous_empty_escaping_and_traversal_inputs() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let archive = dir.path().join("Demo.xcarchive");
+    let products = archive.join("Products/Applications");
+    let reject = |path: &Path, expected: &str| {
+        let out = run_xdev_isolated(
+            &[
+                "sim",
+                "install",
+                IPHONE_26_UDID,
+                path.to_str().unwrap(),
+                "--json",
+            ],
+            Some(&simctl),
+            &bin,
+            &home,
+        )
+        .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!out.status.success(), "{json}");
+        assert_eq!(json["ok"], false);
+        assert!(
+            json["message"].as_str().unwrap().contains(expected),
+            "{json}"
+        );
+        assert_eq!(out.stderr, [] as [u8; 0]);
+    };
+    fs::create_dir(&archive).unwrap();
+    reject(&archive, "no .app");
+    fs::create_dir_all(&products).unwrap();
+    reject(&archive, "no .app");
+    let app = create_dummy_app(&products, "Demo", "dev.demo").unwrap();
+    let second = products.join("Second.app");
+    fs::create_dir(&second).unwrap();
+    reject(&archive, "multiple .app");
+    fs::remove_dir(&second).unwrap();
+    let outside = create_dummy_app(dir.path(), "Outside", "dev.outside").unwrap();
+    reject(&archive.join("../Outside.app"), "..");
+    reject(&archive.join("../Demo.xcarchive"), "..");
+    symlink(&outside, app.join("Escape")).unwrap();
+    reject(&archive, "symlink");
+    fs::remove_dir_all(&app).unwrap();
+    symlink(&outside, &app).unwrap();
+    reject(&archive, "symlink");
+    fs::remove_dir_all(&products).unwrap();
+    symlink(dir.path(), &products).unwrap();
+    reject(&archive, "symlink");
+    let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+    assert!(!calls.lines().any(|line| line.starts_with("install ")));
+}
+
+#[test]
 fn linux_sim_install_forwards_archives_without_extracting_them() {
     let dir = TempDir::new().unwrap();
     let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();

@@ -782,7 +782,7 @@ fn exec_sim_install(
 ) -> Result<u8, XdevError> {
     let inv = backend.list_inventory()?;
     let resolved = resolve_sim_device(&inv, &DeviceSelector::Named(device.to_owned()), os, arch)?;
-    backend.install_app(&resolved.device.udid, app_path)?;
+    let app_path = backend.install_product(&resolved.device.udid, app_path)?;
     let payload = serde_json::json!({
         "udid": resolved.device.udid,
         "name": resolved.device.name,
