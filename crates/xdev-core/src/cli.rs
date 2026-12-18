@@ -920,7 +920,12 @@ USAGE:\n\
   xdev verify-bundle <app.app> [executable] [--provider <mm>] [--json]\n\
   xdev run:ios [dir] [options]\n\
   xdev start [dir] [options]\n\
-  xdev sim <list|boot|shutdown|clone|pair|unpair|install|launch|logs> ... [--json]\n\
+  xdev sim list [devices|devicetypes|runtimes|pairs] [--available] [--os <os>] [--arch <arch>] [--json]\n\
+  xdev sim create <name> <device-type> [runtime] [--json]\n\
+  xdev sim delete <device> [--json]\n\
+  xdev sim erase <device> [--json]\n\
+  xdev sim bootstatus <device> [-b] [--json]\n\
+  xdev sim <boot|shutdown|clone|pair|unpair|install|launch|logs> ... [--json]\n\
   xdev test [dir] [--device <sim>] [--os <os>] [--arch x86_64|arm64] [--xctestrun <path>] [--xctest-bundle <path>] [--only-testing <id>] [--skip-testing <id>] [--result-bundle <dir>] [--coverage] [--profdata-out <path>] [--lcov-out <path>] [--junit-out <path>] [--json]\n\
   xdev xcodebuild [args...]\n\
   xdev fastlane <lane> [dir] [--json]\n\

@@ -21,11 +21,12 @@ use xdev_core::overlay::{SafeOutputRoot, StagedFile, artifact_destination};
 use xdev_core::simctl::{
     DEFAULT_LOG_STREAM_TIMEOUT_SECS, LOG_STREAM_TIMEOUT_SECS_MAX, ResolvedSimDevice,
     SIMCTL_JSON_BYTES_MAX, SimFullInventory, SimctlDriverFlavor, SimctlExitClass, TestOptions,
-    XctestRunSummary, args_boot, args_bootstatus, args_clone, args_install, args_launch, args_list,
-    args_log_stream, args_macos_log_stream, args_macos_xcodebuild_test_without_building, args_pair,
-    args_shutdown, args_spawn, args_unpair, args_xctest_run, is_transient_launch_error,
-    parse_launch_pid, parse_simctl_inventory_json, parse_xctest_output, parse_xsim_xctest_json,
-    plan_simctl_command_args, render_junit_xml, resolve_sim_device,
+    XctestRunSummary, args_boot, args_bootstatus, args_clone, args_create, args_delete, args_erase,
+    args_install, args_launch, args_list, args_log_stream, args_macos_log_stream,
+    args_macos_xcodebuild_test_without_building, args_pair, args_shutdown, args_spawn, args_unpair,
+    args_xctest_run, is_transient_launch_error, parse_launch_pid, parse_simctl_inventory_json,
+    parse_xctest_output, parse_xsim_xctest_json, plan_simctl_command_args, render_junit_xml,
+    resolve_sim_device,
 };
 
 use crate::build_common::resolve_build_root;
@@ -381,20 +382,89 @@ impl SimctlBackend {
             return Err(simctl_cmd_error("boot", device, &boot_out));
         };
 
-        let status_out = self.run_with_state_retry(
-            &args_bootstatus(device, true),
-            &BTreeMap::new(),
-            SIMCTL_STDOUT_BYTES_MAX,
-        )?;
-        if status_out.exit_code != 0 {
-            return Err(simctl_cmd_error("bootstatus", device, &status_out));
-        }
-
         Ok(SimBootReport {
             device: device.to_owned(),
             already_booted,
-            bootstatus_output: redact_output(status_out.stdout.trim()),
+            bootstatus_output: self.boot_status(device, true)?,
         })
+    }
+
+    /// Wait for readiness, only starting a stopped simulator when requested.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `simctl bootstatus` fails.
+    pub fn boot_status(&self, device: &str, boot_if_needed: bool) -> Result<String, XdevError> {
+        let out = self.run_with_state_retry(
+            &args_bootstatus(device, boot_if_needed),
+            &BTreeMap::new(),
+            SIMCTL_STDOUT_BYTES_MAX,
+        )?;
+        if out.exit_code != 0 {
+            return Err(simctl_cmd_error("bootstatus", device, &out));
+        }
+        Ok(redact_output(out.stdout.trim()))
+    }
+
+    /// Create one simulator using resolved profile and runtime identifiers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creation fails or the tool does not return a single UDID.
+    pub fn create_device(
+        &self,
+        name: &str,
+        device_type: &str,
+        runtime: &str,
+    ) -> Result<String, XdevError> {
+        let out = self.run_captured(
+            &args_create(name, device_type, runtime),
+            &BTreeMap::new(),
+            SIMCTL_STDOUT_BYTES_MAX,
+        )?;
+        if out.exit_code != 0 {
+            return Err(simctl_cmd_error("create", name, &out));
+        }
+        let udid = out.stdout.trim();
+        if udid.is_empty() || !udid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "`simctl create` succeeded without returning a single UDID",
+            )
+            .with_hint("xdev sim list devices"));
+        }
+        Ok(udid.to_owned())
+    }
+
+    /// Delete a resolved simulator.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `simctl delete` fails.
+    pub fn delete_device(&self, udid: &str) -> Result<(), XdevError> {
+        self.run_device_action("delete", udid, &args_delete(udid))
+    }
+
+    /// Erase a resolved simulator.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `simctl erase` fails.
+    pub fn erase_device(&self, udid: &str) -> Result<(), XdevError> {
+        self.run_device_action("erase", udid, &args_erase(udid))
+    }
+
+    fn run_device_action(
+        &self,
+        action: &str,
+        udid: &str,
+        args: &[String],
+    ) -> Result<(), XdevError> {
+        let out = self.run_captured(args, &BTreeMap::new(), SIMCTL_STDOUT_BYTES_MAX)?;
+        if out.exit_code != 0 {
+            return Err(simctl_cmd_error(action, udid, &out));
+        }
+        Ok(())
     }
 
     /// Shuts down a simulator device idempotently (treating already-shutdown exit `149` cleanly).

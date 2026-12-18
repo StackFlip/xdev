@@ -301,7 +301,7 @@ fn prerequisite_command(err: &XdevError) -> Option<&'static str> {
             Some("unset XDEV_OFFLINE # retry the build when online")
         }
         "no available iOS simulator or connected USB iOS device found" => Some(
-            "xdev run:ios --device generic --no-install # build without a device, or check USB with xdev devices",
+            "xdev run:ios --device generic --no-install # build without a device, or check xdev sim list and xdev devices",
         ),
         _ if message.starts_with("Darwin SDK bundle is missing") => Some(remedy::SDK),
         _ if message.starts_with("xtool not found") => Some(remedy::XTOOL),

@@ -11,6 +11,8 @@ use crate::simctl::{
     SimListFilter, SimOsPlatform, TestOptions,
 };
 
+const SIM_ACTIONS: &str = "expected one of: list, create, delete, erase, boot, bootstatus, shutdown, clone, pair, unpair, install, launch, logs";
+
 /// Parses `xdev sim <subcommand> ...` tokens after `sim`.
 pub(crate) fn parse_sim_command(args: &[String]) -> Result<Command, XdevError> {
     let Some((sub, rest)) = args.split_first() else {
@@ -18,9 +20,7 @@ pub(crate) fn parse_sim_command(args: &[String]) -> Result<Command, XdevError> {
             ErrorCode::InvalidArgument,
             "missing subcommand after `xdev sim`",
         )
-        .with_hint(
-            "expected one of: list, boot, shutdown, clone, pair, unpair, install, launch, logs",
-        ));
+        .with_hint(SIM_ACTIONS));
     };
     if matches!(sub.as_str(), "-h" | "--help" | "help") {
         return Ok(Command::Help);
@@ -32,7 +32,8 @@ pub(crate) fn parse_sim_command(args: &[String]) -> Result<Command, XdevError> {
     let sim_cmd = match sub.as_str() {
         "list" => parse_sim_list(rest)?,
         "boot" => parse_sim_boot(rest)?,
-        "shutdown" => parse_sim_shutdown(rest)?,
+        "create" => parse_sim_create(rest)?,
+        "delete" | "erase" | "bootstatus" | "shutdown" => parse_device_action(sub, rest)?,
         "clone" => parse_sim_clone(rest)?,
         "pair" => parse_sim_pair(rest)?,
         "unpair" => parse_sim_unpair(rest)?,
@@ -44,9 +45,7 @@ pub(crate) fn parse_sim_command(args: &[String]) -> Result<Command, XdevError> {
                 ErrorCode::InvalidArgument,
                 format!("unknown `xdev sim` subcommand `{other}`"),
             )
-            .with_hint(
-                "expected one of: list, boot, shutdown, clone, pair, unpair, install, launch, logs",
-            ));
+            .with_hint(SIM_ACTIONS));
         }
     };
     Ok(Command::Sim(sim_cmd))
@@ -160,21 +159,63 @@ fn parse_sim_boot(args: &[String]) -> Result<SimCommand, XdevError> {
     })
 }
 
-fn parse_sim_shutdown(args: &[String]) -> Result<SimCommand, XdevError> {
-    let mut device: Option<String> = None;
+fn parse_sim_create(args: &[String]) -> Result<SimCommand, XdevError> {
     let mut output_format = OutputFormat::Human;
-
+    let mut pos = Vec::with_capacity(3);
     for tok in args {
         match tok.as_str() {
             "--json" => output_format = OutputFormat::Json,
-            other if other.starts_with('-') => return Err(unknown_sim_flag("shutdown", other)),
-            pos => assign_single_positional("shutdown", &mut device, pos)?,
+            flag if flag.starts_with('-') => return Err(unknown_sim_flag("create", flag)),
+            val if val.trim().is_empty() || pos.len() >= 3 => {
+                return Err(XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    format!("invalid argument for `xdev sim create`: `{val}`"),
+                )
+                .with_hint("xdev sim create <name> <device-type> [runtime]"));
+            }
+            _ => pos.push(tok.clone()),
         }
     }
-
-    Ok(SimCommand::Shutdown {
-        device: require_positional("shutdown", "<device>", device)?,
+    let mut pos = pos.into_iter();
+    Ok(SimCommand::Create {
+        name: require_positional("create", "<name>", pos.next())?,
+        device_type: require_positional("create", "<device-type>", pos.next())?,
+        runtime: pos.next(),
         output_format,
+    })
+}
+
+fn parse_device_action(sub: &str, args: &[String]) -> Result<SimCommand, XdevError> {
+    let mut device = None;
+    let mut boot_if_needed = false;
+    let mut output_format = OutputFormat::Human;
+    for tok in args {
+        match tok.as_str() {
+            "--json" => output_format = OutputFormat::Json,
+            "-b" if sub == "bootstatus" && !boot_if_needed => boot_if_needed = true,
+            flag if flag.starts_with('-') => return Err(unknown_sim_flag(sub, flag)),
+            pos => assign_single_positional(sub, &mut device, pos)?,
+        }
+    }
+    let device = require_positional(sub, "<device>", device.filter(|s| !s.trim().is_empty()))?;
+    Ok(match sub {
+        "bootstatus" => SimCommand::BootStatus {
+            device,
+            boot_if_needed,
+            output_format,
+        },
+        "delete" => SimCommand::Delete {
+            device,
+            output_format,
+        },
+        "erase" => SimCommand::Erase {
+            device,
+            output_format,
+        },
+        _ => SimCommand::Shutdown {
+            device,
+            output_format,
+        },
     })
 }
 
@@ -646,6 +687,23 @@ mod tests {
         assert_eq!(device, "booted");
         assert_eq!(bundle_id, "dev.app.Test");
         assert_eq!(launch_args, vec!["--flag", "val"]);
+    }
+
+    #[test]
+    fn lifecycle_rejects_extra_missing_and_blank_arguments() {
+        for args in [
+            &["create", "", "Phone"][..],
+            &["create", "Name", " "],
+            &["create", "Name", "Phone", ""],
+            &["create", "Name", "Phone", "OS", "extra"],
+            &["delete"],
+            &["erase", "-b", "Phone"],
+            &["delete", "Phone", "Other"],
+            &["bootstatus", "-b"],
+            &["bootstatus", "Phone", "--boot"],
+        ] {
+            assert!(parse_sim_command(&vecs(args)).is_err(), "{args:?}");
+        }
     }
 
     #[test]

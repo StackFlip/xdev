@@ -465,6 +465,183 @@ pub fn parse_simctl_inventory_json(bytes: &[u8]) -> Result<SimFullInventory, Xde
     })
 }
 
+impl SimFullInventory {
+    /// Filter in place, looking up each runtime once for the whole group of devices.
+    pub fn filter_devices(
+        &mut self,
+        available_only: bool,
+        os: Option<SimOsPlatform>,
+        arch: Option<SimArch>,
+    ) {
+        let mut groups = std::mem::take(&mut self.devices);
+        groups.retain(|id, devices| {
+            let rt = self.runtimes.iter().find(|rt| rt.identifier == *id);
+            let version = rt.map_or_else(|| fallback_runtime_version(id), |rt| rt.version.clone());
+            devices.retain(|device| {
+                if !device.is_available && (available_only || os.is_some() || arch.is_some()) {
+                    return false;
+                }
+                if os.is_none() && arch.is_none() {
+                    return true;
+                }
+                let family = infer_device_os(self, rt, id, device);
+                os.is_none_or(|target| target == family)
+                    && arch.is_none_or(|target| {
+                        runtime_supports_arch(&infer_supported_arches(rt, family, &version), target)
+                    })
+            });
+            !devices.is_empty()
+        });
+        self.devices = groups;
+    }
+}
+
+/// Resolve a profile and its newest compatible runtime, honoring an explicit selection.
+///
+/// # Errors
+///
+/// Returns an error for unknown or ambiguous device types and unavailable or incompatible runtimes.
+pub fn resolve_creation<'a>(
+    inventory: &'a SimFullInventory,
+    device_type: &str,
+    runtime: Option<&str>,
+) -> Result<(&'a SimDeviceTypeEntry, &'a SimRuntimeEntry), XdevError> {
+    let mut profiles = inventory.devicetypes.iter().filter(|dt| {
+        dt.identifier.eq_ignore_ascii_case(device_type) || dt.name.eq_ignore_ascii_case(device_type)
+    });
+    let profile = profiles.next().ok_or_else(|| {
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("unknown simulator device type `{device_type}`"),
+        )
+        .with_hint("xdev sim list devicetypes")
+    })?;
+    if profiles.next().is_some() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "ambiguous simulator device type",
+        )
+        .with_hint("pass an identifier from `xdev sim list devicetypes`"));
+    }
+    let mut compatible = inventory.runtimes.iter().filter(|rt| {
+        rt.is_available
+            && runtime.is_none_or(|value| {
+                rt.identifier.eq_ignore_ascii_case(value)
+                    || rt.name.eq_ignore_ascii_case(value)
+                    || rt.version == value
+            })
+            && supports_profile(rt, profile)
+    });
+    let selected = if runtime.is_some() {
+        let first = compatible.next();
+        if compatible.next().is_some() {
+            return Err(
+                XdevError::new(ErrorCode::InvalidArgument, "ambiguous simulator runtime")
+                    .with_hint("pass an identifier from `xdev sim list runtimes`"),
+            );
+        }
+        first
+    } else {
+        compatible.max_by_key(|rt| (parse_version_tuple(&rt.version), &rt.identifier))
+    }
+    .ok_or_else(|| {
+        let requested = runtime.map_or_else(String::new, |value| format!(" matching `{value}`"));
+        XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!("no available runtime{requested} compatible with `{device_type}`"),
+        )
+        .with_hint("xdev sim list runtimes --available")
+    })?;
+    Ok((profile, selected))
+}
+
+fn supports_profile(rt: &SimRuntimeEntry, profile: &SimDeviceTypeEntry) -> bool {
+    if !rt.supported_device_types.is_empty() {
+        return rt
+            .supported_device_types
+            .iter()
+            .any(|dt| dt.identifier == profile.identifier);
+    }
+    // Older inventories omit supportedDeviceTypes. Use family and encoded OS bounds instead.
+    let family = if profile.product_family.is_empty() {
+        &profile.name
+    } else {
+        &profile.product_family
+    };
+    let platform = if rt.platform.is_empty() {
+        rt.name.split_whitespace().next().unwrap_or_default()
+    } else {
+        &rt.platform
+    };
+    let matches = match SimOsPlatform::parse(platform) {
+        Ok(SimOsPlatform::Ios) => {
+            family.starts_with("iPhone") || family.starts_with("iPad") || family.starts_with("iPod")
+        }
+        Ok(SimOsPlatform::IpadOs) => family.starts_with("iPad"),
+        Ok(SimOsPlatform::TvOs) => family.starts_with("Apple TV"),
+        Ok(SimOsPlatform::WatchOs) => family.starts_with("Apple Watch"),
+        Ok(SimOsPlatform::VisionOs) => family.starts_with("Apple Vision"),
+        Err(_) => false,
+    };
+    let (major, minor, patch) = parse_version_tuple(&rt.version);
+    let encoded = (u64::from(major) << 16) | (u64::from(minor) << 8) | u64::from(patch);
+    matches
+        && profile.min_runtime_version.is_none_or(|min| encoded >= min)
+        && profile.max_runtime_version.is_none_or(|max| encoded <= max)
+}
+
+/// Resolve a single destructive target without ranking devices that share a name.
+///
+/// # Errors
+///
+/// Rejects ambiguous selectors and invalid inventory entries that could target multiple devices.
+pub fn resolve_destructive_target<'a>(
+    inventory: &'a SimFullInventory,
+    selector: &str,
+) -> Result<&'a SimDeviceEntry, XdevError> {
+    let devices = inventory.devices.values().flatten();
+    let mut matches = devices.clone().filter(|device| {
+        if selector.eq_ignore_ascii_case("booted") {
+            device.state.eq_ignore_ascii_case("Booted")
+        } else {
+            device.name == selector
+        }
+    });
+    let device = if let Some(exact) = devices
+        .clone()
+        .find(|dev| dev.udid.eq_ignore_ascii_case(selector))
+    {
+        exact
+    } else {
+        let first = matches.next().ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::ProjectNotFound,
+                format!("simulator device not found: `{selector}`"),
+            )
+        })?;
+        if matches.next().is_some() {
+            return Err(XdevError::new(
+                ErrorCode::InvalidArgument,
+                format!("multiple simulators match `{selector}`"),
+            )
+            .with_hint("pass a UDID from `xdev sim list devices`"));
+        }
+        first
+    };
+    if device.udid.is_empty()
+        || device.udid.starts_with('-')
+        || ["all", "unavailable", "booted"]
+            .iter()
+            .any(|key| device.udid.eq_ignore_ascii_case(key))
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "invalid simulator UDID",
+        ));
+    }
+    Ok(device)
+}
+
 /// Concrete simulator device resolved from [`SimFullInventory`] with OS and architecture metadata.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ResolvedSimDevice {
@@ -716,30 +893,20 @@ fn pick_best_candidate(
     arch_filter: Option<SimArch>,
     label: &str,
 ) -> Result<ResolvedSimDevice, XdevError> {
-    let compatible: Vec<&CandidateDevice<'_>> = if let Some(arch) = arch_filter {
-        pool.iter()
-            .copied()
-            .filter(|cand| runtime_supports_arch(&cand.supported_architectures, arch))
-            .collect()
-    } else {
-        pool.to_vec()
-    };
-
-    if compatible.is_empty() {
+    let best = pool
+        .iter()
+        .copied()
+        .filter(|cand| {
+            arch_filter
+                .is_none_or(|arch| runtime_supports_arch(&cand.supported_architectures, arch))
+        })
+        .min_by(|a, b| compare_candidates(a, b));
+    let Some(best) = best else {
         if let Some(first) = pool.first()
             && let Some(req_arch) = arch_filter
         {
             return Err(arch_mismatch_error(first, req_arch));
         }
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!("no compatible simulator found for `{label}`"),
-        ));
-    }
-
-    let mut ranked = compatible;
-    ranked.sort_by(|a, b| compare_candidates(a, b));
-    let Some(best) = ranked.first().copied() else {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
             format!("no compatible simulator found for `{label}`"),
@@ -887,18 +1054,21 @@ fn is_ipad_device(
             .devicetypes
             .iter()
             .find(|item| item.identifier == *dt_id)
-            && dt.product_family.eq_ignore_ascii_case("iPad")
+            && !dt.product_family.is_empty()
         {
-            return true;
+            return dt.product_family.eq_ignore_ascii_case("iPad");
         }
         if let Some(rt_entry) = rt
             && let Some(dt) = rt_entry
                 .supported_device_types
                 .iter()
                 .find(|item| item.identifier == *dt_id)
-            && dt.product_family.eq_ignore_ascii_case("iPad")
+            && !dt.product_family.is_empty()
         {
-            return true;
+            return dt.product_family.eq_ignore_ascii_case("iPad");
+        }
+        if dt_id.contains(".iPhone-") {
+            return false;
         }
         if dt_id.to_ascii_lowercase().contains("ipad") {
             return true;
@@ -1000,6 +1170,29 @@ pub fn args_list(filter: Option<SimListFilter>, available_only: bool, json: bool
         args.push("--json".to_owned());
     }
     args
+}
+
+/// Builds `simctl create` with canonical identifiers from the inventory.
+#[must_use]
+pub fn args_create(name: &str, device_type: &str, runtime: &str) -> Vec<String> {
+    vec![
+        "create".to_owned(),
+        name.to_owned(),
+        device_type.to_owned(),
+        runtime.to_owned(),
+    ]
+}
+
+/// Builds `simctl delete` for one resolved device.
+#[must_use]
+pub fn args_delete(udid: &str) -> Vec<String> {
+    vec!["delete".to_owned(), udid.to_owned()]
+}
+
+/// Builds `simctl erase` for one resolved device.
+#[must_use]
+pub fn args_erase(udid: &str) -> Vec<String> {
+    vec!["erase".to_owned(), udid.to_owned()]
 }
 
 /// Builds `simctl boot <device>`.
@@ -1805,6 +1998,40 @@ pub enum SimCommand {
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
+    /// Create a simulator from a listed profile and compatible runtime.
+    Create {
+        /// Display name of the new simulator.
+        name: String,
+        /// Device type name or identifier.
+        device_type: String,
+        /// Runtime name, version or identifier. Defaults to the newest compatible runtime.
+        runtime: Option<String>,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Delete one simulator.
+    Delete {
+        /// Simulator name or UDID.
+        device: String,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Erase the contents and settings of one simulator.
+    Erase {
+        /// Simulator name or UDID.
+        device: String,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
+    /// Wait for simulator readiness.
+    BootStatus {
+        /// Simulator name, UDID or "booted".
+        device: String,
+        /// Start the simulator if necessary.
+        boot_if_needed: bool,
+        /// Human or JSON output mode.
+        output_format: OutputFormat,
+    },
     /// `xdev sim boot <device> [--os <os>] [--arch <arch>] [--json]`
     Boot {
         /// Simulator name, UDID, or `"booted"`.
@@ -1897,6 +2124,10 @@ impl SimCommand {
     pub const fn output_format(&self) -> OutputFormat {
         match self {
             Self::List { output_format, .. }
+            | Self::Create { output_format, .. }
+            | Self::Delete { output_format, .. }
+            | Self::Erase { output_format, .. }
+            | Self::BootStatus { output_format, .. }
             | Self::Boot { output_format, .. }
             | Self::Shutdown { output_format, .. }
             | Self::Clone { output_format, .. }
@@ -1989,6 +2220,64 @@ mod tests {
             }
         }"#;
         parse_simctl_inventory_json(json.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn filtered_devices_use_hardware_family_even_after_renaming() {
+        let mut inv = fixture_inventory();
+        let devices = inv
+            .devices
+            .get_mut("com.apple.CoreSimulator.SimRuntime.iOS-26-5")
+            .unwrap();
+        devices[0].name = "iPad companion".into();
+        devices[1].name = "Test tablet".into();
+        let selected = resolve_sim_device(
+            &inv,
+            &DeviceSelector::Named("iPad companion".into()),
+            Some(SimOsPlatform::Ios),
+            None,
+        )
+        .unwrap();
+        inv.filter_devices(true, Some(SimOsPlatform::Ios), Some(SimArch::X86_64));
+        assert_eq!(
+            inv.devices.values().flatten().collect::<Vec<_>>(),
+            [&selected.device]
+        );
+    }
+
+    #[test]
+    fn creation_uses_latest_compatible_available_runtime_and_respects_explicit_requests() {
+        let mut inv = fixture_inventory();
+        let dt = &inv.devicetypes[0];
+        let identifier = dt.identifier.clone();
+        let newest = &mut inv.runtimes[1];
+        newest
+            .supported_device_types
+            .push(SimSupportedDeviceTypeEntry {
+                bundle_path: String::new(),
+                identifier: "other".into(),
+                name: "Other".into(),
+                product_family: String::new(),
+            });
+        assert_eq!(
+            resolve_creation(&inv, &identifier, None).unwrap().1.version,
+            "26.5"
+        );
+        assert!(resolve_creation(&inv, &identifier, Some("27.0")).is_err());
+        inv.runtimes[1].supported_device_types.clear();
+        inv.runtimes[1].is_available = false;
+        assert!(resolve_creation(&inv, &identifier, Some("iOS 27.0")).is_err());
+        assert_eq!(
+            resolve_creation(&inv, &identifier, Some("26.5"))
+                .unwrap()
+                .1
+                .version,
+            "26.5"
+        );
+        inv.devicetypes[0].min_runtime_version = Some(27 << 16);
+        assert!(resolve_creation(&inv, &identifier, None).is_err());
+        inv.runtimes.clear();
+        assert!(resolve_creation(&inv, &identifier, None).is_err());
     }
 
     #[test]

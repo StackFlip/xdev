@@ -9,10 +9,10 @@ use std::process::{Command, Output};
 
 use tempfile::TempDir;
 use xdev_core::simctl::{
-    SimArch, SimOsPlatform, args_boot, args_bootstatus, args_clone, args_get_app_container,
-    args_getenv, args_install, args_io_screenshot, args_launch, args_list, args_listapps,
-    args_openurl, args_pair, args_shutdown, args_spawn, args_terminate, args_uninstall,
-    args_unpair, resolve_simulator_target_triple,
+    SimArch, SimOsPlatform, args_boot, args_bootstatus, args_clone, args_create, args_delete,
+    args_erase, args_get_app_container, args_getenv, args_install, args_io_screenshot, args_launch,
+    args_list, args_listapps, args_openurl, args_pair, args_shutdown, args_spawn, args_terminate,
+    args_uninstall, args_unpair, resolve_simulator_target_triple,
 };
 use xdev_runtime::simctl::SimctlBackend;
 
@@ -153,6 +153,14 @@ fn mock_simctl_script_body(state_dir: &Path, log_file: &Path) -> String {
 fn mock_simctl_lifecycle_cases() -> &'static str {
     r#"  list)
     cat "$STATE/inventory.json"
+    ;;
+  create)
+    [ "$#" -eq 3 ] || exit 64
+    echo "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    ;;
+  erase|delete)
+    [ "$#" -eq 1 ] || exit 64
+    echo "completed"
     ;;
   boot)
     dev="$1"
@@ -399,6 +407,158 @@ fn sim_boot_idempotency_149_and_shutdown() {
 }
 
 #[cfg(unix)]
+#[test]
+fn simulator_lifecycle_resolves_inventory_before_dispatch() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let run = |args: &[&str]| {
+        let out = run_xdev_isolated(args, Some(&simctl), &bin, &home).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{json}");
+        assert_eq!(out.stderr, [] as [u8; 0]);
+        json
+    };
+    let dt = "com.apple.CoreSimulator.SimDeviceType.iPhone-17e";
+    let rt = "com.apple.CoreSimulator.SimRuntime.iOS-26-5";
+    let created = run(&[
+        "sim",
+        "create",
+        "My Phone",
+        "iPhone 17e",
+        "iOS 26.5",
+        "--json",
+    ]);
+    assert_eq!(created["udid"], "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    assert_eq!(created["device_type"], dt);
+    assert_eq!(created["runtime"], rt);
+    run(&["sim", "create", "Second", dt, rt, "--json"]);
+    run(&["sim", "create", "Third", dt, "--json"]);
+    for args in [
+        &["sim", "bootstatus", "iPhone 17e", "--json"][..],
+        &["sim", "bootstatus", IPHONE_26_UDID, "-b", "--json"],
+        &["sim", "erase", "iPhone 17e", "--json"],
+        &["sim", "delete", IPHONE_26_UDID, "--json"],
+    ] {
+        assert_eq!(run(args)["udid"], IPHONE_26_UDID);
+    }
+    let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|line| !line.starts_with("list "))
+            .collect::<Vec<_>>(),
+        [
+            format!("create My Phone {dt} {rt}"),
+            format!("create Second {dt} {rt}"),
+            format!("create Third {dt} com.apple.CoreSimulator.SimRuntime.iOS-27-0"),
+            format!("bootstatus {IPHONE_26_UDID}"),
+            format!("bootstatus {IPHONE_26_UDID} -b"),
+            format!("erase {IPHONE_26_UDID}"),
+            format!("delete {IPHONE_26_UDID}"),
+        ]
+    );
+}
+
+#[test]
+fn invalid_lifecycle_inputs_never_mutate_devices() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    fs::write(
+        state.join("inventory.json"),
+        multi_os_inventory_json().replace("iPhone 18", "iPhone 17e"),
+    )
+    .unwrap();
+    for args in [
+        &["sim", "create", "Name", "--json"][..],
+        &["sim", "create", "Name", "Missing", "--json"],
+        &["sim", "create", "Name", "iPhone 17e", "iOS 99", "--json"],
+        &["sim", "create", "Name", "iPhone 17e", "tvOS 18.2", "--json"],
+        &["sim", "delete", "iPhone 17e", "--json"],
+        &["sim", "erase", "all", "--json"],
+        &["sim", "bootstatus", "missing", "-b", "--json"],
+    ] {
+        let out = run_xdev_isolated(args, Some(&simctl), &bin, &home).unwrap();
+        assert!(!out.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(out.stderr, [] as [u8; 0]);
+    }
+    let calls = fs::read_to_string(state.join("calls.log")).unwrap();
+    assert!(calls.lines().all(|line| line.starts_with("list ")));
+}
+
+#[test]
+fn eleven_iphone_profiles_select_by_name_and_udid() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let app = create_dummy_app(dir.path(), "Demo", "dev.stackflip.Demo").unwrap();
+    let models = [
+        "15",
+        "15 Plus",
+        "15 Pro",
+        "16",
+        "16 Plus",
+        "16 Pro",
+        "16 Pro Max",
+        "16e",
+        "17",
+        "17 Pro",
+        "17 Pro Max",
+    ];
+    let mut types = Vec::new();
+    let mut devices = Vec::new();
+    for (index, model) in models.iter().enumerate() {
+        let name = format!("iPhone {model}");
+        let identifier = format!(
+            "com.apple.CoreSimulator.SimDeviceType.{}",
+            name.replace(' ', "-")
+        );
+        let udid = format!("aaaaaaaa-aaaa-4aaa-8aaa-{index:012}");
+        types.push(
+            serde_json::json!({"identifier":identifier, "name":name, "productFamily":"iPhone"}),
+        );
+        devices.push(
+            serde_json::json!({"udid":udid,"name":name,"deviceTypeIdentifier":identifier,
+            "state":"Shutdown","isAvailable":true}),
+        );
+    }
+    let inventory = serde_json::json!({"devicetypes":types, "devices":{"ios":devices},
+        "runtimes":[{"identifier":"ios","platform":"iOS","version":"26.5","name":"iOS 26.5",
+            "supportedDeviceTypes":types,"isAvailable":true}]});
+    fs::write(state.join("inventory.json"), inventory.to_string()).unwrap();
+    let run = |args: &[&str]| {
+        let out = run_xdev_isolated(args, Some(&simctl), &bin, &home).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{json}");
+        json
+    };
+    let listed = run(&["sim", "list", "devices", "--os", "ios", "--json"]);
+    assert_eq!(
+        listed["devices"]["ios"].as_array().unwrap().len(),
+        models.len()
+    );
+    for device in devices {
+        let name = device["name"].as_str().unwrap();
+        let udid = device["udid"].as_str().unwrap();
+        let created = run(&["sim", "create", "Test", name, "--json"]);
+        assert_eq!(created["device_type"], device["deviceTypeIdentifier"]);
+        for selector in [name, udid] {
+            let result = run(&["sim", "bootstatus", selector, "--json"]);
+            assert_eq!(result["udid"], udid);
+            let result = run(&[
+                "run:ios",
+                "--binary",
+                app.to_str().unwrap(),
+                "--simulator",
+                "-d",
+                selector,
+                "--json",
+            ]);
+            assert_eq!(result["simulator_udid"], udid);
+        }
+    }
+}
+
 #[test]
 fn sim_clone_pair_and_unpair_lifecycle() {
     let dir = TempDir::new().unwrap();
@@ -1070,6 +1230,18 @@ fn macos_xcrun_simctl_lifecycle_argument_planning() {
     assert_eq!(
         xcrun.plan_args(&args_list(None, false, true)),
         ["simctl", "list", "--json"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_create("My Phone", "DT", "RT")),
+        ["simctl", "create", "My Phone", "DT", "RT"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_delete("U1")),
+        ["simctl", "delete", "U1"]
+    );
+    assert_eq!(
+        xcrun.plan_args(&args_erase("U1")),
+        ["simctl", "erase", "U1"]
     );
     assert_eq!(xcrun.plan_args(&args_boot("U1")), ["simctl", "boot", "U1"]);
     assert_eq!(

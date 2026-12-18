@@ -10,7 +10,7 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::{DeviceSelector, HostPlatform, InstallPolicy, OutputFormat, RunIosOptions};
 use xdev_core::simctl::{
     ResolvedSimDevice, SimArch, SimCommand, SimFullInventory, SimListFilter, SimOsPlatform,
-    TestOptions, resolve_sim_device,
+    TestOptions, resolve_creation, resolve_destructive_target, resolve_sim_device,
 };
 use xdev_runtime::build_common::{
     SimTargetLookupError, emit_selected_simulator, emit_selected_usb,
@@ -74,6 +74,10 @@ fn dispatch_sim_command(
 ) -> Result<u8, XdevError> {
     match cmd {
         SimCommand::List { .. }
+        | SimCommand::Create { .. }
+        | SimCommand::Delete { .. }
+        | SimCommand::Erase { .. }
+        | SimCommand::BootStatus { .. }
         | SimCommand::Boot { .. }
         | SimCommand::Shutdown { .. }
         | SimCommand::Clone { .. }
@@ -136,6 +140,22 @@ fn dispatch_sim_lifecycle(
             *output_format,
             stdout,
         ),
+        SimCommand::Create {
+            name,
+            device_type,
+            runtime,
+            output_format,
+        } => exec_sim_create(
+            backend,
+            name,
+            device_type,
+            runtime.as_deref(),
+            *output_format,
+            stdout,
+        ),
+        SimCommand::Delete { device, .. }
+        | SimCommand::Erase { device, .. }
+        | SimCommand::BootStatus { device, .. } => exec_device_action(backend, cmd, device, stdout),
         SimCommand::Boot {
             device,
             os,
@@ -461,7 +481,7 @@ fn exec_sim_list(
     stdout: &mut dyn Write,
 ) -> Result<u8, XdevError> {
     let inv = backend.list_inventory()?;
-    let filtered = filter_inventory(&inv, available_only, os, arch);
+    let filtered = filter_inventory(inv, available_only, os, arch);
 
     let res = match output_format {
         OutputFormat::Json => match filter {
@@ -493,58 +513,24 @@ fn exec_sim_list(
 }
 
 fn filter_inventory(
-    inv: &SimFullInventory,
+    mut inv: SimFullInventory,
     available_only: bool,
     os_filter: Option<SimOsPlatform>,
     arch_filter: Option<SimArch>,
 ) -> SimFullInventory {
-    let mut out = SimFullInventory {
-        devicetypes: inv.devicetypes.clone(),
-        runtimes: Vec::new(),
-        devices: BTreeMap::new(),
-        pairs: inv.pairs.clone(),
-    };
-
-    for rt in &inv.runtimes {
-        if available_only && !rt.is_available {
-            continue;
-        }
-        if let Some(target_arch) = arch_filter
-            && !rt.supported_architectures.is_empty()
-            && !rt
-                .supported_architectures
-                .iter()
-                .any(|tok| SimArch::parse(tok).is_ok_and(|a| a == target_arch))
-        {
-            continue;
-        }
-        if let Some(target_os) = os_filter
-            && !runtime_matches_os(&rt.identifier, &rt.platform, target_os)
-        {
-            continue;
-        }
-        out.runtimes.push(rt.clone());
-    }
-
-    for (rt_id, devs) in &inv.devices {
-        let mut kept = Vec::new();
-        for dev in devs {
-            if available_only && !dev.is_available {
-                continue;
-            }
-            let sel = DeviceSelector::Named(dev.udid.clone());
-            if (os_filter.is_some() || arch_filter.is_some())
-                && resolve_sim_device(inv, &sel, os_filter, arch_filter).is_err()
-            {
-                continue;
-            }
-            kept.push(dev.clone());
-        }
-        if !kept.is_empty() {
-            out.devices.insert(rt_id.clone(), kept);
-        }
-    }
-    out
+    inv.filter_devices(available_only, os_filter, arch_filter);
+    inv.runtimes.retain(|rt| {
+        (!available_only || rt.is_available)
+            && os_filter.is_none_or(|os| runtime_matches_os(&rt.identifier, &rt.platform, os))
+            && arch_filter.is_none_or(|arch| {
+                rt.supported_architectures.is_empty()
+                    || rt
+                        .supported_architectures
+                        .iter()
+                        .any(|tok| SimArch::parse(tok).is_ok_and(|a| a == arch))
+            })
+    });
+    inv
 }
 
 fn runtime_matches_os(runtime_id: &str, platform: &str, os: SimOsPlatform) -> bool {
@@ -568,6 +554,84 @@ fn runtime_matches_os(runtime_id: &str, platform: &str, os: SimOsPlatform) -> bo
                 || runtime_id.contains(".visionOS-")
         }
     }
+}
+
+fn exec_sim_create(
+    backend: &SimctlBackend,
+    name: &str,
+    device_type: &str,
+    runtime: Option<&str>,
+    format: OutputFormat,
+    stdout: &mut dyn Write,
+) -> Result<u8, XdevError> {
+    let inv = backend.list_inventory()?;
+    let (profile, rt) = resolve_creation(&inv, device_type, runtime)?;
+    let udid = backend.create_device(name, &profile.identifier, &rt.identifier)?;
+    let payload = serde_json::json!({
+        "udid": udid, "name": name, "device_type": profile.identifier, "runtime": rt.identifier,
+    });
+    let line = format!(
+        "created simulator {name} ({udid}) [{} / {}]",
+        profile.name, rt.name
+    );
+    Ok(emit_json_str(
+        serde_json::to_string_pretty(&payload),
+        &line,
+        format,
+        stdout,
+    ))
+}
+
+fn exec_device_action(
+    backend: &SimctlBackend,
+    cmd: &SimCommand,
+    selector: &str,
+    stdout: &mut dyn Write,
+) -> Result<u8, XdevError> {
+    let inv = backend.list_inventory()?;
+    let (payload, line) = match cmd {
+        SimCommand::BootStatus { boot_if_needed, .. } => {
+            let resolved = resolve_sim_device(
+                &inv,
+                &DeviceSelector::Named(selector.to_owned()),
+                None,
+                None,
+            )?;
+            let device = resolved.device;
+            let status = backend.boot_status(&device.udid, *boot_if_needed)?;
+            let payload = serde_json::json!({
+                "udid":device.udid, "name":device.name, "bootstatus_output":status,
+                "boot_if_needed":boot_if_needed,
+            });
+            (
+                payload,
+                format!("simulator ready: {} ({})", device.name, device.udid),
+            )
+        }
+        SimCommand::Delete { .. } | SimCommand::Erase { .. } => {
+            let device = resolve_destructive_target(&inv, selector)?;
+            let action = if matches!(cmd, SimCommand::Delete { .. }) {
+                backend.delete_device(&device.udid)?;
+                "deleted"
+            } else {
+                backend.erase_device(&device.udid)?;
+                "erased"
+            };
+            let payload =
+                serde_json::json!({"udid":device.udid, "name":device.name, (action):true});
+            (
+                payload,
+                format!("{action} simulator {} ({})", device.name, device.udid),
+            )
+        }
+        _ => return Ok(EXIT_ERROR),
+    };
+    Ok(emit_json_str(
+        serde_json::to_string_pretty(&payload),
+        &line,
+        cmd.output_format(),
+        stdout,
+    ))
 }
 
 fn exec_sim_boot(
