@@ -5,7 +5,7 @@
 //! JavaScript-only edits hit cache and skip SwiftPM recompilation automatically.
 
 use crate::overlay::{StagedFile, retry_interrupted};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -308,8 +308,7 @@ pub fn compute_native_fingerprint(
     let mut files_hashed = 0usize;
     let pkg_json = project_dir.join("package.json");
     if pkg_json.is_file() {
-        let mut buf = vec![0u8; HASH_BUFFER_BYTES].into_boxed_slice();
-        hash_package_json_native_subset(&mut hasher, &pkg_json, &mut buf)?;
+        hash_package_json_native_subset(&mut hasher, &pkg_json)?;
         files_hashed = files_hashed.saturating_add(1);
     }
     let digests = digest_files_parallel(&files)?;
@@ -376,54 +375,34 @@ fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
     }
 }
 
-fn hash_package_json_native_subset(
-    hasher: &mut Sha256,
-    path: &Path,
-    buf: &mut [u8],
-) -> Result<(), XdevError> {
+fn hash_package_json_native_subset(hasher: &mut Sha256, path: &Path) -> Result<(), XdevError> {
     let file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
     let mut raw = Vec::new();
     file.take(PACKAGE_JSON_BYTES_MAX.saturating_add(1))
         .read_to_end(&mut raw)
         .map_err(|err| XdevError::io(path, &err))?;
-    if raw.len() as u64 <= PACKAGE_JSON_BYTES_MAX
-        && let Ok(serde_json::Value::Object(map)) =
-            serde_json::from_slice::<serde_json::Value>(&raw)
-    {
-        let mut subset = BTreeMap::new();
-        for key in NATIVE_PACKAGE_JSON_KEYS {
-            if let Some(val) = map.get(key) {
-                subset.insert(key, canonicalize_json(val));
-            }
-        }
+    if raw.len() as u64 > PACKAGE_JSON_BYTES_MAX {
+        hash_tagged_str(hasher, "file", "package.json");
+        let (len, digest) = digest_single_file(path, &mut vec![0; HASH_BUFFER_BYTES])?;
+        hasher.update(len.to_le_bytes());
+        hasher.update(digest);
+    } else if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_slice(&raw) {
+        map.retain(|key, _| NATIVE_PACKAGE_JSON_KEYS.contains(&key.as_str()));
+        let mut subset = serde_json::Value::Object(map);
+        subset.sort_all_objects();
         let encoded = serde_json::to_vec(&subset).unwrap_or(raw);
         hash_tagged_str(
             hasher,
             "package_json_native_subset",
             &String::from_utf8_lossy(&encoded),
         );
-        return Ok(());
+    } else {
+        // Preserve the raw-file digest for malformed manifests without reopening them.
+        hash_tagged_str(hasher, "file", "package.json");
+        hasher.update((raw.len() as u64).to_le_bytes());
+        hasher.update(Sha256::digest(raw));
     }
-    hash_tagged_str(hasher, "file", "package.json");
-    hash_file_contents(hasher, path, buf)
-}
-
-fn canonicalize_json(val: &serde_json::Value) -> serde_json::Value {
-    match val {
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(canonicalize_json).collect())
-        }
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            let mut out = serde_json::Map::new();
-            for (k, v) in entries {
-                out.insert(k.clone(), canonicalize_json(v));
-            }
-            serde_json::Value::Object(out)
-        }
-        other => other.clone(),
-    }
+    Ok(())
 }
 
 fn collect_native_input_files(
@@ -462,11 +441,7 @@ fn collect_native_input_files(
         scan_roots.push(abs);
     }
 
-    for root in scan_roots {
-        if root.is_dir() {
-            walk_native_dir(project_dir, &root, None, &mut files)?;
-        }
-    }
+    walk_native_dirs(project_dir, scan_roots, None, &mut files)?;
 
     files.sort_by(|a, b| a.0.cmp(&b.0));
     files.dedup_by(|a, b| a.0 == b.0);
@@ -708,7 +683,7 @@ fn collect_parent_workspace_inputs(
         let patches_dir = dir.join("patches");
         if is_workspace && patches_dir.is_dir() {
             let prefix = format!("workspace-up-{depth}");
-            walk_native_dir(dir, &patches_dir, Some(&prefix), files)?;
+            walk_native_dirs(dir, vec![patches_dir], Some(&prefix), files)?;
         }
         cursor = dir.parent();
     }
@@ -723,10 +698,9 @@ fn discover_root_xcode_native_dirs(
     for entry_res in entries {
         let entry = entry_res.map_err(|err| XdevError::io(project_dir, &err))?;
         let path = entry.path();
-        if path.is_dir()
-            && path.extension().is_some_and(|e| {
-                e.eq_ignore_ascii_case("xcodeproj") || e.eq_ignore_ascii_case("xcworkspace")
-            })
+        if path.extension().is_some_and(|e| {
+            e.eq_ignore_ascii_case("xcodeproj") || e.eq_ignore_ascii_case("xcworkspace")
+        }) && path.is_dir()
         {
             if let Some(stem) = path.file_stem() {
                 let sibling_src = project_dir.join(stem);
@@ -740,13 +714,15 @@ fn discover_root_xcode_native_dirs(
     Ok(())
 }
 
-fn walk_native_dir(
+fn walk_native_dirs(
     base_dir: &Path,
-    start_dir: &Path,
+    roots: Vec<PathBuf>,
     key_prefix: Option<&str>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), XdevError> {
-    let mut stack = vec![start_dir.to_path_buf()];
+    // A configured Xcode project may also be discovered at the root or under ios/.
+    let roots: BTreeSet<_> = roots.into_iter().filter(|root| root.is_dir()).collect();
+    let mut stack: Vec<_> = roots.iter().cloned().collect();
     while let Some(dir) = stack.pop() {
         let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
         for entry in entries {
@@ -761,7 +737,9 @@ fn walk_native_dir(
                 .file_type()
                 .map_err(|err| XdevError::io(&path, &err))?;
             if ft.is_dir() {
-                stack.push(path);
+                if !roots.contains(&path) {
+                    stack.push(path);
+                }
                 continue;
             }
             if !ft.is_file() {
@@ -869,13 +847,6 @@ fn digest_files_parallel(files: &[(String, PathBuf)]) -> Result<Vec<(u64, [u8; 3
         ordered.extend(chunk?);
     }
     Ok(ordered)
-}
-
-fn hash_file_contents(hasher: &mut Sha256, path: &Path, buf: &mut [u8]) -> Result<(), XdevError> {
-    let (len, digest) = digest_single_file(path, buf)?;
-    hasher.update(len.to_le_bytes());
-    hasher.update(digest);
-    Ok(())
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
@@ -1034,6 +1005,34 @@ mod tests {
             excluded_modules: Vec::new(),
             extra_native_dirs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn overlapping_inputs_preserve_cache_hits_and_same_size_edits_invalidate_them() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path();
+        let native = project.join("ios/App.xcodeproj");
+        fs::create_dir_all(&native).unwrap();
+        let source = native.join("project.pbxproj");
+        fs::write(&source, "one").unwrap();
+        let pkg = project.join("package.json");
+        fs::write(&pkg, r#"{"expo":{"nested":{"b":1,"a":2}}}"#).unwrap();
+        let mut ctx = minimal_ctx(ProjectKind::NitroUi);
+        let compute = |ctx: &FingerprintContext| compute_native_fingerprint(project, ctx).unwrap();
+        let original = compute(&ctx);
+        assert_eq!(original.files_hashed, 2);
+        ctx.extra_native_dirs = vec![native, "ios".into(), "ios/App.xcodeproj".into()];
+        fs::write(&pkg, r#"{"expo":{"nested":{"a":2,"b":1}}}"#).unwrap();
+        assert_eq!(compute(&ctx), original);
+        fs::write(&source, "two").unwrap();
+        let edited = compute(&ctx);
+        assert_ne!(edited.sha256, original.sha256);
+        fs::write(&pkg, r#"{"expo":{"nested":{"a":3,"b":1}}}"#).unwrap();
+        assert_ne!(compute(&ctx).sha256, edited.sha256);
+        fs::write(&pkg, b"{bad").unwrap();
+        let invalid = compute(&ctx);
+        fs::write(&pkg, b"{sad").unwrap();
+        assert_ne!(compute(&ctx).sha256, invalid.sha256);
     }
 
     #[test]
