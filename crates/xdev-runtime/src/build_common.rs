@@ -1711,7 +1711,7 @@ const XCBUILDDATA_STAMP_FILE: &str = ".xdev-platform-overlay-stamp";
 const MAX_SWIFT_WRAPPER_STAMP_BYTES: u64 = 16 * 1024;
 const MAX_XCBUILDDATA_STAMP_BYTES: u64 = 256;
 
-fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
     let file = fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))

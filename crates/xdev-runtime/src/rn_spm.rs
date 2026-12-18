@@ -7,7 +7,7 @@
 //! - `build/generated/ios/Package.swift` (`React-GeneratedCode`)
 //! - `build/generated/autolinking/libs/<SwiftName>` isolated package proxy directories (copied `Package.swift` + per-entry symlinks)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ use xdev_core::autolinking::RnAutolinkingManifest;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::overlay::{SafeOutputRoot, relative_path};
 
-use crate::build_common::reset_generated;
+use crate::build_common::read_bounded_bytes;
 use crate::expo_targets::CoreFrameworkPaths;
 
 const MAX_MANIFEST_BYTES: u64 = 512 * 1024;
@@ -470,39 +470,144 @@ fn write_xcframeworks_package(
     Ok(())
 }
 
+const GENERATED_ENTRIES_MAX: usize = 65_536;
+const GENERATED_SOURCE_BYTES_MAX: u64 = 64 * 1024 * 1024;
+const HEADER_STUB: &str = "ReactAppHeaders/ReactAppHeadersStub.c";
+
+/// A codegen header can appear in the target and under two include paths.
+/// Keep first-wins precedence per destination and read each source just once.
+#[derive(Default)]
+struct GeneratedPackage {
+    destinations: BTreeSet<PathBuf>,
+    copies: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl GeneratedPackage {
+    fn add(&mut self, source: PathBuf, dest: PathBuf) -> Result<bool, XdevError> {
+        if !self.destinations.insert(dest.clone()) {
+            return Ok(false);
+        }
+        if self.destinations.len() > GENERATED_ENTRIES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::InvalidManifest,
+                "too many generated SwiftPM files",
+            ));
+        }
+        self.copies.entry(source).or_default().push(dest);
+        Ok(true)
+    }
+
+    fn directories(&self) -> Result<BTreeSet<&Path>, XdevError> {
+        let mut dirs = BTreeSet::new();
+        for file in &self.destinations {
+            for dir in file.ancestors().skip(1) {
+                if dir.as_os_str().is_empty() || !dirs.insert(dir) {
+                    break;
+                }
+                if dirs.len().saturating_add(self.destinations.len()) > GENERATED_ENTRIES_MAX {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidManifest,
+                        "too many generated SwiftPM entries",
+                    ));
+                }
+            }
+        }
+        Ok(dirs)
+    }
+
+    fn prune(&self, root: &SafeOutputRoot) -> Result<(), XdevError> {
+        let dirs = self.directories()?;
+        let mut stack = vec![PathBuf::new()];
+        let mut visited = 0usize;
+        while let Some(parent) = stack.pop() {
+            let dir = root.path().join(&parent);
+            let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+            for entry in entries {
+                visited = visited.saturating_add(1);
+                if visited > GENERATED_ENTRIES_MAX {
+                    return Err(XdevError::new(
+                        ErrorCode::InvalidManifest,
+                        "too many staged SwiftPM entries",
+                    ));
+                }
+                let entry = entry.map_err(|err| XdevError::io(&dir, &err))?;
+                let rel = parent.join(entry.file_name());
+                let meta = entry
+                    .metadata()
+                    .map_err(|err| XdevError::io(&entry.path(), &err))?;
+                if reusable_file(&meta) && self.destinations.contains(&rel) {
+                    continue;
+                }
+                let path = root.assert_contained(&rel)?;
+                if !meta.is_dir() {
+                    fs::remove_file(&path).map_err(|err| XdevError::io(&path, &err))?;
+                } else if dirs.contains(rel.as_path()) {
+                    stack.push(rel);
+                } else {
+                    fs::remove_dir_all(&path).map_err(|err| XdevError::io(&path, &err))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// A later permission repair must never modify a linked source file.
+fn reusable_file(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(meta) != 1 {
+        return false;
+    }
+    meta.is_file()
+}
+
 fn stage_generated_code_package(
     app_root: &SafeOutputRoot,
     codegen_ios_dir: &Path,
     packages: &[RnSwiftpmPackage],
 ) -> Result<(), XdevError> {
-    reset_generated(app_root, "build/generated/ios")?;
     let gen_root = app_root.open_subdir(Path::new("build/generated/ios"))?;
-    copy_generated_target_tree(
-        &gen_root,
+    let mut plan = GeneratedPackage::default();
+    plan.destinations.insert("Package.swift".into());
+    plan.destinations.insert(HEADER_STUB.into());
+    collect_generated_target_tree(
+        &mut plan,
         &codegen_ios_dir.join("ReactCodegen"),
         Path::new("ReactCodegen"),
         &["ReactCodegen.podspec", "module.modulemap"],
     )?;
-    copy_generated_target_tree(
-        &gen_root,
+    collect_generated_target_tree(
+        &mut plan,
         &codegen_ios_dir.join("ReactAppDependencyProvider"),
         Path::new("ReactAppDependencyProvider"),
         &["ReactAppDependencyProvider.podspec"],
     )?;
-    stage_react_app_headers(&gen_root, codegen_ios_dir, packages)?;
+    collect_react_app_headers(&mut plan, codegen_ios_dir, packages)?;
+    plan.prune(&gen_root)?;
+    for (source, destinations) in plan.copies {
+        let bytes = read_bounded_bytes(&source, GENERATED_SOURCE_BYTES_MAX)
+            .map_err(|err| XdevError::io(&source, &err))?;
+        for dest in destinations {
+            gen_root.write_if_changed(&dest, &bytes)?;
+        }
+    }
+    gen_root.write_if_changed(
+        Path::new(HEADER_STUB),
+        b"// ReactAppHeaders header target anchor.\nstatic int ReactAppHeadersStub __attribute__((unused)) = 0;\n",
+    )?;
     let has_codegen_headers = gen_root.path().join("ReactCodegen/headers").is_dir();
     let manifest = render_generated_code_package_swift(has_codegen_headers);
-    gen_root.write_if_changed(&gen_root.path().join("Package.swift"), manifest.as_bytes())?;
+    gen_root.write_if_changed(Path::new("Package.swift"), manifest.as_bytes())?;
     Ok(())
 }
 
-fn copy_generated_target_tree(
-    dest_root: &SafeOutputRoot,
+fn collect_generated_target_tree(
+    plan: &mut GeneratedPackage,
     src_dir: &Path,
     dest_subdir: &Path,
     skip_names: &[&str],
 ) -> Result<(), XdevError> {
-    if !src_dir.is_dir() {
+    if !fs::symlink_metadata(src_dir).is_ok_and(|meta| meta.is_dir()) {
         return Ok(());
     }
     let mut stack = vec![src_dir.to_path_buf()];
@@ -515,73 +620,61 @@ fn copy_generated_target_tree(
                 continue;
             }
             let path = entry.path();
-            if path.is_symlink() {
-                continue;
-            }
-            if path.is_dir() {
+            let kind = entry
+                .file_type()
+                .map_err(|err| XdevError::io(&path, &err))?;
+            if kind.is_dir() {
                 stack.push(path);
-                continue;
-            }
-            if path.is_file() {
-                let rel = path.strip_prefix(src_dir).unwrap_or(&path);
-                let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-                dest_root
-                    .write_if_changed(&dest_root.path().join(dest_subdir).join(rel), &bytes)?;
+            } else if kind.is_file() {
+                let rel = path.strip_prefix(src_dir).map_err(|_| {
+                    XdevError::new(
+                        ErrorCode::InvalidArgument,
+                        "generated source outside codegen directory",
+                    )
+                })?;
+                let dest = dest_subdir.join(rel);
+                plan.add(path, dest)?;
             }
         }
     }
     Ok(())
 }
 
-fn stage_react_app_headers(
-    gen_root: &SafeOutputRoot,
+fn collect_react_app_headers(
+    plan: &mut GeneratedPackage,
     codegen_ios_dir: &Path,
     packages: &[RnSwiftpmPackage],
 ) -> Result<(), XdevError> {
-    let headers_root = gen_root.open_subdir(Path::new("ReactAppHeaders"))?;
-    let mut seen = BTreeSet::new();
+    let headers = Path::new("ReactAppHeaders");
     let mut count = 0usize;
-
     fold_header_dir(
-        &headers_root,
+        plan,
         codegen_ios_dir,
-        Path::new(""),
-        &mut seen,
+        headers,
         &["ReactAppHeaders", "Package.swift"],
         &mut count,
     )?;
-    fold_header_dir(
-        &headers_root,
-        &codegen_ios_dir.join("ReactCodegen"),
-        Path::new(""),
-        &mut seen,
-        &[],
-        &mut count,
-    )?;
+    let codegen = codegen_ios_dir.join("ReactCodegen");
+    if !codegen.is_symlink() {
+        fold_header_dir(plan, &codegen, headers, &[], &mut count)?;
+    }
     for pkg in packages {
         let mut pkg_count = 0usize;
         fold_header_dir(
-            &headers_root,
+            plan,
             &pkg.dep_root,
-            Path::new(&pkg.swift_name),
-            &mut seen,
+            &headers.join(&pkg.swift_name),
             SKIP_HEADER_DIRS,
             &mut pkg_count,
         )?;
     }
-
-    headers_root.write_if_changed(
-        &headers_root.path().join("ReactAppHeadersStub.c"),
-        b"// ReactAppHeaders header target anchor.\nstatic int ReactAppHeadersStub __attribute__((unused)) = 0;\n",
-    )?;
     Ok(())
 }
 
 fn fold_header_dir(
-    headers_root: &SafeOutputRoot,
+    plan: &mut GeneratedPackage,
     src_dir: &Path,
     prefix: &Path,
-    seen: &mut BTreeSet<PathBuf>,
     skip_top_names: &[&str],
     count: &mut usize,
 ) -> Result<(), XdevError> {
@@ -594,10 +687,10 @@ fn fold_header_dir(
             continue;
         }
         let entries = fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))?;
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect();
+        let mut paths = entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|err| XdevError::io(&dir, &err))?;
         paths.sort();
 
         for path in paths {
@@ -607,9 +700,7 @@ fn fold_header_dir(
             if name_str.starts_with('.') || skip_top_names.contains(&name_str) {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = fs::symlink_metadata(&path).map_err(|err| XdevError::io(&path, &err))?;
             if meta.is_symlink() {
                 continue;
             }
@@ -623,13 +714,14 @@ fn fold_header_dir(
             {
                 continue;
             }
-            let rel = path.strip_prefix(src_dir).unwrap_or(&path);
-            let out_rel = if prefix.as_os_str().is_empty() {
-                rel.to_path_buf()
-            } else {
-                prefix.join(rel)
-            };
-            if !seen.insert(out_rel.clone()) {
+            let rel = path.strip_prefix(src_dir).map_err(|_| {
+                XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    "header outside source directory",
+                )
+            })?;
+            let dest = prefix.join(rel);
+            if !plan.add(path, dest)? {
                 continue;
             }
             *count += 1;
@@ -642,8 +734,6 @@ fn fold_header_dir(
                     ),
                 ));
             }
-            let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-            headers_root.write_if_changed(&headers_root.path().join(&out_rel), &bytes)?;
         }
     }
     Ok(())
@@ -775,7 +865,7 @@ fn sync_single_autolinking_lib(
     prune_stale_libs_entries(pkg_root.path(), &wanted_entries)?;
 
     for (name, src_path) in entries {
-        sync_entry_symlink(&pkg_root.path().join(name), &src_path)?;
+        pkg_root.link_readonly(&src_path, Path::new(&name))?;
     }
     Ok(())
 }
@@ -800,23 +890,6 @@ fn collect_package_root_entries(package_dir: &Path) -> Result<Vec<(String, PathB
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(items)
-}
-
-#[cfg(unix)]
-fn sync_entry_symlink(dst: &Path, src: &Path) -> Result<(), XdevError> {
-    let unchanged = fs::symlink_metadata(dst).is_ok_and(|meta| meta.file_type().is_symlink())
-        && fs::read_link(dst).ok().as_deref() == Some(src);
-    if unchanged {
-        return Ok(());
-    }
-    if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            fs::remove_dir_all(dst).map_err(|err| XdevError::io(dst, &err))?;
-        } else {
-            fs::remove_file(dst).map_err(|err| XdevError::io(dst, &err))?;
-        }
-    }
-    std::os::unix::fs::symlink(src, dst).map_err(|err| XdevError::io(dst, &err))
 }
 
 fn prune_stale_libs_entries(libs_dir: &Path, wanted: &BTreeSet<&str>) -> Result<(), XdevError> {
@@ -948,7 +1021,6 @@ fn build_staged_rn_swiftpm(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
     use tempfile::TempDir;
     use xdev_core::autolinking::{RnDependencyEntry, RnDependencyPlatforms, RnIosPlatformConfig};
@@ -1092,6 +1164,99 @@ mod tests {
         )
         .unwrap();
         codegen_ios
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_package_retains_unchanged_files_and_prunes_removed_headers() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = TempDir::new().unwrap();
+        let app = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let src = setup_codegen_stub(dir.path());
+        let header = "ReactCodegen/headers/Foo.h";
+        fs::create_dir_all(src.join("ReactCodegen/headers")).unwrap();
+        fs::write(src.join(header), "old").unwrap();
+        let stage = || stage_generated_code_package(&app, &src, &[]);
+        stage().unwrap();
+        let generated = app.path().join("build/generated/ios");
+        let unchanged = [
+            "Package.swift",
+            "ReactCodegen/DemoSpec/DemoSpec.h",
+            "ReactAppHeaders/DemoSpec/DemoSpec.h",
+        ];
+        let open = unchanged.map(|rel| fs::File::open(generated.join(rel)).unwrap());
+        fs::write(src.join(header), "new").unwrap();
+        stage().unwrap();
+        for (rel, original) in unchanged.iter().zip(open) {
+            assert_eq!(
+                fs::metadata(generated.join(rel)).unwrap().ino(),
+                original.metadata().unwrap().ino()
+            );
+        }
+        for rel in [
+            header,
+            "ReactAppHeaders/headers/Foo.h",
+            "ReactAppHeaders/ReactCodegen/headers/Foo.h",
+        ] {
+            assert_eq!(fs::read(generated.join(rel)).unwrap(), b"new");
+        }
+        fs::remove_file(src.join(header)).unwrap();
+        stage().unwrap();
+        for rel in [
+            "ReactCodegen/headers",
+            "ReactAppHeaders/headers",
+            "ReactAppHeaders/ReactCodegen/headers",
+        ] {
+            assert!(!generated.join(rel).exists());
+        }
+        assert!(
+            !fs::read_to_string(generated.join("Package.swift"))
+                .unwrap()
+                .contains("headerSearchPath(\"headers\")")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_staging_never_changes_permissions_through_a_hard_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = TempDir::new().unwrap();
+        let app = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let src = setup_codegen_stub(dir.path());
+        let rel = "ReactCodegen/RCTModuleProviders.h";
+        let source = src.join(rel);
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        let generated = app
+            .open_subdir(Path::new("build/generated/ios/ReactCodegen"))
+            .unwrap();
+        fs::hard_link(&source, generated.path().join("RCTModuleProviders.h")).unwrap();
+        stage_generated_code_package(&app, &src, &[]).unwrap();
+        assert_eq!(
+            fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_package_rejects_redirected_directories_and_skips_source_links() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let app = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let src = setup_codegen_stub(dir.path());
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("DemoSpec.h"), "untouched").unwrap();
+        symlink(&outside, src.join("ReactCodegen/External")).unwrap();
+        let stage = || stage_generated_code_package(&app, &src, &[]);
+        stage().unwrap();
+        let generated = app.path().join("build/generated/ios");
+        assert!(!generated.join("ReactCodegen/External").exists());
+        let slot = generated.join("ReactCodegen/DemoSpec");
+        fs::remove_dir_all(&slot).unwrap();
+        symlink(&outside, &slot).unwrap();
+        assert!(stage().is_err());
+        assert_eq!(fs::read(outside.join("DemoSpec.h")).unwrap(), b"untouched");
     }
 
     #[test]
