@@ -152,6 +152,16 @@ impl LinuxBuildTarget {
         !matches!(self, Self::DeviceArm64)
     }
 
+    // Leave both child streams intact, including diagnostics interleaved by SwiftPM.
+    pub(crate) fn emit_linker_note(self, format: OutputFormat, stderr: &mut dyn Write) {
+        if self.is_simulator() && format == OutputFormat::Human {
+            drop(writeln!(
+                stderr,
+                "note: The ld64.lld warning about unsupported linking for iOS Simulator is non-fatal on Linux. xdev checks the linked app before launch."
+            ));
+        }
+    }
+
     /// Converts this runtime build target into the matching [`EcosystemIosTarget`].
     #[must_use]
     pub const fn to_ecosystem_target(self) -> EcosystemIosTarget {
@@ -2886,6 +2896,26 @@ mod tests {
     use xdev_core::model::InstallPolicy;
 
     use super::*;
+
+    #[test]
+    fn linker_note_is_only_for_human_simulator_builds() {
+        for target in [
+            LinuxBuildTarget::SimulatorX86_64,
+            LinuxBuildTarget::SimulatorArm64,
+        ] {
+            let mut err = Vec::new();
+            target.emit_linker_note(OutputFormat::Json, &mut err);
+            assert_eq!(err, [] as [u8; 0]);
+            target.emit_linker_note(OutputFormat::Human, &mut err);
+            let text = String::from_utf8(err).unwrap();
+            assert!(text.contains("ld64.lld"));
+            assert!(text.contains("iOS Simulator"));
+            assert!(text.contains("non-fatal"));
+        }
+        let mut err = Vec::new();
+        LinuxBuildTarget::DeviceArm64.emit_linker_note(OutputFormat::Human, &mut err);
+        assert_eq!(err, [] as [u8; 0]);
+    }
 
     #[test]
     fn generic_device_and_no_install_skip_prebuilt_install_and_launch() {

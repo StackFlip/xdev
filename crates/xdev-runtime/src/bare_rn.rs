@@ -316,6 +316,7 @@ pub fn run_linux_bare_rn_build_with_hook(
         return Ok(report);
     }
 
+    target.emit_linker_note(options.output_format, &mut std::io::stderr());
     build_and_record_bare_rn(
         options,
         env,

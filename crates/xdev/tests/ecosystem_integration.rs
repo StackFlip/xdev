@@ -772,6 +772,39 @@ PLIST
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn simulator_link_failure_preserves_child_diagnostics_and_json() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let diagnostics = concat!(
+            "ld64.lld: warning: This version of lld does not support linking for platform iOS Simulator. Proceed at your own risk.\n",
+            "ld64.lld: warning: object built for a newer iOS Simulator version\n",
+            "ld64.lld: error: undefined symbol: _missing"
+        );
+        env.write_tool("xtool", &format!(
+            "#!/bin/sh\ncase \"$*\" in 'dev build '*) printf '%s' '{diagnostics}' >&2; exit 1;; esac\n"
+        ));
+        let mut args = vec![
+            "run:ios",
+            dir.to_str().unwrap(),
+            "--simulator",
+            "--arch",
+            "x86_64",
+            "--no-install",
+        ];
+        let human = env.cmd(&args);
+        assert!(!human.status.success());
+        let stderr = String::from_utf8(human.stderr).unwrap();
+        assert!(stderr.contains(diagnostics), "{stderr}");
+        assert_eq!(stderr.matches("non-fatal").count(), 1, "{stderr}");
+        args.push("--json");
+        let json = env.cmd(&args);
+        assert!(!json.status.success());
+        assert_eq!(json.stderr, diagnostics.as_bytes());
+        assert!(serde_json::from_slice::<Value>(&json.stdout).is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn swift_package_simulator_installs_staged_copy_and_launches() {
         let env = HermeticEnv::new();
         let dir = swift_package_fixture(&env);

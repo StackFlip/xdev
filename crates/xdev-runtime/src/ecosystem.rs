@@ -1421,6 +1421,7 @@ pub fn run_linux_kmp_build(
 
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(&build_root, "kmp", probe, &eco_probe, xdev_exe, &env.path)?;
+    target.emit_linker_note(options.output_format, &mut std::io::stderr());
     run_gradle(&plan, &eco_probe, &shims)?;
 
     let located_app = plan
@@ -1909,6 +1910,7 @@ pub fn run_linux_dotnet_ios_build(
         probe,
         env,
     )?;
+    target.emit_linker_note(options.output_format, &mut std::io::stderr());
     execute_dotnet_ios_build(
         options,
         plan,
@@ -2350,6 +2352,8 @@ fn prepare_ecosystem_cache(
             req.env,
         )?)
     } else {
+        req.target
+            .emit_linker_note(req.options.output_format, &mut std::io::stderr());
         None
     };
     Ok(EcosystemCacheState {

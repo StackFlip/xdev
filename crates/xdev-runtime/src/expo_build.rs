@@ -214,6 +214,7 @@ pub fn run_linux_expo_build_with_hook(
         );
     }
 
+    target.emit_linker_note(options.output_format, &mut std::io::stderr());
     build_and_record_expo_app(
         options,
         env,

@@ -479,6 +479,9 @@ pub fn run_linux_nitro_ui_build_with_hook(
         timings.package = t_pkg.elapsed();
         cached
     } else {
+        session
+            .target
+            .emit_linker_note(options.output_format, &mut std::io::stderr());
         build_fresh_nitro_ui(options, &mut session, env, before_launch, &mut timings)?
     };
     if options.configuration == BuildConfiguration::Debug
