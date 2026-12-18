@@ -46,7 +46,8 @@ use xdev_runtime::passthrough::{
 use xdev_runtime::plan::plan_project_build;
 use xdev_runtime::release::RemoteCacheEnv;
 use xdev_runtime::toolchain::{
-    DoctorReport, EnvSnapshot, ToolchainProbe, probe_toolchain, remedy, resolve_usbmuxd_socket,
+    DoctorReport, EnvSnapshot, ToolchainProbe, probe_toolchain, remedy, resolve_js_runtime,
+    resolve_usbmuxd_socket,
 };
 use xdev_runtime::usbmux::list_usb_devices;
 
@@ -828,6 +829,14 @@ fn run_ios_command(
     run_linux_ios_build_and_metro(&summary, options, &probe, &eco_ctx, stdout, stderr)
 }
 
+fn linux_metro_toolchain_ready(kind: ProjectKind, probe: &ToolchainProbe) -> bool {
+    probe.swift_bin.is_some()
+        && probe.swift_cpp_include.is_some()
+        && probe.xtool_bin.is_some()
+        && probe.darwin_sdk.is_some()
+        && resolve_js_runtime(kind, probe).is_ok()
+}
+
 fn run_linux_ios_build_and_metro(
     summary: &ProjectSummary,
     options: &RunIosOptions,
@@ -836,7 +845,9 @@ fn run_linux_ios_build_and_metro(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    if let Err(err) = ensure_metro_before_build(summary.kind, options) {
+    if linux_metro_toolchain_ready(summary.kind, probe)
+        && let Err(err) = ensure_metro_before_build(summary.kind, options)
+    {
         return emit_error(&err, options.output_format, stdout, stderr);
     }
     let auto_metro = should_auto_start_metro(summary.kind, options);

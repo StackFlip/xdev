@@ -2273,6 +2273,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     fn spawn_http_status_mock(
         body: &'static [u8],
     ) -> (
@@ -2306,6 +2307,7 @@ mod tests {
         (port, stop, server)
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn requires_verified_metro_enforces_compatible_listener_and_allows_no_bundler() {
         let dir = tempfile::TempDir::new().unwrap();

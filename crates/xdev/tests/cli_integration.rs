@@ -450,10 +450,16 @@ mod first_run {
             }
             let (bin, sdk) = write_mock_doctor_toolchain(root).unwrap();
             fs::remove_file(bin.join("bun")).unwrap();
+            let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+                .to_string();
             for args in [
-                &["run:ios", "--device", "generic"][..],
-                &["run:ios", "--simulator"],
-                &["build", "--release"],
+                vec!["run:ios", "--device", "generic"],
+                vec!["run:ios", "--simulator", "--port", &unused_port],
+                vec!["build", "--release"],
             ] {
                 assert_failure(
                     isolated(root).env("XTOOLBOX_DARWIN_SDK", &sdk).args(args),

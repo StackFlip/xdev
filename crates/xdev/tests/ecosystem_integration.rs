@@ -99,6 +99,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn hermetic_build_root(env: &HermeticEnv, project_dir: &Path) -> PathBuf {
         resolve_build_root(
             project_dir,
