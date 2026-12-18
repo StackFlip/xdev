@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [blacksmith-8vcpu-ubuntu-2404, blacksmith-6vcpu-macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -57,12 +57,12 @@ jobs:
           sh -n scripts/corpus-gates-2-3.sh
 
       - name: Rehearse Stage 6 Gates 2-3 offline
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: cargo build --locked --bin xdev && scripts/corpus-gates-2-3.sh --xdev-bin ./target/debug/xdev
 
   musl-static:
     name: Static Linux musl build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

@@ -21,7 +21,7 @@ env:
 jobs:
   prepare:
     name: Validate Release Metadata
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.meta.outputs.version }}
       enforce_version: ${{ steps.meta.outputs.enforce_version }}
@@ -90,16 +90,16 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+            os: blacksmith-8vcpu-ubuntu-2404
             asset_key: linux-x86_64
           - target: aarch64-unknown-linux-musl
-            os: ubuntu-24.04-arm
+            os: blacksmith-4vcpu-ubuntu-2404-arm
             asset_key: linux-aarch64
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: blacksmith-6vcpu-macos-latest
             asset_key: macos-x86_64
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: blacksmith-6vcpu-macos-latest
             asset_key: macos-aarch64
     steps:
       - name: Checkout repository
@@ -118,6 +118,13 @@ jobs:
         with:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
+
+      - name: Ensure Rosetta 2 for x86_64 macOS verification
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            softwareupdate --install-rosetta --agree-to-license || true
+          fi
 
       - name: Build and package release tarball
         env:
@@ -152,7 +159,7 @@ jobs:
   assemble:
     name: Assemble Release Bundle & Metadata
     needs: [prepare, build]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Download built target artifacts
         uses: actions/download-artifact@v4
