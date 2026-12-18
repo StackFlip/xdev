@@ -25,8 +25,8 @@ use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
 use crate::build_common::{
     BeforeLaunchHook, BuildPhaseTimings, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
-    cache_app_path, cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
-    configured_subdir, copy_app_bundle_to, emit_build_phase, finalize_app_bundle_info_plist,
+    cache_app_path, cache_matches_target, can_reuse_native_build_cache, configured_subdir,
+    copy_app_bundle_to, emit_build_phase, finalize_app_bundle_info_plist,
     install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
     resolve_default_packager_host_for_target, resolve_linux_build_target, run_checked_cmd,
@@ -454,10 +454,9 @@ pub fn run_linux_nitro_ui_build_with_hook(
         && let Some(hit) = session
             .cache
             .lookup_valid_for(&session.fingerprint, need_signed_cache)
-        && cache_matches_target(hit, &session.build_dir, session.target)
-        && cache_matches_sdk_version(
-            &hit.app_bundle_path,
-            &hit.app_name,
+        && cache_matches_target(
+            hit,
+            &session.build_dir,
             session.target,
             session.darwin_sdk_version.as_deref(),
             session.xcode.info_plist_rel.is_some(),

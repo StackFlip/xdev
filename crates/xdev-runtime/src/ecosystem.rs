@@ -27,10 +27,9 @@ use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::encode_xml_plist;
 
 use crate::build_common::{
-    LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path,
-    cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
-    copy_app_bundle_to, default_fingerprint_context, ensure_build_nofile_limit,
-    install_and_launch_app, install_and_launch_on_simulator, lock_build,
+    LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path, cache_matches_target,
+    can_reuse_native_build_cache, copy_app_bundle_to, default_fingerprint_context,
+    ensure_build_nofile_limit, install_and_launch_app, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root, resolve_cache_base,
     resolve_linux_build_target, run_xtool_build_for_triple_with_output, validate_app_name,
 };
@@ -2330,17 +2329,16 @@ fn prepare_ecosystem_cache(
     let hit_report = if can_reuse_native_build_cache(req.options)
         && let Some(hit) = cache.lookup_valid_for(&fingerprint, need_signed)
         && (req.kind != ProjectKind::SwiftPackage
-            || (cache_matches_target(hit, req.build_root, req.target)
-                && cache_matches_sdk_version(
-                    &hit.app_bundle_path,
-                    &hit.app_name,
-                    req.target,
-                    req.probe
-                        .darwin_sdk
-                        .as_ref()
-                        .map(|sdk| sdk.sdk_version.as_str()),
-                    false,
-                ))) {
+            || cache_matches_target(
+                hit,
+                req.build_root,
+                req.target,
+                req.probe
+                    .darwin_sdk
+                    .as_ref()
+                    .map(|sdk| sdk.sdk_version.as_str()),
+                false,
+            )) {
         Some(reuse_cached_ecosystem_build(
             req.kind,
             req.options,

@@ -38,12 +38,12 @@ use crate::artifacts::{
 use crate::build_common::{
     BeforeLaunchHook, BuildPhaseTimings, DiscoveredIosTarget, LinuxBuildTarget, SimInstallTarget,
     SimLaunchOutcome, artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
-    cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
-    capture_checked_cmd, configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed,
-    discover_configured_target, emit_build_phase, finalize_app_bundle_info_plist,
-    install_and_launch_app_with_hook, install_and_launch_on_simulator, lock_build,
-    prepare_simulator_app_bundle, require_bundle, reset_generated, resolve_build_root,
-    resolve_cache_base, resolve_default_packager_host_for_target, resolve_linux_build_target,
+    cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd, configured_subdir,
+    copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
+    finalize_app_bundle_info_plist, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
+    reset_generated, resolve_build_root, resolve_cache_base,
+    resolve_default_packager_host_for_target, resolve_linux_build_target,
     resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
     run_checked_cmd, run_xtool_build_for_triple_with_output, should_embed_js_bundle,
     verify_rpath_for_target, write_app_package_swift_and_invalidate_resolved,
@@ -366,18 +366,11 @@ fn bare_rn_cache_matches(
     target: LinuxBuildTarget,
     expected_sdk_version: Option<&str>,
 ) -> bool {
-    cache_matches_target(hit, build_dir, target)
+    cache_matches_target(hit, build_dir, target, expected_sdk_version, true)
         && cache_matches_live_metro_policy(
             &hit.app_bundle_path,
             should_embed_js_bundle(options, target),
             None,
-        )
-        && cache_matches_sdk_version(
-            &hit.app_bundle_path,
-            &hit.app_name,
-            target,
-            expected_sdk_version,
-            true,
         )
 }
 

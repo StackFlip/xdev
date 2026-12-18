@@ -42,18 +42,18 @@ use crate::artifacts::{
 pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
     BeforeLaunchHook, BuildPhaseTimings, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
-    artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
-    cache_matches_sdk_version, cache_matches_target, can_reuse_native_build_cache,
-    capture_checked_cmd, compute_xcbuilddata_stamp, configured_subdir, copy_app_bundle_to,
-    copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
-    ensure_build_nofile_limit, finalize_app_bundle_info_plist, has_binary_info_plist,
-    has_xcbuilddata_dir, install_and_launch_app_with_hook, install_and_launch_on_simulator,
-    invalidate_stale_xcbuilddata, live_metro_default_url, lock_build, prepare_simulator_app_bundle,
-    prepend_swift_path, record_xcbuilddata_stamp, require_bundle, reset_generated,
-    resolve_build_root, resolve_cache_base, resolve_default_packager_host_for_target,
-    resolve_excluded_expo_modules, resolve_linux_build_target, resolve_node_package_root,
-    resolve_shared_cache_dir, resolve_shared_frameworks_dir, run_checked_cmd,
-    run_checked_cmd_with_progress, run_xtool_build_for_triple_with_output, verify_rpath_for_target,
+    artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
+    can_reuse_native_build_cache, capture_checked_cmd, compute_xcbuilddata_stamp,
+    configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
+    emit_build_phase, ensure_build_nofile_limit, finalize_app_bundle_info_plist,
+    has_binary_info_plist, has_xcbuilddata_dir, install_and_launch_app_with_hook,
+    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
+    lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
+    require_bundle, reset_generated, resolve_build_root, resolve_cache_base,
+    resolve_default_packager_host_for_target, resolve_excluded_expo_modules,
+    resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_checked_cmd_with_progress,
+    run_xtool_build_for_triple_with_output, verify_rpath_for_target,
     write_app_package_swift_and_invalidate_resolved, xtool_configuration_flag,
 };
 use crate::codegen_cache::{
@@ -506,16 +506,9 @@ fn expo_cache_matches(
 ) -> bool {
     let embed_js = should_embed_js_bundle(options, target);
     let default_url = live_metro_default_url(options, target, packager_host);
-    cache_matches_target(hit, build_dir, target)
+    cache_matches_target(hit, build_dir, target, expected_sdk_version, true)
         && has_binary_info_plist(&hit.app_bundle_path)
         && cache_matches_live_metro_policy(&hit.app_bundle_path, embed_js, default_url.as_deref())
-        && cache_matches_sdk_version(
-            &hit.app_bundle_path,
-            &hit.app_name,
-            target,
-            expected_sdk_version,
-            true,
-        )
 }
 
 #[expect(

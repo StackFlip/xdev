@@ -289,32 +289,6 @@ fn parse_sdk_major_minor(raw: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
-#[must_use]
-pub(crate) fn cache_matches_sdk_version(
-    app_bundle_path: &Path,
-    app_name: &str,
-    target: LinuxBuildTarget,
-    expected_sdk_version: Option<&str>,
-    require_plist_sdk: bool,
-) -> bool {
-    let Some(expected) = expected_sdk_version.and_then(parse_sdk_major_minor) else {
-        return true;
-    };
-    let Ok(rpath) = verify_rpath_for_target(app_bundle_path, app_name, target) else {
-        return false;
-    };
-    if rpath.sdk_version.as_deref().and_then(parse_sdk_major_minor) != Some(expected) {
-        return false;
-    }
-    if !require_plist_sdk {
-        return true;
-    }
-    read_cached_plist_string(app_bundle_path, "DTPlatformVersion")
-        .as_deref()
-        .and_then(parse_sdk_major_minor)
-        == Some(expected)
-}
-
 /// Failure detail returned when best-effort simulator discovery cannot yield a target.
 #[derive(Debug)]
 pub enum SimTargetLookupError {
@@ -823,13 +797,33 @@ pub(crate) fn cache_matches_target(
     hit: &xdev_core::fingerprint::CachedBuildEntry,
     build_dir: &Path,
     target: LinuxBuildTarget,
+    expected_sdk_version: Option<&str>,
+    require_plist_sdk: bool,
 ) -> bool {
-    cache_app_path(build_dir, &hit.fingerprint, &hit.app_name).is_ok_and(|expected| {
-        expected == hit.app_bundle_path
-            && !expected.join("Info.plist").is_symlink()
-            && !expected.join(&hit.app_name).is_symlink()
-            && verify_rpath_for_target(&expected, &hit.app_name, target).is_ok()
-    })
+    let app_bundle_path = &hit.app_bundle_path;
+    if !cache_app_path(build_dir, &hit.fingerprint, &hit.app_name)
+        .is_ok_and(|expected| expected == *app_bundle_path)
+        || app_bundle_path.join("Info.plist").is_symlink()
+        || app_bundle_path.join(&hit.app_name).is_symlink()
+    {
+        return false;
+    }
+    let Ok(rpath) = verify_rpath_for_target(app_bundle_path, &hit.app_name, target) else {
+        return false;
+    };
+    let Some(expected) = expected_sdk_version.and_then(parse_sdk_major_minor) else {
+        return true;
+    };
+    if rpath.sdk_version.as_deref().and_then(parse_sdk_major_minor) != Some(expected) {
+        return false;
+    }
+    if !require_plist_sdk {
+        return true;
+    }
+    read_cached_plist_string(app_bundle_path, "DTPlatformVersion")
+        .as_deref()
+        .and_then(parse_sdk_major_minor)
+        == Some(expected)
 }
 
 fn prune_static_frameworks_in_app_bundle(root: &SafeOutputRoot) -> Result<(), XdevError> {
@@ -882,7 +876,8 @@ pub fn prepare_simulator_app_bundle(
         reset_generated(&root, "main.jsbundle")?;
         reset_generated(&root, "main.hbc")?;
     }
-    let raw_plist = fs::read(&plist_path).map_err(|err| XdevError::io(&plist_path, &err))?;
+    let raw_plist = read_bounded_bytes(&plist_path, MAX_CACHE_INFO_PLIST_BYTES)
+        .map_err(|err| XdevError::io(&plist_path, &err))?;
     let patched =
         patch_simulator_app_info_plist(&raw_plist, target == LinuxBuildTarget::SimulatorX86_64)?;
     if patched != raw_plist {
@@ -1569,19 +1564,21 @@ fn wait_child_with_heartbeat(
     started: Instant,
     stderr: &mut dyn Write,
 ) -> Result<std::process::ExitStatus, XdevError> {
+    let wait_error = |err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("failed waiting on {}: {err}", program.display()),
+        )
+    };
+    let Some(label) = progress_label else {
+        return retry_interrupted(|| child.wait()).map_err(wait_error);
+    };
     let mut last_beat = started;
     loop {
-        if let Some(status) = retry_interrupted(|| child.try_wait()).map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed waiting on {}: {err}", program.display()),
-            )
-        })? {
+        if let Some(status) = retry_interrupted(|| child.try_wait()).map_err(wait_error)? {
             return Ok(status);
         }
-        if let Some(label) = progress_label
-            && last_beat.elapsed() >= heartbeat_interval
-        {
+        if last_beat.elapsed() >= heartbeat_interval {
             let secs = started.elapsed().as_secs();
             drop(writeln!(
                 stderr,
@@ -1719,6 +1716,12 @@ fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::E
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} bytes"),
+        ));
+    }
     Ok(bytes)
 }
 
@@ -3289,11 +3292,24 @@ mod tests {
             app_bundle_path: app,
             signed: true,
         };
-        assert!(cache_matches_target(&hit, &build, SimulatorArm64));
-        assert!(!cache_matches_target(&hit, &build, SimulatorX86_64));
-        assert!(!cache_matches_target(&hit, &build, DeviceArm64));
+        let matches = |entry: &xdev_core::fingerprint::CachedBuildEntry, target| {
+            cache_matches_target(entry, &build, target, None, false)
+        };
+        assert!(matches(&hit, SimulatorArm64));
+        assert!(!matches(&hit, SimulatorX86_64));
+        assert!(!matches(&hit, DeviceArm64));
+        #[cfg(unix)]
+        for name in ["Demo", "Info.plist"] {
+            let slot = hit.app_bundle_path.join(name);
+            let outside = build.join(name);
+            fs::rename(&slot, &outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &slot).unwrap();
+            assert!(!matches(&hit, SimulatorArm64));
+            fs::remove_file(&slot).unwrap();
+            fs::rename(&outside, &slot).unwrap();
+        }
         hit.fingerprint = "other".into();
-        assert!(!cache_matches_target(&hit, &build, SimulatorArm64));
+        assert!(!matches(&hit, SimulatorArm64));
         assert!(cache_app_path(&build, "abc", "../Demo").is_err());
     }
 
@@ -3791,9 +3807,16 @@ mod tests {
     }
 
     #[test]
-    fn cache_matches_sdk_version_validates_macho_sdk_and_plist() {
+    fn cache_matches_target_validates_macho_sdk_and_plist() {
         let dir = TempDir::new().unwrap();
-        let app_dir = dir.path().join("Demo.app");
+        let app_dir = cache_app_path(dir.path(), "abc", "Demo").unwrap();
+        let hit = xdev_core::fingerprint::CachedBuildEntry {
+            fingerprint: "abc".into(),
+            app_name: "Demo".into(),
+            bundle_identifier: "dev.demo".into(),
+            app_bundle_path: app_dir.clone(),
+            signed: true,
+        };
         fs::create_dir_all(&app_dir).unwrap();
         let write_macho = |sdk_word: u32| {
             let header: Vec<u8> = [
@@ -3827,9 +3850,9 @@ mod tests {
         .unwrap();
 
         let matches = |ver, require_plist| {
-            cache_matches_sdk_version(
-                &app_dir,
-                "Demo",
+            cache_matches_target(
+                &hit,
+                dir.path(),
                 LinuxBuildTarget::DeviceArm64,
                 ver,
                 require_plist,
@@ -3848,6 +3871,15 @@ mod tests {
 
         write_macho(18 << 16);
         assert!(!matches(Some("27.0"), true));
+    }
+
+    #[test]
+    fn bundle_metadata_reads_reject_truncated_prefixes() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("Info.plist");
+        fs::write(&path, "12345").unwrap();
+        assert_eq!(read_bounded_bytes(&path, 5).unwrap(), b"12345");
+        assert!(read_bounded_bytes(&path, 4).is_err());
     }
 
     #[test]
@@ -4256,6 +4288,30 @@ mod tests {
         drop(acquired);
         let recorded = fs::read_to_string(&lock_path).unwrap();
         assert_eq!(recorded.trim(), std::process::id().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quiet_build_commands_wait_for_completion_and_propagate_failure() {
+        let dir = TempDir::new().unwrap();
+        let mut stderr = Vec::new();
+        for code in [0, 7] {
+            let result = run_checked_cmd_with_progress(
+                Path::new("/bin/sh"),
+                &["-c", &format!("printf {code} > status; exit {code}")],
+                dir.path(),
+                &[],
+                None,
+                Duration::ZERO,
+                &mut stderr,
+            );
+            assert_eq!(result.is_ok(), code == 0);
+            assert_eq!(
+                fs::read_to_string(dir.path().join("status")).unwrap(),
+                code.to_string()
+            );
+            assert_eq!(stderr, [] as [u8; 0]);
+        }
     }
 
     #[cfg(unix)]
