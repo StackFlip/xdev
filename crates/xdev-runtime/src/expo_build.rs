@@ -1790,6 +1790,8 @@ fn run_expo_jsi_swiftbuild(
         build_root,
         &tc.sdk.bundle_root,
         env.xdev_exe.as_deref(),
+        Some(tc.swift_bin),
+        Some(tc.swift_cpp_inc),
     )?
     .unwrap_or_else(|| tc.sdk.bundle_root.join("Developer/Platforms"));
     ensure_build_nofile_limit();

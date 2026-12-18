@@ -752,9 +752,13 @@ fn execute_swbuild_plan(
         extra_env.push(("SWEETPAD_DARWIN_SDK", sdk_bundle_str.as_str()));
         if xdev_exe.is_some() {
             let safe_root = SafeOutputRoot::open_or_create(build_root)?;
-            if let Some(overlay_platforms) =
-                prepare_darwin_platform_overlay_for_build(&safe_root, &sdk.bundle_root, xdev_exe)?
-            {
+            if let Some(overlay_platforms) = prepare_darwin_platform_overlay_for_build(
+                &safe_root,
+                &sdk.bundle_root,
+                xdev_exe,
+                probe.swift_bin.as_deref(),
+                probe.swift_cpp_include.as_deref(),
+            )? {
                 overlay_platforms_str = overlay_platforms.to_string_lossy().into_owned();
                 extra_env.push((
                     "XCODE_EXTRA_PLATFORM_FOLDERS",

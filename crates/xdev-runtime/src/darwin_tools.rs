@@ -31,6 +31,8 @@ const DARWIN_BUILD_TOOLS: [&str; 3] = ["actool", "ibtool", "xcstringstool"];
 const MAX_PLATFORMS: usize = 32;
 const MAX_SDK_DIR_ENTRIES: usize = 256;
 const MAX_PLATFORM_PLIST_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_LIBCXX_SHIM_BYTES: u64 = 256 * 1024;
+const SWIFT_FUNCTION_WRAPPER_MARKER: &[u8] = b"__SwiftFunctionWrapper";
 
 /// Configuration for building an isolated `PATH` and optional `swift` / `swift-build` wrappers.
 #[derive(Debug, Clone, Copy)]
@@ -330,11 +332,150 @@ fn materialize_platform_overlay(
     )
 }
 
+fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    u64::try_from(buf.len())
+        .is_ok_and(|len| len <= max_bytes)
+        .then_some(buf)
+}
+
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    needle.is_empty()
+        || haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn find_host_libcxx_stdlib_shim(
+    swift_bin: Option<&Path>,
+    swift_cpp_include: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(inc_dir) = swift_cpp_include
+        && let Some(usr_dir) = inc_dir.parent()
+    {
+        candidates.push(usr_dir.join("lib/swift/linux/libcxxstdlibshim.h"));
+    }
+    if let Some(bin) = swift_bin {
+        if let Some(usr_dir) = bin.parent().and_then(Path::parent) {
+            candidates.push(usr_dir.join("lib/swift/linux/libcxxstdlibshim.h"));
+        }
+        if let Ok(canonical_bin) = fs::canonicalize(bin)
+            && let Some(usr_dir) = canonical_bin.parent().and_then(Path::parent)
+        {
+            candidates.push(usr_dir.join("lib/swift/linux/libcxxstdlibshim.h"));
+        }
+    }
+    for candidate in candidates {
+        let Ok(resolved) = fs::canonicalize(&candidate) else {
+            continue;
+        };
+        if let Ok(meta) = fs::metadata(&resolved)
+            && meta.is_file()
+            && meta.len() <= MAX_LIBCXX_SHIM_BYTES
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn open_overlay_subdir(parent: &SafeOutputRoot, name: &str) -> Result<SafeOutputRoot, XdevError> {
+    let mut comps = Path::new(name).components();
+    if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid overlay subdirectory name: {name}"),
+        ));
+    }
+    let slot = parent.path().join(name);
+    if let Ok(meta) = fs::symlink_metadata(&slot)
+        && meta.file_type().is_symlink()
+    {
+        fs::remove_file(&slot).map_err(|err| XdevError::io(&slot, &err))?;
+    }
+    parent.open_subdir(Path::new(name))
+}
+
+#[cfg(unix)]
+fn collect_platforms_needing_libcxx_shim(
+    src_swift_dir: &Path,
+    host_bytes: &[u8],
+) -> Result<Vec<(String, PathBuf)>, XdevError> {
+    if !bytes_contain(host_bytes, SWIFT_FUNCTION_WRAPPER_MARKER) {
+        return Ok(Vec::new());
+    }
+    let mut upgraded = Vec::new();
+    for (name, entry_path) in read_sorted_dir_entries(src_swift_dir, MAX_SDK_DIR_ENTRIES)? {
+        if !entry_path.is_dir() {
+            continue;
+        }
+        let shim_path = entry_path.join("libcxxstdlibshim.h");
+        if let Some(sdk_bytes) = read_bounded_bytes(&shim_path, MAX_LIBCXX_SHIM_BYTES)
+            && !bytes_contain(&sdk_bytes, SWIFT_FUNCTION_WRAPPER_MARKER)
+        {
+            upgraded.push((name, entry_path));
+        }
+    }
+    Ok(upgraded)
+}
+
+#[cfg(unix)]
+fn materialize_toolchains_libcxx_overlay(
+    dev_root: &SafeOutputRoot,
+    src_dev: &Path,
+    host_shim: &Path,
+) -> Result<bool, XdevError> {
+    let src_swift = src_dev.join("Toolchains/XcodeDefault.xctoolchain/usr/lib/swift");
+    if !src_swift.is_dir() {
+        return Ok(false);
+    }
+    let Some(host_bytes) = read_bounded_bytes(host_shim, MAX_LIBCXX_SHIM_BYTES) else {
+        return Ok(false);
+    };
+    let upgraded = collect_platforms_needing_libcxx_shim(&src_swift, &host_bytes)?;
+    if upgraded.is_empty() {
+        return Ok(false);
+    }
+
+    let mut cur_dest = open_overlay_subdir(dev_root, "Toolchains")?;
+    let mut cur_src = src_dev.join("Toolchains");
+    for child in ["XcodeDefault.xctoolchain", "usr", "lib", "swift"] {
+        link_sibling_entries(&cur_dest, &cur_src, &[child])?;
+        cur_dest = open_overlay_subdir(&cur_dest, child)?;
+        cur_src = cur_src.join(child);
+    }
+
+    for (name, src_entry) in read_sorted_dir_entries(&src_swift, MAX_SDK_DIR_ENTRIES)? {
+        if upgraded.iter().any(|(plat, _)| plat == &name) {
+            let plat_root = open_overlay_subdir(&cur_dest, &name)?;
+            link_sibling_entries(&plat_root, &src_entry, &["libcxxstdlibshim.h"])?;
+            plat_root.write_if_changed(Path::new("libcxxstdlibshim.h"), &host_bytes)?;
+        } else if let Ok(canonical) = fs::canonicalize(&src_entry) {
+            cur_dest.link_readonly(&canonical, Path::new(&name))?;
+        }
+    }
+    Ok(true)
+}
+
 /// Materializes a read-only overlay of `darwin_sdk_root/Developer/Platforms` strictly inside
 /// `<build_root>/shims/darwin-overlay/Developer/Platforms`, injecting Linux `actool`, `ibtool`,
 /// and `xcstringstool` shims plus the `swift-plugin-server` proxy into each platform's
 /// `Developer/usr/bin` and patching `STRINGS_FILE_INPUT_ENCODING` / `STRINGS_FILE_OUTPUT_ENCODING`
 /// in each platform's `Info.plist` without mutating the source SDK bundle.
+///
+/// When `host_libcxx_shim` provides `__SwiftFunctionWrapper` (Swift `>= 6.4`) and an older
+/// Darwin SDK's `libcxxstdlibshim.h` lacks it, materializes `Developer/Toolchains` in the overlay
+/// with upgraded per-platform `libcxxstdlibshim.h` headers while symlinking all other entries.
 ///
 /// # Errors
 ///
@@ -345,6 +486,7 @@ pub fn prepare_darwin_platform_overlay(
     darwin_sdk_root: &Path,
     tools_shims_dir: &Path,
     xdev_exe: Option<&Path>,
+    host_libcxx_shim: Option<&Path>,
 ) -> Result<Option<PathBuf>, XdevError> {
     let src_dev = darwin_sdk_root.join("Developer");
     let src_platforms = src_dev.join("Platforms");
@@ -354,7 +496,15 @@ pub fn prepare_darwin_platform_overlay(
     let shims_parent = build_root.open_subdir(Path::new("shims"))?;
     let overlay_root = shims_parent.open_subdir(Path::new(DARWIN_OVERLAY_SHIM_SUBDIR))?;
     let dev_root = overlay_root.open_subdir(Path::new("Developer"))?;
-    link_sibling_entries(&dev_root, &src_dev, &["Platforms"])?;
+    let overlaid_toolchains = match host_libcxx_shim {
+        Some(shim) => materialize_toolchains_libcxx_overlay(&dev_root, &src_dev, shim)?,
+        None => false,
+    };
+    if overlaid_toolchains {
+        link_sibling_entries(&dev_root, &src_dev, &["Platforms", "Toolchains"])?;
+    } else {
+        link_sibling_entries(&dev_root, &src_dev, &["Platforms"])?;
+    }
     let platforms_root = dev_root.open_subdir(Path::new("Platforms"))?;
     for (name, src_plat) in read_sorted_dir_entries(&src_platforms, MAX_PLATFORMS)? {
         if name.ends_with(".platform") && src_plat.is_dir() {
@@ -381,6 +531,7 @@ pub fn prepare_darwin_platform_overlay(
     _darwin_sdk_root: &Path,
     _tools_shims_dir: &Path,
     _xdev_exe: Option<&Path>,
+    _host_libcxx_shim: Option<&Path>,
 ) -> Result<Option<PathBuf>, XdevError> {
     Ok(None)
 }
@@ -395,12 +546,21 @@ pub fn prepare_darwin_platform_overlay_for_build(
     build_root: &SafeOutputRoot,
     darwin_sdk_root: &Path,
     xdev_exe: Option<&Path>,
+    host_swift_bin: Option<&Path>,
+    swift_cpp_include: Option<&Path>,
 ) -> Result<Option<PathBuf>, XdevError> {
     let Some(exe) = xdev_exe else {
         return Ok(None);
     };
     let tools_dir = prepare_darwin_build_tool_shims(build_root, exe)?;
-    prepare_darwin_platform_overlay(build_root, darwin_sdk_root, &tools_dir, Some(exe))
+    let host_shim = find_host_libcxx_stdlib_shim(host_swift_bin, swift_cpp_include);
+    prepare_darwin_platform_overlay(
+        build_root,
+        darwin_sdk_root,
+        &tools_dir,
+        Some(exe),
+        host_shim.as_deref(),
+    )
 }
 
 /// POSIX shell preamble that mirrors `<pkg>/Package.resolved` into `<pkg>/xtool/.xtool-tmp/`
@@ -596,8 +756,15 @@ pub fn build_swift_tool_path_with_options(
             base_path = format!("{base_path}:{}", tools_dir.display());
         }
         if let Some(sdk_root) = opts.darwin_sdk_root {
-            overlay_platforms =
-                prepare_darwin_platform_overlay(build_root, sdk_root, &tools_dir, Some(exe))?;
+            let host_shim =
+                find_host_libcxx_stdlib_shim(Some(opts.swift_bin), opts.swift_cpp_include);
+            overlay_platforms = prepare_darwin_platform_overlay(
+                build_root,
+                sdk_root,
+                &tools_dir,
+                Some(exe),
+                host_shim.as_deref(),
+            )?;
         }
     }
     let sdk_compat = opts
@@ -1161,9 +1328,10 @@ mod tests {
         fs::create_dir_all(sim_plat.join("Developer/usr/bin")).unwrap();
         fs::write(sim_plat.join("Info.plist"), sim_plist_xml).unwrap();
 
-        let overlay = prepare_darwin_platform_overlay(&build_root, &sdk_root, &tools_dir, None)
-            .unwrap()
-            .unwrap();
+        let overlay =
+            prepare_darwin_platform_overlay(&build_root, &sdk_root, &tools_dir, None, None)
+                .unwrap()
+                .unwrap();
 
         assert_eq!(
             read_default_ldflags(&overlay.join("iPhoneOS.platform/Info.plist")),
@@ -1489,5 +1657,225 @@ mod tests {
         );
         assert_eq!(symlink_lines.len(), 1);
         assert!(symlink_lines[0].starts_with("swift:build --package-path "));
+    }
+
+    #[cfg(unix)]
+    fn seed_libcxx_sdk_and_host(
+        dir: &Path,
+        sim_shim: &str,
+        ios_shim: &str,
+        mac_shim: &str,
+        host_shim: &str,
+    ) -> (PathBuf, PathBuf, PathBuf) {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let sdk_root = dir.join("darwin.artifactbundle");
+        create_fake_darwin_sdk_fixture(&sdk_root);
+        let sim_plat = sdk_root.join("Developer/Platforms/iPhoneSimulator.platform");
+        fs::create_dir_all(sim_plat.join("Developer/usr/bin")).unwrap();
+        fs::write(sim_plat.join("Info.plist"), "<plist/>").unwrap();
+
+        let tc_usr = sdk_root.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr");
+        let clang_inc = tc_usr.join("lib/clang/21/include");
+        fs::create_dir_all(&clang_inc).unwrap();
+        fs::write(clang_inc.join("ptrauth.h"), "#define ptrauth_test 1\n").unwrap();
+
+        let tc_swift = tc_usr.join("lib/swift");
+        fs::remove_dir_all(tc_swift.join("clang")).unwrap();
+        symlink("../clang/21", tc_swift.join("clang")).unwrap();
+
+        for (plat, shim_body) in [
+            ("iphonesimulator", sim_shim),
+            ("iphoneos", ios_shim),
+            ("macosx", mac_shim),
+        ] {
+            let plat_dir = tc_swift.join(plat);
+            fs::create_dir_all(&plat_dir).unwrap();
+            fs::write(plat_dir.join("libcxxstdlibshim.h"), shim_body).unwrap();
+            fs::write(
+                plat_dir.join("libcxxshim.modulemap"),
+                "module CxxStdlibShim { header \"libcxxstdlibshim.h\" }\n",
+            )
+            .unwrap();
+        }
+
+        let host_usr = dir.join("swift-6.4/usr");
+        let host_bin = host_usr.join("bin/swift");
+        let host_shim_path = host_usr.join("lib/swift/linux/libcxxstdlibshim.h");
+        fs::create_dir_all(host_bin.parent().unwrap()).unwrap();
+        fs::create_dir_all(host_shim_path.parent().unwrap()).unwrap();
+        fs::write(&host_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&host_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&host_shim_path, host_shim).unwrap();
+        (sdk_root, host_bin, host_shim_path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlays_libcxx_stdlib_shim_for_older_darwin_sdk_without_mutating_sdk() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new().unwrap();
+        let old_shim = "#pragma once\n// swift 6.3 shim\n";
+        let newer_shim = "#pragma once\nstruct __SwiftFunctionWrapper {};\n";
+        let host_shim = "#pragma once\nstruct __SwiftFunctionWrapper { int host; };\n";
+        let (sdk_root, host_bin, _) =
+            seed_libcxx_sdk_and_host(dir.path(), old_shim, old_shim, newer_shim, host_shim);
+
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let overlay_dev = build_root.path().join("shims/darwin-overlay/Developer");
+        fs::create_dir_all(&overlay_dev).unwrap();
+        symlink(
+            sdk_root.join("Developer/Toolchains"),
+            overlay_dev.join("Toolchains"),
+        )
+        .unwrap();
+
+        prepare_darwin_platform_overlay_for_build(
+            &build_root,
+            &sdk_root,
+            Some(Path::new("/bin/xdev")),
+            Some(&host_bin),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+
+        let tc_swift = overlay_dev.join("Toolchains/XcodeDefault.xctoolchain/usr/lib/swift");
+        assert!(
+            !fs::symlink_metadata(overlay_dev.join("Toolchains"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        for plat in ["iphonesimulator", "iphoneos"] {
+            let over_plat = tc_swift.join(plat);
+            let shim_file = over_plat.join("libcxxstdlibshim.h");
+            assert!(
+                !fs::symlink_metadata(&shim_file)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_to_string(&shim_file).unwrap(), host_shim);
+            assert!(
+                fs::symlink_metadata(over_plat.join("libcxxshim.modulemap"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        assert!(
+            fs::symlink_metadata(tc_swift.join("macosx"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::read_to_string(tc_swift.join("clang/include/ptrauth.h"))
+                .unwrap()
+                .contains("ptrauth_test")
+        );
+
+        let src_swift =
+            sdk_root.join("Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift");
+        assert_eq!(
+            fs::read_to_string(src_swift.join("iphonesimulator/libcxxstdlibshim.h")).unwrap(),
+            old_shim
+        );
+        assert_eq!(
+            fs::read_to_string(src_swift.join("iphoneos/libcxxstdlibshim.h")).unwrap(),
+            old_shim
+        );
+    }
+
+    #[cfg(unix)]
+    fn is_symlink_path(path: &Path) -> bool {
+        fs::symlink_metadata(path).unwrap().file_type().is_symlink()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_libcxx_overlay_when_sdk_already_has_wrapper_or_host_lacks_it() {
+        let dir = TempDir::new().unwrap();
+        let old_shim = "#pragma once\n// swift 6.3 shim\n";
+        let sdk_with_wrapper = "#pragma once\nstruct __SwiftFunctionWrapper {};\n";
+        let host_with_wrapper = "#pragma once\nstruct __SwiftFunctionWrapper { int host; };\n";
+        let (sdk_root, host_bin, host_shim_path) = seed_libcxx_sdk_and_host(
+            dir.path(),
+            old_shim,
+            sdk_with_wrapper,
+            sdk_with_wrapper,
+            host_with_wrapper,
+        );
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let tools_dir =
+            prepare_darwin_build_tool_shims(&build_root, Path::new("/bin/xdev")).unwrap();
+        let overlay_tc = build_root
+            .path()
+            .join("shims/darwin-overlay/Developer/Toolchains");
+        let fake_exe = Some(Path::new("/bin/xdev"));
+
+        // Host lacks __SwiftFunctionWrapper: Toolchains stays a direct symlink.
+        let host_no_wrapper = dir.path().join("host-old-libcxxstdlibshim.h");
+        fs::write(&host_no_wrapper, old_shim).unwrap();
+        prepare_darwin_platform_overlay(
+            &build_root,
+            &sdk_root,
+            &tools_dir,
+            fake_exe,
+            Some(&host_no_wrapper),
+        )
+        .unwrap();
+        assert!(is_symlink_path(&overlay_tc));
+
+        // Materialize overlay with host wrapper, then transition back to no-wrapper -> reverts to symlink.
+        prepare_darwin_platform_overlay_for_build(
+            &build_root,
+            &sdk_root,
+            fake_exe,
+            Some(&host_bin),
+            None,
+        )
+        .unwrap();
+        assert!(!is_symlink_path(&overlay_tc));
+        prepare_darwin_platform_overlay(&build_root, &sdk_root, &tools_dir, fake_exe, None)
+            .unwrap();
+        assert!(is_symlink_path(&overlay_tc));
+
+        // SDK already has __SwiftFunctionWrapper in all platforms: stays a direct symlink.
+        let sim_shim = sdk_root.join(
+            "Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphonesimulator/libcxxstdlibshim.h",
+        );
+        fs::write(sim_shim, sdk_with_wrapper).unwrap();
+        prepare_darwin_platform_overlay(
+            &build_root,
+            &sdk_root,
+            &tools_dir,
+            fake_exe,
+            Some(&host_shim_path),
+        )
+        .unwrap();
+        assert!(is_symlink_path(&overlay_tc));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_host_libcxx_shim_from_swift_cpp_include_for_wrapper_swift() {
+        let dir = TempDir::new().unwrap();
+        let wrapper_swift = dir.path().join("mise/shims/swift");
+        fs::create_dir_all(wrapper_swift.parent().unwrap()).unwrap();
+        fs::write(&wrapper_swift, "#!/bin/sh\n").unwrap();
+
+        let cpp_include = dir.path().join("mise/installs/swift/6.4.0/usr/include");
+        let shim = dir
+            .path()
+            .join("mise/installs/swift/6.4.0/usr/lib/swift/linux/libcxxstdlibshim.h");
+        fs::create_dir_all(&cpp_include).unwrap();
+        fs::create_dir_all(shim.parent().unwrap()).unwrap();
+        fs::write(&shim, "struct __SwiftFunctionWrapper {};\n").unwrap();
+
+        let found = find_host_libcxx_stdlib_shim(Some(&wrapper_swift), Some(&cpp_include)).unwrap();
+        assert_eq!(found, fs::canonicalize(&shim).unwrap());
     }
 }
