@@ -730,6 +730,77 @@ PLIST
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn dev_client_resolves_archive_before_usb_or_simulator_install() {
+        let env = HermeticEnv::new();
+        let project = env.root.path();
+        fs::write(
+            project.join("package.json"),
+            r#"{"dependencies":{"expo":"58"}}"#,
+        )
+        .unwrap();
+        let archive = project.join("Dev Client.xcarchive");
+        let app = archive.join("Products/Applications/Client.app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("Info.plist"), r#"<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>dev.ios.client</string><key>CFBundleExecutable</key><string>Client</string></dict></plist>"#).unwrap();
+        let args = [
+            "run:ios",
+            project.to_str().unwrap(),
+            "--dev-client",
+            archive.to_str().unwrap(),
+            "--no-bundler",
+            "--json",
+        ];
+        let (simctl, log) = install_simctl_recorder(project);
+        let usb = project.join("usb");
+        env.write_tool(
+            "xtool",
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = install ]; then echo \"$*\" >> '{}'; fi\n",
+                usb.display()
+            ),
+        );
+        let inspect = run_json_ok(&env, &[&args[..], &["--no-install"]].concat());
+        assert_eq!(inspect["bundle_identifier"], "dev.ios.client");
+        assert!(!usb.exists());
+        assert!(!log.exists());
+        let usb_result = run_json_ok(&env, &args);
+        assert_eq!(usb_result["app_bundle_name"], "Client.app");
+        assert_eq!(
+            fs::read_to_string(&usb).unwrap(),
+            format!("install {}\n", app.display())
+        );
+        let sim_args = [&args[..], &["--simulator", "--arch", "x86_64"]].concat();
+        run_sim_json_ok(&env, &simctl, &[], &sim_args);
+        let calls = fs::read_to_string(log).unwrap();
+        assert!(calls.contains(&format!(
+            "install 11111111-1111-4111-8111-111111111111 {}",
+            app.display()
+        )));
+        assert!(calls.contains("launch 11111111-1111-4111-8111-111111111111 dev.ios.client"));
+        let direct = run_json_ok(
+            &env,
+            &[
+                "run:ios",
+                project.to_str().unwrap(),
+                "--dev-client",
+                app.to_str().unwrap(),
+                "--no-install",
+                "--json",
+            ],
+        );
+        assert_eq!(direct, inspect);
+        fs::remove_file(&usb).unwrap();
+        let second = app.with_file_name("Other.app");
+        fs::create_dir(&second).unwrap();
+        assert!(!env.cmd(&args).status.success());
+        fs::remove_dir(second).unwrap();
+        std::os::unix::fs::symlink(project, app.join("escape")).unwrap();
+        assert!(!env.cmd(&args).status.success());
+        assert!(!usb.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn build_dir_rejects_redirects_before_generation() {
         let env = HermeticEnv::new();
         let project = swift_package_fixture(&env);

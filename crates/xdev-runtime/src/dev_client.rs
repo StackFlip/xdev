@@ -1,4 +1,4 @@
-//! Prebuilt Dev Client `.ipa` fast-path inspector and USB installer (ADR-003).
+//! Prebuilt Dev Client fast-path inspector and USB installer (ADR-003).
 //!
 //! Validates `.ipa` ZIP central directories in pure Rust (zero `unsafe`, zero extra ZIP crate),
 //! extracts `Payload/<App>.app/Info.plist` with bounded reads, verifies path-traversal safety,
@@ -14,10 +14,10 @@ use xdev_core::model::DeviceSelector;
 
 pub use xdev_core::release::IPA_BYTES_MAX;
 
-/// Metadata extracted from a validated Dev Client `.ipa` archive.
+/// Metadata extracted from a validated Dev Client archive or app.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct DevClientIpaInfo {
-    /// Original `.ipa` file path.
+    /// Installable IPA or resolved app path (legacy JSON field name).
     pub ipa_path: PathBuf,
     /// App bundle name inside `Payload/` (for example `MedMate.app`).
     pub app_bundle_name: String,
@@ -42,6 +42,23 @@ pub struct DevClientIpaInfo {
 pub fn inspect_dev_client_ipa(ipa_path: &Path) -> Result<DevClientIpaInfo, XdevError> {
     let (app_bundle_name, plist_bytes) = xdev_core::release::read_ipa_info_plist(ipa_path)?;
     parse_dev_client_info_plist(ipa_path, app_bundle_name, &plist_bytes)
+}
+
+pub(crate) fn inspect_dev_client(input: &Path) -> Result<DevClientIpaInfo, XdevError> {
+    let Some(app) = crate::simctl::resolve_dev_client_app(input)? else {
+        return inspect_dev_client_ipa(input);
+    };
+    let name = app
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| XdevError::new(ErrorCode::InvalidArgument, "invalid Dev Client app name"))?;
+    let path = app.join("Info.plist");
+    let bytes = crate::build_common::read_bounded_bytes(
+        &path,
+        xdev_core::plist_util::INFO_PLIST_BYTES_MAX as u64,
+    )
+    .map_err(|err| XdevError::io(&path, &err))?;
+    parse_dev_client_info_plist(&app, name.to_owned(), &bytes)
 }
 
 /// Validates and installs a prebuilt Dev Client `.ipa` onto a USB-connected device via `xtool`.
@@ -70,6 +87,16 @@ pub fn install_dev_client_ipa_for_device(
     if *device == DeviceSelector::GenericBuildOnly {
         return Ok(info);
     }
+    install_inspected_dev_client(&info, xtool_bin, device)?;
+    Ok(info)
+}
+
+pub(crate) fn install_inspected_dev_client(
+    info: &DevClientIpaInfo,
+    xtool_bin: &Path,
+    device: &DeviceSelector,
+) -> Result<(), XdevError> {
+    let ipa_path = &info.ipa_path;
     let mut cmd = Command::new(xtool_bin);
     cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN").arg("install");
     if let DeviceSelector::Named(udid) = device {
@@ -96,7 +123,7 @@ pub fn install_dev_client_ipa_for_device(
             ),
         ));
     }
-    Ok(info)
+    Ok(())
 }
 
 fn parse_dev_client_info_plist(
@@ -108,7 +135,7 @@ fn parse_dev_client_info_plist(
         XdevError::new(
             ErrorCode::InvalidManifest,
             format!(
-                "invalid Info.plist inside IPA {}: {err}",
+                "invalid Info.plist in Dev Client {}: {err}",
                 ipa_path.display()
             ),
         )
@@ -116,7 +143,7 @@ fn parse_dev_client_info_plist(
     let Some(dict) = val.as_dictionary() else {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
-            "IPA Info.plist root is not a dictionary",
+            "Dev Client Info.plist root is not a dictionary",
         ));
     };
     let bundle_identifier = dict
@@ -125,7 +152,7 @@ fn parse_dev_client_info_plist(
         .ok_or_else(|| {
             XdevError::new(
                 ErrorCode::InvalidManifest,
-                "IPA Info.plist missing CFBundleIdentifier",
+                "Dev Client Info.plist missing CFBundleIdentifier",
             )
         })?
         .to_owned();

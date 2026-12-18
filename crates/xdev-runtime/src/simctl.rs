@@ -1217,6 +1217,22 @@ fn collect_streamed_logs(
     })
 }
 
+pub(crate) fn resolve_dev_client_app(input: &Path) -> Result<Option<PathBuf>, XdevError> {
+    if is_xcarchive_input(input)? {
+        return resolve_xcarchive(input).map(Some);
+    }
+    if input
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        let path: PathBuf = input.components().collect();
+        let app = archive_directory(&path, None)?;
+        validate_archived_app(&app)?;
+        return Ok(Some(app));
+    }
+    Ok(None)
+}
+
 fn resolve_xcarchive(archive: &Path) -> Result<PathBuf, XdevError> {
     // A trailing slash or "/." would make symlink_metadata follow a linked archive root.
     let root: PathBuf = archive.components().collect();

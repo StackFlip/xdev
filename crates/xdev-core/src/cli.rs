@@ -961,7 +961,7 @@ RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path; defaults to booted/
       --scheme [scheme]         Xcode scheme name\n\
       --binary <path>           Prebuilt .app/.ipa to install\n\
   -o, --output <path>           Output path for build artifact\n\
-      --dev-client <ipa>        Install prebuilt Dev Client IPA and start Metro\n\
+      --dev-client <path>       Install Dev Client .app/.ipa/.xcarchive and start Metro\n\
       --build-dir <dir>         Override the Linux build directory for this run\n\
       --no-build-cache          Bypass cached native build artifacts\n\
       --no-install              Build without installing to a device\n\

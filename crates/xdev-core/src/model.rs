@@ -256,7 +256,7 @@ pub struct RunIosOptions {
     /// Linux build directory override for this invocation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_dir: Option<PathBuf>,
-    /// Optional prebuilt Dev Client `.ipa` fast-path (ADR-003, `--dev-client <ipa>`).
+    /// Optional prebuilt Dev Client app, IPA or Xcode archive (ADR-003, `--dev-client <path>`).
     pub dev_client_ipa: Option<PathBuf>,
     /// Native build-cache policy.
     pub build_cache: BuildCachePolicy,

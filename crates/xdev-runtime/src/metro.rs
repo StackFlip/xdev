@@ -1,4 +1,4 @@
-//! Linux Metro and NitroUI dev server orchestration and `--dev-client <ipa>` fast-path (ADR-003).
+//! Linux Metro and NitroUI dev server orchestration and `--dev-client <path>` fast-path (ADR-003).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -18,7 +18,7 @@ use xdev_core::model::{
 };
 
 use crate::build_common::{discover_ios_app_target, find_file_in_ancestor_node_modules};
-use crate::dev_client::{DevClientIpaInfo, install_dev_client_ipa_for_device};
+use crate::dev_client::{DevClientIpaInfo, inspect_dev_client, install_inspected_dev_client};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
 
@@ -872,7 +872,7 @@ pub fn start_options_from_run_ios(
     }
 }
 
-/// Executes the ADR-003 `--dev-client <ipa>` fast-path: validates the IPA, installs via `xtool`,
+/// Executes the ADR-003 `--dev-client <path>` fast-path: validates and installs the Dev Client,
 /// and immediately starts Metro (unless `--no-bundler` was passed).
 ///
 /// # Errors
@@ -887,14 +887,33 @@ pub fn run_dev_client_fast_path(
     xdev_exe: Option<&Path>,
     stderr: &mut dyn Write,
 ) -> Result<(DevClientIpaInfo, u8), XdevError> {
-    let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "xtool not found on PATH (required for --dev-client IPA install)",
-        )
-        .with_hint("install xtool >= 1.24.0")
-    })?;
-    let info = install_dev_client_ipa_for_device(ipa_path, xtool_bin, &options.device)?;
+    let info = inspect_dev_client(ipa_path)?;
+    if options.install == InstallPolicy::SkipInstall
+        || options.device == DeviceSelector::GenericBuildOnly
+    {
+        return Ok((info, 0));
+    }
+    if crate::build_common::is_simulator_run_ios(options) {
+        let (_, sim) = crate::build_common::resolve_linux_build_target_with_stderr(
+            options, true, env, stderr,
+        )?;
+        crate::build_common::install_and_launch_on_simulator(
+            sim.as_ref(),
+            &info.ipa_path,
+            &info.bundle_identifier,
+            &[],
+            None,
+        )?;
+    } else {
+        let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::ProjectNotFound,
+                "xtool required for --dev-client USB install",
+            )
+            .with_hint("install xtool >= 1.24.0")
+        })?;
+        install_inspected_dev_client(&info, xtool_bin, &options.device)?;
+    }
     if options.bundler != BundlerPolicy::Start {
         return Ok((info, 0));
     }
