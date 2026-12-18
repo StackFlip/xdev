@@ -15,7 +15,8 @@ use xdev_runtime::automation::{
     RpcServeOptions, XdevRpcState, serve_mcp_stdio, serve_xdev_rpc_socket,
 };
 use xdev_runtime::cache::{
-    clean_caches, inspect_cache_du, write_human_cache_clean, write_human_cache_du,
+    CacheStatusReport, clean_caches, inspect_cache_du, native_cache, write_human_cache_clean,
+    write_human_cache_du,
 };
 use xdev_runtime::release::{
     ReleaseBuildMode, RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build,
@@ -79,7 +80,7 @@ fn release_hint(err: XdevError) -> XdevError {
     err
 }
 
-/// Executes `xdev cache <status|pull|push|du|clean>`.
+/// Executes `xdev cache <status|prune|pull|push|du|clean>`.
 pub(crate) fn run_cache_command(
     options: &CacheCommandOptions,
     cwd: &Path,
@@ -89,6 +90,16 @@ pub(crate) fn run_cache_command(
     stderr: &mut dyn Write,
 ) -> u8 {
     match &options.action {
+        CacheAction::Prune { keep, dry_run } => match native_cache(cwd, env, Some(*keep), *dry_run)
+        {
+            Ok(rep) => emit_report_or_human(
+                serde_json::to_string_pretty(&rep),
+                options.output_format,
+                stdout,
+                |out| rep.write_human(out),
+            ),
+            Err(err) => emit_error(&err, options.output_format, stdout, stderr),
+        },
         CacheAction::Du { project_dir } => match inspect_cache_du(
             cwd,
             env,
@@ -124,6 +135,16 @@ pub(crate) fn run_cache_command(
     }
 }
 
+fn write_cache_status(report: &CacheStatusReport, out: &mut dyn Write) -> io::Result<()> {
+    report.native.write_human(out)?;
+    let remote = &report.remote;
+    writeln!(
+        out,
+        "remote_cache: configured={} network={:?} auth_token={} local_hit={}",
+        remote.configured, remote.network_mode, remote.has_auth_token, remote.local_hit
+    )
+}
+
 fn run_remote_cache_command(
     options: &CacheCommandOptions,
     cwd: &Path,
@@ -148,22 +169,34 @@ fn run_remote_cache_command(
         swift_version: options.swift_version.clone(),
         fingerprint: options.fingerprint.clone(),
     };
-    match &options.action {
-        CacheAction::Status => match client.status(Some(&key)) {
-            Ok(rep) => emit_json_or_human(
+    if matches!(options.action, CacheAction::Status) {
+        let status = native_cache(cwd, env, None, false).and_then(|native| {
+            let remote = client.status(Some(&key))?;
+            Ok(CacheStatusReport { native, remote })
+        });
+        match status {
+            Ok(rep) => emit_report_or_human(
                 serde_json::to_string_pretty(&rep),
                 options.output_format,
                 stdout,
-                || {
-                    format!(
-                        "remote_cache: configured={} network={:?} auth_token={} local_hit={}",
-                        rep.configured, rep.network_mode, rep.has_auth_token, rep.local_hit
-                    )
-                },
+                |out| write_cache_status(&rep, out),
             ),
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
-        },
-        CacheAction::Pull { output_path } => match client.pull(&key, output_path) {
+        }
+    } else {
+        run_cache_transfer(&client, &key, options, stdout, stderr)
+    }
+}
+
+fn run_cache_transfer(
+    client: &RemoteBinaryCacheClient,
+    key: &RemoteCacheKey,
+    options: &CacheCommandOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    match &options.action {
+        CacheAction::Pull { output_path } => match client.pull(key, output_path) {
             Ok(rep) => emit_json_or_human(
                 serde_json::to_string_pretty(&rep),
                 options.output_format,
@@ -183,7 +216,7 @@ fn run_remote_cache_command(
         CacheAction::Push {
             input_path,
             artifact_name,
-        } => match client.push(&key, input_path, artifact_name) {
+        } => match client.push(key, input_path, artifact_name) {
             Ok(rep) => emit_json_or_human(
                 serde_json::to_string_pretty(&rep),
                 options.output_format,
@@ -200,7 +233,10 @@ fn run_remote_cache_command(
             ),
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
         },
-        CacheAction::Du { .. } | CacheAction::Clean { .. } => EXIT_ERROR,
+        CacheAction::Status
+        | CacheAction::Du { .. }
+        | CacheAction::Clean { .. }
+        | CacheAction::Prune { .. } => EXIT_ERROR,
     }
 }
 

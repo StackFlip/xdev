@@ -797,7 +797,6 @@ pub fn run_linux_swift_package_build(
     let should_install = should_install_device(options);
     let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
     let root = SafeOutputRoot::open_or_create(&resolve_build_root(project, env))?;
-    let _lock = lock_build(&root)?;
     let req = EcosystemCacheRequest {
         kind: ProjectKind::SwiftPackage,
         options,
@@ -2239,6 +2238,7 @@ const fn should_install_device(options: &RunIosOptions) -> bool {
 }
 
 struct EcosystemCacheState {
+    _lock: File,
     cache: NativeBuildCache,
     cache_path: PathBuf,
     fingerprint: String,
@@ -2311,6 +2311,7 @@ fn compute_target_fingerprint(
 fn prepare_ecosystem_cache(
     req: &EcosystemCacheRequest<'_>,
 ) -> Result<EcosystemCacheState, XdevError> {
+    let lock = lock_build(&SafeOutputRoot::open_or_create(req.build_root)?)?;
     let fingerprint = compute_target_fingerprint(
         &req.options.project_dir,
         req.kind,
@@ -2355,6 +2356,7 @@ fn prepare_ecosystem_cache(
         None
     };
     Ok(EcosystemCacheState {
+        _lock: lock,
         cache,
         cache_path,
         fingerprint,

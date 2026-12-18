@@ -909,7 +909,10 @@ pub fn emit_error(
 /// Returns the static top-level help text for `xdev`.
 #[must_use]
 pub const fn usage_text() -> &'static str {
-    "xdev: Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux (macOS passthrough)\n\
+    USAGE
+}
+
+const USAGE: &str = "xdev: Build, install, and live-reload Expo, React Native, and NitroUI iOS apps on Linux (macOS passthrough)\n\
 \n\
 USAGE:\n\
   xdev detect [dir] [--json]\n\
@@ -935,6 +938,7 @@ USAGE:\n\
   xdev pods <install|plan> [dir] [--json]\n\
   xdev debug <lldb|tailnet|symbolicate|inspector|profile|network|no-xcode> [options]\n\
   xdev build [dir] [--release] [--app-bundle <path>] [--output <ipa>] [--export-method app-store|ad-hoc|development] [--profile <path>] [--upload] [--no-verify] [--dry-run] [--json]\n\
+  xdev cache prune [--dry-run] [--keep <N>] [--json]\n\
   xdev cache <status|pull|push|du|clean> [--project <dir>] [--all] [--triple <t>] [--swift <v>] [--fingerprint <fp>] [--json]\n\
   xdev ci init [--output <path>] [--shards <n>] [--remote-cache] [--json]\n\
   xdev schema [--format unified|mcp|gpui] [--json]\n\
@@ -977,8 +981,7 @@ START OPTIONS (matches `expo start`):\n\
       --lan | --tunnel [provider] | --localhost\n\
       --no-dev | --minify | --offline | --https\n\
       --max-workers <n> | --scheme <name> | -p, --port <port>\n\
-      --private-key-path <path> | --json\n"
-}
+      --private-key-path <path> | --json\n";
 
 #[cfg(test)]
 mod tests {

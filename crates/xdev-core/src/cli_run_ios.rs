@@ -153,28 +153,23 @@ fn apply_run_ios_value_flag(
             Ok(2)
         }
         "--binary" => {
-            let value = require_value(flag, next)?;
-            options.binary = Some(PathBuf::from(value));
+            options.binary = Some(PathBuf::from(require_value(flag, next)?));
             Ok(2)
         }
         "-o" | "--output" => {
-            let value = require_value(flag, next)?;
-            options.output = Some(PathBuf::from(value));
+            options.output = Some(PathBuf::from(require_value(flag, next)?));
             Ok(2)
         }
         "--dev-client" => {
-            let value = require_value(flag, next)?;
-            options.dev_client_ipa = Some(PathBuf::from(value));
+            options.dev_client_ipa = Some(PathBuf::from(require_value(flag, next)?));
             Ok(2)
         }
         "--os" => {
-            let value = require_value(flag, next)?;
-            options.sim_os = Some(SimOsPlatform::parse(value)?);
+            options.sim_os = Some(SimOsPlatform::parse(require_value(flag, next)?)?);
             Ok(2)
         }
         "--arch" => {
-            let value = require_value(flag, next)?;
-            options.sim_arch = Some(SimArch::parse(value)?);
+            options.sim_arch = Some(SimArch::parse(require_value(flag, next)?)?);
             Ok(2)
         }
         _ => Err(XdevError::new(

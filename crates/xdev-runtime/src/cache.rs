@@ -4,6 +4,8 @@
 //! caches, remote binary cache staging, and read-only `xtoolbox` toolchain cache sizes while
 //! respecting active `native-build.lock` and `<stem>.lock` advisory file locks.
 
+pub use crate::native_cache::{CacheStatusReport, NativeCacheReport, native_cache};
+
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
@@ -17,8 +19,8 @@ use crate::build_common::{
 };
 use crate::toolchain::EnvSnapshot;
 
-const DIR_WALK_DEPTH_MAX: usize = 64;
-const BUILD_LOCK_FILENAME: &str = "native-build.lock";
+pub(crate) const DIR_WALK_DEPTH_MAX: usize = 64;
+pub(crate) const BUILD_LOCK_FILENAME: &str = "native-build.lock";
 
 /// Disk-usage summary for one cache directory or bucket.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -588,7 +590,9 @@ fn active_lock_holder_pid(lock_path: &Path) -> Option<String> {
     }
 }
 
-fn acquire_lock_nonblocking(lock_path: &Path) -> Result<Result<File, String>, XdevError> {
+pub(crate) fn acquire_lock_nonblocking(
+    lock_path: &Path,
+) -> Result<Result<File, String>, XdevError> {
     if fs::symlink_metadata(lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Ok(Err("symlink".to_owned()));
     }

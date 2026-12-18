@@ -13,6 +13,13 @@ use crate::release::{CiWorkflowConfig, ExportMethod, ReleaseBuildOptions};
 pub enum CacheAction {
     /// Print remote/local binary cache configuration status (never exposing tokens).
     Status,
+    /// Prune older indexed native app bundles in the current project.
+    Prune {
+        /// Keep this many most recently modified apps.
+        keep: u32,
+        /// Report the selection without writing to disk.
+        dry_run: bool,
+    },
     /// Pull a verified `.tar.gz` archive from the remote binary cache.
     Pull {
         /// Output archive path to write atomically.
@@ -39,10 +46,10 @@ pub enum CacheAction {
     },
 }
 
-/// Parsed options for `xdev cache <status|pull|push|du|clean> ...`.
+/// Parsed options for `xdev cache <status|prune|pull|push|du|clean> ...`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheCommandOptions {
-    /// Subcommand action (`status`, `pull`, `push`, `du`, `clean`).
+    /// Subcommand action (`status`, `prune`, `pull`, `push`, `du`, `clean`).
     pub action: CacheAction,
     /// Target triple (`arm64-apple-ios`, etc.).
     pub triple: String,
@@ -258,12 +265,12 @@ fn parse_config_value(raw: &str) -> Result<BuildConfiguration, XdevError> {
     }
 }
 
-/// Parses `xdev cache <status|pull|push> ...` into [`Command::Cache`].
+/// Parses `xdev cache <status|prune|pull|push|du|clean> ...` into [`Command::Cache`].
 pub(crate) fn parse_cache_args(args: &[String]) -> Result<Command, XdevError> {
     let Some(sub) = args.first() else {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
-            "missing subcommand after `cache` (expected status, pull, push, du, or clean)",
+            "missing subcommand after `cache` (expected status, prune, pull, push, du, or clean)",
         ));
     };
     if matches!(sub.as_str(), "-h" | "--help") {
@@ -279,12 +286,46 @@ pub(crate) fn parse_cache_args(args: &[String]) -> Result<Command, XdevError> {
         if token == "-h" || token == "--help" {
             return Ok(Command::Help);
         }
-        idx += apply_cache_flag(token, rest.get(idx + 1), &mut parsed)?;
+        let next = rest.get(idx + 1);
+        idx += if sub == "prune" {
+            apply_prune_flag(token, next, &mut parsed)?
+        } else {
+            apply_cache_flag(token, next, &mut parsed)?
+        };
     }
     build_cache_command(sub, parsed)
 }
 
+fn apply_prune_flag(
+    flag: &str,
+    next: Option<&String>,
+    out: &mut CacheRawFlags,
+) -> Result<usize, XdevError> {
+    match flag {
+        "--json" => apply_cache_flag(flag, next, out),
+        "--dry-run" => {
+            out.dry_run = true;
+            Ok(1)
+        }
+        "--keep" if out.keep.is_none() => {
+            out.keep = Some(require_value(flag, next)?.parse::<u32>().map_err(|_| {
+                XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    "--keep requires a nonnegative integer",
+                )
+            })?);
+            Ok(2)
+        }
+        _ => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            format!("invalid or repeated cache prune option: {flag}"),
+        )),
+    }
+}
+
 struct CacheRawFlags {
+    keep: Option<u32>,
+    dry_run: bool,
     triple: Option<String>,
     swift: Option<String>,
     fingerprint: Option<String>,
@@ -302,6 +343,8 @@ struct CacheRawFlags {
 impl Default for CacheRawFlags {
     fn default() -> Self {
         Self {
+            keep: None,
+            dry_run: false,
             triple: None,
             swift: None,
             fingerprint: None,
@@ -385,6 +428,10 @@ fn apply_cache_flag(
 
 fn build_cache_action(sub: &str, flags: &mut CacheRawFlags) -> Result<CacheAction, XdevError> {
     match sub {
+        "prune" => Ok(CacheAction::Prune {
+            keep: flags.keep.unwrap_or(1),
+            dry_run: flags.dry_run,
+        }),
         "status" if flags.project_dir.is_none() && !flags.all => Ok(CacheAction::Status),
         "pull" if flags.project_dir.is_none() && !flags.all => Ok(CacheAction::Pull {
             output_path: flags.output.take().ok_or_else(|| {
@@ -428,7 +475,7 @@ fn build_cache_action(sub: &str, flags: &mut CacheRawFlags) -> Result<CacheActio
         other => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!(
-                "unknown cache subcommand '{other}' (expected status, pull, push, du, or clean)"
+                "unknown cache subcommand '{other}' (expected status, prune, pull, push, du, or clean)"
             ),
         )),
     }
@@ -444,6 +491,7 @@ fn build_cache_command(sub: &str, mut flags: CacheRawFlags) -> Result<Command, X
 
     let fingerprint = match (&action, flags.fingerprint) {
         (_, Some(fp)) => fp,
+        (CacheAction::Prune { .. }, None) => "prune".to_owned(),
         (CacheAction::Status, None) => "status".to_owned(),
         (CacheAction::Du { .. }, None) => "du".to_owned(),
         (CacheAction::Clean { .. }, None) => "clean".to_owned(),

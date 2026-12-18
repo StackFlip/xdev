@@ -432,8 +432,12 @@ fn route_cache_http(
 }
 
 fn run_cache_cli(args: &[&str], url: &str, token: &str) -> io::Result<std::process::Output> {
+    let project = TempDir::new()?;
     Command::new(xdev_bin())
         .args(args)
+        .env_clear()
+        .current_dir(project.path())
+        .env("HOME", project.path())
         .env("XDEV_REMOTE_CACHE_URL", url)
         .env("XDEV_REMOTE_CACHE_TOKEN", token)
         .output()

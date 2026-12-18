@@ -1319,3 +1319,215 @@ fn darwin_tool_cli_adapt_sdk_swift_rejects_bad_args() {
         String::from_utf8_lossy(&bad_swift.stderr).contains("invalid --sdk-swift-version 'bogus'")
     );
 }
+
+#[cfg(test)]
+fn native_entry(build: &std::path::Path, digit: char, age: u64) -> std::path::PathBuf {
+    use xdev_core::fingerprint::{CachedBuildEntry, NativeBuildCache, fingerprint_app_dir};
+    let fp = digit.to_string().repeat(64);
+    let app = fingerprint_app_dir(build, &fp).join("Example.app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("Info.plist"), b"demo").unwrap();
+    fs::File::open(&app)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(age))
+        .unwrap();
+    let path = build.join("fingerprint-cache.json");
+    let mut cache = NativeBuildCache::load_or_empty(&path).unwrap();
+    cache.entries.insert(
+        fp.clone(),
+        CachedBuildEntry {
+            fingerprint: fp,
+            app_name: "Example".into(),
+            bundle_identifier: "dev.example".into(),
+            app_bundle_path: app.clone(),
+            signed: false,
+        },
+    );
+    cache.save_atomic(&path).unwrap();
+    app
+}
+
+#[cfg(test)]
+fn native_cache_json(project: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let output = isolated(project)
+        .arg("cache")
+        .args(args)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SECRET_MARKER"));
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn native_cache_status_and_prune_cover_local_and_xdg_without_touching_other_projects() {
+    let dir = TempDir::new().unwrap();
+    let project = dir.path();
+    let local = project.join(".xdev/build");
+    let projects = project.join("user-home/.cache/xdev/projects");
+    let xdg = projects
+        .join(xdev_runtime::build_common::project_cache_key(project))
+        .join("build");
+    assert_eq!(
+        native_cache_json(project, &["status"])["native"]["entry_count"],
+        0
+    );
+    assert!(!projects.exists());
+    let old = native_entry(&local, 'a', 1);
+    let newest = native_entry(&xdg, 'b', 3);
+    let missing = native_entry(&xdg, 'c', 2);
+    fs::remove_dir_all(missing).unwrap();
+    let other = native_entry(&projects.join("different/build"), 'd', 1);
+    let unrelated = old.with_file_name("keep.txt");
+    fs::write(&unrelated, "not cached").unwrap();
+    let status = native_cache_json(project, &["status"]);
+    assert_eq!(status["native"]["entry_count"], 3);
+    assert_eq!(status["native"]["total_bytes"], 8);
+    let dry = native_cache_json(project, &["prune", "--dry-run", "--keep", "1"]);
+    assert_eq!(dry["selected_bytes"], 4);
+    assert_eq!(dry["reclaimed_bytes"], 0);
+    assert!(old.exists());
+    assert!(!local.join("native-build.lock").exists());
+    let report = native_cache_json(project, &["prune"]);
+    assert_eq!(report["reclaimed_bytes"], 4);
+    assert!(!old.exists());
+    assert!(newest.exists());
+    assert_eq!(
+        native_cache_json(project, &["status"])["native"]["entry_count"],
+        1
+    );
+    native_cache_json(project, &["prune", "--keep", "0"]);
+    assert!(!newest.exists());
+    assert!(other.exists());
+    assert!(unrelated.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cache_preflights_all_redirects_and_refuses_locked_or_forged_entries() {
+    use std::os::unix::fs::symlink;
+    use xdev_core::fingerprint::NativeBuildCache;
+    let dir = TempDir::new().unwrap();
+    let project = dir.path();
+    let root = project.join(".xdev/build");
+    let safe = native_entry(&root, 'a', 1);
+    let app = native_entry(&root, 'b', 2);
+    let external = project.join("outside");
+    fs::create_dir(&external).unwrap();
+    fs::write(external.join("marker"), "untouched").unwrap();
+    let index = root.join("fingerprint-cache.json");
+    let lock = root.join("native-build.lock");
+    let reject = || {
+        let out = isolated(project)
+            .args(["cache", "prune", "--keep", "0", "--json"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["ok"],
+            false
+        );
+        assert!(external.join("marker").exists());
+    };
+    for path in [
+        project.join(".xdev"),
+        root.clone(),
+        root.join("apps"),
+        app.parent().unwrap().to_owned(),
+        app.clone(),
+        app.join("Info.plist"),
+        index.clone(),
+    ] {
+        let saved = project.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&external, &path).unwrap();
+        reject();
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+        assert!(safe.is_dir());
+    }
+    let holder = fs::File::create(&lock).unwrap();
+    holder.try_lock().unwrap();
+    reject();
+    drop(holder);
+    fs::remove_file(&lock).unwrap();
+    symlink(external.join("marker"), &lock).unwrap();
+    reject();
+    fs::remove_file(&lock).unwrap();
+    let mut forged = NativeBuildCache::load_or_empty(&index).unwrap();
+    forged
+        .entries
+        .get_mut(&"b".repeat(64))
+        .unwrap()
+        .app_bundle_path = external.clone();
+    forged.save_atomic(&index).unwrap();
+    reject();
+    assert!(safe.exists());
+}
+
+#[test]
+fn native_cache_rejects_invalid_or_misplaced_prune_arguments() {
+    let dir = TempDir::new().unwrap();
+    for args in [
+        &["prune", "--keep", "-1"][..],
+        &["prune", "--keep", "abc"],
+        &["prune", "--keep"],
+        &["prune", "--all"],
+        &["prune", "--cache-dir", "."],
+        &["status", "--dry-run"],
+        &["clean", "--keep", "1"],
+    ] {
+        assert!(
+            !isolated(dir.path())
+                .arg("cache")
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_cache_checks_xdg_before_pruning_any_local_app() {
+    let dir = TempDir::new().unwrap();
+    let project = dir.path();
+    let local = native_entry(&project.join(".xdev/build"), 'a', 1);
+    let xdg = project.join("xdg");
+    let root = xdg
+        .join("xdev/projects")
+        .join(xdev_runtime::build_common::project_cache_key(project))
+        .join("build");
+    let second = native_entry(&root, 'b', 2);
+    let alias = project.join("redirected");
+    std::os::unix::fs::symlink(&xdg, &alias).unwrap();
+    let run = |base: &std::path::Path| {
+        isolated(project)
+            .env("XDG_CACHE_HOME", base)
+            .args(["cache", "prune", "--keep", "0"])
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&alias).status.success());
+    assert!(local.exists());
+    assert!(second.exists());
+    let index = root.join("fingerprint-cache.json");
+    let valid = fs::read(&index).unwrap();
+    fs::write(&index, b"{").unwrap();
+    assert!(!run(&xdg).status.success());
+    assert!(local.exists());
+    assert!(second.exists());
+    fs::write(index, valid).unwrap();
+    let done = run(&xdg);
+    assert!(done.status.success());
+    assert!(String::from_utf8(done.stdout).unwrap().contains("pruned"));
+    assert!(!local.exists());
+    assert!(!second.exists());
+}

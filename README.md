@@ -50,6 +50,24 @@ xdev build --release        # Package and validate a release .ipa (hands off to 
 
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
+### Linux build outputs and cache retention
+
+Use `xdev run:ios --simulator --arch x86_64 --no-install --build-dir <dir>` to select
+the build root for one run. To reuse a prebuilt Dev Client, pass
+`--dev-client <path>` with an IPA, an app directory, or an Xcode archive containing
+exactly one app under `Products/Applications`. Add `--no-install` to inspect it.
+
+Run `xdev cache status --json` in the project directory to see indexed native apps
+under `native` alongside remote cache status. It checks the configured build root
+(by default the project directory in the XDG cache) and the local `.xdev/build`
+fallback. Set `XDEV_BUILD_DIR` to inspect a custom build root.
+
+Preview removals with `xdev cache prune --dry-run --keep 2`. Omit `--dry-run` to
+remove the selected apps and stale index records. By default pruning keeps the
+most recently modified app across both roots. Use `--keep 0` to remove all indexed
+apps. Unindexed files and shared downloads stay in place. Pruning refuses locked
+builds, symlinks, and records outside the expected fingerprint directories.
+
 ## Supported Frameworks
 
 `xdev` keeps Linux verification status transparent across ecosystems while offering native passthrough on macOS:
