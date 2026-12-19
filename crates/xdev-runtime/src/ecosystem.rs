@@ -408,7 +408,8 @@ fn build_shim_scripts(spec: &ShimScriptSpec<'_>) -> Vec<(&'static str, String)> 
     let cc_sim_x64_sh = format!(
         "#!/bin/sh\nsdk_root=\"${{SDKROOT:-{sim_sdk_root}}}\"\nexec \"{clang_bin}\" --target=x86_64-apple-ios-simulator -isysroot \"$sdk_root\" -fuse-ld=\"{lld_path}\" -mlinker-version=907 \"$@\"\n"
     );
-    let plutil_sh = "#!/bin/sh\nif command -v python3 >/dev/null 2>&1; then\n  exec python3 -c 'import json,plistlib,sys\nargs=sys.argv[1:]\nif \"-lint\" in args:\n  plistlib.loads(open(args[-1],\"rb\").read()); sys.exit(0)\nif \"-convert\" in args:\n  i=args.index(\"-convert\"); fmt=args[i+1]; p=args[-1]; d=plistlib.loads(open(p,\"rb\").read())\n  out=json.dumps(d).encode() if fmt==\"json\" else plistlib.dumps(d)\n  if \"-o\" in args:\n    o=args[args.index(\"-o\")+1]\n    sys.stdout.buffer.write(out) if o==\"-\" else open(o,\"wb\").write(out)\n  else:\n    open(p,\"wb\").write(out)\n' \"$@\"\nfi\nexit 0\n".to_owned();
+    let quoted_exe = crate::nitro_ui::shell_single_quote(xdev_bin);
+    let plutil_sh = format!("#!/bin/sh\nexec {quoted_exe} __nitro-shim plutil \"$@\"\n");
     let codesign_sh = "#!/bin/sh\nexit 0\n".to_owned();
     let ditto_sh = "#!/bin/sh\nif [ \"$#\" -ge 2 ]; then\n  src=\"$1\"; dst=\"$2\"\n  mkdir -p \"$(dirname \"$dst\")\"\n  cp -a \"$src\" \"$dst\"\nfi\n".to_owned();
     let ld_sh = format!("#!/bin/sh\nexec \"{lld_path}\" \"$@\"\n");
@@ -2790,7 +2791,9 @@ mod tests {
             .unwrap();
         assert!(shims.shim_dir.join("xcrun").is_file());
         assert!(shims.shim_dir.join("xcodebuild").is_file());
-        assert!(shims.shim_dir.join("plutil").is_file());
+        let plutil = fs::read_to_string(shims.shim_dir.join("plutil")).unwrap();
+        assert!(plutil.contains("__nitro-shim plutil"));
+        assert!(!plutil.contains("python"));
 
         let xcode_stub = ensure_dotnet_xcode_stub(&build_root, &probe).unwrap();
         assert!(xcode_stub.join("Contents/Info.plist").is_file());

@@ -174,6 +174,7 @@ fn resolve_shim_build_root(ctx: &NitroShimRunContext<'_>, clean_env: &EnvSnapsho
 enum PlutilFormat {
     Raw,
     Xml1,
+    Binary1,
     Json,
 }
 
@@ -181,6 +182,7 @@ impl PlutilFormat {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "raw" => Ok(Self::Raw),
+            "binary1" => Ok(Self::Binary1),
             "xml1" => Ok(Self::Xml1),
             "json" => Ok(Self::Json),
             other => Err(format!("unsupported plutil format '{other}'")),
@@ -190,6 +192,7 @@ impl PlutilFormat {
 
 struct PlutilArgs {
     extract: Option<(String, PlutilFormat)>,
+    convert: Option<PlutilFormat>,
     output: Option<PathBuf>,
     lint: bool,
     plist_path: PathBuf,
@@ -197,13 +200,28 @@ struct PlutilArgs {
 
 fn parse_plutil_args(args: &[String]) -> Result<PlutilArgs, String> {
     let mut extract = None;
+    let mut convert = None;
     let mut output = None;
     let mut lint = false;
     let mut plist_path = None;
     let mut idx = 0usize;
 
     while let Some(tok) = args.get(idx) {
+        if matches!(tok.as_str(), "-extract" | "-lint" | "-convert")
+            && (lint || extract.is_some() || convert.is_some())
+        {
+            return Err("expected one plutil action".to_owned());
+        }
         match tok.as_str() {
+            "-convert" => {
+                let fmt =
+                    PlutilFormat::parse(args.get(idx + 1).ok_or("missing conversion format")?)?;
+                if fmt == PlutilFormat::Raw {
+                    return Err("raw requires -extract".to_owned());
+                }
+                convert = Some(fmt);
+                idx += 2;
+            }
             "-extract" => {
                 let key = args
                     .get(idx + 1)
@@ -215,6 +233,9 @@ fn parse_plutil_args(args: &[String]) -> Result<PlutilArgs, String> {
                 idx += 3;
             }
             "-o" => {
+                if output.is_some() {
+                    return Err("duplicate -o".to_owned());
+                }
                 let dst = args
                     .get(idx + 1)
                     .ok_or_else(|| "missing path for plutil -o".to_owned())?;
@@ -239,12 +260,31 @@ fn parse_plutil_args(args: &[String]) -> Result<PlutilArgs, String> {
     }
 
     let plist_path = plist_path.ok_or_else(|| "missing input plist path".to_owned())?;
+    if lint && output.is_some() {
+        return Err("unexpected -o with -lint".to_owned());
+    }
     Ok(PlutilArgs {
         extract,
+        convert,
         output,
         lint,
         plist_path,
     })
+}
+
+fn read_plutil_input(path: &Path) -> Result<plist::Value, String> {
+    const PLIST_BYTES_MAX: u64 = 16 * 1024 * 1024;
+    if !path.is_file() {
+        return Err("expected regular input file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(PLIST_BYTES_MAX + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > PLIST_BYTES_MAX {
+        return Err("plist exceeds size limit".to_owned());
+    }
+    plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())
 }
 
 fn run_plutil_shim(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
@@ -259,28 +299,32 @@ fn run_plutil_shim(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         drop(writeln!(stderr, "plutil: refusing symlink input plist"));
         return 1;
     }
-    let root = match plist::Value::from_file(&parsed.plist_path) {
+    let root = match read_plutil_input(&parsed.plist_path) {
         Ok(val) => val,
         Err(err) => {
             drop(writeln!(stderr, "plutil: failed reading plist: {err}"));
             return 1;
         }
     };
-    let Some((keypath, fmt)) = parsed.extract.as_ref() else {
-        if parsed.lint {
-            return 0;
-        }
-        drop(writeln!(stderr, "plutil: missing -extract or -lint action"));
-        return 1;
+    let mut output = parsed.output.as_deref();
+    let result = if let Some(fmt) = parsed.convert {
+        output = output.or(Some(&parsed.plist_path));
+        format_plist_value(&root, fmt)
+    } else if let Some((keypath, fmt)) = parsed.extract.as_ref() {
+        extract_plist_key(&root, keypath).and_then(|v| format_plist_value(v, *fmt))
+    } else if parsed.lint {
+        return 0;
+    } else {
+        Err("expected -extract, -convert or -lint".to_owned())
     };
-    let bytes = match extract_plist_key(&root, keypath).and_then(|v| format_plist_value(v, *fmt)) {
+    let bytes = match result {
         Ok(out) => out,
         Err(msg) => {
             drop(writeln!(stderr, "plutil: {msg}"));
             return 1;
         }
     };
-    write_plutil_output(parsed.output.as_deref(), &bytes, stdout, stderr)
+    write_plutil_output(output, &bytes, stdout, stderr)
 }
 
 fn extract_plist_key<'a>(
@@ -340,6 +384,13 @@ fn format_plist_value(value: &plist::Value, fmt: PlutilFormat) -> Result<Vec<u8>
             bytes.push(b'\n');
             Ok(bytes)
         }
+        PlutilFormat::Binary1 => {
+            let mut bytes = Vec::new();
+            value
+                .to_writer_binary(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            Ok(bytes)
+        }
         PlutilFormat::Xml1 => encode_xml_plist(value).map_err(|err| err.message().to_owned()),
     }
 }
@@ -356,7 +407,7 @@ fn write_plutil_output(
                 drop(writeln!(stderr, "plutil: refusing symlink output path"));
                 return 1;
             }
-            if let Err(err) = fs::write(path, bytes) {
+            if let Err(err) = xdev_core::overlay::StagedFile::write(path, bytes) {
                 drop(writeln!(stderr, "plutil: failed writing output: {err}"));
                 return 1;
             }
@@ -1721,6 +1772,44 @@ mod tests {
             .to_file_binary(&bin_plist)
             .unwrap();
         (xml_plist, bin_plist)
+    }
+
+    #[test]
+    fn plutil_converts_and_rejects_invalid_actions_without_damaging_input() {
+        let dir = TempDir::new().unwrap();
+        let (input, output) = write_sample_plists(dir.path());
+        let original = fs::read(&input).unwrap();
+        let run = |args: &[&str]| {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            args.push(input.display().to_string());
+            let code = run_plutil_shim(&args, &mut stdout, &mut stderr);
+            (code, stdout, stderr)
+        };
+        for bad in [
+            &["-convert", "invalid"][..],
+            &["-lint", "-convert", "json"],
+            &["-convert", "raw"],
+        ] {
+            assert_eq!(run(bad).0, 1);
+            assert_eq!(fs::read(&input).unwrap(), original);
+        }
+        assert_eq!(run(&["-lint"]).0, 0);
+        let (code, stdout, stderr) = run(&["-convert", "json", "-o", "-"]);
+        assert_eq!(code, 0, "{stderr:?}");
+        assert!(serde_json::from_slice::<serde_json::Value>(&stdout).is_ok());
+        assert_eq!(
+            run(&["-convert", "xml1", "-o", output.to_str().unwrap()]).0,
+            0
+        );
+        assert!(fs::read(output).unwrap().starts_with(b"<?xml"));
+        assert_eq!(run(&["-convert", "binary1"]).0, 0);
+        assert!(fs::read(&input).unwrap().starts_with(b"bplist"));
+        fs::write(&input, b"garbage").unwrap();
+        assert_eq!(run(&["-lint"]).0, 1);
+        assert_eq!(run(&["-convert", "xml1"]).0, 1);
+        assert_eq!(fs::read(input).unwrap(), b"garbage");
     }
 
     #[test]
