@@ -1388,6 +1388,12 @@ mod tests {
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::metadata(dir.path()).unwrap().mode() & 0o777, 0o750);
         drop(listener);
+        // A child that another test is starting holds a copy of the socket until it executes.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::os::unix::net::UnixStream::connect(&path).is_ok() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(
             serve_xdev_rpc_socket(&mut state, &options)
                 .unwrap()
