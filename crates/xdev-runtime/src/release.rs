@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
 use xdev_core::cli::XDEV_VERSION;
+use xdev_core::codesign::strip_embedded_framework_dev_files;
 use xdev_core::detect::detect_project;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::{
@@ -20,14 +21,17 @@ use xdev_core::overlay::{SafeOutputRoot, StagedFile, StagingDir, retry_interrupt
 use xdev_core::release::{
     CoverageSummary, ExportMethod, IpaPackageReport, LcovRecord, REMOTE_CACHE_BYTES_MAX,
     RedactedCacheToken, ReleaseBuildOptions, ReleaseValidationReport, RemoteCacheConfig,
-    RemoteCacheKey, RemoteCacheManifest, ShardStrategy, TestCaseSpec, TestShard, emit_lcov,
-    enforce_min_coverage, merge_lcov_reports, package_app_to_ipa, parse_lcov, plan_test_shards,
-    sha256_file_streaming, summarize_lcov, validate_release_ipa,
+    RemoteCacheKey, RemoteCacheManifest, ShardStrategy, TestCaseSpec, TestShard,
+    app_executable_name, emit_lcov, enforce_min_coverage, merge_lcov_reports, package_app_to_ipa,
+    parse_lcov, plan_test_shards, sha256_file_streaming, summarize_lcov, validate_release_ipa,
 };
 
 use crate::bare_rn::run_linux_bare_rn_build;
 use crate::build_common::{
     copy_app_bundle_to, format_duration_compact, resolve_build_root, resolve_shared_cache_dir,
+};
+use crate::debug_symbols::{
+    DebugSymbolsReport, SymbolTools, UnstrippedBinary, separate_debug_symbols,
 };
 use crate::expo_build::run_linux_expo_build;
 use crate::nitro_ui::run_linux_nitro_ui_build;
@@ -100,6 +104,9 @@ pub struct ReleaseBuildReport {
     pub uploaded: bool,
     /// Detailed offline `.ipa` validation report, when run.
     pub validation: Option<ReleaseValidationReport>,
+    /// `.dSYM` bundles written beside the `.ipa`, when `xdev` built a `Release` app itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug_symbols: Option<DebugSymbolsReport>,
 }
 
 /// Executes `xdev build`: compiles or consumes `--app-bundle`, embeds `--profile`, packages `.ipa`,
@@ -126,9 +133,12 @@ pub fn run_release_build(
     let build_dur = t_build.elapsed();
 
     let t_archive = Instant::now();
-    let (bundle_to_pack, _stage_guard) = prepare_bundle_with_profile(
+    // An app passed with --app-bundle is packaged exactly as given.
+    let slim = options.app_bundle.is_none() && options.configuration == BuildConfiguration::Release;
+    let (bundle_to_pack, _stage_guard) = stage_bundle(
         &built_app,
         options.provisioning_profile.as_deref(),
+        slim,
         &build_root,
     )?;
 
@@ -139,6 +149,11 @@ pub fn run_release_build(
             .assert_contained(&Path::new("release").join(format!("{app_name}.ipa")))?
     };
     xdev_core::overlay::artifact_destination(&built_app, &ipa_path)?;
+    let debug_symbols = if slim {
+        Some(slim_release_bundle(&bundle_to_pack, &ipa_path, probe, env)?)
+    } else {
+        None
+    };
     let (pkg, validation) = package_release(&bundle_to_pack, &ipa_path, options)?;
     let archive_dur = t_archive.elapsed();
 
@@ -151,23 +166,7 @@ pub fn run_release_build(
     }
 
     if options.output_format == OutputFormat::Human {
-        let total = format_duration_compact(total_started.elapsed());
-        let b_str = format_duration_compact(build_dur);
-        let a_str = format_duration_compact(archive_dur);
-        let mut err = std::io::stderr().lock();
-        if let Some(u) = upload_dur {
-            let u_str = format_duration_compact(u);
-            drop(writeln!(
-                err,
-                "Timing: build {b_str} | archive {a_str} | upload {u_str} | total {total}"
-            ));
-        } else {
-            drop(writeln!(
-                err,
-                "Timing: build {b_str} | archive {a_str} | total {total}"
-            ));
-        }
-        drop(err.flush());
+        print_timing(build_dur, archive_dur, upload_dur, total_started.elapsed());
     }
 
     let resolved_bundle_id = validation
@@ -187,6 +186,54 @@ pub fn run_release_build(
         validated: validation.is_some(),
         uploaded: options.upload,
         validation,
+        debug_symbols,
+    })
+}
+
+fn print_timing(build: Duration, archive: Duration, upload: Option<Duration>, total: Duration) {
+    let upload = upload.map_or_else(String::new, |upload| {
+        format!(" | upload {}", format_duration_compact(upload))
+    });
+    let mut err = std::io::stderr().lock();
+    drop(writeln!(
+        err,
+        "Timing: build {} | archive {}{upload} | total {}",
+        format_duration_compact(build),
+        format_duration_compact(archive),
+        format_duration_compact(total)
+    ));
+    drop(err.flush());
+}
+
+/// Removes everything from a staged app that only a developer needs: the frameworks' headers and
+/// modules, and the debug symbols, which go to `<ipa name>.dSYMs` beside the `.ipa`.
+///
+/// A problem with the symbols never stops a release. The app then keeps them, and the report says
+/// why.
+fn slim_release_bundle(
+    app: &Path,
+    ipa: &Path,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+) -> Result<DebugSymbolsReport, XdevError> {
+    strip_embedded_framework_dev_files(app)?;
+    let executable = app_executable_name(app)?;
+    let directory = ipa.with_extension("dSYMs");
+    let reason = match SymbolTools::find(probe, env) {
+        Ok(tools) => match separate_debug_symbols(app, &executable, &directory, &tools) {
+            Ok(report) => return Ok(report),
+            Err(err) => err.message().to_owned(),
+        },
+        Err(tool) => format!("{tool} was not found"),
+    };
+    Ok(DebugSymbolsReport {
+        directory,
+        bundles: Vec::new(),
+        bytes_removed: 0,
+        unstripped: vec![UnstrippedBinary {
+            binary: executable,
+            reason,
+        }],
     })
 }
 
@@ -268,6 +315,7 @@ fn plan_dry_run_release_build(
         validated: false,
         uploaded: false,
         validation: None,
+        debug_symbols: None,
     })
 }
 
@@ -399,14 +447,33 @@ fn run_ecosystem_release_build(
     Ok((rep.app_name, rep.bundle_identifier, rep.artifact_path))
 }
 
-fn prepare_bundle_with_profile(
+/// Copies the app into a private directory when it is about to change, and embeds the profile.
+fn stage_bundle(
     src_app: &Path,
     profile_opt: Option<&Path>,
+    always_copy: bool,
     build_root: &Path,
 ) -> Result<(PathBuf, Option<StagingDir>), XdevError> {
-    let Some(profile_path) = profile_opt else {
+    let profile = profile_opt.map(read_profile).transpose()?;
+    if profile.is_none() && !always_copy {
         return Ok((src_app.to_path_buf(), None));
-    };
+    }
+    let build = SafeOutputRoot::open_or_create(build_root)?;
+    let stage = StagingDir::create(build.path())?;
+    let safe_stage = SafeOutputRoot::open_or_create(stage.path())?;
+    let app_name = src_app.file_name().map_or_else(
+        || "App.app".to_owned(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    let staged_app = safe_stage.path().join(&app_name);
+    copy_app_bundle_to(src_app, &staged_app)?;
+    if let Some(bytes) = profile {
+        safe_stage.write_if_changed(&staged_app.join("embedded.mobileprovision"), &bytes)?;
+    }
+    Ok((staged_app, Some(stage)))
+}
+
+fn read_profile(profile_path: &Path) -> Result<Vec<u8>, XdevError> {
     if !profile_path.is_file() {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
@@ -423,15 +490,6 @@ fn prepare_bundle_with_profile(
             ),
         ));
     }
-    let build = SafeOutputRoot::open_or_create(build_root)?;
-    let stage = StagingDir::create(build.path())?;
-    let safe_stage = SafeOutputRoot::open_or_create(stage.path())?;
-    let app_name = src_app.file_name().map_or_else(
-        || "App.app".to_owned(),
-        |s| s.to_string_lossy().into_owned(),
-    );
-    let staged_app = safe_stage.path().join(&app_name);
-    copy_app_bundle_to(src_app, &staged_app)?;
     let mut profile_bytes = Vec::new();
     File::open(profile_path)
         .and_then(|file| {
@@ -445,8 +503,7 @@ fn prepare_bundle_with_profile(
             "provisioning profile changed during staging",
         ));
     }
-    safe_stage.write_if_changed(&staged_app.join("embedded.mobileprovision"), &profile_bytes)?;
-    Ok((staged_app, Some(stage)))
+    Ok(profile_bytes)
 }
 
 /// Resolves the `xtoolbox` executable from `XTOOLBOX_BIN`, `PATH`, or `HOME` standard locations.
@@ -1572,7 +1629,7 @@ mod tests {
         fs::write(&profile, b"opaque").unwrap();
         let build = dir.path().join("build");
         let _socket = std::os::unix::net::UnixListener::bind(app.join("socket")).unwrap();
-        assert!(prepare_bundle_with_profile(&app, Some(&profile), &build).is_err());
+        assert!(stage_bundle(&app, Some(&profile), false, &build).is_err());
         assert_eq!(fs::read_dir(&build).unwrap().count(), 0);
     }
 

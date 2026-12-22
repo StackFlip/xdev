@@ -235,5 +235,5 @@ live App Store Connect uploads, macOS passthrough, and hosted CI runs.
   - Ahead-of-time Hermes `.hbc` bytecode compilation (`hermesc -emit-binary -O`) in `Release` builds instead of raw minified JavaScript text.
   - End-to-end App Store distribution signing (`xtoolbox sign`) plus automated Apple certificate and `.mobileprovision` provisioning profile management (removing manual `--profile <file.mobileprovision>` flags).
   - Full Linux asset-catalog (`Assets.car`, AppIcon, and light/dark splash variants) and LaunchScreen compilation parity.
-  - Release binary symbol stripping, separate `.dSYM` bundle generation, and App Store binary metadata parity.
+  - App Store binary metadata parity. (Symbol stripping and `.dSYM` bundles for `Release` builds are done.)
   - Native `xtoolbox upload` (Stage 2.3) App Store Connect and TestFlight submission directly over Apple's REST Build Uploads API (without Java `iTMSTransporter` or `AppStoreInfo.plist`), plus optional remote/local build-number increment and `expo-updates` channel wiring.

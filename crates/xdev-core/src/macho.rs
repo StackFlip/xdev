@@ -21,6 +21,8 @@ pub const CPU_TYPE_ARM64: u32 = 0x0100_000c;
 const LC_SYMTAB: u32 = 0x0000_0002;
 const LC_LOAD_DYLIB: u32 = 0x0000_000c;
 const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
+const LC_SEGMENT_64: u32 = 0x0000_0019;
+const LC_UUID: u32 = 0x0000_001b;
 const LC_CODE_SIGNATURE: u32 = 0x0000_001d;
 const LC_RPATH: u32 = 0x8000_001c;
 const LC_REEXPORT_DYLIB: u32 = 0x8000_001f;
@@ -55,6 +57,13 @@ pub struct MachOInspection {
     pub sdk_version: Option<String>,
     /// True when `LC_CODE_SIGNATURE` is present with non-zero signature payload size.
     pub has_code_signature: bool,
+    /// `LC_UUID` as uppercase hexadecimal digits, the value that pairs a binary with its `.dSYM`.
+    #[serde(skip)]
+    pub uuid: Option<String>,
+    /// True when a non-empty `__debug_info` section is present, which only a `.dSYM` with source
+    /// lines has.
+    #[serde(skip)]
+    pub has_debug_info: bool,
     /// Dynamic libraries required by `LC_LOAD_DYLIB` and `LC_REEXPORT_DYLIB`.
     pub required_dylibs: Vec<String>,
     /// Weakly linked dynamic libraries (`LC_LOAD_WEAK_DYLIB`).
@@ -229,6 +238,20 @@ pub fn verify_app_rpath_for_cpu(
 }
 
 type BundleBinaries = (Vec<(String, PathBuf)>, Option<PathBuf>);
+
+/// Lists the app executable and every binary embedded in `<app_bundle>/Frameworks/`, each with its
+/// path relative to the bundle. The executable is always first.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `executable_name` is not a plain filename, is missing, or the
+/// frameworks directory cannot be read.
+pub fn app_binaries(
+    app_bundle_dir: &Path,
+    executable_name: &str,
+) -> Result<Vec<(String, PathBuf)>, XdevError> {
+    bundle_binaries(app_bundle_dir, executable_name).map(|(binaries, _)| binaries)
+}
 
 fn bundle_binaries(
     app_bundle_dir: &Path,
@@ -634,6 +657,8 @@ fn parse_load_commands(
                     inspection.has_code_signature = true;
                 }
             }
+            LC_UUID => inspection.uuid = cmd_slice.get(8..24).map(hex_upper),
+            LC_SEGMENT_64 if segment_has_debug_info(cmd_slice) => inspection.has_debug_info = true,
             LC_BUILD_VERSION if cmd_slice.len() >= 12 => {
                 parse_build_version_command(cmd_slice, inspection)?;
             }
@@ -650,6 +675,35 @@ fn parse_load_commands(
         cursor = cursor.saturating_add(cmdsize);
     }
     Ok(())
+}
+
+fn hex_upper(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    bytes
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .filter_map(|digit| DIGITS.get(usize::from(digit)))
+        .map(|digit| char::from(*digit))
+        .collect()
+}
+
+/// Reports whether an `LC_SEGMENT_64` command lists a `__debug_info` section with content.
+fn segment_has_debug_info(cmd_slice: &[u8]) -> bool {
+    const SEGMENT_HEADER_BYTES: usize = 72;
+    const SECTION_BYTES: usize = 80;
+    let Some(sections) = cmd_slice.get(SEGMENT_HEADER_BYTES..) else {
+        return false;
+    };
+    sections
+        .as_chunks::<SECTION_BYTES>()
+        .0
+        .iter()
+        .any(|section| {
+            section.starts_with(b"__debug_info\0")
+                && section
+                    .get(40..48)
+                    .is_some_and(|size| size.iter().any(|byte| *byte != 0))
+        })
 }
 
 fn format_macho_packed_version(word: u32) -> String {
@@ -1339,5 +1393,39 @@ mod tests {
         )
         .unwrap();
         assert!(!is_static_archive_binary(&fat_macho).unwrap());
+    }
+
+    #[test]
+    fn reads_the_uuid_and_whether_a_binary_has_source_lines() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("Demo");
+        let write = |debug_info_bytes: u8| {
+            let mut commands = [LC_UUID, 24].map(u32::to_le_bytes).concat();
+            commands.extend(0xA0..=0xAFu8);
+            let mut segment = [LC_SEGMENT_64, 152].map(u32::to_le_bytes).concat();
+            segment.resize(152, 0);
+            segment[72..84].copy_from_slice(b"__debug_info");
+            segment[72 + 40] = debug_info_bytes;
+            commands.extend(segment);
+            let size = u32::try_from(commands.len()).unwrap();
+            let mut bytes = [MH_MAGIC_64, CPU_TYPE_ARM64, 0, 2, 2, size, 0, 0]
+                .map(u32::to_le_bytes)
+                .concat();
+            bytes.extend(commands);
+            fs::write(&path, bytes).unwrap();
+            inspect_macho_file(&path, false).unwrap()
+        };
+        let with_lines = write(1);
+        assert_eq!(
+            with_lines.uuid.as_deref(),
+            Some("A0A1A2A3A4A5A6A7A8A9AAABACADAEAF")
+        );
+        assert!(with_lines.has_debug_info);
+        assert!(!write(0).has_debug_info);
+
+        let plain = build_synthetic_macho(&[], &[], &[]);
+        fs::write(&path, plain).unwrap();
+        let plain = inspect_macho_file(&path, false).unwrap();
+        assert_eq!((plain.uuid, plain.has_debug_info), (None, false));
     }
 }

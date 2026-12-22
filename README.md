@@ -50,6 +50,21 @@ xdev build --release        # Package and validate a release .ipa (hands off to 
 
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
+### Release builds and debug symbols
+
+On Linux, `xdev build --release` strips the app it builds and writes the debug symbols to
+`<name>.dSYMs` beside the `.ipa`. This also removes the headers and Swift modules of embedded
+frameworks. Large React Native apps become about half as big. Keep the folder with the `.ipa`:
+the names and source lines in its crash reports can only be read with the symbols of the same build.
+
+```sh
+xdev build --release --output dist/MyApp-1.2.ipa   # also writes dist/MyApp-1.2.dSYMs/
+xtoolbox symbolicate crash.ips --binary dist/MyApp-1.2.dSYMs
+```
+
+Prebuilt frameworks such as React Native come without object files, so their symbols contain
+function names but no source lines. An app passed with `--app-bundle` is packaged unchanged.
+
 ### Linux build outputs and cache retention
 
 Use `xdev run:ios --simulator --arch x86_64 --no-install --build-dir <dir>` to select

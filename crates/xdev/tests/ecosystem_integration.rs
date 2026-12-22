@@ -1055,6 +1055,12 @@ PLIST
         let app = Path::new(report["app_bundle_path"].as_str().unwrap());
         assert!(!app.join("embedded.mobileprovision").exists());
         assert!(!dir.join("xtool/Tide.app/embedded.mobileprovision").exists());
+        // The placeholder executable has no UUID, so its symbols stay and the report says why.
+        let symbols = &report["debug_symbols"];
+        assert_eq!(symbols["bundles"], serde_json::json!([]));
+        assert_eq!(symbols["unstripped"][0]["binary"], "Tide");
+        assert!(symbols["unstripped"][0]["reason"].is_string());
+        assert!(!ipa.with_extension("dSYMs").exists());
     }
 
     #[cfg(target_os = "linux")]

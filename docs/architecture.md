@@ -113,6 +113,11 @@ and `LC_BUILD_VERSION` / `LC_RPATH` consistency.
   `flate2` deflate with path-traversal containment and atomic rename, validates `Info.plist`,
   provisioning, entitlements (`get-task-allow`), and Mach-O `@rpath` gates offline, and hands
   off `--upload` directly to `xtoolbox upload`.
+- For an app that `xdev` built itself in `Release`, `debug_symbols.rs` works on a staged copy of the
+  bundle: `dsymutil` writes one `.dSYM` per binary to `<ipa name>.dSYMs`, then `llvm-objcopy` strips
+  the binary (frameworks keep their exported names). A binary is only stripped once its `.dSYM` has
+  the same `LC_UUID`. Signed binaries are left alone, and a missing tool or failure leaves the
+  symbols in the app with a note instead of failing the release.
 - `xdev test` sharding partitions test suites disjointly across multiple devices and merges
   `LCOV` reports against `--min-coverage`.
 - `xdev cache` (`RemoteBinaryCacheClient`) transfers `.tar.gz` artifacts over `ureq` with
