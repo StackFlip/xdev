@@ -757,7 +757,9 @@ fn dev_shim_device_hint_from_run_ios(options: &RunIosOptions) -> String {
     }
     match &options.device {
         DeviceSelector::Named(name) => name.clone(),
-        DeviceSelector::Auto | DeviceSelector::GenericBuildOnly => "auto".to_owned(),
+        DeviceSelector::Auto | DeviceSelector::Ask | DeviceSelector::GenericBuildOnly => {
+            "auto".to_owned()
+        }
     }
 }
 

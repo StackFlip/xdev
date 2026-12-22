@@ -48,6 +48,9 @@ xdev test                   # Run XCTest / XCUITest suites on a simulator
 xdev build --release        # Package and validate a release .ipa (hands off to xtoolbox upload)
 ```
 
+`xdev run:ios` picks a booted or available simulator. Add `-d` to choose from a list of simulators and
+connected devices, or `-d <name|udid>` to name one.
+
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
 ### Release builds and debug symbols

@@ -93,8 +93,11 @@ pub enum BuildConfiguration {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum DeviceSelector {
-    /// Automatically pick a connected device (or prompt when interactive).
+    /// Pick a simulator, or else a connected device, without asking.
     Auto,
+    /// `--device` without a value: let the user choose, or act as [`Self::Auto`] when nobody can
+    /// answer.
+    Ask,
     /// Build without targeting a concrete device (`--device generic`).
     GenericBuildOnly,
     /// Target a named or UDID-identified device or simulator.

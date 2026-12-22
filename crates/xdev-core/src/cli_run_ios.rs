@@ -135,7 +135,7 @@ fn apply_run_ios_value_flag(
                 };
                 Ok(2)
             } else {
-                options.device = DeviceSelector::Auto;
+                options.device = DeviceSelector::Ask;
                 Ok(1)
             }
         }

@@ -341,7 +341,9 @@ pub fn resolve_linux_build_target_with_stderr(
         DeviceSelector::Named(name) => {
             resolve_named_device_target(options, name, should_install, env, stderr)
         }
-        DeviceSelector::Auto => resolve_auto_device_target(options, should_install, env, stderr),
+        DeviceSelector::Auto | DeviceSelector::Ask => {
+            resolve_auto_device_target(options, should_install, env, stderr)
+        }
     }
 }
 
@@ -2001,7 +2003,7 @@ pub fn run_xtool_dev_run(
             args.push("--udid");
             args.push(&udid_buf);
         }
-        DeviceSelector::Auto => {}
+        DeviceSelector::Auto | DeviceSelector::Ask => {}
         DeviceSelector::GenericBuildOnly => return Ok(()),
     }
 
@@ -2103,7 +2105,7 @@ pub fn run_xtool_install(
             args.push("--udid");
             args.push(&udid_buf);
         }
-        DeviceSelector::Auto => {}
+        DeviceSelector::Auto | DeviceSelector::Ask => {}
         DeviceSelector::GenericBuildOnly => return Ok(()),
     }
     args.push(&art_str);
@@ -2121,7 +2123,7 @@ fn build_xtool_launch_args(
             args.push("--udid".to_owned());
             args.push(udid.clone());
         }
-        DeviceSelector::Auto => {}
+        DeviceSelector::Auto | DeviceSelector::Ask => {}
         DeviceSelector::GenericBuildOnly => return None,
     }
     if !extra_args.is_empty() {

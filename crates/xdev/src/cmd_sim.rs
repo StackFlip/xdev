@@ -255,7 +255,7 @@ pub(crate) fn try_install_prebuilt_to_simulator(
                 Err(err) => return Some(emit_error(&err, options.output_format, stdout, stderr)),
             }
         }
-        DeviceSelector::Auto => {
+        DeviceSelector::Auto | DeviceSelector::Ask => {
             resolve_prebuilt_auto_target(binary_path, options, host, env, stderr)?
         }
     };

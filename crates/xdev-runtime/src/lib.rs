@@ -13,6 +13,7 @@ pub mod darwin_tools;
 pub mod debug;
 pub mod debug_symbols;
 pub mod dev_client;
+pub mod device_picker;
 pub mod ecosystem;
 pub mod expo_build;
 pub mod expo_resources;
