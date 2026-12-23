@@ -154,6 +154,7 @@ fn collect_env_snapshot() -> EnvSnapshot {
         xtoolbox_darwin_sdk: std::env::var_os("XTOOLBOX_DARWIN_SDK").map(PathBuf::from),
         xtoolbox_cache_dir: std::env::var_os("XTOOLBOX_CACHE_DIR").map(PathBuf::from),
         xtoolbox_simctl: std::env::var_os("XTOOLBOX_SIMCTL").map(PathBuf::from),
+        xsim_allow_host_ports: std::env::var("XSIM_ALLOW_HOST_PORTS").ok(),
         xdg_data_home: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
         usbmuxd_socket_address: std::env::var("USBMUXD_SOCKET_ADDRESS").ok(),

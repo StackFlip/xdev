@@ -290,9 +290,9 @@ fn dispatch_control_or_unknown(
         "metro.status" => to_rpc_json(state.metro.snapshot()),
         "metro.reload" => handle_metro_reload(state),
         "devices.list" => handle_devices_list(state),
-        "sim.list" => run_simctl_json(&state.probe, &["list", "devices", "--json"]),
-        "sim.boot" => handle_sim_boot(&state.probe, params),
-        "sim.shutdown" => handle_sim_shutdown(&state.probe, params),
+        "sim.list" => run_simctl_json(state, &["list", "devices", "--json"]),
+        "sim.boot" => handle_sim_boot(state, params),
+        "sim.shutdown" => handle_sim_shutdown(state, params),
         "build.release" => handle_build_release(state, params),
         "test.shard" => handle_test_shard(params),
         "cache.status" => handle_cache_status(state, params),
@@ -479,7 +479,7 @@ fn handle_devices_list(state: &XdevRpcState) -> Result<serde_json::Value, (&'sta
 }
 
 fn handle_sim_boot(
-    probe: &ToolchainProbe,
+    state: &XdevRpcState,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (&'static str, String)> {
     let device = require_safe_device_param(params)?;
@@ -488,16 +488,16 @@ fn handle_sim_boot(
     if fresh {
         args.push("--fresh");
     }
-    let _ = run_simctl_checked(probe, &args)?;
+    let _ = run_simctl_checked(state, &args)?;
     Ok(serde_json::json!({ "device": device, "fresh": fresh, "booted": true }))
 }
 
 fn handle_sim_shutdown(
-    probe: &ToolchainProbe,
+    state: &XdevRpcState,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, (&'static str, String)> {
     let device = require_safe_device_param(params)?;
-    let _ = run_simctl_checked(probe, &["shutdown", device])?;
+    let _ = run_simctl_checked(state, &["shutdown", device])?;
     Ok(serde_json::json!({ "device": device, "shutdown": true }))
 }
 
@@ -616,10 +616,10 @@ fn handle_cache_status(
 }
 
 fn run_simctl_json(
-    probe: &ToolchainProbe,
+    state: &XdevRpcState,
     args: &[&str],
 ) -> Result<serde_json::Value, (&'static str, String)> {
-    let stdout = run_simctl_checked(probe, args)?;
+    let stdout = run_simctl_checked(state, args)?;
     serde_json::from_slice(&stdout).map_err(|err| {
         (
             "internal_error",
@@ -629,10 +629,10 @@ fn run_simctl_json(
 }
 
 fn run_simctl_checked(
-    probe: &ToolchainProbe,
+    state: &XdevRpcState,
     args: &[&str],
 ) -> Result<Vec<u8>, (&'static str, String)> {
-    let simctl_bin = probe.simctl_bin.as_deref().ok_or_else(|| {
+    let simctl_bin = state.probe.simctl_bin.as_deref().ok_or_else(|| {
         (
             "internal_error",
             "simctl not found via XTOOLBOX_SIMCTL, xtoolbox, or PATH".to_owned(),
@@ -640,9 +640,10 @@ fn run_simctl_checked(
     })?;
     let env = EnvSnapshot {
         xtoolbox_simctl: Some(simctl_bin.to_owned()),
+        xsim_allow_host_ports: state.env.xsim_allow_host_ports.clone(),
         ..EnvSnapshot::default()
     };
-    SimctlBackend::discover(probe.host, &env)
+    SimctlBackend::discover(state.probe.host, &env)
         .and_then(|backend| backend.rpc_command(args))
         .map(String::into_bytes)
         .map_err(|err| ("internal_error", err.to_string()))

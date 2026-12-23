@@ -524,7 +524,7 @@ fn run_xcrun_simctl_shim(
     let rest = args.get(1..).unwrap_or_default();
     match subcmd.as_str() {
         "list" => run_simctl_list(args, ctx, clean_env, stdout, stderr),
-        "boot" => run_simctl_boot(rest, clean_env, stdout, stderr),
+        "boot" => run_simctl_boot(rest, ctx, clean_env, stdout, stderr),
         "bootstatus" => run_simctl_bootstatus(rest, clean_env, stdout, stderr),
         "install" => run_simctl_install(rest, ctx, clean_env, stdout, stderr),
         "get_app_container" => run_simctl_get_app_container(rest, ctx, clean_env, stdout, stderr),
@@ -855,6 +855,7 @@ fn has_available_iphone(stdout: &[u8]) -> bool {
 
 fn run_simctl_boot(
     rest: &[String],
+    ctx: &NitroShimRunContext<'_>,
     clean_env: &EnvSnapshot,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -865,13 +866,16 @@ fn run_simctl_boot(
     {
         return 0;
     }
-    let Ok(backend) = SimctlBackend::discover(HostPlatform::Linux, clean_env) else {
+    let Ok(mut backend) = SimctlBackend::discover(HostPlatform::Linux, clean_env) else {
         drop(writeln!(
             stderr,
             "xcrun simctl: no simulator driver available"
         ));
         return 1;
     };
+    if let Some(port) = ctx.shim_env.port {
+        backend.allow_host_port(port);
+    }
     let mut forwarded = Vec::with_capacity(rest.len() + 1);
     forwarded.push("boot".to_owned());
     forwarded.extend(rest.iter().cloned());

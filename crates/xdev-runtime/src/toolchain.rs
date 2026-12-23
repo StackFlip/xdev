@@ -61,6 +61,8 @@ pub struct EnvSnapshot {
     pub xtoolbox_cache_dir: Option<PathBuf>,
     /// Optional explicit `XTOOLBOX_SIMCTL` binary path injected by `xtoolbox xdev`.
     pub xtoolbox_simctl: Option<PathBuf>,
+    /// Optional `XSIM_ALLOW_HOST_PORTS` list of host ports that simulators may reach.
+    pub xsim_allow_host_ports: Option<String>,
     /// Optional `XDG_DATA_HOME` override.
     pub xdg_data_home: Option<PathBuf>,
     /// Optional `XDG_CACHE_HOME` override.

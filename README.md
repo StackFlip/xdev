@@ -51,6 +51,11 @@ xdev build --release        # Package and validate a release .ipa (hands off to 
 `xdev run:ios` picks a booted or available simulator. Add `-d` to choose from a list of simulators and
 connected devices, or `-d <name|udid>` to name one.
 
+Simulators on Linux cannot reach services on your computer unless a port is allowed when they boot. `xdev`
+allows the Metro port (`8081` and the one given with `--port`). If a simulator was started without `xdev`
+and an app cannot load its JavaScript, shut it down and run `xdev run:ios --simulator` again. Set
+`XSIM_ALLOW_HOST_PORTS=3000,8081` to allow more ports, such as a local API server.
+
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
 ### Release builds

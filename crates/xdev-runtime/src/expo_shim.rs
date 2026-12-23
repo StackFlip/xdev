@@ -282,7 +282,7 @@ fn run_expo_simctl(
         {
             run_list_devices(ctx, stdout, stderr)
         }
-        "boot" => run_simctl_boot(rest, ctx.env, stdout, stderr),
+        "boot" => run_simctl_boot(rest, ctx, stdout, stderr),
         "get_app_container" => run_simctl_get_app_container(rest, ctx.env, stdout, stderr),
         "openurl" => run_expo_open_url(rest, ctx.env, stdout, stderr),
         "launch" => run_expo_launch_app(rest, ctx.env, stdout, stderr),
@@ -323,10 +323,11 @@ fn forward_simctl_command(
 
 fn run_simctl_boot(
     rest: &[String],
-    env: &EnvSnapshot,
+    ctx: &ExpoShimRunContext<'_>,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
+    let env = ctx.env;
     if let Some(usb_arg) = rest
         .iter()
         .find(|arg| arg.starts_with(EXPO_USB_UDID_PREFIX))
@@ -338,13 +339,16 @@ fn run_simctl_boot(
         return check_usb_connected(&usb_devices, real_udid, stderr);
     }
 
-    let Ok(backend) = SimctlBackend::discover(HostPlatform::Linux, env) else {
+    let Ok(mut backend) = SimctlBackend::discover(HostPlatform::Linux, env) else {
         drop(writeln!(
             stderr,
             "xcrun simctl: no simulator driver available"
         ));
         return 1;
     };
+    if let Some(port) = ctx.shim_env.port {
+        backend.allow_host_port(port);
+    }
     let mut forwarded = Vec::with_capacity(rest.len() + 1);
     forwarded.push("boot".to_owned());
     forwarded.extend(rest.iter().cloned());

@@ -442,7 +442,8 @@ fn resolve_explicit_simulator_target_with_stderr(
         return Ok((target, None));
     }
 
-    let backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
+    let mut backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
+    backend.allow_host_port(options.port);
     let inventory = backend.list_inventory()?;
     let device = match resolve_sim_device_for_host(&inventory, options) {
         Ok(device) => device,
@@ -475,8 +476,9 @@ pub(crate) fn try_resolve_sim_target(
     ),
     SimTargetLookupError,
 > {
-    let backend = SimctlBackend::discover(HostPlatform::Linux, env)
+    let mut backend = SimctlBackend::discover(HostPlatform::Linux, env)
         .map_err(SimTargetLookupError::SimctlFailed)?;
+    backend.allow_host_port(options.port);
     let inventory = backend
         .list_inventory()
         .map_err(SimTargetLookupError::SimctlFailed)?;
