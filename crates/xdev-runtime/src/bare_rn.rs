@@ -63,6 +63,7 @@ use crate::expo_targets::{
     prepare_codegen_targets, prepare_rn_library_targets, propagate_swift_bridge_flags,
     release_swift_flags,
 };
+use crate::hermes::{BundleOutput, export_and_compile};
 use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
 use crate::rn_spm::{StagedRnSwiftpm, discover_rn_swiftpm_packages, stage_rn_swiftpm_workspace};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
@@ -463,19 +464,17 @@ fn build_and_record_bare_rn(
     let (rn_manifest, codegen_dir) =
         prepare_bare_rn_codegen(options, build_root, toolchain.node_bin, &rn_root)?;
     reset_generated(build_root, "main.jsbundle")?;
+    reset_generated(build_root, "main.jsbundle.map")?;
     reset_generated(build_root, "bundle-assets")?;
 
     let embed_js = should_embed_js_bundle(options, target);
     let js_bundle = build_root.path().join("main.jsbundle");
     let assets_dir = build_root.path().join("bundle-assets");
     if embed_js {
-        bundle_bare_rn_js(
-            toolchain.node_bin,
-            &options.project_dir,
-            options,
-            &js_bundle,
-            &assets_dir,
-        )?;
+        let node = toolchain.node_bin;
+        export_and_compile(options, node, &rn_root, &js_bundle, &assets_dir, |output| {
+            bundle_bare_rn_js(node, options, output)
+        })?;
     }
     timings.codegen = t_codegen.elapsed();
 
@@ -1144,11 +1143,10 @@ fn run_bare_rn_codegen(
 
 fn bundle_bare_rn_js(
     node_bin: &Path,
-    project_dir: &Path,
     options: &RunIosOptions,
-    bundle_out: &Path,
-    assets_dir: &Path,
+    output: BundleOutput<'_>,
 ) -> Result<(), XdevError> {
+    let project_dir = options.project_dir.as_path();
     let dev_flag = if options.bundler == BundlerPolicy::Skip
         || options.configuration == BuildConfiguration::Release
     {
@@ -1161,51 +1159,32 @@ fn bundle_bare_rn_js(
     } else {
         "index.ts"
     };
+    let bundle_s = output.bundle.to_string_lossy();
+    let assets_s = output.assets_dir.to_string_lossy();
+    let mut args = vec![
+        "bundle",
+        "--platform",
+        "ios",
+        "--dev",
+        dev_flag,
+        "--entry-file",
+        entry,
+        "--bundle-output",
+        &bundle_s,
+        "--assets-dest",
+        &assets_s,
+    ];
+    let bytecode_args = output.bytecode_args();
+    args.extend(bytecode_args.iter().map(String::as_str));
     let local_bin = project_dir.join("node_modules/.bin/react-native");
-    let bundle_s = bundle_out.to_string_lossy().into_owned();
-    let assets_s = assets_dir.to_string_lossy().into_owned();
     if local_bin.is_file() {
-        run_checked_cmd(
-            &local_bin,
-            &[
-                "bundle",
-                "--platform",
-                "ios",
-                "--dev",
-                dev_flag,
-                "--entry-file",
-                entry,
-                "--bundle-output",
-                &bundle_s,
-                "--assets-dest",
-                &assets_s,
-            ],
-            project_dir,
-            &[],
-        )
-    } else {
-        let cli_js = resolve_node_package_root(node_bin, project_dir, "react-native/package.json")?
-            .join("cli.js");
-        run_checked_cmd(
-            node_bin,
-            &[
-                &cli_js.to_string_lossy(),
-                "bundle",
-                "--platform",
-                "ios",
-                "--dev",
-                dev_flag,
-                "--entry-file",
-                entry,
-                "--bundle-output",
-                &bundle_s,
-                "--assets-dest",
-                &assets_s,
-            ],
-            project_dir,
-            &[],
-        )
+        return run_checked_cmd(&local_bin, &args, project_dir, &[]);
     }
+    let cli_js = resolve_node_package_root(node_bin, project_dir, "react-native/package.json")?
+        .join("cli.js");
+    let cli_js = cli_js.to_string_lossy();
+    args.insert(0, &cli_js);
+    run_checked_cmd(node_bin, &args, project_dir, &[])
 }
 
 fn fetch_bare_rn_frameworks(

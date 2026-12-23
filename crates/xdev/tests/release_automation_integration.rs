@@ -120,6 +120,7 @@ fn create_valid_app_bundle(root: &Path, name: &str) -> io::Result<PathBuf> {
 fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload() {
     let dir = TempDir::new().unwrap();
     let app_dir = create_valid_app_bundle(dir.path(), "MedMate").unwrap();
+    fs::write(app_dir.join("main.jsbundle"), "let a = 1;").unwrap();
     let profile = dir.path().join("dist.mobileprovision");
     fs::write(
         &profile,
@@ -167,6 +168,9 @@ fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload(
     assert_eq!(json["validated"], true);
     assert_eq!(json["uploaded"], true);
     assert_eq!(json["bundle_identifier"], "dev.stackflip.MedMate");
+    assert_eq!(json["javascript"], "source");
+    // A finished app is packaged as given, so there are no symbols to separate.
+    assert!(json.get("debug_symbols").is_none());
 
     let dev_client_info = inspect_dev_client_ipa(&out_ipa).unwrap();
     assert_eq!(dev_client_info.app_bundle_name, "MedMate.app");

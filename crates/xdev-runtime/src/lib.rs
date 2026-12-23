@@ -19,6 +19,7 @@ pub mod expo_build;
 pub mod expo_resources;
 pub mod expo_shim;
 pub mod expo_targets;
+pub mod hermes;
 pub mod metro;
 mod native_cache;
 pub mod nitro_shim;

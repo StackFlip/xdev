@@ -34,6 +34,7 @@ use crate::debug_symbols::{
     DebugSymbolsReport, SymbolTools, UnstrippedBinary, separate_debug_symbols,
 };
 use crate::expo_build::run_linux_expo_build;
+use crate::hermes::{is_bytecode, matching_source_map};
 use crate::nitro_ui::run_linux_nitro_ui_build;
 use crate::nitro_ui::shell_single_quote;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
@@ -107,6 +108,35 @@ pub struct ReleaseBuildReport {
     /// `.dSYM` bundles written beside the `.ipa`, when `xdev` built a `Release` app itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debug_symbols: Option<DebugSymbolsReport>,
+    /// Form of the packaged `main.jsbundle`, when the app has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub javascript: Option<JavaScriptFormat>,
+    /// Source map of the bytecode, written beside the `.dSYM` bundles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_map: Option<PathBuf>,
+}
+
+/// Form in which a packaged app carries its JavaScript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JavaScriptFormat {
+    /// Compiled ahead of time by `hermesc`.
+    HermesBytecode,
+    /// Source text that the app parses at every launch.
+    Source,
+}
+
+impl JavaScriptFormat {
+    fn of_app(app: &Path) -> Option<Self> {
+        let bundle = app.join("main.jsbundle");
+        bundle.is_file().then(|| {
+            if is_bytecode(&bundle) {
+                Self::HermesBytecode
+            } else {
+                Self::Source
+            }
+        })
+    }
 }
 
 /// Executes `xdev build`: compiles or consumes `--app-bundle`, embeds `--profile`, packages `.ipa`,
@@ -149,6 +179,11 @@ pub fn run_release_build(
             .assert_contained(&Path::new("release").join(format!("{app_name}.ipa")))?
     };
     xdev_core::overlay::artifact_destination(&built_app, &ipa_path)?;
+    let source_map = if slim {
+        keep_source_map(&build_root, &bundle_to_pack, &ipa_path)?
+    } else {
+        None
+    };
     let debug_symbols = if slim {
         Some(slim_release_bundle(&bundle_to_pack, &ipa_path, probe, env)?)
     } else {
@@ -187,6 +222,8 @@ pub fn run_release_build(
         uploaded: options.upload,
         validation,
         debug_symbols,
+        javascript: JavaScriptFormat::of_app(&bundle_to_pack),
+        source_map,
     })
 }
 
@@ -203,6 +240,23 @@ fn print_timing(build: Duration, archive: Duration, upload: Option<Duration>, to
         format_duration_compact(total)
     ));
     drop(err.flush());
+}
+
+/// Copies the source map of the packaged JavaScript next to the debug symbols.
+fn keep_source_map(
+    build_root: &Path,
+    app: &Path,
+    ipa: &Path,
+) -> Result<Option<PathBuf>, XdevError> {
+    let Some(map) = matching_source_map(build_root, app) else {
+        return Ok(None);
+    };
+    let directory = ipa.with_extension("dSYMs");
+    fs::create_dir_all(&directory).map_err(|err| XdevError::io(&directory, &err))?;
+    let dest = directory.join("main.jsbundle.map");
+    let bytes = fs::read(&map).map_err(|err| XdevError::io(&map, &err))?;
+    write_atomic_bytes(&dest, &bytes)?;
+    Ok(Some(dest))
 }
 
 /// Removes everything from a staged app that only a developer needs: the frameworks' headers and
@@ -316,6 +370,8 @@ fn plan_dry_run_release_build(
         uploaded: false,
         validation: None,
         debug_symbols: None,
+        javascript: None,
+        source_map: None,
     })
 }
 

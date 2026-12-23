@@ -49,7 +49,7 @@ use crate::build_common::{
     has_binary_info_plist, has_xcbuilddata_dir, install_and_launch_app_with_hook,
     install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
     lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
-    require_bundle, reset_generated, resolve_build_root, resolve_cache_base,
+    reset_generated, resolve_build_root, resolve_cache_base,
     resolve_default_packager_host_for_target, resolve_excluded_expo_modules,
     resolve_linux_build_target, resolve_node_package_root, resolve_shared_cache_dir,
     resolve_shared_frameworks_dir, run_checked_cmd, run_checked_cmd_with_progress,
@@ -71,6 +71,7 @@ use crate::expo_targets::{
     prepare_expo_bootstrap_targets, prepare_expo_module_targets, prepare_rn_library_targets,
     propagate_swift_bridge_flags, release_swift_flags,
 };
+use crate::hermes::{BundleOutput, export_and_compile};
 use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 
@@ -693,20 +694,22 @@ fn prepare_js_and_codegen(
     };
 
     reset_generated(build_root, "main.jsbundle")?;
+    reset_generated(build_root, "main.jsbundle.map")?;
     reset_generated(build_root, "bundle-assets")?;
     let js_bundle_path = build_root.path().join("main.jsbundle");
     let bundle_assets_dir = build_root.path().join("bundle-assets");
     if embed_js_bundle {
-        export_js_bundle_if_needed(
-            node_bin,
-            &options.project_dir,
-            expo_root,
-            js_entry_path.as_deref(),
+        export_and_compile(
             options,
+            node_bin,
+            rn_root,
             &js_bundle_path,
             &bundle_assets_dir,
+            |output| {
+                let entry = js_entry_path.as_deref();
+                export_js_bundle(node_bin, expo_root, entry, options, output)
+            },
         )?;
-        require_bundle(&js_bundle_path)?;
     }
     Ok(PreparedJsAndCodegen {
         expo_manifest,
@@ -2503,15 +2506,14 @@ fn read_expo_public_config(
     serde_json::from_slice(&out).ok()
 }
 
-fn export_js_bundle_if_needed(
+fn export_js_bundle(
     node_bin: &Path,
-    project_dir: &Path,
     expo_root: &Path,
     js_entry: Option<&Path>,
     options: &RunIosOptions,
-    bundle_out: &Path,
-    assets_dir: &Path,
+    output: BundleOutput<'_>,
 ) -> Result<(), XdevError> {
+    let project_dir = options.project_dir.as_path();
     let dev_flag = if options.bundler == BundlerPolicy::Skip
         || options.configuration == BuildConfiguration::Release
     {
@@ -2519,8 +2521,8 @@ fn export_js_bundle_if_needed(
     } else {
         "true"
     };
-    let bundle_str = bundle_out.to_string_lossy().into_owned();
-    let assets_str = assets_dir.to_string_lossy().into_owned();
+    let bundle_str = output.bundle.to_string_lossy().into_owned();
+    let assets_str = output.assets_dir.to_string_lossy().into_owned();
     let entry_str = js_entry.map(|p| p.to_string_lossy().into_owned());
     let mut sub_args = vec![
         "export:embed",
@@ -2535,6 +2537,8 @@ fn export_js_bundle_if_needed(
         "--max-workers",
         "2",
     ];
+    let bytecode_args = output.bytecode_args();
+    sub_args.extend(bytecode_args.iter().map(String::as_str));
     if let Some(entry) = entry_str.as_deref() {
         sub_args.push("--entry-file");
         sub_args.push(entry);

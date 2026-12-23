@@ -232,7 +232,6 @@ live App Store Connect uploads, macOS passthrough, and hosted CI runs.
 ## Long-Term Goals (Post-v1.0)
 
 - **Production App Store `.ipa` Parity with EAS Cloud Build on Linux:**
-  - Ahead-of-time Hermes `.hbc` bytecode compilation (`hermesc -emit-binary -O`) in `Release` builds instead of raw minified JavaScript text.
   - End-to-end App Store distribution signing (`xtoolbox sign`) plus automated Apple certificate and `.mobileprovision` provisioning profile management (removing manual `--profile <file.mobileprovision>` flags).
   - Full Linux asset-catalog (`Assets.car`, AppIcon, and light/dark splash variants) and LaunchScreen compilation parity.
   - App Store binary metadata parity. (Symbol stripping and `.dSYM` bundles for `Release` builds are done.)

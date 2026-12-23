@@ -45,8 +45,11 @@ pub(crate) fn run_build_command(
                     .debug_symbols
                     .as_ref()
                     .map_or_else(String::new, describe_debug_symbols);
+                let source_map = report.source_map.as_ref().map_or_else(String::new, |map| {
+                    format!("\nJavaScript source map -> {}", map.display())
+                });
                 format!(
-                    "release build {:?} ({}) -> {} [mode: {:?}, validated: {}, uploaded: {}]{symbols}",
+                    "release build {:?} ({}) -> {} [mode: {:?}, validated: {}, uploaded: {}]{symbols}{source_map}",
                     report.configuration,
                     report.export_method.as_str(),
                     report.ipa_path.display(),

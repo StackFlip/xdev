@@ -53,7 +53,16 @@ connected devices, or `-d <name|udid>` to name one.
 
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
-### Release builds and debug symbols
+### Release builds
+
+React Native and Expo apps are compiled to Hermes bytecode when the installed `hermesc` matches the
+app's Hermes version, so that they start without parsing JavaScript. Otherwise the bundle stays
+source text, and `--json` reports `"javascript": "source"`. The source map of the bytecode goes to
+`<name>.dSYMs/main.jsbundle.map`:
+
+```sh
+npx metro-symbolicate dist/MyApp-1.2.dSYMs/main.jsbundle.map < javascript-error.txt
+```
 
 On Linux, `xdev build --release` strips the app it builds and writes the debug symbols to
 `<name>.dSYMs` beside the `.ipa`. This also removes the headers and Swift modules of embedded
