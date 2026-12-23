@@ -183,6 +183,20 @@ pub struct BuildContext<'a> {
     pub darwin_sdk_version: Option<&'a str>,
 }
 
+/// Define that every C, Objective-C, and C++ file of a release build needs.
+///
+/// React Native's headers give its C++ classes debug members without it, which its release
+/// framework does not have.
+pub(crate) const RELEASE_DEFINE: &str = "-DNDEBUG=1";
+
+/// The same define for the headers that Swift files import, when `configuration` needs it.
+pub(crate) fn release_swift_flags(
+    configuration: BuildConfiguration,
+) -> impl Iterator<Item = String> {
+    let flags = (configuration == BuildConfiguration::Release).then_some(["-Xcc", RELEASE_DEFINE]);
+    flags.into_iter().flatten().map(str::to_owned)
+}
+
 /// Reads `<ios>/Podfile.properties.json` into string key/value switches for `autolinkWhen`.
 #[must_use]
 pub fn read_podfile_properties(project_ios_dir: Option<&Path>) -> BTreeMap<String, String> {
@@ -1286,7 +1300,7 @@ fn expo_bootstrap_c_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<Str
     let hermes_inc = hermes_headers_dir(&ctx.core_frameworks.hermes);
     let prefix = ctx.app_root.path().join("ExpoPrefix.h");
 
-    vec![
+    let mut flags = vec![
         "-include".to_owned(),
         prefix.to_string_lossy().into_owned(),
         "-ivfsoverlay".to_owned(),
@@ -1316,7 +1330,11 @@ fn expo_bootstrap_c_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<Str
             "-fmodule-map-file={}",
             ctx.header_bridge.app_delegate_modulemap_path.display()
         ),
-    ]
+    ];
+    if ctx.configuration == BuildConfiguration::Release {
+        flags.push(RELEASE_DEFINE.to_owned());
+    }
+    flags
 }
 
 fn render_expo_bootstrap_snippets(
@@ -5954,7 +5972,7 @@ fn detect_podspec_swift_v6(podspec_path: &Path) -> bool {
 
 fn base_swift_cc_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<String> {
     let derived = derived_modulemaps_dir(ctx.app_root.path(), ctx.platform_dir_suffix);
-    vec![
+    let mut flags = vec![
         "-Xcc".to_owned(),
         "-ivfsoverlay".to_owned(),
         "-Xcc".to_owned(),
@@ -5978,7 +5996,9 @@ fn base_swift_cc_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<String
         "-DRCT_NEW_ARCH_ENABLED".to_owned(),
         "-Xcc".to_owned(),
         "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
-    ]
+    ];
+    flags.extend(release_swift_flags(ctx.configuration));
+    flags
 }
 
 fn dir_contains_c_header(dir: &Path) -> bool {
@@ -6050,6 +6070,9 @@ fn base_native_c_flags(
         "-DFOLLY_USE_LIBCPP=1".to_owned(),
         "-DFOLLY_CFG_NO_COROUTINES=1".to_owned(),
     ]);
+    if ctx.configuration == BuildConfiguration::Release {
+        flags.push(RELEASE_DEFINE.to_owned());
+    }
     flags
 }
 
@@ -9305,6 +9328,31 @@ let package = Package(name: "expo-modules-core", targets: [
         ] {
             let flag = format!("-I{}", excluded.display());
             assert!(!flags.contains(&flag));
+        }
+    }
+
+    #[test]
+    fn only_release_builds_compile_native_code_without_debug_members() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let headers = h.app_root.path().join("Headers");
+        let codegen = h.app_root.path().join("Sources/ReactCodegen");
+        for configuration in [BuildConfiguration::Debug, BuildConfiguration::Release] {
+            let ctx = BuildContext {
+                configuration,
+                ..h.ctx()
+            };
+            let release = configuration == BuildConfiguration::Release;
+            let swift = base_swift_cc_flags(&ctx, &headers);
+            assert_eq!(
+                swift.ends_with(&["-Xcc".into(), RELEASE_DEFINE.into()]),
+                release
+            );
+            for flags in [
+                base_native_c_flags(&ctx, &headers, &codegen),
+                expo_bootstrap_c_flags(&ctx, &headers),
+            ] {
+                assert_eq!(flags.iter().any(|flag| flag == RELEASE_DEFINE), release);
+            }
         }
     }
 

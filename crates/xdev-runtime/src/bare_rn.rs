@@ -58,9 +58,10 @@ use crate::expo_resources::{
     stage_launch_storyboards,
 };
 use crate::expo_targets::{
-    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, append_staged_pod_resource_bundles,
-    collect_header_dirs, deduplicate_remote_package_clauses, prepare_codegen_targets,
-    prepare_rn_library_targets, propagate_swift_bridge_flags,
+    BuildContext, CoreFrameworkPaths, GeneratedTargetSet, RELEASE_DEFINE,
+    append_staged_pod_resource_bundles, collect_header_dirs, deduplicate_remote_package_clauses,
+    prepare_codegen_targets, prepare_rn_library_targets, propagate_swift_bridge_flags,
+    release_swift_flags,
 };
 use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
 use crate::rn_spm::{StagedRnSwiftpm, discover_rn_swiftpm_packages, stage_rn_swiftpm_workspace};
@@ -685,14 +686,15 @@ fn stage_bare_rn_package(
 
     let project_ios = ctx.project_dir.join("ios");
     copy_app_sources_and_objc_helper(
-        ctx.app_root,
+        ctx,
         &project_ios,
         &discovered.app_ios_src,
         &discovered.app_name,
-        ctx.header_bridge,
-        ctx.core_frameworks,
         &mut merged,
     )?;
+    merged
+        .app_swift_flags
+        .extend(release_swift_flags(ctx.configuration));
     let mut resources = stage_bare_rn_resources(
         ctx.app_root,
         discovered,
@@ -1249,14 +1251,13 @@ fn discover_bare_rn_target(
 }
 
 fn copy_app_sources_and_objc_helper(
-    app_root: &SafeOutputRoot,
+    ctx: &BuildContext<'_>,
     project_ios: &Path,
     app_ios_src: &Path,
     app_name: &str,
-    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    core_fw: &CoreFrameworkPaths,
     merged: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
+    let app_root = ctx.app_root;
     let swift_dir = app_root.path().join("Sources").join(app_name);
     let objc_name = format!("{app_name}_AppObjC");
     let objc_dir = app_root.path().join("Sources").join(&objc_name);
@@ -1298,48 +1299,43 @@ fn copy_app_sources_and_objc_helper(
         &swift_dir,
     )?);
     if objc_count > 0 {
-        emit_app_objc_helper_target(
-            app_root,
-            &swift_dir,
-            swift_count,
-            &objc_name,
-            &objc_inc,
-            header_bridge,
-            core_fw,
-            merged,
-        )?;
+        emit_app_objc_helper_target(ctx, &swift_dir, swift_count, &objc_name, &objc_inc, merged)?;
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "emits AppObjC helper target under 70 lines"
-)]
 fn emit_app_objc_helper_target(
-    app_root: &SafeOutputRoot,
+    ctx: &BuildContext<'_>,
     swift_dir: &Path,
     swift_count: usize,
     objc_name: &str,
     objc_inc: &Path,
-    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    core_fw: &CoreFrameworkPaths,
     merged: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
+    let (app_root, header_bridge) = (ctx.app_root, ctx.header_bridge);
     let mod_name = objc_name.replace('-', "_");
     app_root.write_if_changed(
         &objc_inc.join("module.modulemap"),
         format!("module {mod_name} {{\n  umbrella \".\"\n  export *\n}}\n").as_bytes(),
     )?;
-    let c_flags = vec![
+    let mut c_flags = vec![
         "-ivfsoverlay".to_owned(),
         header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
         format!("-I{}", header_bridge.react_headers_dir.display()),
-        format!("-I{}", core_fw.react_dependencies.join("Headers").display()),
+        format!(
+            "-I{}",
+            ctx.core_frameworks
+                .react_dependencies
+                .join("Headers")
+                .display()
+        ),
         format!("-I{}", header_bridge.react_forwarding_dir.display()),
         format!("-I{}", objc_inc.display()),
         "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
     ];
+    if ctx.configuration == BuildConfiguration::Release {
+        c_flags.push(RELEASE_DEFINE.to_owned());
+    }
     let mut cxx_flags = c_flags.clone();
     cxx_flags.push("-std=c++20".to_owned());
     let deps_json = serde_json::to_string(&merged.app_dependencies).unwrap_or_default();

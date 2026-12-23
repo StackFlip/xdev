@@ -69,7 +69,7 @@ use crate::expo_targets::{
     append_staged_pod_resource_bundles, collect_header_dirs, deduplicate_remote_package_clauses,
     discover_podspec_target_aliases, locate_package_root, prepare_codegen_targets,
     prepare_expo_bootstrap_targets, prepare_expo_module_targets, prepare_rn_library_targets,
-    propagate_swift_bridge_flags,
+    propagate_swift_bridge_flags, release_swift_flags,
 };
 use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
@@ -1265,6 +1265,7 @@ fn write_app_manifests(
     if configuration == BuildConfiguration::Debug {
         app_swift_flags.push("-DEXPO_CONFIGURATION_DEBUG".to_owned());
     }
+    app_swift_flags.extend(release_swift_flags(configuration));
     app_swift_flags.extend(merged.app_swift_flags);
 
     let mut linker_flags: Vec<String> = if target.is_simulator() {
