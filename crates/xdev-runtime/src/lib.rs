@@ -31,5 +31,7 @@ pub mod release;
 pub mod rn_spm;
 pub mod simctl;
 pub mod swift_sdk_compat;
+#[cfg(all(test, unix))]
+mod test_support;
 pub mod toolchain;
 pub mod usbmux;

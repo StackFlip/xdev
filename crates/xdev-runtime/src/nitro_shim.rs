@@ -1710,10 +1710,7 @@ mod tests {
     fn write_exec(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_support::make_executable(path).unwrap();
     }
 
     struct FailPipe;
