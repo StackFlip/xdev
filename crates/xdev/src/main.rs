@@ -241,7 +241,8 @@ fn main() -> ExitCode {
     };
     let host = HostPlatform::current();
     let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    // Not locked: the threads that download frameworks report their progress there too.
+    let mut stderr = io::stderr();
     let eco_ctx = cmd_ecosystem::ExecContext {
         host,
         env: &inputs.env,

@@ -1438,7 +1438,7 @@ const BUILD_POLL_SLEEP: Duration = Duration::from_millis(50);
 /// Emits a concise phase banner on `stderr` in human CLI output mode (no-op in `--json` mode).
 pub(crate) fn emit_build_phase(output_format: OutputFormat, message: &str) {
     if output_format == OutputFormat::Human {
-        let mut err = std::io::stderr().lock();
+        let mut err = std::io::stderr();
         drop(writeln!(err, "==> {message}"));
         drop(err.flush());
     }
@@ -1497,7 +1497,7 @@ impl BuildPhaseTimings {
 
     pub(crate) fn emit_if_human(&self, output_format: OutputFormat) {
         if output_format == OutputFormat::Human {
-            let mut err = std::io::stderr().lock();
+            let mut err = std::io::stderr();
             drop(writeln!(err, "{}", self.format_summary_line()));
             drop(err.flush());
         }

@@ -231,7 +231,7 @@ fn print_timing(build: Duration, archive: Duration, upload: Option<Duration>, to
     let upload = upload.map_or_else(String::new, |upload| {
         format!(" | upload {}", format_duration_compact(upload))
     });
-    let mut err = std::io::stderr().lock();
+    let mut err = std::io::stderr();
     drop(writeln!(
         err,
         "Timing: build {} | archive {}{upload} | total {}",
