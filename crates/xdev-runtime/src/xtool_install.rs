@@ -691,11 +691,15 @@ mod tests {
             )
             .unwrap();
             make_executable(&xtool).unwrap();
+            let env = EnvSnapshot {
+                usbmuxd_socket_address: Some(dir.path().join("absent.sock").display().to_string()),
+                ..EnvSnapshot::default()
+            };
             Fixture {
                 dir,
                 xtool,
                 app,
-                env: EnvSnapshot::default(),
+                env,
             }
         }
 

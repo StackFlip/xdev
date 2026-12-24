@@ -763,6 +763,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::mock_usbmuxd::env_with_ios16_device;
 
     fn test_env(dir: &Path, bin_dir: Option<&Path>) -> EnvSnapshot {
         EnvSnapshot {
@@ -1098,6 +1099,8 @@ exit 0
         );
         let env = EnvSnapshot {
             xtoolbox_xtool: Some(bin_dir.join("xtool")),
+            usbmuxd_socket_address: env_with_ios16_device(dir.path(), "00008132-IPAD")
+                .usbmuxd_socket_address,
             ..test_env(dir.path(), Some(&bin_dir))
         };
         let usb = [sample_usb("00008132-IPAD")];
@@ -1131,14 +1134,38 @@ exit 0
         assert!(go_msg.contains("automatic USB launch unavailable"));
         assert!(go_msg.contains(EXPO_GO_BUNDLE_ID));
         assert!(go_msg.contains("open exp://192.168.1.2:8081"));
-        assert!(go_msg.contains("[xdev] hint:"));
-        assert!(go_msg.contains("`uv tool install pymobiledevice3`"));
         assert!(!go_msg.contains("XTL-67Y3DWNY2B.host.exp.Exponent"));
 
         let trace = fs::read_to_string(&log_file).unwrap();
         assert!(trace.contains("launch --udid 00008132-IPAD XTL-67Y3DWNY2B.com.example.app"));
         assert!(trace.contains("launch --udid 00008132-IPAD host.exp.Exponent"));
         assert!(!trace.contains("XTL-67Y3DWNY2B.host.exp.Exponent"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_url_usb_explains_how_to_fix_an_unavailable_launch() {
+        let dir = TempDir::new().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        write_exec(&bin_dir.join("xtool"), "#!/bin/sh\necho '1.24.0'\n");
+        let env = test_env(dir.path(), Some(&bin_dir));
+        let mut hint_err = Vec::new();
+        let hint_code = open_usb_expo_target_with_devices(
+            "00008132-IPAD",
+            Some("exp://192.168.1.2:8081"),
+            Some(EXPO_GO_BUNDLE_ID),
+            &env,
+            &[sample_usb("00008132-IPAD")],
+            &mut hint_err,
+        );
+        assert_eq!(hint_code, 0);
+        let hint = String::from_utf8_lossy(&hint_err);
+        assert!(hint.contains("open exp://192.168.1.2:8081"), "{hint}");
+        assert!(
+            hint.contains("[xdev] hint: could not connect to `usbmuxd`"),
+            "{hint}"
+        );
     }
 
     #[cfg(target_os = "linux")]

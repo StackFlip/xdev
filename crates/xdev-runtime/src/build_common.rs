@@ -2335,38 +2335,13 @@ fn launch_installed_usb_app_quiet_with_id(
 /// Unsigned `.app` bundles are staged in a temporary sibling directory before `xtool install` so
 /// cached `.app` artifacts are never mutated; when `xtool install` signs inside its own staging
 /// directory without modifying the staged bundle, the signed `XTL-` prefix is derived from
-/// `xtool auth status` and forwarded to `before_launch` and `xtool launch`.
+/// `xtool auth status` and forwarded to `before_launch` and the launch. Only transient USB failures
+/// of the installation are retried; anything else fails on the first attempt, reported using the
+/// build state in `ctx`.
 ///
-/// Expected USB launch restrictions emit a clean note to stderr while unexpected `xtool launch`
-/// failures emit a warning; returns `Ok(())` once installation succeeds so the build cache and live
+/// Expected USB launch restrictions emit a clean note to stderr while unexpected launch failures
+/// emit a warning; returns `Ok(())` once installation succeeds so the build cache and live
 /// dev server remain active.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if installation or `before_launch` fails.
-pub fn install_and_launch_app_with_hook(
-    xtool_bin: &Path,
-    artifact_path: &Path,
-    bundle_identifier: &str,
-    device: &DeviceSelector,
-    swift_path: &str,
-    launch_args: &[&str],
-    before_launch: Option<BeforeLaunchHook<'_>>,
-) -> Result<(), XdevError> {
-    let env = EnvSnapshot::default();
-    install_and_launch_app_in_context(
-        &XtoolInstallContext::new(xtool_bin, swift_path, &env),
-        artifact_path,
-        bundle_identifier,
-        device,
-        launch_args,
-        before_launch,
-    )
-}
-
-/// Same as [`install_and_launch_app_with_hook`], reporting failures using the build state in `ctx`.
-///
-/// Only transient USB failures are retried; anything else fails on the first attempt.
 ///
 /// # Errors
 ///
@@ -2944,6 +2919,7 @@ mod tests {
     use xdev_core::model::InstallPolicy;
 
     use super::*;
+    use crate::mock_usbmuxd::env_with_ios16_device;
 
     #[test]
     fn linker_note_is_only_for_human_simulator_builds() {
@@ -3397,12 +3373,15 @@ mod tests {
             fs::write(&mock_xtool, script).unwrap();
             crate::test_support::make_executable(&mock_xtool).unwrap();
 
-            install_and_launch_app_with_hook(
-                &mock_xtool,
+            install_and_launch_app_in_context(
+                &XtoolInstallContext::new(
+                    &mock_xtool,
+                    "",
+                    &env_with_ios16_device(dir.path(), "USB-1"),
+                ),
                 &app_dir,
                 "com.example.Demo",
                 &DeviceSelector::Auto,
-                "",
                 &["-NitroUIDevServerURL", "http://127.0.0.1:8081"],
                 None,
             )
@@ -3444,12 +3423,11 @@ mod tests {
             hook_ran = true;
             Ok(())
         };
-        install_and_launch_app_with_hook(
-            &mock_xtool,
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
             &app_dir,
             "com.example.Demo",
             &DeviceSelector::Auto,
-            "",
             &["-NitroUIDevServerURL", "http://127.0.0.1:8081"],
             Some(&mut hook),
         )
@@ -3465,25 +3443,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn failed_usb_launch_fallback_does_not_fail_the_install() {
+    fn failed_native_usb_launch_does_not_fail_the_install() {
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
         let xtool = dir.path().join("xtool");
-        let tool = dir.path().join("pmd3");
-        let marker = dir.path().join("pmd3.called");
-        for (path, body) in [
-            (
-                &xtool,
-                "[ \"$1\" = launch ] || exit 0\necho 'Error: debugserver' >&2\nexit 1".to_owned(),
-            ),
-            (&tool, format!(": > '{}'\nexit 1", marker.display())),
-        ] {
-            fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            crate::test_support::make_executable(path).unwrap();
-        }
+        let calls = dir.path().join("xtool.log");
+        fs::write(
+            &xtool,
+            format!("#!/bin/sh\necho \"$1\" >> '{}'\n", calls.display()),
+        )
+        .unwrap();
+        crate::test_support::make_executable(&xtool).unwrap();
         let env = EnvSnapshot {
-            xdev_pymobiledevice3: Some(tool),
+            usbmuxd_socket_address: Some(dir.path().join("absent.sock").display().to_string()),
             ..EnvSnapshot::default()
         };
         install_and_launch_app_in_context(
@@ -3495,7 +3468,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(marker.is_file());
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "install\nauth\n");
     }
 
     #[test]
@@ -3759,12 +3732,11 @@ mod tests {
             hook_bundle_id = bundle_id.map(str::to_owned);
             Ok(())
         };
-        install_and_launch_app_with_hook(
-            &mock_xtool,
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
             &app_dir,
             "com.example.Demo",
             &DeviceSelector::Auto,
-            "",
             &["--initialUrl", "http://192.168.10.210:8081"],
             Some(&mut hook),
         )
@@ -3851,12 +3823,11 @@ mod tests {
             hook_bundle_id = bundle_id.map(str::to_owned);
             Ok(())
         };
-        install_and_launch_app_with_hook(
-            &mock_xtool,
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
             &app_dir,
             "com.example.Demo",
             &DeviceSelector::Auto,
-            "",
             &["--initialUrl", "http://192.168.10.210:8081"],
             Some(&mut hook),
         )

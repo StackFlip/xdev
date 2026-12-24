@@ -2223,11 +2223,14 @@ mod tests {
         let (_, _, env, _) = simctl_exec_fixture(dir.path());
         write_exec(
             &dir.path().join("bin/xtool"),
-            "#!/bin/sh\nif [ \"$1\" = launch ]; then echo 'Error: lockdown denied' >&2; exit 1; fi\necho 'xtool 1.26.0'\n",
+            "#!/bin/sh\necho 'xtool 1.26.0'\n",
         );
         let msg = attempt_usb_xtool_launch(&env, "USB-1", "dev.nitro.app", &[]);
         assert!(msg.contains("open the app on your device"), "{msg}");
-        assert!(msg.contains("`uv tool install pymobiledevice3`"), "{msg}");
+        assert!(
+            msg.contains("[xdev] hint: could not connect to `usbmuxd`"),
+            "{msg}"
+        );
     }
 
     #[test]

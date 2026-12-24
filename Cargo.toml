@@ -130,6 +130,7 @@ redundant_feature_names = "warn"
 
 [workspace.dependencies]
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+idevice = { version = "=0.1.68", default-features = false, features = ["core_device_proxy", "dvt", "ring", "rsd", "tcp", "tunnel_tcp_stack", "usbmuxd"] }
 plist = { version = "=1.10.5", default-features = false, features = ["serde"] }
 rustix = { version = "=1.1.6", default-features = false, features = ["fs", "process", "std"] }
 semver = "=1.0.28"
@@ -138,6 +139,7 @@ serde_json = "=1.0.154"
 sha2 = "=0.10.9"
 tar = { version = "=0.4.46", default-features = false }
 tempfile = "=3.27.0"
+tokio = { version = "=1.55.0", default-features = false, features = ["net", "rt", "time"] }
 ureq = { version = "=3.4.0", default-features = false, features = ["rustls", "gzip"] }
 
 [profile.dev]

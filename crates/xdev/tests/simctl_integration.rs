@@ -1557,19 +1557,7 @@ fn negative_space_rejects_malformed_json_and_missing_driver() {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn spawn_mock_usbmuxd_listener(
-    sock_path: &Path,
-    udid: &str,
-) -> io::Result<std::thread::JoinHandle<io::Result<()>>> {
-    let listener = std::os::unix::net::UnixListener::bind(sock_path)?;
-    let udid = udid.to_owned();
-    Ok(std::thread::spawn(move || {
-        serve_usbmuxd_client(listener.accept()?.0, &udid)
-    }))
-}
-
-/// Keeps one device attached until the test process exits.
+/// Keeps one iOS 16 device, which launches apps through `xtool`, attached until the test process exits.
 #[cfg(target_os = "linux")]
 fn attach_usb_device(sock_path: &Path, udid: &'static str) -> io::Result<()> {
     let listener = std::os::unix::net::UnixListener::bind(sock_path)?;
@@ -1592,17 +1580,21 @@ fn serve_usbmuxd_client(mut stream: std::os::unix::net::UnixStream, udid: &str) 
     let mut req_body = vec![0u8; total_len.saturating_sub(4)];
     stream.read_exact(&mut req_body)?;
 
-    let xml = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-<plist version=\"1.0\"><dict><key>DeviceList</key><array><dict>\
+    let connects = String::from_utf8_lossy(&req_body).contains("<string>Connect</string>");
+    let reply = if connects {
+        "<key>Number</key><integer>0</integer>".to_owned()
+    } else {
+        format!(
+            "<key>DeviceList</key><array><dict>\
 <key>DeviceID</key><integer>1</integer>\
 <key>Properties</key><dict>\
 <key>ConnectionType</key><string>USB</string>\
 <key>ProductID</key><integer>4776</integer>\
 <key>SerialNumber</key><string>{udid}</string>\
-</dict></dict></array></dict></plist>\n"
-    );
+</dict></dict></array>"
+        )
+    };
+    let xml = format!("<plist version=\"1.0\"><dict>{reply}</dict></plist>\n");
     let frame_len = u32::try_from(16 + xml.len()).map_err(io::Error::other)?;
     let mut frame = Vec::with_capacity(16 + xml.len());
     frame.extend_from_slice(&frame_len.to_le_bytes());
@@ -1610,7 +1602,20 @@ fn serve_usbmuxd_client(mut stream: std::os::unix::net::UnixStream, udid: &str) 
     frame.extend_from_slice(&8u32.to_le_bytes());
     frame.extend_from_slice(&1u32.to_le_bytes());
     frame.extend_from_slice(xml.as_bytes());
-    stream.write_all(&frame)
+    stream.write_all(&frame)?;
+    if !connects {
+        return Ok(());
+    }
+
+    // Lockdown answers the iOS version, the only question before `xtool` takes over.
+    stream.read_exact(&mut len_buf)?;
+    let request_len = usize::try_from(u32::from_be_bytes(len_buf)).map_err(io::Error::other)?;
+    stream.read_exact(&mut vec![0u8; request_len])?;
+    let version =
+        "<plist version=\"1.0\"><dict><key>Value</key><string>16.7.2</string></dict></plist>";
+    let version_len = u32::try_from(version.len()).map_err(io::Error::other)?;
+    stream.write_all(&version_len.to_be_bytes())?;
+    stream.write_all(version.as_bytes())
 }
 
 /// Makes the simulator toolchain produce device builds without its stale bundle, with `xtool install` failing while
@@ -1682,7 +1687,7 @@ fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
     )
     .unwrap();
     let sock_path = dir.path().join("usbmuxd.sock");
-    let server = spawn_mock_usbmuxd_listener(&sock_path, "00008120-USB-DEMO").unwrap();
+    attach_usb_device(&sock_path, "00008120-USB-DEMO").unwrap();
     let usb_out = run_xdev_isolated_with_usbmuxd(
         &[
             "run:ios",
@@ -1698,7 +1703,6 @@ fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
         &sock_path,
     )
     .unwrap();
-    server.join().unwrap().unwrap();
     assert!(usb_out.status.success());
     assert_eq!(usb_out.stderr, [] as [u8; 0]);
     let usb_json: serde_json::Value = serde_json::from_slice(&usb_out.stdout).unwrap();
@@ -1706,6 +1710,7 @@ fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
     assert_eq!(usb_json["installed"], true);
     let logged = fs::read_to_string(&xtool_log).unwrap();
     assert!(logged.contains("install --udid 00008120-USB-DEMO"));
+    assert!(logged.contains("launch --udid 00008120-USB-DEMO"));
 }
 
 #[cfg(target_os = "linux")]
@@ -1725,7 +1730,7 @@ fn run_ios_binary_auto_prefers_usb_device_when_attached() {
     .unwrap();
 
     let sock_path = dir.path().join("usbmuxd-auto.sock");
-    let server = spawn_mock_usbmuxd_listener(&sock_path, "00008120-USB-AUTO").unwrap();
+    attach_usb_device(&sock_path, "00008120-USB-AUTO").unwrap();
     let out = run_xdev_isolated_with_usbmuxd(
         &["run:ios", "--binary", app.to_str().unwrap(), "--json"],
         Some(&simctl),
@@ -1734,7 +1739,6 @@ fn run_ios_binary_auto_prefers_usb_device_when_attached() {
         &sock_path,
     )
     .unwrap();
-    server.join().unwrap().unwrap();
 
     assert!(out.status.success());
     assert_eq!(out.stderr, [] as [u8; 0]);

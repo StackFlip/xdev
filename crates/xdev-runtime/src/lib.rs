@@ -15,6 +15,7 @@ pub mod debug;
 pub mod debug_symbols;
 pub mod dev_client;
 pub mod device_picker;
+mod dvt_launch;
 pub mod ecosystem;
 pub mod expo_build;
 pub mod expo_dev_launcher_autoconnect;
@@ -23,6 +24,8 @@ pub mod expo_shim;
 pub mod expo_targets;
 pub mod hermes;
 pub mod metro;
+#[cfg(test)]
+mod mock_usbmuxd;
 mod native_cache;
 pub mod nitro_shim;
 pub mod nitro_ui;
