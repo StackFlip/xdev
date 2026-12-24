@@ -29,7 +29,7 @@ const PODSPEC_STDERR_BYTES_MAX: usize = 64 * 1024;
 /// Wall-clock deadline for Ruby `.podspec` evaluation (allows binary xcframework downloads).
 const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Schema version mixed into `.xdev/podspecs.lock.json` companion hashes.
-const PODSPEC_LOCK_SCHEMA: u32 = 4;
+const PODSPEC_LOCK_SCHEMA: u32 = 5;
 
 /// Minimal Ruby `Pod::Spec` DSL stub that evaluates a `.podspec` and emits normalized JSON.
 pub const RUBY_PODSPEC_STUB: &str = r"
@@ -112,6 +112,7 @@ module Pod
       @exclude_files = []
       @public_header_files = []
       @private_header_files = []
+      @project_header_files = []
       @frameworks = []
       @libraries = []
       @compiler_flags = []
@@ -155,6 +156,8 @@ module Pod
     def _add_public_header_files(v); _add_list(:@public_header_files, 'public_header_files', v); end
     def private_header_files=(v); _set_list(:@private_header_files, 'private_header_files', v); end
     def _add_private_header_files(v); _add_list(:@private_header_files, 'private_header_files', v); end
+    def project_header_files=(v); _set_list(:@project_header_files, 'project_header_files', v); end
+    def _add_project_header_files(v); _add_list(:@project_header_files, 'project_header_files', v); end
     def frameworks=(v); _set_list(:@frameworks, 'frameworks', v); end
     def _add_frameworks(v); _add_list(:@frameworks, 'frameworks', v); end
     def framework=(v); _add_list(:@frameworks, 'frameworks', v); end
@@ -271,6 +274,7 @@ module Pod
         exclude_files: @exclude_files.uniq,
         public_header_files: @public_header_files.uniq,
         private_header_files: @private_header_files.uniq,
+        project_header_files: @project_header_files.uniq,
         frameworks: @frameworks.uniq,
         libraries: @libraries.uniq,
         compiler_flags: @compiler_flags.uniq,
@@ -472,6 +476,9 @@ pub struct PodSpec {
     /// Private header globs (`s.private_header_files`).
     #[serde(default, deserialize_with = "de_string_or_vec")]
     pub private_header_files: Vec<String>,
+    /// Project-internal header globs (`s.project_header_files`), excluded from public module headers.
+    #[serde(default, deserialize_with = "de_string_or_vec")]
+    pub project_header_files: Vec<String>,
     /// Linked Apple frameworks (`s.frameworks`).
     #[serde(default, deserialize_with = "de_string_or_vec")]
     pub frameworks: Vec<String>,
@@ -1299,6 +1306,7 @@ fn apply_declarative_assignment(
         "exclude_files" => set_or_extend(&mut spec.exclude_files, vals, additive),
         "public_header_files" => set_or_extend(&mut spec.public_header_files, vals, additive),
         "private_header_files" => set_or_extend(&mut spec.private_header_files, vals, additive),
+        "project_header_files" => set_or_extend(&mut spec.project_header_files, vals, additive),
         "frameworks" => set_or_extend(&mut spec.frameworks, vals, additive),
         "framework" | "weak_frameworks" | "weak_framework" => spec.frameworks.extend(vals),
         "libraries" => set_or_extend(&mut spec.libraries, vals, additive),
@@ -2544,6 +2552,49 @@ end
         assert_eq!(
             names(&make_tree(vec!["Demo/worklets/android"])),
             vec!["worklets", "android"]
+        );
+    }
+
+    #[test]
+    fn preserves_project_header_files_across_declarative_and_ruby() {
+        let decl = r"
+Pod::Spec.new do |s|
+  s.name = 'DeclProjHeaders'
+  s.source_files = 'ios/**/*.{h,m}'
+  s.project_header_files = 'ios/Internal.h'
+end
+";
+        let from_decl = try_parse_declarative_podspec(decl, Some("1.0.0")).unwrap();
+        assert_eq!(from_decl.project_header_files, vec!["ios/Internal.h"]);
+
+        let dir = TempDir::new().unwrap();
+        let podspec = dir.path().join("RNScreens.podspec");
+        fs::write(
+            &podspec,
+            r"
+Pod::Spec.new do |s|
+  s.name = 'RNScreens'
+  s.version = '4.16.0'
+  s.source_files = 'ios/**/*.{h,mm}'
+  s.project_header_files = 'ios/bridging/Swift-Bridging.h'
+  s.subspec 'common' do |ss|
+    ss.source_files = ['common/cpp/**/*.{cpp,h}', 'cpp/**/*.{cpp,h}']
+    ss.project_header_files = ['common/cpp/**/*.h', 'cpp/**/*.h']
+    ss.header_dir = 'rnscreens'
+  end
+end
+",
+        )
+        .unwrap();
+        let from_ruby =
+            evaluate_podspec_with_ruby(Path::new("ruby"), &podspec, Some(dir.path())).unwrap();
+        assert_eq!(
+            from_ruby.project_header_files,
+            vec!["ios/bridging/Swift-Bridging.h"]
+        );
+        assert_eq!(
+            from_ruby.subspecs[0].project_header_files,
+            vec!["common/cpp/**/*.h", "cpp/**/*.h"]
         );
     }
 }

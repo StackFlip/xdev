@@ -5441,6 +5441,37 @@ struct PodCxxTarget<'a> {
     cxx_public_headers: Option<&'a [String]>,
 }
 
+fn is_podspec_project_header(spec: &PodSpec, rel: &str) -> bool {
+    spec.project_header_files
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.project_header_files.iter()))
+        .any(|pat| matches_glob(rel, pat))
+}
+
+fn stage_podspec_header_link(
+    app_root: &SafeOutputRoot,
+    spec: &PodSpec,
+    src: &Path,
+    source_target: &Path,
+    include_dir: &Path,
+    rel: &str,
+) -> Result<Vec<PathBuf>, XdevError> {
+    if is_podspec_project_header(spec, rel) {
+        #[cfg(unix)]
+        {
+            return Ok(vec![
+                app_root.link_readonly(src, &source_target.join("native").join(rel))?,
+            ]);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (app_root, src, source_target, include_dir, rel);
+            return Ok(Vec::new());
+        }
+    }
+    link_header_with_flat_alias(app_root, src, source_target, include_dir, Path::new(rel))
+}
+
 fn write_objc_podspec_target(
     ctx: &BuildContext<'_>,
     cfg: &PodCxxTarget<'_>,
@@ -5455,12 +5486,13 @@ fn write_objc_podspec_target(
         if let Some(parent) = src.parent() {
             header_dirs.insert(parent.to_path_buf());
         }
-        expected_files.extend(link_header_with_flat_alias(
+        expected_files.extend(stage_podspec_header_link(
             ctx.app_root,
+            cfg.spec,
             &src,
             &source_target,
             &include_dir,
-            Path::new(rel),
+            rel,
         )?);
     }
     for rel in &cfg.target.sources {
@@ -5804,6 +5836,13 @@ fn write_pod_cxx_modulemap(
     skip_header_alias: bool,
 ) -> Result<Vec<PathBuf>, XdevError> {
     let mod_name = sanitize_module_ident(&cfg.target.name);
+    let public_headers: Vec<String> = cfg
+        .target
+        .headers
+        .iter()
+        .filter(|rel| !is_podspec_project_header(cfg.spec, rel))
+        .cloned()
+        .collect();
     let mut written = Vec::new();
     if let Some(pub_headers) = cfg.cxx_public_headers {
         written.push(write_cxx_public_headers_modulemap(
@@ -5823,15 +5862,15 @@ fn write_pod_cxx_modulemap(
         written.push(
             app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?,
         );
-    } else if cfg.target.name.ends_with("_ObjC") && !cfg.target.headers.is_empty() {
+    } else if cfg.target.name.ends_with("_ObjC") && !public_headers.is_empty() {
         written = write_objc_umbrella_modulemap(
             app_root,
             cfg.spec_base,
             include_dir,
             &mod_name,
-            &cfg.target.headers,
+            &public_headers,
         )?;
-        let header_rels: BTreeSet<String> = cfg.target.headers.iter().cloned().collect();
+        let header_rels: BTreeSet<String> = public_headers.iter().cloned().collect();
         if written.is_empty() {
             written = write_c_family_modulemap(
                 app_root,
@@ -5843,7 +5882,7 @@ fn write_pod_cxx_modulemap(
             )?;
         }
     } else {
-        let header_rels: BTreeSet<String> = cfg.target.headers.iter().cloned().collect();
+        let header_rels: BTreeSet<String> = public_headers.iter().cloned().collect();
         written = write_c_family_modulemap(
             app_root,
             include_dir,
@@ -5855,7 +5894,7 @@ fn write_pod_cxx_modulemap(
     }
     let alias_dst = cfg.headers_dir.join(header_alias);
     if !skip_header_alias
-        && (!alias_dst.exists() || (!cfg.target.headers.is_empty() && alias_dst.is_symlink()))
+        && (!alias_dst.exists() || (!public_headers.is_empty() && alias_dst.is_symlink()))
     {
         app_root.link_readonly(include_dir, &alias_dst)?;
     }
@@ -5875,7 +5914,7 @@ fn is_swift_bridge_header_visible(spec: &PodSpec, rel: &str) -> bool {
         .iter()
         .chain(active_subspecs(spec).flat_map(|sub| sub.private_header_files.iter()))
         .any(|pat| matches_glob(rel, pat));
-    if is_private {
+    if is_private || is_podspec_project_header(spec, rel) {
         return false;
     }
     let public_globs: Vec<&String> = spec
@@ -11443,6 +11482,67 @@ let package = Package(
             !base_swift_cc_flags(&legacy_ctx, &headers_dir)
                 .iter()
                 .any(|f| f == FLAG)
+        );
+    }
+
+    #[test]
+    fn podspec_project_header_files_stay_out_of_public_include_and_modulemap() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = h.project_dir.join("node_modules/react-native-screens");
+        let ios_dir = pkg.join("ios");
+        let bridging_dir = ios_dir.join("bridging");
+        let cpp_dir = pkg.join("common/cpp");
+        fs::create_dir_all(&bridging_dir).unwrap();
+        fs::create_dir_all(&cpp_dir).unwrap();
+        fs::write(ios_dir.join("Public.h"), "#pragma once\n").unwrap();
+        fs::write(ios_dir.join("Public.mm"), "#import \"Public.h\"\n").unwrap();
+        fs::write(bridging_dir.join("Swift-Bridging.h"), "#pragma once\n").unwrap();
+        fs::write(
+            cpp_dir.join("FrameCorrectionModes.h"),
+            "#include <cstdint>\n",
+        )
+        .unwrap();
+        let podspec = pkg.join("RNScreens.podspec.json");
+        fs::write(
+            &podspec,
+            r#"{
+  "name": "RNScreens",
+  "version": "4.16.0",
+  "source_files": "ios/**/*.{h,mm}",
+  "project_header_files": "ios/bridging/Swift-Bridging.h",
+  "subspecs": [
+    {
+      "name": "common",
+      "source_files": "common/cpp/**/*.{cpp,h}",
+      "project_header_files": "common/cpp/**/*.h",
+      "header_dir": "rnscreens"
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        let mut out = GeneratedTargetSet::default();
+        let added =
+            emit_podspec_fallback_targets(&h.ctx(), &pkg, &podspec, false, &mut out).unwrap();
+        assert_eq!(added, vec!["RNScreens"]);
+
+        let inc = h.app_root.path().join("Sources/RNScreens/include");
+        assert!(inc.join("Public.h").is_file());
+        assert!(!inc.join("Swift-Bridging.h").exists());
+        assert!(!inc.join("FrameCorrectionModes.h").exists());
+        assert!(!inc.join("common/cpp/FrameCorrectionModes.h").exists());
+        assert!(
+            h.app_root
+                .path()
+                .join("Sources/RNScreens/native/common/cpp/FrameCorrectionModes.h")
+                .is_file()
+        );
+        assert!(
+            h.app_root
+                .path()
+                .join("Headers/rnscreens/FrameCorrectionModes.h")
+                .is_file()
         );
     }
 }
