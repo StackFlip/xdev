@@ -2117,13 +2117,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn diagnose_watchman_bypass_detects_low_inotify_limit_and_unhealthy_daemon() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::TempDir::new().unwrap();
         let make_mock = |name: &str, body: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::make_executable(&path).unwrap();
             path
         };
 
@@ -2177,8 +2175,19 @@ mod tests {
             std::fs::metadata(&shim_bin).unwrap().permissions().mode() & 0o111,
             0
         );
-        let status = std::process::Command::new(&shim_bin).status().unwrap();
-        assert_eq!(status.code(), Some(1));
+        let mut status = None;
+        for _ in 0..10 {
+            match std::process::Command::new(&shim_bin).status() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => {
+                    status = Some(result.unwrap());
+                    break;
+                }
+            }
+        }
+        assert_eq!(status.unwrap().code(), Some(1));
 
         let mut plan = DevServerPlan {
             program: PathBuf::from("/usr/bin/node"),
