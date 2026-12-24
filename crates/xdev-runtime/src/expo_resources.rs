@@ -23,6 +23,7 @@ use xdev_core::plist_util::{
 };
 use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
+use crate::expo_dev_launcher_autoconnect::AUTOCONNECT_PLIST_KEY;
 use crate::toolchain::child_stderr_stdio;
 
 /// Staged app resources plus resolved `xtool.yml` icon path.
@@ -69,6 +70,8 @@ pub struct ResourceStageRequest<'a> {
     /// simulator builds backed by a live Metro server so `RCTBundleURLProvider` never falls back to
     /// an embedded `__DEV__` file bundle).
     pub embed_js_bundle: bool,
+    /// Whether the staged sources include the generated dev-launcher auto-connect subscriber.
+    pub dev_launcher_autoconnect: bool,
     /// Optional Darwin SDK version (for example `"27.0"`) stamped into `Info.plist`.
     pub sdk_version: Option<&'a str>,
 }
@@ -125,12 +128,7 @@ pub fn stage_expo_app_resources(
         &device_family,
         &mut prepared_plist,
     )?;
-    if !req.embed_js_bundle
-        && let Some(host) = req.packager_host.map(str::trim).filter(|h| !h.is_empty())
-    {
-        let url = crate::build_common::format_dev_server_http_url(host, req.metro_port);
-        inject_default_launcher_url_if_absent(&mut prepared_plist, &url)?;
-    }
+    stamp_dev_client_keys(&mut prepared_plist, req)?;
     if let Some(sdk_ver) = req.sdk_version {
         prepared_plist = stamp_ios_sdk_info_plist(&prepared_plist, sdk_ver, req.is_simulator)?;
     }
@@ -450,9 +448,10 @@ fn merge_partial_info_plist(
     Ok(has_bundle_icons)
 }
 
-fn inject_default_launcher_url_if_absent(
+fn insert_info_plist_value_if_absent(
     prepared_plist: &mut Vec<u8>,
-    url: &str,
+    key: &str,
+    value: plist::Value,
 ) -> Result<(), XdevError> {
     let Ok(mut val) = plist::from_bytes::<plist::Value>(prepared_plist) else {
         return Ok(());
@@ -460,22 +459,43 @@ fn inject_default_launcher_url_if_absent(
     let Some(dict) = val.as_dictionary_mut() else {
         return Ok(());
     };
-    if dict.contains_key("DEV_CLIENT_DEFAULT_LAUNCHER_URL") {
+    if dict.contains_key(key) {
         return Ok(());
     }
-    dict.insert(
-        "DEV_CLIENT_DEFAULT_LAUNCHER_URL".to_owned(),
-        plist::Value::String(url.to_owned()),
-    );
+    dict.insert(key.to_owned(), value);
     let mut encoded = Vec::new();
     val.to_writer_xml(&mut encoded).map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
-            format!("failed serializing Info.plist with dev launcher URL: {err}"),
+            format!("failed serializing Info.plist with {key}: {err}"),
         )
     })?;
     encoded.push(b'\n');
     *prepared_plist = encoded;
+    Ok(())
+}
+
+fn stamp_dev_client_keys(
+    prepared_plist: &mut Vec<u8>,
+    req: &ResourceStageRequest<'_>,
+) -> Result<(), XdevError> {
+    if !req.embed_js_bundle
+        && let Some(host) = req.packager_host.map(str::trim).filter(|h| !h.is_empty())
+    {
+        let url = crate::build_common::format_dev_server_http_url(host, req.metro_port);
+        insert_info_plist_value_if_absent(
+            prepared_plist,
+            "DEV_CLIENT_DEFAULT_LAUNCHER_URL",
+            plist::Value::String(url),
+        )?;
+    }
+    if req.dev_launcher_autoconnect {
+        insert_info_plist_value_if_absent(
+            prepared_plist,
+            AUTOCONNECT_PLIST_KEY,
+            plist::Value::Boolean(true),
+        )?;
+    }
     Ok(())
 }
 
@@ -1023,6 +1043,7 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
@@ -1094,9 +1115,22 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: false,
+            dev_launcher_autoconnect: false,
             sdk_version: Some("27.0"),
         };
+        let marker = || {
+            plist::from_file::<_, plist::Value>(out_root.path().join("Info.plist"))
+                .unwrap()
+                .as_dictionary()
+                .and_then(|dict| dict.get("XDEV_DEV_LAUNCHER_AUTOCONNECT"))
+                .and_then(plist::Value::as_boolean)
+        };
+        let mut autoconnect_req = usb_req.clone();
+        autoconnect_req.dev_launcher_autoconnect = true;
+        stage_expo_app_resources(&out_root, &autoconnect_req).unwrap();
+        assert_eq!(marker(), Some(true));
         stage_expo_app_resources(&out_root, &usb_req).unwrap();
+        assert_eq!(marker(), None);
         let usb_live_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(usb_live_plist.contains("<key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key>"));
         assert!(usb_live_plist.contains("<string>http://192.168.1.5:8081</string>"));
@@ -1136,6 +1170,7 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: false,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
         };
         stage_expo_app_resources(&out_root, &req).unwrap();
@@ -1186,6 +1221,7 @@ mod tests {
             packager_host: None,
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
@@ -1268,6 +1304,7 @@ mod tests {
             packager_host: None,
             is_simulator: true,
             embed_js_bundle: false,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
@@ -1386,6 +1423,7 @@ mod tests {
             packager_host: None,
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
@@ -1451,6 +1489,7 @@ mod tests {
             packager_host: None,
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();

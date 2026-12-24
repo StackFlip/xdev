@@ -65,6 +65,7 @@ use crate::codegen_cache::{
 use crate::darwin_tools::{
     build_swift_tool_path_cached, prepare_darwin_platform_overlay_for_build,
 };
+use crate::expo_dev_launcher_autoconnect::{cache_matches_autoconnect, stage_modules_provider};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, PodAliasDiscoveryContext,
@@ -476,6 +477,12 @@ fn expo_cache_matches(
     cache_matches_target(hit, build_dir, target, expected_sdk_version, true)
         && has_binary_info_plist(&hit.app_bundle_path)
         && cache_matches_live_metro_policy(&hit.app_bundle_path, embed_js, default_url.as_deref())
+        && cache_matches_autoconnect(
+            &hit.app_bundle_path,
+            build_dir,
+            options.configuration,
+            embed_js,
+        )
 }
 
 #[expect(
@@ -920,13 +927,8 @@ fn stage_all_expo_manifests(
     packager_host: Option<&str>,
     sdk_version: &str,
 ) -> Result<(), XdevError> {
-    copy_app_swift_sources(
-        app_root,
-        &options.project_dir.join("ios"),
-        app_ios_src,
-        app_name,
-        &js_stage.codegen_dir,
-    )?;
+    let dev_launcher_autoconnect =
+        copy_app_swift_sources(app_root, app_ios_src, app_name, options, target, js_stage)?;
     let expo_updates_root =
         resolve_node_package_root(node_bin, expo_root, "expo-updates/package.json").ok();
     let mut staged = stage_expo_app_resources(
@@ -947,6 +949,7 @@ fn stage_all_expo_manifests(
             packager_host,
             is_simulator: target.is_simulator(),
             embed_js_bundle: should_embed_js_bundle(options, target),
+            dev_launcher_autoconnect,
             sdk_version: Some(sdk_version),
         },
     )?;
@@ -2566,13 +2569,16 @@ fn find_app_delegate_folder(project_ios: &Path) -> Option<String> {
     None
 }
 
+/// Stages the app's Swift sources and returns whether dev-launcher auto-connect was injected.
 fn copy_app_swift_sources(
     app_root: &SafeOutputRoot,
-    project_ios: &Path,
     app_ios_src: &Path,
     app_name: &str,
-    codegen_dir: &Path,
-) -> Result<(), XdevError> {
+    options: &RunIosOptions,
+    target: LinuxBuildTarget,
+    js_stage: &PreparedJsAndCodegen,
+) -> Result<bool, XdevError> {
+    let project_ios = options.project_dir.join("ios");
     let target_dir = app_root.path().join("Sources").join(app_name);
     let entries = fs::read_dir(app_ios_src).map_err(|err| XdevError::io(app_ios_src, &err))?;
     for entry in entries {
@@ -2587,13 +2593,15 @@ fn copy_app_swift_sources(
             app_root.write_if_changed(&target_dir.join(entry.file_name()), &bytes)?;
         }
     }
-    copy_root_swift_if_needed(app_root, project_ios, app_ios_src, &target_dir)?;
-    let provider = codegen_dir.join("ExpoModulesProvider.swift");
-    if provider.is_file() {
-        let bytes = fs::read(&provider).map_err(|err| XdevError::io(&provider, &err))?;
-        app_root.write_if_changed(&target_dir.join("ExpoModulesProvider.swift"), &bytes)?;
-    }
-    Ok(())
+    copy_root_swift_if_needed(app_root, &project_ios, app_ios_src, &target_dir)?;
+    stage_modules_provider(
+        app_root,
+        &target_dir,
+        &js_stage.codegen_dir,
+        options.configuration,
+        should_embed_js_bundle(options, target),
+        &js_stage.expo_manifest,
+    )
 }
 
 fn resolve_expo_macro_plugin_flags(node_bin: &Path, expo_root: &Path) -> Vec<String> {
@@ -3441,5 +3449,177 @@ exports.findModulesAsync = async ({ appRoot }) => ({
         let entry = saved.lookup_valid("0123456789abcdef").unwrap();
         assert_eq!(entry.app_name, "Demo");
         assert!(!entry.signed);
+    }
+
+    #[cfg(unix)]
+    const DEV_CLIENT_PROVIDER: &str = "import ExpoModulesCore
+  public override func getAppDelegateSubscribers() -> [ExpoAppDelegateSubscriber.Type] {
+    return [
+      ExpoDevLauncherAppDelegateSubscriber.self
+    ]
+  }
+";
+
+    /// Project with an SDK 54 dev launcher, which ignores the default launcher URL.
+    #[cfg(unix)]
+    fn setup_sdk_54_dev_client(root: &Path) -> (RunIosOptions, PreparedJsAndCodegen) {
+        let proj = root.join("demo");
+        let launcher = proj.join("node_modules/expo-dev-launcher");
+        fs::create_dir_all(launcher.join("ios")).unwrap();
+        fs::write(launcher.join("package.json"), "{}").unwrap();
+        fs::write(
+            launcher.join("ios/EXDevLauncherController.m"),
+            "[self navigateToLauncher];",
+        )
+        .unwrap();
+        fs::create_dir_all(proj.join("ios/Demo")).unwrap();
+        fs::write(proj.join("ios/Demo/AppDelegate.swift"), "// app").unwrap();
+        let codegen_dir = root.join("build/codegen");
+        fs::create_dir_all(&codegen_dir).unwrap();
+        fs::write(
+            codegen_dir.join("ExpoModulesProvider.swift"),
+            DEV_CLIENT_PROVIDER,
+        )
+        .unwrap();
+        let expo_manifest = parse_expo_autolinking(
+            serde_json::json!({ "modules": [{
+                "packageName": "expo-dev-launcher",
+                "packageVersion": "6.0.13",
+                "pods": [{ "podName": "expo-dev-launcher", "podspecDir": launcher }]
+            }] })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let js_stage = PreparedJsAndCodegen {
+            expo_manifest,
+            rn_manifest: RnAutolinkingManifest::default(),
+            codegen_dir,
+            js_bundle_path: root.join("build/main.jsbundle"),
+            bundle_assets_dir: root.join("build/bundle-assets"),
+            js_entry_path: None,
+        };
+        (codegen_test_opts(proj), js_stage)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stages_autoconnect_for_debug_and_removes_it_for_embedded_builds() {
+        let dir = TempDir::new().unwrap();
+        let (mut opts, js_stage) = setup_sdk_54_dev_client(dir.path());
+        let app_root = SafeOutputRoot::open_or_create(&dir.path().join("build/app")).unwrap();
+        let app_src = opts.project_dir.join("ios/Demo");
+        let sources = app_root.path().join("Sources/Demo");
+        let stage = |opts: &RunIosOptions| {
+            let target = LinuxBuildTarget::DeviceArm64;
+            copy_app_swift_sources(&app_root, &app_src, "Demo", opts, target, &js_stage).unwrap()
+        };
+        let provider = || fs::read_to_string(sources.join("ExpoModulesProvider.swift")).unwrap();
+        let subscriber = sources.join("XdevDevLauncherAutoConnect.swift");
+
+        for (configuration, bundler) in [
+            (BuildConfiguration::Release, BundlerPolicy::Start),
+            (BuildConfiguration::Debug, BundlerPolicy::Skip),
+        ] {
+            opts.configuration = BuildConfiguration::Debug;
+            opts.bundler = BundlerPolicy::Start;
+            assert!(stage(&opts));
+            assert!(subscriber.is_file());
+            assert!(provider().contains("XdevDevLauncherAutoConnectSubscriber.self"));
+
+            opts.configuration = configuration;
+            opts.bundler = bundler;
+            assert!(!stage(&opts));
+            assert!(!subscriber.exists());
+            assert_eq!(provider(), DEV_CLIENT_PROVIDER);
+        }
+        // Inputs stay untouched (ADR-002).
+        assert_eq!(fs::read_dir(&app_src).unwrap().count(), 1);
+        assert_eq!(
+            fs::read_to_string(js_stage.codegen_dir.join("ExpoModulesProvider.swift")).unwrap(),
+            DEV_CLIENT_PROVIDER
+        );
+    }
+
+    /// Cached device bundle with a binary `Info.plist`, optionally carrying the auto-connect marker.
+    #[cfg(unix)]
+    fn write_cached_dev_client(build_dir: &Path, autoconnect: Option<bool>) -> CachedBuildEntry {
+        let app_bundle_path = cache_app_path(build_dir, "abc", "Demo").unwrap();
+        fs::create_dir_all(&app_bundle_path).unwrap();
+        let macho: Vec<u8> = [
+            0xfeed_facf_u32,
+            0x0100_000c,
+            0,
+            2,
+            1,
+            24,
+            0,
+            0,
+            0x32,
+            24,
+            2,
+            18 << 16,
+            26 << 16,
+            0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        fs::write(app_bundle_path.join("Demo"), macho).unwrap();
+        let mut info = Dictionary::new();
+        info.insert("CFBundleExecutable".to_owned(), "Demo".into());
+        if let Some(value) = autoconnect {
+            info.insert(
+                "XDEV_DEV_LAUNCHER_AUTOCONNECT".to_owned(),
+                Value::Boolean(value),
+            );
+        }
+        Value::Dictionary(info)
+            .to_file_binary(app_bundle_path.join("Info.plist"))
+            .unwrap();
+        CachedBuildEntry {
+            fingerprint: "abc".to_owned(),
+            app_name: "Demo".to_owned(),
+            bundle_identifier: "dev.demo".to_owned(),
+            app_bundle_path,
+            signed: false,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_dev_client_without_autoconnect_is_rebuilt_only_when_it_is_needed() {
+        let dir = TempDir::new().unwrap();
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let (mut opts, js_stage) = setup_sdk_54_dev_client(dir.path());
+        let matches = |opts: &RunIosOptions, marker: Option<bool>| {
+            let hit = write_cached_dev_client(build_root.path(), marker);
+            let target = LinuxBuildTarget::DeviceArm64;
+            expo_cache_matches(&hit, build_root.path(), opts, target, None, None)
+        };
+        // Without a codegen record there is no known dev launcher.
+        assert!(matches(&opts, None));
+
+        let record = CodegenCacheRecord::new(
+            CodegenTargetKind::Expo,
+            "stamp".to_owned(),
+            js_stage.rn_manifest,
+            Some(js_stage.expo_manifest),
+            None,
+        );
+        store_codegen_cache(&build_root, &record).unwrap();
+        assert!(!matches(&opts, None));
+        assert!(!matches(&opts, Some(false)));
+        assert!(matches(&opts, Some(true)));
+
+        opts.bundler = BundlerPolicy::Skip;
+        assert!(matches(&opts, None));
+
+        opts.bundler = BundlerPolicy::Start;
+        let controller = opts
+            .project_dir
+            .join("node_modules/expo-dev-launcher/ios/EXDevLauncherController.m");
+        fs::write(controller, "@\"DEV_CLIENT_DEFAULT_LAUNCHER_URL\"").unwrap();
+        assert!(matches(&opts, None));
     }
 }
