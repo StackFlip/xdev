@@ -2041,6 +2041,10 @@ fn collect_shared_pod_header_dirs(pkg_root: &Path) -> Result<Vec<PathBuf>, XdevE
         let base = pkg_root.join(rel);
         if base.is_dir() {
             dirs.insert(base.clone());
+            let fabric_components = base.join("react/renderer/components");
+            if fabric_components.is_dir() {
+                dirs.insert(fabric_components);
+            }
             for sub in collect_header_dirs(&base)? {
                 dirs.insert(sub);
             }
@@ -6247,6 +6251,10 @@ fn base_native_c_flags(
         format!("-I{}", headers_dir.join("SwiftInterop").display()),
         format!("-I{}", codegen_dir.display()),
     ]);
+    let codegen_components = codegen_dir.join("react/renderer/components");
+    if codegen_components.is_dir() {
+        flags.push(format!("-I{}", codegen_components.display()));
+    }
     for spec_dir in collect_codegen_spec_header_dirs(codegen_dir) {
         flags.push(format!("-I{}", spec_dir.display()));
     }
@@ -10974,5 +10982,27 @@ let package = Package(
             .extend(core_out.swift_bridge_flags);
         propagate_swift_bridge_flags(&mut merged);
         assert_expo_core_fallback_output(h.app_root.path(), &merged);
+    }
+
+    #[test]
+    fn collect_shared_pod_header_dirs_includes_fabric_components_parent() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = h.project_dir.join("node_modules/react-native-screens");
+        let comp_parent = pkg.join("common/cpp/react/renderer/components");
+        let comp_leaf = comp_parent.join("rnscreens");
+        fs::create_dir_all(&comp_leaf).unwrap();
+        fs::write(comp_leaf.join("Foo.h"), "// header\n").unwrap();
+
+        let dirs = collect_shared_pod_header_dirs(&pkg).unwrap();
+        assert!(dirs.contains(&pkg.join("common/cpp")));
+        assert!(dirs.contains(&comp_parent));
+        assert!(dirs.contains(&comp_leaf));
+
+        let codegen_dir = h.app_root.path().join("Sources/ReactCodegen");
+        let codegen_components = codegen_dir.join("react/renderer/components");
+        fs::create_dir_all(&codegen_components).unwrap();
+        let headers_dir = h.app_root.path().join("Headers");
+        let flags = base_native_c_flags(&h.ctx(), &headers_dir, &codegen_dir);
+        assert!(flags.contains(&format!("-I{}", codegen_components.display())));
     }
 }
