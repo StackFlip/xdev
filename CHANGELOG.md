@@ -1,0 +1,34 @@
+# Changelog
+
+User-facing changes for `xdev`. Each version section is published as its GitHub release notes.
+
+## 0.1.0-preview.4
+
+Upgrade everything together with `xtoolbox update`. Preview 4 of [xsim](https://github.com/StackFlip/xsim/releases/tag/v0.1.0-preview.4) isolates simulators from host networking, and this version of `xdev` is required to open the Metro port for them.
+
+### Breaking changes
+
+- **Simulators booted outside `xdev` cannot reach Metro.** If an app cannot load its JavaScript bundle, shut the simulator down and run `xdev run:ios --simulator` again so `xdev` opens the Metro port. To expose additional host services such as a local API server, set `XSIM_ALLOW_HOST_PORTS=3000,8081` before the simulator boots.
+- **`xdev run:ios -d` without a device name now opens an interactive device picker.** Previously, a bare `-d` selected a device silently. Non-interactive runs (without a terminal, or with `--json` or `--no-install`) are never prompted. Omit `-d` to target a simulator without prompting, or pass `-d <name|udid>` to name a specific device.
+- **Linux release apps no longer embed debug symbols inside the `.ipa`.** `xdev build --release` now strips the binaries it builds and writes their debug symbols to `<name>.dSYMs` beside the `.ipa` (apps passed via `--app-bundle` are packaged unchanged). Keep that folder with the release so crash reports can be symbolicated later with `xtoolbox symbolicate crash.ips --binary <name>.dSYMs`.
+- **`xtool` 2.x is now refused.** `xtool` 2.x renamed subcommands that `xdev` depends on. Install `xtool` 1.26.0 with `xtoolbox update xtool`.
+
+### Added
+
+- Apps now launch automatically on USB-connected iPhones and iPads running iOS 17.4 or newer after installation, without Python tools or `sudo`.
+- Expo and React Native release builds now compile JavaScript to Hermes bytecode when the installed `hermesc` matches the app's Hermes version, avoiding parse time on launch and keeping the source map beside the `.dSYM` bundles.
+- Support for building Expo SDK 54 and React Native 0.81 apps, including development clients.
+- Expo development clients opened manually on a device now connect to your Metro server automatically.
+
+### Changed
+
+- USB device builds now verify Apple sign-in before compiling instead of failing after the build finishes; pass `--skip-preflight` to skip the check.
+- When an install fails, `xdev` keeps the finished build in cache, prints a concise reason, and suggests how to fix it.
+- Metro now falls back to its built-in file watcher when Watchman is unhealthy or Linux allows too few file watches.
+- Large React Native release apps built on Linux are roughly half their previous size after stripping debug symbols and removing build-only framework files.
+
+### Fixed
+
+- The first simulator build no longer hangs while downloading React Native frameworks.
+- Relative project and output paths, such as `xdev build app`, now work instead of breaking codegen.
+- Release builds of Expo apps with native modules now link cleanly again.
