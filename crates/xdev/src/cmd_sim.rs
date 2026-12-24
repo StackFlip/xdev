@@ -1010,8 +1010,14 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&simctl, perms).unwrap();
 
+        let missing_usbmux = dir
+            .path()
+            .join("missing-usbmuxd.sock")
+            .display()
+            .to_string();
         let env = EnvSnapshot {
             xtoolbox_simctl: Some(simctl),
+            usbmuxd_socket_address: Some(missing_usbmux.clone()),
             ..EnvSnapshot::default()
         };
         let mut opts = RunIosOptions {
@@ -1033,8 +1039,7 @@ mod tests {
             sim_arch: None,
             output_format: OutputFormat::Human,
         };
-        let mut out = Vec::new();
-        let mut err = Vec::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = try_install_prebuilt_to_simulator(
             &app,
             &opts,
@@ -1049,7 +1054,10 @@ mod tests {
         assert!(err_s.contains("SIM-PREBUILT-1"), "{err_s}");
 
         opts.device = DeviceSelector::Auto;
-        let broken_env = EnvSnapshot::default();
+        let broken_env = EnvSnapshot {
+            usbmuxd_socket_address: Some(missing_usbmux),
+            ..EnvSnapshot::default()
+        };
         let mut warn_err = Vec::new();
         let res = try_install_prebuilt_to_simulator(
             &app,
