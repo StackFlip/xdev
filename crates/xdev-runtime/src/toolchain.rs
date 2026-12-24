@@ -33,6 +33,9 @@ pub(crate) fn child_stderr_stdio() -> Stdio {
 /// Minimum recommended `xtool` version (fixes Apple GSA 503 sign-in regressions).
 pub const MIN_XTOOL_VERSION: (u64, u64, u64) = (1, 24, 0);
 
+/// Exclusive upper major version bound (`xtool` 2.x changes CLI subcommands).
+pub const MAX_EXCLUSIVE_XTOOL_MAJOR: u64 = 2;
+
 /// Default Linux `usbmuxd` UNIX domain socket path.
 pub const DEFAULT_USBMUXD_SOCKET: &str = "/var/run/usbmuxd";
 /// Alternate Linux `usbmuxd` runtime socket path (tmpfiles/systemd setups).
@@ -854,7 +857,7 @@ fn managed_swift_driver(proxy: &Path) -> Option<PathBuf> {
     (driver.is_absolute() && executable(&driver)).then_some(driver)
 }
 
-/// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0` floor.
+/// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0, < 2.0` range.
 #[must_use]
 pub fn parse_and_check_xtool_version(raw: &str) -> (Option<String>, bool) {
     let token = raw
@@ -868,7 +871,8 @@ pub fn parse_and_check_xtool_version(raw: &str) -> (Option<String>, bool) {
         MIN_XTOOL_VERSION.1,
         MIN_XTOOL_VERSION.2,
     );
-    let ok = Version::parse(ver_str).is_ok_and(|ver| ver >= floor);
+    let ok = Version::parse(ver_str)
+        .is_ok_and(|ver| ver >= floor && ver.major < MAX_EXCLUSIVE_XTOOL_MAJOR);
     (Some(ver_str.to_owned()), ok)
 }
 
@@ -1106,10 +1110,22 @@ fn inspect_xtool(
     };
     let (ver, ok) = parse_and_check_xtool_version(&line);
     if !ok {
-        issues.push(format!(
-            "xtool version '{}' is below recommended floor 1.24.0 (needed for Apple GSA sign-in fixes)",
-            ver.as_deref().unwrap_or("unknown")
-        ));
+        let is_unsupported_major = ver
+            .as_deref()
+            .and_then(|s| Version::parse(s).ok())
+            .is_some_and(|v| v.major >= MAX_EXCLUSIVE_XTOOL_MAJOR);
+        if is_unsupported_major {
+            issues.push(format!(
+                "xtool 2.x ('{}') is not yet supported by xdev (CLI changed); \
+                 install xtool 1.x via 'xtoolbox install xtool --upstream' or 'xtoolbox rollback xtool'",
+                ver.as_deref().unwrap_or("unknown")
+            ));
+        } else {
+            issues.push(format!(
+                "xtool version '{}' is below recommended floor 1.24.0 (needed for Apple GSA sign-in fixes)",
+                ver.as_deref().unwrap_or("unknown")
+            ));
+        }
     }
     (ver, ok)
 }
@@ -1265,12 +1281,20 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
             (Some("1.24.0".to_owned()), true)
         );
         assert_eq!(
-            parse_and_check_xtool_version("xtool 1.25.2"),
-            (Some("1.25.2".to_owned()), true)
+            parse_and_check_xtool_version("xtool 1.26.0"),
+            (Some("1.26.0".to_owned()), true)
         );
         assert_eq!(
-            parse_and_check_xtool_version("xtool 1.21.0"),
-            (Some("1.21.0".to_owned()), false)
+            parse_and_check_xtool_version("xtool 1.23.9"),
+            (Some("1.23.9".to_owned()), false)
+        );
+        assert_eq!(
+            parse_and_check_xtool_version("xtool 2.0.0-beta.5"),
+            (Some("2.0.0-beta.5".to_owned()), false)
+        );
+        assert_eq!(
+            parse_and_check_xtool_version("xtool 2.0.0"),
+            (Some("2.0.0".to_owned()), false)
         );
         assert_eq!(parse_and_check_xtool_version("unknown"), (None, false));
     }
