@@ -5598,6 +5598,17 @@ fn write_pod_cxx_modulemap(
         written.push(
             app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?,
         );
+    } else if cfg.target.name.ends_with("_ObjC")
+        && cfg
+            .target
+            .name
+            .strip_suffix("_ObjC")
+            .is_some_and(|base| cfg.target.internal_dependencies.iter().any(|d| d == base))
+    {
+        let body = format!("module {mod_name} {{\n  export *\n}}\n");
+        written.push(
+            app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?,
+        );
     } else if cfg.target.name.ends_with("_ObjC") && !cfg.target.headers.is_empty() {
         written = write_objc_umbrella_modulemap(
             app_root,
@@ -10902,6 +10913,15 @@ let package = Package(
         let bridge_map =
             fs::read_to_string(app_root.join("Bridges/ExpoModulesCore.modulemap")).unwrap();
         assert!(bridge_map.contains("EXEventEmitter.h"), "{bridge_map}");
+        let objc_map = fs::read_to_string(
+            app_root.join("Sources/ExpoModulesCore_ObjC/include/module.modulemap"),
+        )
+        .unwrap();
+        assert!(
+            objc_map.contains("module ExpoModulesCore_ObjC"),
+            "{objc_map}"
+        );
+        assert!(!objc_map.contains("umbrella"), "{objc_map}");
         let expo_snippet = merged
             .targets
             .iter()

@@ -1201,7 +1201,15 @@ pub fn is_swift_importable_objc_header(contents: &str) -> bool {
     let Some(stripped) = strip_cplusplus_guarded_blocks(contents) else {
         return false;
     };
-    !CXX_MARKERS.iter().any(|marker| stripped.contains(marker))
+    let filtered: String = stripped
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !(trimmed.starts_with('#') && trimmed.contains("__has_include("))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    !CXX_MARKERS.iter().any(|marker| filtered.contains(marker))
 }
 
 /// Writes `SwiftInterop/<alias>` headers pointing to a Swift target's generated `-Swift.h`.
@@ -1625,6 +1633,12 @@ mod tests {
         ));
         assert!(!is_swift_importable_objc_header(
             "#import <RCTRequired/RCTRequired.h>\n"
+        ));
+        assert!(is_swift_importable_objc_header(
+            "#if __has_include(<ReactCommon/RCTRuntimeExecutor.h>)\n@class RCTRuntimeExecutor;\n#endif\n@interface EXJavaScriptRuntimeManager : NSObject\n@end\n"
+        ));
+        assert!(!is_swift_importable_objc_header(
+            "#if __has_include(<ReactCommon/Foo.h>)\n#import <ReactCommon/Foo.h>\n#endif\n"
         ));
 
         let cleaned = clean_swiftinterface(concat!(
