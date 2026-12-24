@@ -2374,7 +2374,6 @@ fn ensure_ios_prebuild(
             "--platform",
             "ios",
             "--no-install",
-            "--no-clean",
             "--skip-dependency-update",
             "react,react-native",
         ],
@@ -3342,5 +3341,36 @@ exports.findModulesAsync = async ({ appRoot }) => ({
             fs::read_to_string(&log_path).unwrap().lines().count(),
             cold_count
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_ios_prebuild_omits_no_clean_for_older_expo_clis_and_skips_existing_ios() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = TempDir::new().unwrap();
+        let proj = dir.path().join("app");
+        let bin_dir = proj.join("node_modules/.bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let log_path = dir.path().join("expo-args.log");
+        let mock_expo = bin_dir.join("expo");
+        let script = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--no-clean\" ]; then exit 1; fi\ndone\nprintf '%s\\n' \"$*\" >> '{}'\nmkdir -p ios\n",
+            log_path.display()
+        );
+        fs::write(&mock_expo, script).unwrap();
+        fs::set_permissions(&mock_expo, fs::Permissions::from_mode(0o755)).unwrap();
+
+        ensure_ios_prebuild(Path::new("/usr/bin/node"), &proj, &proj).unwrap();
+        assert!(proj.join("ios").is_dir());
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(logged.lines().count(), 1);
+        assert!(logged.contains("prebuild"));
+        assert!(logged.contains("--platform ios"));
+        assert!(logged.contains("--no-install"));
+        assert!(!logged.contains("--no-clean"));
+
+        ensure_ios_prebuild(Path::new("/usr/bin/node"), &proj, &proj).unwrap();
+        assert_eq!(fs::read_to_string(&log_path).unwrap(), logged);
     }
 }
