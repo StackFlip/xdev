@@ -26,7 +26,8 @@ use xdev_core::overlay::{
 use xdev_core::plist_util::build_bundle_info_plist;
 use xdev_core::podspec::{
     DerivedPodTarget, DerivedTargetKind, PodSpec, PodspecResolveContext, PodspecSpmDependency,
-    PodspecSpmRequirement, plan_targets_from_podspec, resolve_podspec,
+    PodspecSpmRequirement, active_subspecs as core_active_subspecs, matches_podspec_exclude,
+    plan_targets_from_podspec, resolve_podspec,
 };
 use xdev_core::spm_config::{
     PackageSwiftTargetLayout, SPM_CONFIG_BYTES_MAX, SpmFileMapping, SpmManifestPatch,
@@ -2037,7 +2038,7 @@ fn link_codegen_name_if_needed(
 
 fn collect_shared_pod_header_dirs(pkg_root: &Path) -> Result<Vec<PathBuf>, XdevError> {
     let mut dirs = BTreeSet::new();
-    for rel in ["common/cpp", "cpp"] {
+    for rel in ["common/cpp", "Common/cpp", "cpp"] {
         let base = pkg_root.join(rel);
         if base.is_dir() {
             dirs.insert(base.clone());
@@ -3822,9 +3823,16 @@ fn collect_xcconfig_config_flags(
 
 fn extract_xcconfig_c_flags(spec: &PodSpec, configuration: BuildConfiguration) -> Vec<String> {
     let mut flags = Vec::new();
-    for defs in iter_xcconfig_values(spec, "GCC_PREPROCESSOR_DEFINITIONS") {
-        for tok in split_quoted_tokens(defs) {
-            if !tok.contains("$(") && !tok.contains("${") {
+    let config_def_key = match configuration {
+        BuildConfiguration::Debug => "GCC_PREPROCESSOR_DEFINITIONS[config=*Debug*]",
+        BuildConfiguration::Release => "GCC_PREPROCESSOR_DEFINITIONS[config=*Release*]",
+    };
+    for key in ["GCC_PREPROCESSOR_DEFINITIONS", config_def_key] {
+        for defs in iter_xcconfig_values(spec, key) {
+            for tok in split_quoted_tokens(defs) {
+                if tok.is_empty() || tok.contains("$(") || tok.contains("${") {
+                    continue;
+                }
                 let flag = format!("-D{tok}");
                 if !flags.contains(&flag) {
                     flags.push(flag);
@@ -4418,6 +4426,45 @@ fn extract_swift_package_at_imports(text: &str) -> Vec<String> {
     found
 }
 
+fn collect_podspec_compiler_flags(spec: &PodSpec) -> Vec<String> {
+    let raw: Vec<String> = spec
+        .compiler_flags
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.compiler_flags.iter()))
+        .cloned()
+        .collect();
+    tokenize_compiler_flags(&raw)
+}
+
+fn collect_podspec_linker_inputs(spec: &PodSpec) -> (Vec<String>, Vec<String>) {
+    let mut frameworks = Vec::new();
+    for fw in spec
+        .frameworks
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.frameworks.iter()))
+    {
+        if !frameworks.contains(fw) {
+            frameworks.push(fw.clone());
+        }
+    }
+    let mut libraries = Vec::new();
+    for lib in spec
+        .libraries
+        .iter()
+        .chain(active_subspecs(spec).flat_map(|sub| sub.libraries.iter()))
+    {
+        if !libraries.contains(lib) {
+            libraries.push(lib.clone());
+        }
+    }
+    (frameworks, libraries)
+}
+
+fn render_podspec_linker_settings(spec: &PodSpec, with_objc: bool) -> String {
+    let (frameworks, libraries) = collect_podspec_linker_inputs(spec);
+    render_linker_settings(&frameworks, &libraries, with_objc)
+}
+
 fn emit_standard_podspec_targets(
     ctx: &BuildContext<'_>,
     emit: &PodspecEmitContext<'_>,
@@ -4426,7 +4473,7 @@ fn emit_standard_podspec_targets(
 ) -> Result<(), XdevError> {
     let remote_clauses = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
     let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
-    let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
+    let mut merged_c_flags = collect_podspec_compiler_flags(emit.spec);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
     if emit.spec.name == "ExpoModulesCore" {
         if !merged_c_flags
@@ -4548,7 +4595,7 @@ fn emit_nitro_three_stage_podspec_targets(
     let base_deps = prepare_nitro_base_deps(ctx, emit)?;
     let remote_clauses = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
     let pub_headers = resolve_cxx_interop_public_headers(emit.spec, &objc_t.headers);
-    let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
+    let mut merged_c_flags = collect_podspec_compiler_flags(emit.spec);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
 
     let stage_cfg = NitroStageConfig {
@@ -4598,13 +4645,7 @@ fn push_unique_clause(clauses: &mut Vec<String>, clause: &str) {
 }
 
 fn active_subspecs(spec: &PodSpec) -> impl Iterator<Item = &PodSpec> {
-    spec.subspecs.iter().filter(|sub| {
-        spec.default_subspecs.is_empty()
-            || spec
-                .default_subspecs
-                .iter()
-                .any(|d| d == &sub.name || d.ends_with(&format!("/{}", sub.name)))
-    })
+    core_active_subspecs(spec).into_iter()
 }
 
 const EXTRA_PODS_MAX: usize = 64;
@@ -4971,7 +5012,7 @@ fn emit_podspec_swift_target(
         target.name,
         render_dependency_list(deps, remote_clauses),
         json_array(&swift_flags),
-        render_linker_settings(&spec.frameworks, &spec.libraries, false),
+        render_podspec_linker_settings(spec, false),
     ));
     Ok(())
 }
@@ -5431,11 +5472,13 @@ fn write_objc_podspec_target(
             !h.is_empty() && !h.contains('/') && !h.contains('\\') && *h != "." && *h != ".."
         })
         .unwrap_or(&cfg.spec.name);
+    let mapped_top_dirs = stage_podspec_header_mappings(ctx.app_root, cfg, header_alias)?;
     expected_files.extend(write_pod_cxx_modulemap(
         ctx.app_root,
         cfg,
         &include_dir,
         header_alias,
+        mapped_top_dirs.contains(header_alias),
     )?);
     prune_stale_staged_entries(
         ctx.app_root,
@@ -5454,9 +5497,120 @@ fn write_objc_podspec_target(
         cfg.target.name,
         json_array(&c_flags),
         json_array(&cxx_flags),
-        render_linker_settings(&cfg.spec.frameworks, &cfg.spec.libraries, true),
+        render_podspec_linker_settings(cfg.spec, true),
     ));
     Ok(())
+}
+
+fn normalize_safe_header_dir(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    if !path
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn resolve_mapped_header_subpath<'a>(rel: &'a str, map_dir: Option<&str>) -> Option<&'a Path> {
+    let Some(raw_md) = map_dir else {
+        return Path::new(rel).file_name().map(Path::new);
+    };
+    let md_owned = raw_md.trim().replace('\\', "/");
+    let md = md_owned
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if md.is_empty() || md == "." {
+        return Some(Path::new(rel));
+    }
+    let prefix = format!("{md}/");
+    if let Some(stripped) = rel.strip_prefix(&prefix) {
+        return Some(Path::new(stripped));
+    }
+    Path::new(rel).file_name().map(Path::new)
+}
+
+fn stage_podspec_header_mappings(
+    app_root: &SafeOutputRoot,
+    cfg: &PodCxxTarget<'_>,
+    header_alias: &str,
+) -> Result<BTreeSet<String>, XdevError> {
+    let mut mapped_top_dirs = BTreeSet::new();
+    for (is_root, entry) in
+        std::iter::once((true, cfg.spec)).chain(active_subspecs(cfg.spec).map(|sub| (false, sub)))
+    {
+        if is_root && entry.header_mappings_dir.is_none() {
+            continue;
+        }
+        if !is_root && entry.header_dir.is_none() && entry.header_mappings_dir.is_none() {
+            continue;
+        }
+        let hdr_dir_raw = entry
+            .header_dir
+            .as_deref()
+            .or(cfg.spec.header_dir.as_deref())
+            .unwrap_or(cfg.spec.name.as_str());
+        let Some(hdr_dir_rel) = normalize_safe_header_dir(hdr_dir_raw) else {
+            continue;
+        };
+        if !is_root && entry.header_mappings_dir.is_none() && hdr_dir_rel == header_alias {
+            continue;
+        }
+        let matched: Vec<&str> = cfg
+            .target
+            .headers
+            .iter()
+            .map(String::as_str)
+            .filter(|rel| {
+                entry.source_files.iter().any(|g| matches_glob(rel, g))
+                    && !entry
+                        .exclude_files
+                        .iter()
+                        .any(|g| matches_podspec_exclude(rel, g))
+            })
+            .collect();
+        if matched.is_empty() {
+            continue;
+        }
+        let Some(first_seg) = Path::new(&hdr_dir_rel)
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+        else {
+            continue;
+        };
+        let top_path = cfg.headers_dir.join(first_seg);
+        if fs::symlink_metadata(&top_path).is_ok_and(|m| m.file_type().is_symlink())
+            && top_path.starts_with(app_root.path())
+        {
+            fs::remove_file(&top_path).map_err(|err| XdevError::io(&top_path, &err))?;
+        }
+        mapped_top_dirs.insert(first_seg.to_owned());
+        #[cfg(unix)]
+        for rel in matched {
+            if let Some(subpath) =
+                resolve_mapped_header_subpath(rel, entry.header_mappings_dir.as_deref())
+            {
+                app_root.link_readonly(
+                    &cfg.spec_base.join(rel),
+                    &cfg.headers_dir.join(&hdr_dir_rel).join(subpath),
+                )?;
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = matched;
+    }
+    Ok(mapped_top_dirs)
 }
 
 fn resolve_forwarding_source_path(src: &Path) -> Result<PathBuf, XdevError> {
@@ -5609,35 +5763,48 @@ fn write_objc_umbrella_modulemap(
     Ok(vec![umbrella, modulemap])
 }
 
+fn write_cxx_public_headers_modulemap(
+    app_root: &SafeOutputRoot,
+    include_dir: &Path,
+    mod_name: &str,
+    pub_headers: &[String],
+) -> Result<PathBuf, XdevError> {
+    let mut header_names = BTreeSet::new();
+    for rel in pub_headers {
+        if let Some(base) = Path::new(rel).file_name().and_then(|s| s.to_str()) {
+            header_names.insert(base.to_owned());
+        }
+    }
+    let mut body = format!("module {mod_name} {{\n  requires cplusplus\n");
+    if header_names.is_empty() {
+        body.push_str("  umbrella \".\"\n");
+    } else {
+        for base in &header_names {
+            body.push_str("  header ");
+            body.push_str(&serde_json::to_string(base).unwrap_or_else(|_| format!("{base:?}")));
+            body.push('\n');
+        }
+    }
+    body.push_str("  export *\n}\n");
+    app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())
+}
+
 fn write_pod_cxx_modulemap(
     app_root: &SafeOutputRoot,
     cfg: &PodCxxTarget<'_>,
     include_dir: &Path,
     header_alias: &str,
+    skip_header_alias: bool,
 ) -> Result<Vec<PathBuf>, XdevError> {
     let mod_name = sanitize_module_ident(&cfg.target.name);
     let mut written = Vec::new();
     if let Some(pub_headers) = cfg.cxx_public_headers {
-        let mut header_names = BTreeSet::new();
-        for rel in pub_headers {
-            if let Some(base) = Path::new(rel).file_name().and_then(|s| s.to_str()) {
-                header_names.insert(base.to_owned());
-            }
-        }
-        let mut body = format!("module {mod_name} {{\n  requires cplusplus\n");
-        if header_names.is_empty() {
-            body.push_str("  umbrella \".\"\n");
-        } else {
-            for base in &header_names {
-                body.push_str("  header ");
-                body.push_str(&serde_json::to_string(base).unwrap_or_else(|_| format!("{base:?}")));
-                body.push('\n');
-            }
-        }
-        body.push_str("  export *\n}\n");
-        written.push(
-            app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?,
-        );
+        written.push(write_cxx_public_headers_modulemap(
+            app_root,
+            include_dir,
+            &mod_name,
+            pub_headers,
+        )?);
     } else if cfg.target.name.ends_with("_ObjC")
         && cfg
             .target
@@ -5680,7 +5847,9 @@ fn write_pod_cxx_modulemap(
         )?;
     }
     let alias_dst = cfg.headers_dir.join(header_alias);
-    if !alias_dst.exists() || (!cfg.target.headers.is_empty() && alias_dst.is_symlink()) {
+    if !skip_header_alias
+        && (!alias_dst.exists() || (!cfg.target.headers.is_empty() && alias_dst.is_symlink()))
+    {
         app_root.link_readonly(include_dir, &alias_dst)?;
     }
     Ok(written)
@@ -11073,5 +11242,123 @@ let package = Package(
             String::from_utf8(render_staged_c_source(&normal, &mut normal_dirs).unwrap()).unwrap();
         assert!(normal_staged.starts_with("#include "));
         assert!(normal_dirs.is_empty());
+    }
+
+    #[test]
+    fn collect_shared_pod_header_dirs_includes_capitalized_common_cpp() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = h.project_dir.join("node_modules/react-native-worklets");
+        let leaf = pkg.join("Common/cpp/worklets/Registries");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::write(leaf.join("WorkletRuntimeRegistry.h"), "#pragma once\n").unwrap();
+        let apple_dir = pkg.join("apple/worklets/apple");
+        fs::create_dir_all(&apple_dir).unwrap();
+        fs::write(apple_dir.join("WorkletsModule.h"), "#pragma once\n").unwrap();
+
+        let dirs = collect_shared_pod_header_dirs(&pkg).unwrap();
+        assert!(dirs.contains(&pkg.join("Common/cpp")));
+        assert!(dirs.contains(&leaf));
+        assert!(!dirs.contains(&pkg.join("apple")));
+        assert!(!dirs.contains(&apple_dir));
+    }
+
+    #[test]
+    fn extract_xcconfig_c_flags_handles_config_scoped_preprocessor_definitions() {
+        let mut xcconfig = BTreeMap::new();
+        xcconfig.insert(
+            "GCC_PREPROCESSOR_DEFINITIONS".to_owned(),
+            "$(inherited) BASE_FLAG=1".to_owned(),
+        );
+        xcconfig.insert(
+            "GCC_PREPROCESSOR_DEFINITIONS[config=*Debug*]".to_owned(),
+            "$(inherited) HERMES_ENABLE_DEBUGGER=1 BASE_FLAG=1".to_owned(),
+        );
+        xcconfig.insert(
+            "GCC_PREPROCESSOR_DEFINITIONS[config=*Release*]".to_owned(),
+            "$(inherited) RELEASE_ONLY=1".to_owned(),
+        );
+        let spec = PodSpec {
+            name: "RNWorklets".to_owned(),
+            pod_target_xcconfig: xcconfig,
+            ..Default::default()
+        };
+
+        let dbg = extract_xcconfig_c_flags(&spec, BuildConfiguration::Debug);
+        assert_eq!(dbg, vec!["-DBASE_FLAG=1", "-DHERMES_ENABLE_DEBUGGER=1"]);
+        let rel = extract_xcconfig_c_flags(&spec, BuildConfiguration::Release);
+        assert_eq!(rel, vec!["-DBASE_FLAG=1", "-DRELEASE_ONLY=1"]);
+    }
+
+    #[test]
+    fn podspec_nested_subspec_stages_header_mappings_dir_without_modulemap() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg = h.project_dir.join("node_modules/react-native-worklets");
+        let cpp_dir = pkg.join("Common/cpp/worklets/Registries");
+        let apple_dir = pkg.join("apple/worklets/apple");
+        fs::create_dir_all(&cpp_dir).unwrap();
+        fs::create_dir_all(&apple_dir).unwrap();
+        fs::write(cpp_dir.join("WorkletRuntimeRegistry.h"), "#pragma once\n").unwrap();
+        fs::write(
+            cpp_dir.join("WorkletRuntimeRegistry.cpp"),
+            "#include <worklets/Registries/WorkletRuntimeRegistry.h>\n",
+        )
+        .unwrap();
+        fs::write(apple_dir.join("WorkletsModule.h"), "#pragma once\n").unwrap();
+        fs::write(
+            apple_dir.join("WorkletsModule.mm"),
+            "#import <worklets/apple/WorkletsModule.h>\n",
+        )
+        .unwrap();
+        let podspec = pkg.join("RNWorklets.podspec.json");
+        fs::write(
+            &podspec,
+            r#"{
+  "name": "RNWorklets",
+  "version": "0.5.1",
+  "subspecs": [
+    {
+      "name": "worklets",
+      "source_files": "Common/cpp/worklets/**/*.{cpp,h}",
+      "header_dir": "worklets",
+      "header_mappings_dir": "Common/cpp/worklets",
+      "subspecs": [
+        {
+          "name": "apple",
+          "source_files": "apple/worklets/**/*.{mm,h,m}",
+          "header_dir": "worklets",
+          "header_mappings_dir": "apple/worklets"
+        }
+      ]
+    }
+  ]
+}"#,
+        )
+        .unwrap();
+
+        let mut out = GeneratedTargetSet::default();
+        let added =
+            emit_podspec_fallback_targets(&h.ctx(), &pkg, &podspec, false, &mut out).unwrap();
+        assert_eq!(added, vec!["RNWorklets"]);
+
+        let headers = h.app_root.path().join("Headers");
+        assert!(
+            headers
+                .join("worklets/Registries/WorkletRuntimeRegistry.h")
+                .is_file()
+        );
+        assert!(headers.join("worklets/apple/WorkletsModule.h").is_file());
+        assert!(!headers.join("worklets/module.modulemap").exists());
+        assert!(
+            h.app_root
+                .path()
+                .join("Sources/RNWorklets/native/Common/cpp/worklets/Registries/WorkletRuntimeRegistry.cpp")
+                .is_file()
+        );
+        assert!(
+            h.app_root
+                .path()
+                .join("Sources/RNWorklets/native/apple/worklets/apple/WorkletsModule.mm")
+                .is_file()
+        );
     }
 }

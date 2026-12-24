@@ -29,7 +29,7 @@ const PODSPEC_STDERR_BYTES_MAX: usize = 64 * 1024;
 /// Wall-clock deadline for Ruby `.podspec` evaluation (allows binary xcframework downloads).
 const RUBY_EVAL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Schema version mixed into `.xdev/podspecs.lock.json` companion hashes.
-const PODSPEC_LOCK_SCHEMA: u32 = 3;
+const PODSPEC_LOCK_SCHEMA: u32 = 4;
 
 /// Minimal Ruby `Pod::Spec` DSL stub that evaluates a `.podspec` and emits normalized JSON.
 pub const RUBY_PODSPEC_STUB: &str = r"
@@ -104,7 +104,7 @@ module Pod
     end
   end
   class Spec
-    attr_accessor :name, :version, :swift_version, :header_dir, :requires_arc, :module_name
+    attr_accessor :name, :version, :swift_version, :header_dir, :header_mappings_dir, :requires_arc, :module_name
     attr_reader :attributes_hash
     def initialize(name = nil)
       @name = name
@@ -266,6 +266,7 @@ module Pod
         module_name: @module_name&.to_s,
         swift_version: @swift_version&.to_s,
         header_dir: @header_dir&.to_s,
+        header_mappings_dir: @header_mappings_dir&.to_s,
         source_files: @source_files.uniq,
         exclude_files: @exclude_files.uniq,
         public_header_files: @public_header_files.uniq,
@@ -456,6 +457,9 @@ pub struct PodSpec {
     /// Optional CocoaPods header directory override (`s.header_dir`).
     #[serde(default)]
     pub header_dir: Option<String>,
+    /// Optional CocoaPods header directory root to preserve (`s.header_mappings_dir`).
+    #[serde(default)]
+    pub header_mappings_dir: Option<String>,
     /// Source file globs (`s.source_files`).
     #[serde(default, deserialize_with = "de_string_or_vec")]
     pub source_files: Vec<String>,
@@ -1277,6 +1281,7 @@ fn apply_declarative_assignment(
         "module_name" => return assign_some_str(rhs, &mut spec.module_name),
         "swift_version" | "swift_versions" => return assign_last_str(rhs, &mut spec.swift_version),
         "header_dir" => return assign_some_str(rhs, &mut spec.header_dir),
+        "header_mappings_dir" => return assign_some_str(rhs, &mut spec.header_mappings_dir),
         "pod_target_xcconfig" => {
             return parse_ruby_str_map(rhs, &mut spec.pod_target_xcconfig, additive);
         }
@@ -1704,6 +1709,57 @@ fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
     buf
 }
 
+const MAX_SUBSPEC_DEPTH: usize = 16;
+
+/// Returns active subspecs recursively, honoring `default_subspecs` filters (including nested paths).
+#[must_use]
+pub fn active_subspecs(spec: &PodSpec) -> Vec<&PodSpec> {
+    let mut out = Vec::new();
+    collect_active_subspecs(spec, None, 0, &mut out);
+    out
+}
+
+fn collect_active_subspecs<'a>(
+    spec: &'a PodSpec,
+    filter_override: Option<&[String]>,
+    depth: usize,
+    out: &mut Vec<&'a PodSpec>,
+) {
+    if depth >= MAX_SUBSPEC_DEPTH {
+        return;
+    }
+    let filters = filter_override.unwrap_or(spec.default_subspecs.as_slice());
+    let spec_prefix = format!("{}/", spec.name);
+    for sub in &spec.subspecs {
+        if filters.is_empty() {
+            out.push(sub);
+            collect_active_subspecs(sub, None, depth + 1, out);
+            continue;
+        }
+        let sub_prefix = format!("{}/", sub.name);
+        let sub_suffix = format!("/{}", sub.name);
+        let mut direct_match = false;
+        let mut nested_filters = Vec::new();
+        for entry in filters {
+            let norm = entry.strip_prefix(&spec_prefix).unwrap_or(entry);
+            if norm == sub.name || entry.ends_with(&sub_suffix) {
+                direct_match = true;
+            } else if let Some(rest) = norm.strip_prefix(&sub_prefix)
+                && !rest.is_empty()
+            {
+                nested_filters.push(rest.to_owned());
+            }
+        }
+        if direct_match {
+            out.push(sub);
+            collect_active_subspecs(sub, None, depth + 1, out);
+        } else if !nested_filters.is_empty() {
+            out.push(sub);
+            collect_active_subspecs(sub, Some(&nested_filters), depth + 1, out);
+        }
+    }
+}
+
 /// Filters relative package files against `source_files` and `exclude_files`, then splits mixed
 /// Swift / Objective-C / Assembly pods into clean SwiftPM targets (ADR-002).
 #[must_use]
@@ -1713,16 +1769,9 @@ pub fn plan_targets_from_podspec(
 ) -> Vec<DerivedPodTarget> {
     let mut all_source_globs = spec.source_files.clone();
     let mut all_exclude_globs = spec.exclude_files.clone();
-    for sub in &spec.subspecs {
-        let include_sub = spec.default_subspecs.is_empty()
-            || spec
-                .default_subspecs
-                .iter()
-                .any(|d| d == &sub.name || d.ends_with(&format!("/{}", sub.name)));
-        if include_sub {
-            all_source_globs.extend(sub.source_files.iter().cloned());
-            all_exclude_globs.extend(sub.exclude_files.iter().cloned());
-        }
+    for sub in active_subspecs(spec) {
+        all_source_globs.extend(sub.source_files.iter().cloned());
+        all_exclude_globs.extend(sub.exclude_files.iter().cloned());
     }
 
     let mut swift_sources = Vec::new();
@@ -1756,7 +1805,9 @@ pub fn plan_targets_from_podspec(
     )
 }
 
-fn matches_podspec_exclude(rel: &str, pattern: &str) -> bool {
+/// Returns `true` when `rel` matches a CocoaPods `exclude_files` glob or bare directory path.
+#[must_use]
+pub fn matches_podspec_exclude(rel: &str, pattern: &str) -> bool {
     let rel_norm = rel.trim_start_matches("./");
     let pat_owned = pattern.trim().replace('\\', "/");
     let norm = pat_owned.trim_start_matches("./").trim_end_matches('/');
@@ -2379,6 +2430,120 @@ end
         assert_eq!(
             from_ruby.dependency_requirements.get("Mantis"),
             Some(&vec![">= 2.20.0".to_owned(), "< 3.0.0".to_owned()])
+        );
+    }
+
+    #[test]
+    fn evaluates_nested_subspecs_and_header_mappings_dir_with_ruby_stub() {
+        let dir = TempDir::new().unwrap();
+        let podspec = dir.path().join("RNWorklets.podspec");
+        fs::write(
+            &podspec,
+            r"
+Pod::Spec.new do |s|
+  s.name = 'RNWorklets'
+  s.version = '0.5.1'
+  s.subspec 'worklets' do |ss|
+    ss.source_files = 'Common/cpp/worklets/**/*.{cpp,h}'
+    ss.header_dir = 'worklets'
+    ss.header_mappings_dir = 'Common/cpp/worklets'
+    ss.subspec 'apple' do |sss|
+      sss.source_files = 'apple/worklets/**/*.{mm,h,m}'
+      sss.header_dir = 'worklets'
+      sss.header_mappings_dir = 'apple/worklets'
+    end
+  end
+end
+",
+        )
+        .unwrap();
+
+        let parsed =
+            evaluate_podspec_with_ruby(Path::new("ruby"), &podspec, Some(dir.path())).unwrap();
+        assert_eq!(parsed.subspecs.len(), 1);
+        assert_eq!(
+            parsed.subspecs[0].header_mappings_dir.as_deref(),
+            Some("Common/cpp/worklets")
+        );
+        assert_eq!(parsed.subspecs[0].subspecs.len(), 1);
+        assert_eq!(
+            parsed.subspecs[0].subspecs[0]
+                .header_mappings_dir
+                .as_deref(),
+            Some("apple/worklets")
+        );
+
+        let files = vec![
+            "Common/cpp/worklets/Registries/WorkletRuntimeRegistry.h".to_owned(),
+            "Common/cpp/worklets/Registries/WorkletRuntimeRegistry.cpp".to_owned(),
+            "apple/worklets/apple/WorkletsModule.h".to_owned(),
+            "apple/worklets/apple/WorkletsModule.mm".to_owned(),
+        ];
+        let plan = plan_targets_from_podspec(&parsed, &files);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].kind, DerivedTargetKind::ObjcCxx);
+        assert_eq!(
+            plan[0].sources,
+            vec![
+                "Common/cpp/worklets/Registries/WorkletRuntimeRegistry.cpp",
+                "apple/worklets/apple/WorkletsModule.mm",
+            ]
+        );
+        assert_eq!(
+            plan[0].headers,
+            vec![
+                "Common/cpp/worklets/Registries/WorkletRuntimeRegistry.h",
+                "apple/worklets/apple/WorkletsModule.h",
+            ]
+        );
+    }
+
+    #[test]
+    fn active_subspecs_respects_default_subspecs_and_nested_paths() {
+        fn names(spec: &PodSpec) -> Vec<&str> {
+            active_subspecs(spec)
+                .into_iter()
+                .map(|s| s.name.as_str())
+                .collect()
+        }
+        let make_tree = |defaults: Vec<&str>| PodSpec {
+            name: "Demo".to_owned(),
+            default_subspecs: defaults.into_iter().map(str::to_owned).collect(),
+            subspecs: vec![
+                PodSpec {
+                    name: "worklets".to_owned(),
+                    subspecs: vec![
+                        PodSpec {
+                            name: "apple".to_owned(),
+                            ..Default::default()
+                        },
+                        PodSpec {
+                            name: "android".to_owned(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+                PodSpec {
+                    name: "extra".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            names(&make_tree(vec![])),
+            vec!["worklets", "apple", "android", "extra"]
+        );
+        assert_eq!(names(&make_tree(vec!["extra"])), vec!["extra"]);
+        assert_eq!(
+            names(&make_tree(vec!["worklets/apple"])),
+            vec!["worklets", "apple"]
+        );
+        assert_eq!(
+            names(&make_tree(vec!["Demo/worklets/android"])),
+            vec!["worklets", "android"]
         );
     }
 }
