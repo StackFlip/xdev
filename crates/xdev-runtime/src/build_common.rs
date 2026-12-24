@@ -1563,7 +1563,7 @@ pub(crate) fn run_checked_cmd_with_progress(
         )
     })?;
     let started = Instant::now();
-    let (status, heartbeat_emitted) = wait_child_with_heartbeat(
+    let status = wait_child_with_heartbeat(
         &mut child,
         program,
         progress_label,
@@ -1573,10 +1573,6 @@ pub(crate) fn run_checked_cmd_with_progress(
         stderr,
     )?;
     if !status.success() {
-        if is_tty && heartbeat_emitted {
-            drop(write!(stderr, "\r\x1b[2K"));
-            drop(stderr.flush());
-        }
         return Err(XdevError::new(
             ErrorCode::IoError,
             format!("{} exited with status {status}", program.display()),
@@ -1604,38 +1600,28 @@ fn wait_child_with_heartbeat(
     is_tty: bool,
     started: Instant,
     stderr: &mut dyn Write,
-) -> Result<(std::process::ExitStatus, bool), XdevError> {
+) -> Result<std::process::ExitStatus, XdevError> {
     let wait_error = |err| {
         XdevError::new(
             ErrorCode::IoError,
             format!("failed waiting on {}: {err}", program.display()),
         )
     };
-    let Some(label) = progress_label else {
-        let status = retry_interrupted(|| child.wait()).map_err(wait_error)?;
-        return Ok((status, false));
+    let Some(label) = progress_label.filter(|_| !is_tty) else {
+        return retry_interrupted(|| child.wait()).map_err(wait_error);
     };
     let mut last_beat = started;
-    let mut heartbeat_emitted = false;
     loop {
         if let Some(status) = retry_interrupted(|| child.try_wait()).map_err(wait_error)? {
-            return Ok((status, heartbeat_emitted));
+            return Ok(status);
         }
         if last_beat.elapsed() >= heartbeat_interval {
             let secs = started.elapsed().as_secs();
-            if is_tty {
-                drop(write!(
-                    stderr,
-                    "\r\x1b[2K[{label}] still running ({secs}s elapsed)..."
-                ));
-            } else {
-                drop(writeln!(
-                    stderr,
-                    "[{label}] still running ({secs}s elapsed)..."
-                ));
-            }
+            drop(writeln!(
+                stderr,
+                "[{label}] still running ({secs}s elapsed)..."
+            ));
             drop(stderr.flush());
-            heartbeat_emitted = true;
             last_beat = Instant::now();
         }
         std::thread::sleep(BUILD_POLL_SLEEP);
@@ -2368,6 +2354,25 @@ fn stage_unsigned_app_for_xtool_install(
     Ok((artifact_path.to_path_buf(), None))
 }
 
+fn extract_initial_url_arg<'a>(launch_args: &'a [&str]) -> Option<&'a str> {
+    let mut iter = launch_args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--initialUrl" {
+            return iter.next().map(str::trim).filter(|val| !val.is_empty());
+        }
+    }
+    None
+}
+
+fn format_usb_launch_unavailable_note(launch_args: &[&str]) -> String {
+    match extract_initial_url_arg(launch_args) {
+        Some(url) => format!(
+            "note: installed on device; open the app on your device and connect to {url} (automatic USB launch unavailable)"
+        ),
+        None => "note: installed on device; open the app on your device (automatic USB launch unavailable)".to_owned(),
+    }
+}
+
 fn launch_installed_usb_app_quiet_with_id(
     xtool_bin: &Path,
     launch_bundle_id: &str,
@@ -2380,7 +2385,8 @@ fn launch_installed_usb_app_quiet_with_id(
         UsbLaunchOutcome::UnavailableExpected => {
             drop(writeln!(
                 std::io::stderr(),
-                "note: installed on device; open the app on your device (automatic USB launch unavailable)"
+                "{}",
+                format_usb_launch_unavailable_note(launch_args)
             ));
         }
         UsbLaunchOutcome::FailedUnexpected(detail) => {
@@ -4395,7 +4401,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_checked_cmd_with_progress_updates_heartbeat_in_place_on_tty() {
+    fn run_checked_cmd_with_progress_skips_competing_heartbeat_on_tty() {
         let dir = TempDir::new().unwrap();
         let mut stderr = Vec::new();
         run_checked_cmd_with_progress(
@@ -4411,14 +4417,22 @@ mod tests {
         .unwrap();
         let out = String::from_utf8(stderr).unwrap();
         assert!(out.contains("==> swift build (debug)...\n"), "{out}");
-        assert!(
-            out.contains("\r\x1b[2K[swift build (debug)] still running ("),
-            "{out}"
-        );
-        assert!(!out.contains("elapsed)...\n"), "{out}");
+        assert!(!out.contains("still running"), "{out}");
         assert!(
             out.contains("\r\x1b[2K[swift build (debug)] completed in"),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn format_usb_launch_unavailable_note_includes_initial_url_when_present() {
+        assert_eq!(
+            format_usb_launch_unavailable_note(&[]),
+            "note: installed on device; open the app on your device (automatic USB launch unavailable)"
+        );
+        assert_eq!(
+            format_usb_launch_unavailable_note(&["--initialUrl", "http://192.168.10.210:8081"]),
+            "note: installed on device; open the app on your device and connect to http://192.168.10.210:8081 (automatic USB launch unavailable)"
         );
     }
 
