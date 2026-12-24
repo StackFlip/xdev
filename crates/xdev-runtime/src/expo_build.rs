@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -1826,6 +1827,7 @@ fn run_expo_jsi_swiftbuild(
     let label = (output_format == OutputFormat::Human)
         .then(|| format!("swift build ExpoModulesJSI ({cfg}, {})", target.triple()));
     let mut stderr = std::io::stderr();
+    let is_tty = stderr.is_terminal();
     let res = run_checked_cmd_with_progress(
         tc.swift_bin,
         &[
@@ -1846,6 +1848,7 @@ fn run_expo_jsi_swiftbuild(
         ],
         label.as_deref(),
         std::time::Duration::from_secs(15),
+        is_tty,
         &mut stderr,
     );
     match res {

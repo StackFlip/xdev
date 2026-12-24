@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read as _, Seek as _, SeekFrom, Write};
+use std::io::{IsTerminal as _, Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1523,10 +1523,15 @@ pub fn run_checked_cmd(
         extra_env,
         None,
         BUILD_HEARTBEAT_INTERVAL,
+        false,
         &mut stderr,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared subprocess progress runner with TTY-aware heartbeat handling"
+)]
 pub(crate) fn run_checked_cmd_with_progress(
     program: &Path,
     args: &[&str],
@@ -1534,6 +1539,7 @@ pub(crate) fn run_checked_cmd_with_progress(
     extra_env: &[(&str, &str)],
     progress_label: Option<&str>,
     heartbeat_interval: Duration,
+    is_tty: bool,
     stderr: &mut dyn Write,
 ) -> Result<(), XdevError> {
     if let Some(label) = progress_label {
@@ -1557,15 +1563,20 @@ pub(crate) fn run_checked_cmd_with_progress(
         )
     })?;
     let started = Instant::now();
-    let status = wait_child_with_heartbeat(
+    let (status, heartbeat_emitted) = wait_child_with_heartbeat(
         &mut child,
         program,
         progress_label,
         heartbeat_interval,
+        is_tty,
         started,
         stderr,
     )?;
     if !status.success() {
+        if is_tty && heartbeat_emitted {
+            drop(write!(stderr, "\r\x1b[2K"));
+            drop(stderr.flush());
+        }
         return Err(XdevError::new(
             ErrorCode::IoError,
             format!("{} exited with status {status}", program.display()),
@@ -1573,9 +1584,10 @@ pub(crate) fn run_checked_cmd_with_progress(
     }
     if let Some(label) = progress_label {
         let elapsed_tenths = started.elapsed().as_millis() / 100;
+        let prefix = if is_tty { "\r\x1b[2K" } else { "" };
         drop(writeln!(
             stderr,
-            "[{label}] completed in {}.{}s",
+            "{prefix}[{label}] completed in {}.{}s",
             elapsed_tenths / 10,
             elapsed_tenths % 10
         ));
@@ -1589,9 +1601,10 @@ fn wait_child_with_heartbeat(
     program: &Path,
     progress_label: Option<&str>,
     heartbeat_interval: Duration,
+    is_tty: bool,
     started: Instant,
     stderr: &mut dyn Write,
-) -> Result<std::process::ExitStatus, XdevError> {
+) -> Result<(std::process::ExitStatus, bool), XdevError> {
     let wait_error = |err| {
         XdevError::new(
             ErrorCode::IoError,
@@ -1599,20 +1612,30 @@ fn wait_child_with_heartbeat(
         )
     };
     let Some(label) = progress_label else {
-        return retry_interrupted(|| child.wait()).map_err(wait_error);
+        let status = retry_interrupted(|| child.wait()).map_err(wait_error)?;
+        return Ok((status, false));
     };
     let mut last_beat = started;
+    let mut heartbeat_emitted = false;
     loop {
         if let Some(status) = retry_interrupted(|| child.try_wait()).map_err(wait_error)? {
-            return Ok(status);
+            return Ok((status, heartbeat_emitted));
         }
         if last_beat.elapsed() >= heartbeat_interval {
             let secs = started.elapsed().as_secs();
-            drop(writeln!(
-                stderr,
-                "[{label}] still running ({secs}s elapsed)..."
-            ));
+            if is_tty {
+                drop(write!(
+                    stderr,
+                    "\r\x1b[2K[{label}] still running ({secs}s elapsed)..."
+                ));
+            } else {
+                drop(writeln!(
+                    stderr,
+                    "[{label}] still running ({secs}s elapsed)..."
+                ));
+            }
             drop(stderr.flush());
+            heartbeat_emitted = true;
             last_beat = Instant::now();
         }
         std::thread::sleep(BUILD_POLL_SLEEP);
@@ -1942,6 +1965,7 @@ fn run_xtool_checked_with_stamp_progress(
     let stamp = compute_xcbuilddata_stamp(swift_path, cfg, triple);
     invalidate_stale_xcbuilddata(pkg_dir, &stamp)?;
     let mut stderr = std::io::stderr();
+    let is_tty = stderr.is_terminal();
     let res = run_checked_cmd_with_progress(
         xtool_bin,
         args,
@@ -1949,6 +1973,7 @@ fn run_xtool_checked_with_stamp_progress(
         &[("PATH", swift_path)],
         progress_label,
         BUILD_HEARTBEAT_INTERVAL,
+        is_tty,
         &mut stderr,
     );
     match res {
@@ -4333,6 +4358,7 @@ mod tests {
                 &[],
                 None,
                 Duration::ZERO,
+                false,
                 &mut stderr,
             );
             assert_eq!(result.is_ok(), code == 0);
@@ -4356,6 +4382,7 @@ mod tests {
             &[],
             Some("swift build (debug)"),
             Duration::from_millis(25),
+            false,
             &mut stderr,
         )
         .unwrap();
@@ -4363,6 +4390,36 @@ mod tests {
         assert!(out.contains("==> swift build (debug)..."), "{out}");
         assert!(out.contains("[swift build (debug)] still running"), "{out}");
         assert!(out.contains("[swift build (debug)] completed in"), "{out}");
+        assert!(!out.contains("\x1b[2K"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_checked_cmd_with_progress_updates_heartbeat_in_place_on_tty() {
+        let dir = TempDir::new().unwrap();
+        let mut stderr = Vec::new();
+        run_checked_cmd_with_progress(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 0.08"],
+            dir.path(),
+            &[],
+            Some("swift build (debug)"),
+            Duration::from_millis(25),
+            true,
+            &mut stderr,
+        )
+        .unwrap();
+        let out = String::from_utf8(stderr).unwrap();
+        assert!(out.contains("==> swift build (debug)...\n"), "{out}");
+        assert!(
+            out.contains("\r\x1b[2K[swift build (debug)] still running ("),
+            "{out}"
+        );
+        assert!(!out.contains("elapsed)...\n"), "{out}");
+        assert!(
+            out.contains("\r\x1b[2K[swift build (debug)] completed in"),
+            "{out}"
+        );
     }
 
     #[cfg(unix)]
