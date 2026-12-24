@@ -6392,8 +6392,6 @@ fn base_swift_cc_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<String
             ctx.header_bridge.app_delegate_modulemap_path.display()
         ),
         "-DRCT_NEW_ARCH_ENABLED".to_owned(),
-        "-Xcc".to_owned(),
-        "-DRCT_NEW_ARCH_ENABLED=1".to_owned(),
     ];
     flags.extend(release_swift_flags(ctx.configuration));
     flags
@@ -8621,7 +8619,7 @@ mod tests {
     }
 
     #[test]
-    fn base_swift_flags_define_rct_new_arch_enabled_for_swift_and_clang() {
+    fn base_swift_flags_define_rct_new_arch_enabled_for_swift_only() {
         let h = PodFallbackHarness::new(&["clerk-view-demo"], &["ClerkViewDemo"]);
         let pkg_root = h.project_dir.join("node_modules/clerk-view-demo");
         fs::create_dir_all(pkg_root.join("ios")).unwrap();
@@ -8650,7 +8648,7 @@ mod tests {
             .unwrap();
         let (_, swift_settings) = target.split_once("swiftSettings:").unwrap();
         assert!(swift_settings.contains(r#""-DRCT_NEW_ARCH_ENABLED""#));
-        assert!(swift_settings.contains(r#""-Xcc","-DRCT_NEW_ARCH_ENABLED=1""#));
+        assert!(!swift_settings.contains("-DRCT_NEW_ARCH_ENABLED=1"));
     }
 
     fn setup_dev_client_alias_fixture(project_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {

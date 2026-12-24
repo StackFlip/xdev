@@ -193,20 +193,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             spm_packages: Vec::new(),
             targets: vec![target_swift(pod_name, "ios", Some("**/*.swift"))],
         }),
-        "expo-router" => Some(SpmProduct {
-            name: pod_name.to_owned(),
-            codegen_name: None,
-            autolink_when: None,
-            source_only: false,
-            swift_language_versions: Vec::new(),
-            exclude_from_umbrella: Vec::new(),
-            spm_packages: Vec::new(),
-            targets: vec![SpmTarget {
-                dependencies: vec!["RNScreens".to_owned()],
-                swift_flags: vec!["-DRCT_NEW_ARCH_ENABLED".to_owned()],
-                ..target_swift(pod_name, "ios", Some("**/*.swift"))
-            }],
-        }),
+        "expo-router" => Some(expo_router_quirk(pod_name, pkg_root)),
         "expo-updates" if pkg_root.join("vendor/bspatch/bspatch.c").is_file() => {
             Some(expo_updates_quirk(pod_name, pkg_root))
         }
@@ -487,6 +474,62 @@ fn simple_objc_product(name: &str, path: &str) -> SpmProduct {
     }
 }
 
+fn dir_has_c_family_sources(dir: &Path) -> bool {
+    const MAX_SCAN_DEPTH: usize = 8;
+    let mut stack = vec![(dir.to_path_buf(), 0usize)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && depth < MAX_SCAN_DEPTH {
+                stack.push((path, depth + 1));
+            } else if path.is_file()
+                && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(e.to_ascii_lowercase().as_str(), "m" | "mm" | "c" | "cpp")
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn expo_router_quirk(pod_name: &str, pkg_root: &Path) -> SpmProduct {
+    let targets = if dir_has_c_family_sources(&pkg_root.join("ios")) {
+        let objc_name = format!("{pod_name}_ObjC");
+        vec![
+            SpmTarget {
+                dependencies: vec!["RNScreens".to_owned()],
+                ..target_objc(&objc_name, "ios", Some("**/*.{m,mm,c,cpp}"))
+            },
+            SpmTarget {
+                dependencies: vec![objc_name, "RNScreens".to_owned()],
+                swift_flags: vec!["-DRCT_NEW_ARCH_ENABLED".to_owned()],
+                ..target_swift(pod_name, "ios", Some("**/*.swift"))
+            },
+        ]
+    } else {
+        vec![SpmTarget {
+            dependencies: vec!["RNScreens".to_owned()],
+            swift_flags: vec!["-DRCT_NEW_ARCH_ENABLED".to_owned()],
+            ..target_swift(pod_name, "ios", Some("**/*.swift"))
+        }]
+    };
+    SpmProduct {
+        name: pod_name.to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
+        spm_packages: Vec::new(),
+        targets,
+    }
+}
+
 fn target_objc(name: &str, path: &str, pattern: Option<&str>) -> SpmTarget {
     SpmTarget {
         name: name.to_owned(),
@@ -709,6 +752,46 @@ mod tests {
         assert_eq!(
             apply_cocoapods_version_requirement(base, &["<= 2.0.0".to_owned()]),
             base
+        );
+    }
+
+    #[test]
+    fn expo_router_quirk_splits_objc_helper_when_native_sources_present() {
+        let dir = TempDir::new().unwrap();
+        let ios_dir = dir.path().join("ios");
+        std::fs::create_dir_all(&ios_dir).unwrap();
+        std::fs::write(ios_dir.join("ExpoHeadModule.swift"), "import Foundation\n").unwrap();
+
+        let pure = lookup_expo_quirk("expo-router", "ExpoHead", dir.path()).unwrap();
+        assert_eq!(pure.targets.len(), 1);
+        assert_eq!(pure.targets[0].name, "ExpoHead");
+        assert_eq!(pure.targets[0].dependencies, vec!["RNScreens"]);
+
+        let preview = ios_dir.join("LinkPreview");
+        std::fs::create_dir_all(&preview).unwrap();
+        std::fs::write(
+            preview.join("LinkPreviewNativeNavigation.h"),
+            "#pragma once\n",
+        )
+        .unwrap();
+        std::fs::write(
+            preview.join("LinkPreviewNativeNavigation.mm"),
+            "int ok = 1;\n",
+        )
+        .unwrap();
+
+        let mixed = lookup_expo_quirk("expo-router", "ExpoHead", dir.path()).unwrap();
+        assert_eq!(mixed.targets.len(), 2);
+        assert_eq!(mixed.targets[0].name, "ExpoHead_ObjC");
+        assert_eq!(
+            mixed.targets[0].pattern.as_deref(),
+            Some("**/*.{m,mm,c,cpp}")
+        );
+        assert_eq!(mixed.targets[0].dependencies, vec!["RNScreens"]);
+        assert_eq!(mixed.targets[1].name, "ExpoHead");
+        assert_eq!(
+            mixed.targets[1].dependencies,
+            vec!["ExpoHead_ObjC", "RNScreens"]
         );
     }
 }
