@@ -322,7 +322,7 @@ pub struct XtoolInstallContext<'a> {
     pub xtool_bin: &'a Path,
     /// `PATH` handed to `xtool`; empty inherits the current one.
     pub swift_path: &'a str,
-    env: &'a EnvSnapshot,
+    pub(crate) env: &'a EnvSnapshot,
     build_root: Option<&'a Path>,
     xtool_version: Option<&'a str>,
     cached_fingerprint: Option<&'a str>,

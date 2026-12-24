@@ -36,6 +36,7 @@ pub mod swift_sdk_compat;
 #[cfg(all(test, unix))]
 mod test_support;
 pub mod toolchain;
+pub mod usb_launch;
 pub mod usbmux;
 pub mod xtool_advisory;
 pub mod xtool_install;

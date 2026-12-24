@@ -27,12 +27,12 @@ use xdev_core::simctl::{
 use crate::build_common::{
     UsbLaunchOutcome, emit_selected_simulator, emit_selected_usb, format_unmatched_device_error,
     format_unmatched_device_simctl_failed_error, install_with_retry, prepend_swift_path,
-    probe_usb_devices_best_effort, resolve_xtool_bundle_identifier, try_xtool_launch_quiet,
-    validate_app_name,
+    probe_usb_devices_best_effort, resolve_xtool_bundle_identifier, validate_app_name,
 };
 use crate::nitro_ui::{shell_single_quote, write_executable_shim};
 use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, find_executable_in_env, probe_toolchain};
+use crate::usb_launch::{UsbLaunchRequest, launch_usb_app_with_fallback};
 use crate::usbmux::{UsbDevice, retry_interrupted};
 use crate::xtool_install::XtoolInstallContext;
 
@@ -1344,19 +1344,25 @@ fn attempt_usb_xtool_launch(
     );
     let launch_bundle_id = resolve_xtool_bundle_identifier(xtool_bin, bundle_id, &swift_path);
     let arg_refs: Vec<&str> = launch_args.iter().map(String::as_str).collect();
-    match try_xtool_launch_quiet(
+    match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
         xtool_bin,
         &launch_bundle_id,
         &DeviceSelector::Named(real_udid.to_owned()),
         &swift_path,
         &arg_refs,
-    ) {
+        clean_env,
+    )) {
         UsbLaunchOutcome::Launched => {
             format!("[xdev] launched {launch_bundle_id} on USB device {real_udid}.\n")
         }
         UsbLaunchOutcome::UnavailableExpected => {
             format!(
                 "[xdev] note: automatic USB launch unavailable for {real_udid}; open the app on your device.\n"
+            )
+        }
+        UsbLaunchOutcome::UnavailableWithGuidance(guidance) => {
+            format!(
+                "[xdev] note: automatic USB launch unavailable for {real_udid}; open the app on your device.\n[xdev] hint: {guidance}\n"
             )
         }
         UsbLaunchOutcome::FailedUnexpected(detail) => {
@@ -2209,6 +2215,19 @@ mod tests {
         let err = String::from_utf8(err).unwrap();
         assert!(err.contains("`xtoolbox xtool auth login`"), "{err}");
         assert!(build_root.join("logs/xtool-install.log").is_file());
+    }
+
+    #[test]
+    fn usb_launch_restriction_note_explains_the_fix() {
+        let dir = TempDir::new().unwrap();
+        let (_, _, env, _) = simctl_exec_fixture(dir.path());
+        write_exec(
+            &dir.path().join("bin/xtool"),
+            "#!/bin/sh\nif [ \"$1\" = launch ]; then echo 'Error: lockdown denied' >&2; exit 1; fi\necho 'xtool 1.26.0'\n",
+        );
+        let msg = attempt_usb_xtool_launch(&env, "USB-1", "dev.nitro.app", &[]);
+        assert!(msg.contains("open the app on your device"), "{msg}");
+        assert!(msg.contains("`uv tool install pymobiledevice3`"), "{msg}");
     }
 
     #[test]

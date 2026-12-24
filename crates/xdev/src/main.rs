@@ -167,6 +167,7 @@ fn collect_env_snapshot() -> EnvSnapshot {
         exclude_expo: std::env::var("XDEV_EXCLUDE_EXPO").ok(),
         xdev_build_dir: std::env::var_os("XDEV_BUILD_DIR").map(PathBuf::from),
         xdev_cache_dir: std::env::var_os("XDEV_CACHE_DIR").map(PathBuf::from),
+        xdev_pymobiledevice3: std::env::var_os("XDEV_PYMOBILEDEVICE3").map(PathBuf::from),
         xdev_exe: std::env::current_exe().ok(),
     }
 }

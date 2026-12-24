@@ -36,6 +36,7 @@ use crate::metro::resolve_advertise_host;
 use crate::nitro_ui::read_nitro_ui_app_config;
 use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_usbmuxd_socket};
+use crate::usb_launch::{UsbLaunchRequest, launch_usb_app_with_fallback};
 use crate::usbmux::{UsbDevice, list_usb_devices};
 use crate::xtool_install::{XtoolInstallContext, XtoolInstallError, run_xtool_install_attempt};
 
@@ -2119,6 +2120,8 @@ pub fn run_xtool_launch(
 pub(crate) enum UsbLaunchOutcome {
     Launched,
     UnavailableExpected,
+    /// Launch is unavailable; the text says what the user can do about it.
+    UnavailableWithGuidance(String),
     FailedUnexpected(String),
 }
 
@@ -2289,18 +2292,31 @@ fn format_usb_launch_unavailable_note(launch_args: &[&str]) -> String {
 }
 
 fn launch_installed_usb_app_quiet_with_id(
-    xtool_bin: &Path,
+    ctx: &XtoolInstallContext<'_>,
     launch_bundle_id: &str,
     device: &DeviceSelector,
-    swift_path: &str,
     launch_args: &[&str],
 ) {
-    match try_xtool_launch_quiet(xtool_bin, launch_bundle_id, device, swift_path, launch_args) {
+    match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
+        ctx.xtool_bin,
+        launch_bundle_id,
+        device,
+        ctx.swift_path,
+        launch_args,
+        ctx.env,
+    )) {
         UsbLaunchOutcome::Launched => {}
         UsbLaunchOutcome::UnavailableExpected => {
             drop(writeln!(
                 std::io::stderr(),
                 "{}",
+                format_usb_launch_unavailable_note(launch_args)
+            ));
+        }
+        UsbLaunchOutcome::UnavailableWithGuidance(guidance) => {
+            drop(writeln!(
+                std::io::stderr(),
+                "{}\nhint: {guidance}",
                 format_usb_launch_unavailable_note(launch_args)
             ));
         }
@@ -2373,13 +2389,7 @@ pub fn install_and_launch_app_in_context(
     if let Some(hook) = before_launch {
         hook(Some(&launch_bundle_id))?;
     }
-    launch_installed_usb_app_quiet_with_id(
-        ctx.xtool_bin,
-        &launch_bundle_id,
-        device,
-        ctx.swift_path,
-        launch_args,
-    );
+    launch_installed_usb_app_quiet_with_id(ctx, &launch_bundle_id, device, launch_args);
     Ok(())
 }
 
@@ -3378,7 +3388,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
             let mock_xtool = dir.path().join("xtool");
             let log_path = dir.path().join("xtool.log");
             let script = format!(
@@ -3386,7 +3395,7 @@ mod tests {
                 log_path.to_string_lossy().replace('\'', "'\\''")
             );
             fs::write(&mock_xtool, script).unwrap();
-            fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::make_executable(&mock_xtool).unwrap();
 
             install_and_launch_app_with_hook(
                 &mock_xtool,
@@ -3412,7 +3421,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_and_launch_warns_and_succeeds_when_usb_launch_fails() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
@@ -3429,7 +3437,7 @@ mod tests {
             log_path.to_string_lossy().replace('\'', "'\\''")
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_ran = false;
         let mut hook = |_: Option<&str>| {
@@ -3453,6 +3461,41 @@ mod tests {
         assert!(lines[0].starts_with("install "));
         assert_eq!(lines[1], "auth status");
         assert!(lines[2].starts_with("launch "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_usb_launch_fallback_does_not_fail_the_install() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let xtool = dir.path().join("xtool");
+        let tool = dir.path().join("pmd3");
+        let marker = dir.path().join("pmd3.called");
+        for (path, body) in [
+            (
+                &xtool,
+                "[ \"$1\" = launch ] || exit 0\necho 'Error: debugserver' >&2\nexit 1".to_owned(),
+            ),
+            (&tool, format!(": > '{}'\nexit 1", marker.display())),
+        ] {
+            fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            crate::test_support::make_executable(path).unwrap();
+        }
+        let env = EnvSnapshot {
+            xdev_pymobiledevice3: Some(tool),
+            ..EnvSnapshot::default()
+        };
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&xtool, "", &env),
+            &app_dir,
+            "com.example.Demo",
+            &DeviceSelector::Named("USB-1".to_owned()),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(marker.is_file());
     }
 
     #[test]
@@ -3570,8 +3613,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_xtool_checked_with_stamp_preserves_fresh_xcbuilddata_after_late_failure() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let pkg = dir.path().join("pkg");
         let stale_db = pkg.join(".build/out/Intermediates.noindex/XCBuildData/stale/build.db");
@@ -3596,7 +3637,7 @@ mod tests {
             fresh = fresh_db.display(),
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let err_early = run_xtool_checked_with_stamp(
             &mock_xtool,
@@ -3695,8 +3736,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_and_launch_stages_unsigned_copy_and_passes_signed_bundle_id_to_hook() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
@@ -3713,7 +3752,7 @@ mod tests {
             log_path.to_string_lossy().replace('\'', "'\\''")
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_bundle_id: Option<String> = None;
         let mut hook = |bundle_id: Option<&str>| {
@@ -3789,8 +3828,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_and_launch_derives_xtl_bundle_id_from_xtool_auth_status() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
@@ -3807,7 +3844,7 @@ mod tests {
             log_path.to_string_lossy().replace('\'', "'\\''")
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_bundle_id: Option<String> = None;
         let mut hook = |bundle_id: Option<&str>| {
