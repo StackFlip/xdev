@@ -4,17 +4,29 @@
 use std::fs;
 use std::path::Path;
 
+use sha2::{Digest as _, Sha256};
 use xdev_core::autolinking::ExpoAutolinkingManifest;
 use xdev_core::error::XdevError;
 use xdev_core::model::BuildConfiguration;
 use xdev_core::overlay::SafeOutputRoot;
 
+use crate::artifacts::hex_lower;
 use crate::build_common::read_bounded_bytes;
 use crate::codegen_cache::CodegenCacheRecord;
 use crate::expo_targets::locate_package_root;
 
 /// `Info.plist` marker of app bundles built with the auto-connect subscriber.
 pub(crate) const AUTOCONNECT_PLIST_KEY: &str = "XDEV_DEV_LAUNCHER_AUTOCONNECT";
+/// `Info.plist` digest of the generated auto-connect subscriber source.
+pub(crate) const AUTOCONNECT_DIGEST_PLIST_KEY: &str = "XDEV_DEV_LAUNCHER_AUTOCONNECT_SHA";
+
+/// Short SHA-256 hex digest of [`AUTOCONNECT_SWIFT`], used to invalidate stale cached bundles
+/// whenever the subscriber source changes.
+#[must_use]
+pub(crate) fn autoconnect_source_digest() -> String {
+    let hex = hex_lower(&Sha256::digest(AUTOCONNECT_SWIFT.as_bytes()));
+    hex.get(..16).unwrap_or(&hex).to_owned()
+}
 
 const PROVIDER_FILE: &str = "ExpoModulesProvider.swift";
 const SUBSCRIBER_FILE: &str = "XdevDevLauncherAutoConnect.swift";
@@ -327,11 +339,11 @@ fn codegen_needs_autoconnect(
 fn bundle_has_autoconnect(app_bundle_path: &Path) -> Option<bool> {
     let bytes =
         read_bounded_bytes(&app_bundle_path.join("Info.plist"), INFO_PLIST_BYTES_MAX).ok()?;
-    plist::from_bytes::<plist::Value>(&bytes)
-        .ok()?
-        .as_dictionary()?
-        .get(AUTOCONNECT_PLIST_KEY)?
-        .as_boolean()
+    let value = plist::from_bytes::<plist::Value>(&bytes).ok()?;
+    let dict = value.as_dictionary()?;
+    let enabled = dict.get(AUTOCONNECT_PLIST_KEY)?.as_boolean()?;
+    let digest = dict.get(AUTOCONNECT_DIGEST_PLIST_KEY)?.as_string()?;
+    Some(enabled && digest == autoconnect_source_digest())
 }
 
 /// Byte offset of the upstream subscriber inside `getAppDelegateSubscribers()`.

@@ -23,7 +23,9 @@ use xdev_core::plist_util::{
 };
 use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
-use crate::expo_dev_launcher_autoconnect::AUTOCONNECT_PLIST_KEY;
+use crate::expo_dev_launcher_autoconnect::{
+    AUTOCONNECT_DIGEST_PLIST_KEY, AUTOCONNECT_PLIST_KEY, autoconnect_source_digest,
+};
 use crate::toolchain::child_stderr_stdio;
 
 /// Staged app resources plus resolved `xtool.yml` icon path.
@@ -494,6 +496,11 @@ fn stamp_dev_client_keys(
             prepared_plist,
             AUTOCONNECT_PLIST_KEY,
             plist::Value::Boolean(true),
+        )?;
+        insert_info_plist_value_if_absent(
+            prepared_plist,
+            AUTOCONNECT_DIGEST_PLIST_KEY,
+            plist::Value::String(autoconnect_source_digest()),
         )?;
     }
     Ok(())
@@ -1119,18 +1126,23 @@ mod tests {
             sdk_version: Some("27.0"),
         };
         let marker = || {
-            plist::from_file::<_, plist::Value>(out_root.path().join("Info.plist"))
-                .unwrap()
-                .as_dictionary()
-                .and_then(|dict| dict.get("XDEV_DEV_LAUNCHER_AUTOCONNECT"))
-                .and_then(plist::Value::as_boolean)
+            let value =
+                plist::from_file::<_, plist::Value>(out_root.path().join("Info.plist")).unwrap();
+            let dict = value.as_dictionary();
+            (
+                dict.and_then(|d| d.get("XDEV_DEV_LAUNCHER_AUTOCONNECT"))
+                    .and_then(plist::Value::as_boolean),
+                dict.and_then(|d| d.get("XDEV_DEV_LAUNCHER_AUTOCONNECT_SHA"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::to_owned),
+            )
         };
         let mut autoconnect_req = usb_req.clone();
         autoconnect_req.dev_launcher_autoconnect = true;
         stage_expo_app_resources(&out_root, &autoconnect_req).unwrap();
-        assert_eq!(marker(), Some(true));
+        assert_eq!(marker(), (Some(true), Some(autoconnect_source_digest())));
         stage_expo_app_resources(&out_root, &usb_req).unwrap();
-        assert_eq!(marker(), None);
+        assert_eq!(marker(), (None, None));
         let usb_live_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(usb_live_plist.contains("<key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key>"));
         assert!(usb_live_plist.contains("<string>http://192.168.1.5:8081</string>"));

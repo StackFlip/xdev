@@ -3543,7 +3543,11 @@ exports.findModulesAsync = async ({ appRoot }) => ({
 
     /// Cached device bundle with a binary `Info.plist`, optionally carrying the auto-connect marker.
     #[cfg(unix)]
-    fn write_cached_dev_client(build_dir: &Path, autoconnect: Option<bool>) -> CachedBuildEntry {
+    fn write_cached_dev_client(
+        build_dir: &Path,
+        autoconnect: Option<bool>,
+        digest: Option<&str>,
+    ) -> CachedBuildEntry {
         let app_bundle_path = cache_app_path(build_dir, "abc", "Demo").unwrap();
         fs::create_dir_all(&app_bundle_path).unwrap();
         let macho: Vec<u8> = [
@@ -3574,6 +3578,12 @@ exports.findModulesAsync = async ({ appRoot }) => ({
                 Value::Boolean(value),
             );
         }
+        if let Some(value) = digest {
+            info.insert(
+                "XDEV_DEV_LAUNCHER_AUTOCONNECT_SHA".to_owned(),
+                Value::String(value.to_owned()),
+            );
+        }
         Value::Dictionary(info)
             .to_file_binary(app_bundle_path.join("Info.plist"))
             .unwrap();
@@ -3592,13 +3602,14 @@ exports.findModulesAsync = async ({ appRoot }) => ({
         let dir = TempDir::new().unwrap();
         let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
         let (mut opts, js_stage) = setup_sdk_54_dev_client(dir.path());
-        let matches = |opts: &RunIosOptions, marker: Option<bool>| {
-            let hit = write_cached_dev_client(build_root.path(), marker);
+        let current_digest = crate::expo_dev_launcher_autoconnect::autoconnect_source_digest();
+        let matches = |opts: &RunIosOptions, marker: Option<bool>, digest: Option<&str>| {
+            let hit = write_cached_dev_client(build_root.path(), marker, digest);
             let target = LinuxBuildTarget::DeviceArm64;
             expo_cache_matches(&hit, build_root.path(), opts, target, None, None)
         };
         // Without a codegen record there is no known dev launcher.
-        assert!(matches(&opts, None));
+        assert!(matches(&opts, None, None));
 
         let record = CodegenCacheRecord::new(
             CodegenTargetKind::Expo,
@@ -3608,18 +3619,20 @@ exports.findModulesAsync = async ({ appRoot }) => ({
             None,
         );
         store_codegen_cache(&build_root, &record).unwrap();
-        assert!(!matches(&opts, None));
-        assert!(!matches(&opts, Some(false)));
-        assert!(matches(&opts, Some(true)));
+        assert!(!matches(&opts, None, None));
+        assert!(!matches(&opts, Some(false), Some(&current_digest)));
+        assert!(!matches(&opts, Some(true), None));
+        assert!(!matches(&opts, Some(true), Some("0000000000000000")));
+        assert!(matches(&opts, Some(true), Some(&current_digest)));
 
         opts.bundler = BundlerPolicy::Skip;
-        assert!(matches(&opts, None));
+        assert!(matches(&opts, None, None));
 
         opts.bundler = BundlerPolicy::Start;
         let controller = opts
             .project_dir
             .join("node_modules/expo-dev-launcher/ios/EXDevLauncherController.m");
         fs::write(controller, "@\"DEV_CLIENT_DEFAULT_LAUNCHER_URL\"").unwrap();
-        assert!(matches(&opts, None));
+        assert!(matches(&opts, None, None));
     }
 }
