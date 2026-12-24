@@ -1006,9 +1006,7 @@ mod tests {
         let simctl = dir.path().join("simctl");
         let inv_json = r#"{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-2","name":"iOS 26.2","version":"26.2","isAvailable":true,"supportedArchitectures":["x86_64","arm64"]}],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-2":[{"udid":"SIM-PREBUILT-1","name":"iPhone 17e","state":"Booted","isAvailable":true}]}}"#;
         fs::write(&simctl, format!("#!/bin/sh\nprintf '%s\\n' '{inv_json}'\n")).unwrap();
-        let mut perms = fs::metadata(&simctl).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&simctl, perms).unwrap();
+        fs::set_permissions(&simctl, fs::Permissions::from_mode(0o755)).unwrap();
 
         let missing_usbmux = dir
             .path()
@@ -1037,6 +1035,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         };
         let (mut out, mut err) = (Vec::new(), Vec::new());

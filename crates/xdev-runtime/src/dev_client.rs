@@ -6,13 +6,16 @@
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use plist::Value;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::DeviceSelector;
 
 pub use xdev_core::release::IPA_BYTES_MAX;
+
+use crate::build_common::install_with_retry;
+use crate::toolchain::EnvSnapshot;
+use crate::xtool_install::XtoolInstallContext;
 
 /// Metadata extracted from a validated Dev Client archive or app.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -87,43 +90,10 @@ pub fn install_dev_client_ipa_for_device(
     if *device == DeviceSelector::GenericBuildOnly {
         return Ok(info);
     }
-    install_inspected_dev_client(&info, xtool_bin, device)?;
+    let env = EnvSnapshot::default();
+    let ctx = XtoolInstallContext::new(xtool_bin, "", &env);
+    install_with_retry(&ctx, &info.ipa_path, device)?;
     Ok(info)
-}
-
-pub(crate) fn install_inspected_dev_client(
-    info: &DevClientIpaInfo,
-    xtool_bin: &Path,
-    device: &DeviceSelector,
-) -> Result<(), XdevError> {
-    let ipa_path = &info.ipa_path;
-    let mut cmd = Command::new(xtool_bin);
-    cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN").arg("install");
-    if let DeviceSelector::Named(udid) = device {
-        cmd.arg("--udid").arg(udid);
-    }
-    let status = cmd
-        .arg(ipa_path)
-        .stdin(Stdio::null())
-        .stdout(crate::toolchain::child_stderr_stdio())
-        .stderr(Stdio::inherit())
-        .status()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("failed running {} install: {err}", xtool_bin.display()),
-            )
-        })?;
-    if !status.success() {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!(
-                "xtool install failed for {} (exit status {status})",
-                ipa_path.display()
-            ),
-        ));
-    }
-    Ok(())
 }
 
 fn parse_dev_client_info_plist(
@@ -358,5 +328,25 @@ mod tests {
             std::fs::write(&path, archive).unwrap();
             assert!(inspect_dev_client_ipa(&path).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_dev_client_install_reports_the_fix() {
+        let dir = TempDir::new().unwrap();
+        let ipa_path = dir.path().join("Dev.ipa");
+        let plist = b"<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.dev</string><key>CFBundleExecutable</key><string>Dev</string></dict></plist>";
+        let ipa = build_minimal_zip(&[("Payload/Dev.app/Info.plist", plist, false)]);
+        std::fs::write(&ipa_path, ipa).unwrap();
+        let xtool = dir.path().join("xtool");
+        std::fs::write(
+            &xtool,
+            "#!/bin/sh\necho 'Error: the device is locked' >&2\nexit 1\n",
+        )
+        .unwrap();
+        crate::test_support::make_executable(&xtool).unwrap();
+        let err = install_dev_client_ipa(&ipa_path, &xtool).unwrap_err();
+        assert!(err.message().contains("the device is locked"), "{err}");
+        assert!(err.hint().unwrap().contains("unlock the device"), "{err}");
     }
 }

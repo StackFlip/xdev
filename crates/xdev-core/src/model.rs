@@ -278,6 +278,9 @@ pub struct RunIosOptions {
     /// Optional target simulator CPU architecture (`--arch`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sim_arch: Option<crate::simctl::SimArch>,
+    /// Build without first checking Apple sign-in through `xtool` (`--skip-preflight`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_preflight: bool,
     /// Output format (`Human` or `Json`).
     pub output_format: OutputFormat,
 }

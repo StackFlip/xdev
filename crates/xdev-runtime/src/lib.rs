@@ -6,6 +6,7 @@
 pub mod artifacts;
 pub mod automation;
 pub mod bare_rn;
+mod build_cache;
 pub mod build_common;
 pub mod cache;
 pub mod codegen_cache;
@@ -36,3 +37,6 @@ pub mod swift_sdk_compat;
 mod test_support;
 pub mod toolchain;
 pub mod usbmux;
+pub mod xtool_advisory;
+pub mod xtool_install;
+pub mod xtool_preflight;

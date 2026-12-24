@@ -417,6 +417,7 @@ fn resolve_or_build_app_bundle(
         simulator: false,
         sim_os: None,
         sim_arch: None,
+        skip_preflight: false,
         output_format: options.output_format,
     };
     dispatch_linux_release_build(summary.kind, &run_opts, probe, env)

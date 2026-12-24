@@ -185,7 +185,8 @@ pub struct CachedBuildEntry {
     pub bundle_identifier: String,
     /// Path to the verified `.app` bundle on disk.
     pub app_bundle_path: PathBuf,
-    /// Whether the cached bundle was signed / installed for a real device.
+    /// Whether the cached bundle itself is signed. Device bundles stay unsigned because `xtool`
+    /// signs a staged copy on every install; simulator bundles carry an ad-hoc signature.
     #[serde(default)]
     pub signed: bool,
 }

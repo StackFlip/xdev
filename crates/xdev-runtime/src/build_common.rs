@@ -37,6 +37,7 @@ use crate::nitro_ui::read_nitro_ui_app_config;
 use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_usbmuxd_socket};
 use crate::usbmux::{UsbDevice, list_usb_devices};
+use crate::xtool_install::{XtoolInstallContext, XtoolInstallError, run_xtool_install_attempt};
 
 /// Target Apple architecture and SDK slice for Linux cross-compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -1995,34 +1996,6 @@ pub fn run_xtool_build_signed(
     )
 }
 
-/// Runs `xtool dev run --configuration <cfg>` inside `pkg_dir`.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if simulator deployment is requested on Linux or `xtool dev run` fails.
-pub fn run_xtool_dev_run(
-    xtool_bin: &Path,
-    pkg_dir: &Path,
-    config: BuildConfiguration,
-    device: &DeviceSelector,
-    swift_path: &str,
-) -> Result<(), XdevError> {
-    let cfg = xtool_configuration_flag(config);
-    let mut args = vec!["dev", "run", "--configuration", cfg];
-    let udid_buf;
-    match device {
-        DeviceSelector::Named(udid) => {
-            udid_buf = udid.clone();
-            args.push("--udid");
-            args.push(&udid_buf);
-        }
-        DeviceSelector::Auto | DeviceSelector::Ask => {}
-        DeviceSelector::GenericBuildOnly => return Ok(()),
-    }
-
-    run_xtool_checked_with_stamp(xtool_bin, &args, pkg_dir, swift_path, cfg, None)
-}
-
 /// Runs `xtool dev build --configuration <debug|release>` inside `pkg_dir`.
 ///
 /// # Errors
@@ -2094,35 +2067,6 @@ pub fn run_xtool_build_for_triple_with_output(
         triple,
         label.as_deref(),
     )
-}
-
-/// Installs an `.app` bundle or `.ipa` archive onto the selected device via `xtool install`.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if installation fails.
-pub fn run_xtool_install(
-    xtool_bin: &Path,
-    artifact_path: &Path,
-    device: &DeviceSelector,
-    swift_path: &str,
-) -> Result<(), XdevError> {
-    let resolved = resolve_install_artifact_path(artifact_path, None);
-    let art_str = resolved.to_string_lossy().into_owned();
-    let cwd = resolved.parent().unwrap_or_else(|| Path::new("."));
-    let mut args = vec!["install"];
-    let udid_buf;
-    match device {
-        DeviceSelector::Named(udid) => {
-            udid_buf = udid.clone();
-            args.push("--udid");
-            args.push(&udid_buf);
-        }
-        DeviceSelector::Auto | DeviceSelector::Ask => {}
-        DeviceSelector::GenericBuildOnly => return Ok(()),
-    }
-    args.push(&art_str);
-    run_checked_cmd(xtool_bin, &args, cwd, &[("PATH", swift_path)])
 }
 
 fn build_xtool_launch_args(
@@ -2240,35 +2184,6 @@ pub(crate) fn try_xtool_launch_quiet(
         Ok(out) => classify_xtool_launch_failure(&out.stderr, &out.stdout, out.status.code()),
         Err(err) => UsbLaunchOutcome::FailedUnexpected(truncate_launch_detail(&err.to_string())),
     }
-}
-
-/// Installs an `.app` or `.ipa` (with bounded retry) and attempts to launch `bundle_identifier`.
-///
-/// If `xtool launch` fails due to expected USB launch restrictions (for example missing bundle ID
-/// after free-team prefixing or unavailable lockdown `debugserver`), a clean note is written to
-/// stderr; unexpected `xtool launch` failures emit a warning. Returns `Ok(())` once installation
-/// succeeds so the build cache and dev server stay alive.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if installation fails.
-pub fn install_and_launch_app(
-    xtool_bin: &Path,
-    artifact_path: &Path,
-    bundle_identifier: &str,
-    device: &DeviceSelector,
-    swift_path: &str,
-    launch_args: &[&str],
-) -> Result<(), XdevError> {
-    install_and_launch_app_with_hook(
-        xtool_bin,
-        artifact_path,
-        bundle_identifier,
-        device,
-        swift_path,
-        launch_args,
-        None,
-    )
 }
 
 fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> String {
@@ -2422,34 +2337,87 @@ pub fn install_and_launch_app_with_hook(
     launch_args: &[&str],
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<(), XdevError> {
+    let env = EnvSnapshot::default();
+    install_and_launch_app_in_context(
+        &XtoolInstallContext::new(xtool_bin, swift_path, &env),
+        artifact_path,
+        bundle_identifier,
+        device,
+        launch_args,
+        before_launch,
+    )
+}
+
+/// Same as [`install_and_launch_app_with_hook`], reporting failures using the build state in `ctx`.
+///
+/// Only transient USB failures are retried; anything else fails on the first attempt.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] if installation or `before_launch` fails.
+pub fn install_and_launch_app_in_context(
+    ctx: &XtoolInstallContext<'_>,
+    artifact_path: &Path,
+    bundle_identifier: &str,
+    device: &DeviceSelector,
+    launch_args: &[&str],
+    before_launch: Option<BeforeLaunchHook<'_>>,
+) -> Result<(), XdevError> {
     if *device == DeviceSelector::GenericBuildOnly {
         return Ok(());
     }
-    let mut last_err = None;
-    for _ in 0..INSTALL_RETRIES_MAX {
-        let (install_path, _stage_guard) = stage_unsigned_app_for_xtool_install(artifact_path)?;
-        match run_xtool_install(xtool_bin, &install_path, device, swift_path) {
-            Ok(()) => {
-                let plist_bundle_id =
-                    resolve_launch_bundle_identifier(&install_path, bundle_identifier);
-                let launch_bundle_id =
-                    resolve_xtool_bundle_identifier(xtool_bin, &plist_bundle_id, swift_path);
-                if let Some(hook) = before_launch {
-                    hook(Some(&launch_bundle_id))?;
-                }
-                launch_installed_usb_app_quiet_with_id(
-                    xtool_bin,
-                    &launch_bundle_id,
-                    device,
-                    swift_path,
-                    launch_args,
-                );
-                return Ok(());
+    let install_path = install_staged_with_retry(ctx, artifact_path, device)?;
+    let plist_bundle_id = resolve_launch_bundle_identifier(&install_path.0, bundle_identifier);
+    let launch_bundle_id =
+        resolve_xtool_bundle_identifier(ctx.xtool_bin, &plist_bundle_id, ctx.swift_path);
+    if let Some(hook) = before_launch {
+        hook(Some(&launch_bundle_id))?;
+    }
+    launch_installed_usb_app_quiet_with_id(
+        ctx.xtool_bin,
+        &launch_bundle_id,
+        device,
+        ctx.swift_path,
+        launch_args,
+    );
+    Ok(())
+}
+
+/// Installs `artifact_path` as is, repeating only transient failures.
+pub(crate) fn install_with_retry(
+    ctx: &XtoolInstallContext<'_>,
+    artifact_path: &Path,
+    device: &DeviceSelector,
+) -> Result<(), XdevError> {
+    retry_transient_install(|| run_xtool_install_attempt(ctx, artifact_path, device))
+}
+
+/// Installs a fresh staged copy per attempt, returning the installed bundle and its guard.
+fn install_staged_with_retry(
+    ctx: &XtoolInstallContext<'_>,
+    artifact_path: &Path,
+    device: &DeviceSelector,
+) -> Result<(PathBuf, Option<StagingDir>), XdevError> {
+    retry_transient_install(|| {
+        let staged = stage_unsigned_app_for_xtool_install(artifact_path)?;
+        run_xtool_install_attempt(ctx, &staged.0, device)?;
+        Ok(staged)
+    })
+}
+
+fn retry_transient_install<T>(
+    mut attempt: impl FnMut() -> Result<T, XtoolInstallError>,
+) -> Result<T, XdevError> {
+    let mut attempts = 1;
+    loop {
+        match attempt() {
+            Ok(installed) => return Ok(installed),
+            Err(failed) if failed.class.is_transient() && attempts < INSTALL_RETRIES_MAX => {
+                attempts += 1;
             }
-            Err(err) => last_err = Some(err),
+            Err(failed) => return Err(failed.error),
         }
     }
-    Err(last_err.unwrap_or_else(|| XdevError::new(ErrorCode::IoError, "xtool install failed")))
 }
 
 /// Installs and launches a prebuilt `--binary` (`.app` directory or `.ipa` archive).
@@ -2478,13 +2446,21 @@ pub fn install_prebuilt_binary(
         |bin| prepend_swift_path(bin, &env.path),
     );
 
-    install_and_launch_app(
-        xtool_bin,
+    crate::xtool_preflight::run_xtool_usb_preflight(
+        options,
+        LinuxBuildTarget::DeviceArm64,
+        probe,
+        env,
+        &mut std::io::stderr(),
+    )?;
+    install_and_launch_app_in_context(
+        &XtoolInstallContext::new(xtool_bin, &swift_path, env)
+            .with_xtool_version(probe.xtool_version.as_deref()),
         binary_path,
         &bundle_id,
         &options.device,
-        &swift_path,
         &[],
+        None,
     )?;
     Ok((app_name, bundle_id))
 }
@@ -3028,6 +3004,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         };
         assert_eq!(
@@ -3070,6 +3047,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         };
         assert!(can_reuse_native_build_cache(&opts));
@@ -4515,6 +4493,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         }
     }

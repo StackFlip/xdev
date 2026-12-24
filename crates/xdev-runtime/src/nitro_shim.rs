@@ -26,13 +26,15 @@ use xdev_core::simctl::{
 
 use crate::build_common::{
     UsbLaunchOutcome, emit_selected_simulator, emit_selected_usb, format_unmatched_device_error,
-    format_unmatched_device_simctl_failed_error, prepend_swift_path, probe_usb_devices_best_effort,
-    resolve_xtool_bundle_identifier, run_xtool_install, try_xtool_launch_quiet, validate_app_name,
+    format_unmatched_device_simctl_failed_error, install_with_retry, prepend_swift_path,
+    probe_usb_devices_best_effort, resolve_xtool_bundle_identifier, try_xtool_launch_quiet,
+    validate_app_name,
 };
 use crate::nitro_ui::{shell_single_quote, write_executable_shim};
 use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, find_executable_in_env, probe_toolchain};
 use crate::usbmux::{UsbDevice, retry_interrupted};
+use crate::xtool_install::XtoolInstallContext;
 
 /// Synthetic UDID prefix identifying a USB-attached device in shim `simctl list` output.
 pub const NITRO_USB_UDID_PREFIX: &str = "xdev-usb:";
@@ -956,15 +958,15 @@ fn run_simctl_install(
             || clean_env.path.clone(),
             |swift| prepend_swift_path(swift, &clean_env.path),
         );
-        return match run_xtool_install(
-            xtool_bin,
-            Path::new(app_path),
-            &DeviceSelector::Named(real_udid.to_owned()),
-            &swift_path,
-        ) {
+        let build_root = resolve_shim_build_root(ctx, clean_env);
+        let install = XtoolInstallContext::new(xtool_bin, &swift_path, clean_env)
+            .with_build_root(&build_root)
+            .with_xtool_version(probe.xtool_version.as_deref());
+        let device = DeviceSelector::Named(real_udid.to_owned());
+        return match install_with_retry(&install, Path::new(app_path), &device) {
             Ok(()) => 0,
             Err(err) => {
-                drop(writeln!(stderr, "{}", err.message()));
+                drop(writeln!(stderr, "{err}"));
                 1
             }
         };
@@ -2182,6 +2184,31 @@ mod tests {
             ..NitroShimEnv::default()
         };
         (build_root, calls, env, shim_env)
+    }
+
+    #[test]
+    fn simctl_usb_install_failure_reports_the_fix_and_log() {
+        let dir = TempDir::new().unwrap();
+        let (build_root, _, env, shim_env) = simctl_exec_fixture(dir.path());
+        write_exec(
+            &dir.path().join("bin/xtool"),
+            "#!/bin/sh\nif [ \"$1\" = install ]; then echo 'Error: Not logged in' >&2; exit 1; fi\necho 'xtool 1.26.0'\n",
+        );
+        let ctx = NitroShimRunContext {
+            cwd: dir.path(),
+            env: &env,
+            shim_env: &shim_env,
+            xdev_exe: None,
+        };
+        let mut err = Vec::new();
+        let inst = str_args(&["simctl", "install", "xdev-usb:USB-1", "/tmp/Fake.app"]);
+        assert_eq!(
+            run_nitro_shim("xcrun", &inst, &ctx, &mut Vec::new(), &mut err),
+            1
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("`xtoolbox xtool auth login`"), "{err}");
+        assert!(build_root.join("logs/xtool-install.log").is_file());
     }
 
     #[test]

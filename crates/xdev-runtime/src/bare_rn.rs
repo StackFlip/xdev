@@ -20,8 +20,7 @@ use xdev_core::fingerprint::{
 };
 use xdev_core::macho::{FabricAuditReport, RpathAuditReport, verify_fabric_components};
 use xdev_core::model::{
-    BuildConfiguration, BundlerPolicy, DeviceSelector, InstallPolicy, OutputFormat, ProjectKind,
-    RunIosOptions,
+    BuildConfiguration, BundlerPolicy, OutputFormat, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{
     ReactHeaderLayout, SafeOutputRoot, prepare_react_header_bridge_with_rn_root, relative_path,
@@ -35,18 +34,19 @@ use crate::artifacts::{
     fetch_maven_artifact_set_with_progress, maven_artifact_urls_with_base, resolve_hermes_version,
     resolve_maven_base_url,
 };
+use crate::build_cache::{BuildCacheSlot, lookup_build, wants_install};
 use crate::build_common::{
     BeforeLaunchHook, BuildPhaseTimings, DiscoveredIosTarget, LinuxBuildTarget, SimInstallTarget,
     SimLaunchOutcome, artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
     cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd, configured_subdir,
     copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
-    finalize_app_bundle_info_plist, install_and_launch_app_with_hook,
+    finalize_app_bundle_info_plist, install_and_launch_app_in_context,
     install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
     reset_generated, resolve_build_root, resolve_cache_base,
-    resolve_default_packager_host_for_target, resolve_linux_build_target,
-    resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
-    run_checked_cmd, run_xtool_build_for_triple_with_output, should_embed_js_bundle,
-    verify_rpath_for_target, write_app_package_swift_and_invalidate_resolved,
+    resolve_default_packager_host_for_target, resolve_node_package_root, resolve_shared_cache_dir,
+    resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple_with_output,
+    should_embed_js_bundle, verify_rpath_for_target,
+    write_app_package_swift_and_invalidate_resolved,
 };
 use crate::codegen_cache::{
     CodegenCacheRecord, CodegenStampInput, CodegenTargetKind, compute_codegen_input_stamp,
@@ -67,6 +67,8 @@ use crate::hermes::{BundleOutput, export_and_compile};
 use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
 use crate::rn_spm::{StagedRnSwiftpm, discover_rn_swiftpm_packages, stage_rn_swiftpm_workspace};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, resolve_js_runtime};
+use crate::xtool_install::XtoolInstallContext;
+use crate::xtool_preflight::resolve_checked_build_target;
 
 /// Structured report emitted after a Stage 3 bare React Native Linux build.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -218,7 +220,6 @@ fn open_bare_rn_build_dirs(
 struct BareRnToolchain<'a> {
     swift_bin: &'a Path,
     swift_cpp_inc: &'a Path,
-    xtool_bin: &'a Path,
     ruby_bin: Option<&'a Path>,
     node_bin: &'a Path,
     existing_path: &'a str,
@@ -226,6 +227,7 @@ struct BareRnToolchain<'a> {
     darwin_sdk_root: Option<&'a Path>,
     darwin_sdk_version: Option<&'a str>,
     cache_base: Option<PathBuf>,
+    xtool_version: Option<&'a str>,
 }
 
 struct StagedBareRnPackage {
@@ -269,47 +271,43 @@ pub fn run_linux_bare_rn_build_with_hook(
     let mut timings = BuildPhaseTimings::new();
     let (build_root, cache_dir, frameworks_dir, fp_cache_path) =
         open_bare_rn_build_dirs(&options.project_dir, env)?;
-    let should_install = options.install == InstallPolicy::Install
-        && options.device != DeviceSelector::GenericBuildOnly;
-    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let should_install = wants_install(options);
+    let (target, sim_install) = resolve_checked_build_target(options, probe, env)?;
     let packager_host = resolve_default_packager_host_for_target(
         options.configuration,
         options.bundler,
         target,
         env,
     );
-    let fingerprint = compute_bare_rn_fingerprint(
-        &options.project_dir,
-        options,
-        probe,
-        target,
-        packager_host.clone(),
-    )?;
     let _lock = lock_build(&build_root)?;
     let mut fp_cache = NativeBuildCache::load_or_empty(&fp_cache_path)?;
-    let toolchain =
-        build_bare_rn_toolchain(swift_bin, swift_cpp_inc, xtool_bin, &node_bin, probe, env);
+    let toolchain = build_bare_rn_toolchain(swift_bin, swift_cpp_inc, &node_bin, probe, env);
     let swift_path = build_bare_rn_swift_path(&build_root, &toolchain, None)?;
-    let need_signed_cache = should_install && !target.is_simulator();
-
-    if can_reuse_native_build_cache(options)
-        && let Some(hit) = fp_cache.lookup_valid_for(&fingerprint, need_signed_cache)
-        && bare_rn_cache_matches(
-            hit,
-            build_root.path(),
-            options,
-            target,
-            toolchain.darwin_sdk_version,
-        )
-    {
+    let installer = XtoolInstallContext::new(xtool_bin, &swift_path, env)
+        .with_build_root(build_root.path())
+        .with_xtool_version(toolchain.xtool_version);
+    let found = lookup_build(
+        options,
+        &fp_cache,
+        build_root.path(),
+        toolchain.xtool_version,
+        &|xtool_version| {
+            let host = packager_host.clone();
+            compute_bare_rn_fingerprint(options, probe, target, host, xtool_version)
+        },
+        &|hit| {
+            let sdk = toolchain.darwin_sdk_version;
+            bare_rn_cache_matches(hit, build_root.path(), options, target, sdk)
+        },
+    )?;
+    if let Some(hit) = &found.hit {
         let t_pkg = Instant::now();
         let report = reuse_cached_bare_rn_build(
             options,
             hit,
             target,
             sim_install.as_ref(),
-            toolchain.xtool_bin,
-            &swift_path,
+            installer,
             should_install,
             before_launch,
         )?;
@@ -325,14 +323,16 @@ pub fn run_linux_bare_rn_build_with_hook(
         &build_root,
         &cache_dir,
         &frameworks_dir,
-        &fp_cache_path,
-        &mut fp_cache,
+        BuildCacheSlot {
+            cache: &mut fp_cache,
+            cache_path: &fp_cache_path,
+            fingerprint: &found.fingerprint,
+        },
         target,
         sim_install.as_ref(),
-        &fingerprint,
         packager_host.as_deref(),
         &toolchain,
-        &swift_path,
+        installer,
         should_install,
         before_launch,
         &mut timings,
@@ -342,7 +342,6 @@ pub fn run_linux_bare_rn_build_with_hook(
 fn build_bare_rn_toolchain<'a>(
     swift_bin: &'a Path,
     swift_cpp_inc: &'a Path,
-    xtool_bin: &'a Path,
     node_bin: &'a Path,
     probe: &'a ToolchainProbe,
     env: &'a EnvSnapshot,
@@ -350,7 +349,6 @@ fn build_bare_rn_toolchain<'a>(
     BareRnToolchain {
         swift_bin,
         swift_cpp_inc,
-        xtool_bin,
         ruby_bin: probe.ruby_bin.as_deref(),
         node_bin,
         existing_path: &env.path,
@@ -358,6 +356,7 @@ fn build_bare_rn_toolchain<'a>(
         darwin_sdk_root: probe.darwin_sdk.as_ref().map(|s| s.bundle_root.as_path()),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.as_str()),
         cache_base: resolve_cache_base(env),
+        xtool_version: probe.xtool_version.as_deref(),
     }
 }
 
@@ -439,14 +438,12 @@ fn build_and_record_bare_rn(
     build_root: &SafeOutputRoot,
     cache_dir: &Path,
     frameworks_dir: &Path,
-    fp_cache_path: &Path,
-    fp_cache: &mut NativeBuildCache,
+    slot: BuildCacheSlot<'_>,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
-    fingerprint: &str,
     packager_host: Option<&str>,
     toolchain: &BareRnToolchain<'_>,
-    swift_path: &str,
+    installer: XtoolInstallContext<'_>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
     timings: &mut BuildPhaseTimings,
@@ -492,7 +489,7 @@ fn build_and_record_bare_rn(
         prepare_react_header_bridge_with_rn_root(build_root, &core_fw.react, Some(&rn_root))?;
     timings.artifacts = t_artifacts.elapsed();
 
-    let mut report = assemble_and_build_bare_rn(
+    let report = assemble_and_build_bare_rn(
         options,
         build_root,
         frameworks_dir,
@@ -505,17 +502,15 @@ fn build_and_record_bare_rn(
         embed_js,
         target,
         sim_install,
-        fingerprint,
+        slot,
         toolchain,
-        swift_path,
+        installer,
         &rn_minor,
         packager_host,
         should_install,
         before_launch,
         timings,
     )?;
-    fingerprint.clone_into(&mut report.fingerprint);
-    record_bare_rn_cache(fp_cache, fp_cache_path, &report)?;
     timings.emit_if_human(options.output_format);
     Ok(report)
 }
@@ -537,9 +532,9 @@ fn assemble_and_build_bare_rn(
     embed_js: bool,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
-    fingerprint: &str,
+    slot: BuildCacheSlot<'_>,
     toolchain: &BareRnToolchain<'_>,
-    swift_path: &str,
+    installer: XtoolInstallContext<'_>,
     rn_minor: &str,
     packager_host: Option<&str>,
     should_install: bool,
@@ -600,7 +595,7 @@ fn assemble_and_build_bare_rn(
         .as_deref()
         .map(|guard_dir| build_bare_rn_swift_path(build_root, toolchain, Some(guard_dir)))
         .transpose()?;
-    let effective_swift_path = guard_swift_path.as_deref().unwrap_or(swift_path);
+    let effective_swift_path = guard_swift_path.as_deref().unwrap_or(installer.swift_path);
     timings.package = timings.package.saturating_add(t_stage.elapsed());
 
     compile_verify_and_install_bare_rn(
@@ -611,10 +606,9 @@ fn assemble_and_build_bare_rn(
         &bundle_id,
         target,
         sim_install,
-        fingerprint,
+        slot,
         staged.nitro_modules,
-        toolchain.xtool_bin,
-        effective_swift_path,
+        installer.with_swift_path(effective_swift_path),
         should_install,
         before_launch,
         timings,
@@ -784,10 +778,9 @@ fn compile_verify_and_install_bare_rn(
     bundle_id: &str,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
-    fingerprint: &str,
+    slot: BuildCacheSlot<'_>,
     nitro_modules: Vec<String>,
-    xtool_bin: &Path,
-    swift_path: &str,
+    installer: XtoolInstallContext<'_>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
     timings: &mut BuildPhaseTimings,
@@ -803,9 +796,9 @@ fn compile_verify_and_install_bare_rn(
     reset_generated(app_root, "xtool")?;
     let t_swift = Instant::now();
     run_xtool_build_for_triple_with_output(
-        xtool_bin,
+        installer.xtool_bin,
         app_root.path(),
-        swift_path,
+        installer.swift_path,
         options.configuration,
         triple_opt,
         options.output_format,
@@ -823,17 +816,18 @@ fn compile_verify_and_install_bare_rn(
     let embed_js = should_embed_js_bundle(options, target);
     let (rpath_audit, fabric_audit) =
         finalize_and_verify_bare_rn_app(app_root, &built_app_path, app_name, target, embed_js)?;
-    let app_bundle_path = cache_app_path(build_root.path(), fingerprint, app_name)?;
+    let app_bundle_path = cache_app_path(build_root.path(), slot.fingerprint, app_name)?;
     copy_app_bundle_to(&built_app_path, &app_bundle_path)?;
+    let fingerprint = slot.fingerprint;
+    slot.record(app_name, bundle_id, &app_bundle_path, target)?;
     let sim_out = install_bare_rn_artifact(
         target,
         sim_install,
         should_install,
-        xtool_bin,
+        &installer.with_cached_build(fingerprint, options),
         &app_bundle_path,
         bundle_id,
         options,
-        swift_path,
         before_launch,
     )?;
     if let Some(out_path) = &options.output {
@@ -869,11 +863,10 @@ fn install_bare_rn_artifact(
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
     should_install: bool,
-    xtool_bin: &Path,
+    installer: &XtoolInstallContext<'_>,
     artifact_path: &Path,
     bundle_id: &str,
     options: &RunIosOptions,
-    swift_path: &str,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<SimLaunchOutcome, XdevError> {
     if !should_install {
@@ -888,12 +881,11 @@ fn install_bare_rn_artifact(
             before_launch,
         );
     }
-    install_and_launch_app_with_hook(
-        xtool_bin,
+    install_and_launch_app_in_context(
+        installer,
         artifact_path,
         bundle_id,
         &options.device,
-        swift_path,
         &[],
         before_launch,
     )?;
@@ -950,11 +942,11 @@ fn require_bare_rn_tools(
 }
 
 fn compute_bare_rn_fingerprint(
-    project_dir: &Path,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     target: LinuxBuildTarget,
     packager_host: Option<String>,
+    xtool_version: Option<&str>,
 ) -> Result<String, XdevError> {
     let ctx = FingerprintContext {
         kind: ProjectKind::BareReactNative,
@@ -967,24 +959,19 @@ fn compute_bare_rn_fingerprint(
         swift_version: probe.swift_version.clone(),
         darwin_sdk_version: probe.darwin_sdk.as_ref().map(|s| s.sdk_version.clone()),
         xdev_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-        xtool_version: probe.xtool_version.clone(),
+        xtool_version: xtool_version.map(str::to_owned),
         excluded_modules: Vec::new(),
         extra_native_dirs: Vec::new(),
     };
-    Ok(compute_native_fingerprint(project_dir, &ctx)?.sha256)
+    Ok(compute_native_fingerprint(&options.project_dir, &ctx)?.sha256)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "verifies cached bare RN .app bundle and routes simctl or USB install"
-)]
 fn reuse_cached_bare_rn_build(
     options: &RunIosOptions,
     hit: &CachedBuildEntry,
     target: LinuxBuildTarget,
     sim_install: Option<&SimInstallTarget>,
-    xtool_bin: &Path,
-    swift_path: &str,
+    installer: XtoolInstallContext<'_>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<BareRnBuildReport, XdevError> {
@@ -1018,12 +1005,11 @@ fn reuse_cached_bare_rn_build(
                 before_launch,
             )?
         } else {
-            install_and_launch_app_with_hook(
-                xtool_bin,
+            install_and_launch_app_in_context(
+                &installer.with_cached_build(&hit.fingerprint, options),
                 &hit.app_bundle_path,
                 &hit.bundle_identifier,
                 &options.device,
-                swift_path,
                 &[],
                 before_launch,
             )?;
@@ -1054,24 +1040,6 @@ fn reuse_cached_bare_rn_build(
         installed: should_install,
         metro,
     })
-}
-
-fn record_bare_rn_cache(
-    cache: &mut NativeBuildCache,
-    cache_path: &Path,
-    report: &BareRnBuildReport,
-) -> Result<(), XdevError> {
-    cache.entries.insert(
-        report.fingerprint.clone(),
-        CachedBuildEntry {
-            fingerprint: report.fingerprint.clone(),
-            app_name: report.app_name.clone(),
-            bundle_identifier: report.bundle_identifier.clone(),
-            app_bundle_path: report.app_bundle_path.clone(),
-            signed: report.installed || report.simulator,
-        },
-    );
-    cache.save_atomic(cache_path)
 }
 
 fn read_pkg_version(pkg_dir: &Path) -> Result<String, XdevError> {

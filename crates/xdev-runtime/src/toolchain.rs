@@ -15,6 +15,7 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
 
 use crate::ecosystem::probe_ecosystem_tools;
+use crate::xtool_advisory::find_xtool_advisory;
 
 /// Routes subprocess stdout onto parent `stderr` (like `cargo` does) so `xdev`'s `stdout` stays
 /// strictly reserved for final structured output (and valid JSON under `--json`).
@@ -751,7 +752,8 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
         env,
     )
     .or_else(|| find_in_dirs(&search_dirs, "xtool"));
-    let (xtool_version, xtool_meets_floor) = inspect_xtool(xtool_bin.as_deref(), host, &mut issues);
+    let (xtool_version, xtool_meets_floor) =
+        inspect_xtool(xtool_bin.as_deref(), host, env, &mut issues);
 
     let simctl_bin = resolve_managed_binary(
         env.xtoolbox_simctl.as_deref(),
@@ -1096,6 +1098,7 @@ fn inspect_swift_toolchain(
 fn inspect_xtool(
     xtool_bin: Option<&Path>,
     host: HostPlatform,
+    env: &EnvSnapshot,
     issues: &mut Vec<String>,
 ) -> (Option<String>, bool) {
     let Some(bin) = xtool_bin else {
@@ -1109,6 +1112,11 @@ fn inspect_xtool(
         return (None, false);
     };
     let (ver, ok) = parse_and_check_xtool_version(&line);
+    if let Some(version) = ver.as_deref()
+        && let Some(advisory) = find_xtool_advisory(env, version)
+    {
+        issues.push(advisory.message(version));
+    }
     if !ok {
         let is_unsupported_major = ver
             .as_deref()
@@ -1539,6 +1547,34 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
     }
 
     #[cfg(unix)]
+    #[test]
+    fn probe_reports_published_advisory_for_the_installed_xtool() {
+        let dir = TempDir::new().unwrap();
+        let xtool = dir.path().join("xtool");
+        fs::write(&xtool, "#!/bin/sh\necho 'xtool 1.24.0'\n").unwrap();
+        crate::test_support::make_executable(&xtool).unwrap();
+        fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"advisories":[{"component":"xtool","known_bad":"<1.26.0","min_known_good":"1.26.0","reason":"known Apple sign-in failure"}]}"#,
+        )
+        .unwrap();
+        let env = EnvSnapshot {
+            xtoolbox_xtool: Some(xtool),
+            xtoolbox_cache_dir: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        };
+        let probe = probe_toolchain(HostPlatform::Linux, &env);
+        assert!(probe.xtool_meets_floor);
+        assert!(
+            probe
+                .issues
+                .iter()
+                .any(|issue| issue.contains("fixed in 1.26.0")),
+            "{:?}",
+            probe.issues
+        );
+    }
+
     #[test]
     fn probe_rejects_excess_output_and_non_executable_files() {
         use std::os::unix::fs::PermissionsExt as _;

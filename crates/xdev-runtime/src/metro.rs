@@ -18,9 +18,10 @@ use xdev_core::model::{
 };
 
 use crate::build_common::{discover_ios_app_target, find_file_in_ancestor_node_modules};
-use crate::dev_client::{DevClientIpaInfo, inspect_dev_client, install_inspected_dev_client};
+use crate::dev_client::{DevClientIpaInfo, inspect_dev_client};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
+use crate::xtool_install::XtoolInstallContext;
 
 /// Default maximum wait time for Metro `/status` readiness before failing launch.
 pub const DEFAULT_METRO_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -914,7 +915,12 @@ pub fn run_dev_client_fast_path(
             )
             .with_hint("install xtool >= 1.24.0")
         })?;
-        install_inspected_dev_client(&info, xtool_bin, &options.device)?;
+        crate::build_common::install_with_retry(
+            &XtoolInstallContext::new(xtool_bin, "", env)
+                .with_xtool_version(probe.xtool_version.as_deref()),
+            &info.ipa_path,
+            &options.device,
+        )?;
     }
     if options.bundler != BundlerPolicy::Start {
         return Ok((info, 0));
@@ -2353,6 +2359,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Json,
         };
         let err = ensure_metro_before_build(ProjectKind::Expo, &opts).unwrap_err();

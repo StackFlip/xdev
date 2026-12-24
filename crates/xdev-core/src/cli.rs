@@ -1054,6 +1054,7 @@ RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path; defaults to booted/
       --build-dir <dir>         Override the Linux build directory for this run\n\
       --no-build-cache          Bypass cached native build artifacts\n\
       --no-install              Build without installing to a device\n\
+      --skip-preflight          Build for a USB device without first checking Apple sign-in\n\
       --no-bundler              Skip starting the Metro bundler\n\
       --unstable-rebundle       Re-embed JS without rebuilding native targets\n\
       --json                    Emit machine-readable JSON on stdout\n\
@@ -1103,6 +1104,7 @@ mod tests {
                 "dev.ipa",
                 "--no-build-cache",
                 "--no-install",
+                "--skip-preflight",
                 "--no-bundler",
                 "--json",
             ]),
@@ -1118,6 +1120,7 @@ mod tests {
         assert_eq!(opts.device, DeviceSelector::Named("My iPad".to_owned()));
         assert_eq!(opts.port, 8082);
         assert_eq!(opts.scheme.as_deref(), Some("MedMate"));
+        assert!(opts.skip_preflight);
         assert_eq!(
             opts.dev_client_ipa,
             Some(PathBuf::from("/workspace/dev.ipa"))
