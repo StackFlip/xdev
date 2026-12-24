@@ -1775,12 +1775,8 @@ pub fn plan_targets_from_podspec(
     spec: &PodSpec,
     relative_files: &[String],
 ) -> Vec<DerivedPodTarget> {
-    let mut all_source_globs = spec.source_files.clone();
-    let mut all_exclude_globs = spec.exclude_files.clone();
-    for sub in active_subspecs(spec) {
-        all_source_globs.extend(sub.source_files.iter().cloned());
-        all_exclude_globs.extend(sub.exclude_files.iter().cloned());
-    }
+    let mut active_specs = vec![spec];
+    active_specs.extend(active_subspecs(spec));
 
     let mut swift_sources = Vec::new();
     let mut objc_cxx_sources = Vec::new();
@@ -1788,11 +1784,14 @@ pub fn plan_targets_from_podspec(
     let mut headers = Vec::new();
 
     for rel in relative_files {
-        let included = all_source_globs.iter().any(|g| matches_glob(rel, g));
-        let excluded = all_exclude_globs
-            .iter()
-            .any(|g| matches_podspec_exclude(rel, g));
-        if !included || excluded {
+        let included = active_specs.iter().any(|s| {
+            s.source_files.iter().any(|g| matches_glob(rel, g))
+                && !s
+                    .exclude_files
+                    .iter()
+                    .any(|g| matches_podspec_exclude(rel, g))
+        });
+        if !included {
             continue;
         }
         classify_source_file(
@@ -2596,5 +2595,36 @@ end
             from_ruby.subspecs[0].project_header_files,
             vec!["common/cpp/**/*.h", "cpp/**/*.h"]
         );
+    }
+
+    #[test]
+    fn plan_targets_scopes_exclude_files_per_subspec() {
+        let files = vec![
+            "ios/RNCSafeAreaView.m".to_owned(),
+            "ios/Fabric/RNCSafeAreaProviderComponentView.mm".to_owned(),
+            "ios/Fabric/RNCSafeAreaViewComponentView.mm".to_owned(),
+        ];
+        let with_fabric = PodSpec {
+            name: "react-native-safe-area-context".to_owned(),
+            source_files: vec!["ios/**/*.{h,m,mm}".to_owned()],
+            exclude_files: vec!["ios/Fabric".to_owned()],
+            subspecs: vec![PodSpec {
+                name: "fabric".to_owned(),
+                source_files: vec!["ios/Fabric/**/*.{h,m,mm}".to_owned()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let planned = plan_targets_from_podspec(&with_fabric, &files);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].sources, files);
+
+        let without_fabric = PodSpec {
+            subspecs: Vec::new(),
+            ..with_fabric
+        };
+        let paper_planned = plan_targets_from_podspec(&without_fabric, &files);
+        assert_eq!(paper_planned.len(), 1);
+        assert_eq!(paper_planned[0].sources, vec!["ios/RNCSafeAreaView.m"]);
     }
 }
