@@ -85,6 +85,7 @@ module Pod
   class Config
     def self.instance; @i ||= new; end
     def installation_root; Pathname.new(ENV['XDEV_POD_ROOT'] || Dir.pwd); end
+    def project_root; installation_root; end
     def project_pods_root; installation_root.join('Pods'); end
     def sandbox_root; project_pods_root; end
   end

@@ -991,15 +991,24 @@ pub fn prepare_codegen_targets(ctx: &BuildContext<'_>) -> Result<GeneratedTarget
     let headers_dir = ctx.app_root.path().join("Headers");
     let mut out = GeneratedTargetSet::default();
 
-    for name in ["ReactCodegen", "ReactAppDependencyProvider"] {
-        let src_dir = ctx.codegen_ios_dir.join(name);
-        let dest_dir = ctx.app_root.path().join("Sources").join(name);
-        if src_dir.is_dir() {
-            copy_dir_into_safe_root(ctx.app_root, &src_dir, &dest_dir)?;
-            #[cfg(unix)]
-            ctx.app_root
-                .link_readonly(&dest_dir, &headers_dir.join(name))?;
+    let has_subdirs = ctx.codegen_ios_dir.join("ReactCodegen").is_dir()
+        || ctx
+            .codegen_ios_dir
+            .join("ReactAppDependencyProvider")
+            .is_dir();
+    if has_subdirs {
+        for name in ["ReactCodegen", "ReactAppDependencyProvider"] {
+            let src_dir = ctx.codegen_ios_dir.join(name);
+            let dest_dir = ctx.app_root.path().join("Sources").join(name);
+            if src_dir.is_dir() {
+                copy_dir_into_safe_root(ctx.app_root, &src_dir, &dest_dir)?;
+                #[cfg(unix)]
+                ctx.app_root
+                    .link_readonly(&dest_dir, &headers_dir.join(name))?;
+            }
         }
+    } else {
+        stage_flat_codegen_targets(ctx.app_root, ctx.codegen_ios_dir, &headers_dir)?;
     }
 
     let codegen_dir = ctx.app_root.path().join("Sources").join("ReactCodegen");
@@ -1042,6 +1051,59 @@ module ReactCodegen {
     out.app_swift_flags
         .push(format!("-I{}", headers_dir.display()));
     Ok(out)
+}
+
+fn stage_flat_codegen_targets(
+    app_root: &SafeOutputRoot,
+    codegen_ios_dir: &Path,
+    headers_dir: &Path,
+) -> Result<(), XdevError> {
+    const APP_DEP_PROVIDER_FILES: &[&str] = &[
+        "RCTAppDependencyProvider.h",
+        "RCTAppDependencyProvider.mm",
+        "ReactAppDependencyProvider.podspec",
+    ];
+    if !codegen_ios_dir.is_dir() {
+        return Ok(());
+    }
+    let dep_dest = app_root.path().join("Sources/ReactAppDependencyProvider");
+    let codegen_dest = app_root.path().join("Sources/ReactCodegen");
+    let mut copied_dep = false;
+    for name in APP_DEP_PROVIDER_FILES {
+        let src = codegen_ios_dir.join(name);
+        if src.is_file() {
+            let bytes = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
+            app_root.write_if_changed(&dep_dest.join(name), &bytes)?;
+            copied_dep = true;
+        }
+    }
+    if copied_dep {
+        #[cfg(unix)]
+        app_root.link_readonly(&dep_dest, &headers_dir.join("ReactAppDependencyProvider"))?;
+    }
+    for entry in
+        fs::read_dir(codegen_ios_dir).map_err(|err| XdevError::io(codegen_ios_dir, &err))?
+    {
+        let entry = entry.map_err(|err| XdevError::io(codegen_ios_dir, &err))?;
+        let src = entry.path();
+        let ft = entry.file_type().map_err(|err| XdevError::io(&src, &err))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_symlink() || APP_DEP_PROVIDER_FILES.contains(&name_str.as_ref()) {
+            continue;
+        }
+        if ft.is_dir() {
+            copy_dir_into_safe_root(app_root, &src, &codegen_dest.join(&name))?;
+        } else if ft.is_file() {
+            let bytes = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
+            app_root.write_if_changed(&codegen_dest.join(&name), &bytes)?;
+        }
+    }
+    if codegen_dest.is_dir() {
+        #[cfg(unix)]
+        app_root.link_readonly(&codegen_dest, &headers_dir.join("ReactCodegen"))?;
+    }
+    Ok(())
 }
 
 const EXPO_OBJC_PREFIX_HEADER: &str = "_XdevExpoObjCPrefix.h";
@@ -1395,6 +1457,8 @@ fn render_expo_bootstrap_snippets(
         json_array(&expo_swift_deps),
         json_array(&swift_flags),
     ));
+    out.swift_target_deps
+        .insert("Expo".to_owned(), expo_swift_deps);
     out.targets.push(format!(
         ".target(name: \"ExpoRegistration\", dependencies: {}, publicHeadersPath: \".\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])",
         json_array(&expo_reg_deps),
@@ -1517,6 +1581,14 @@ fn emit_expo_modules_core_companions(
     };
     let spm_path = pkg_root.join("spm.config.json");
     if !spm_path.is_file() {
+        if ctx.core_frameworks.expo_core.is_some() {
+            return Ok(());
+        }
+        let podspec_path = resolve_expo_podspec_path(&pod.podspec_dir, &pod.pod_name);
+        if podspec_path.is_file() {
+            let added = emit_podspec_fallback_targets(ctx, &pkg_root, &podspec_path, true, out)?;
+            out.app_dependencies.extend(added);
+        }
         return Ok(());
     }
     let cfg = read_spm_config(&spm_path)?;
@@ -3449,6 +3521,25 @@ fn stage_single_pod_bundle(
     Ok(true)
 }
 
+fn reorient_expo_modules_core_targets(planned: &mut [DerivedPodTarget]) {
+    let Some((s_idx, o_idx)) = find_single_swift_and_objc_indices(planned) else {
+        return;
+    };
+    if let Some(swift) = planned.get_mut(s_idx) {
+        "ExpoModulesCore".clone_into(&mut swift.name);
+        swift.internal_dependencies.clear();
+    }
+    if let Some(objc) = planned.get_mut(o_idx) {
+        "ExpoModulesCore_ObjC".clone_into(&mut objc.name);
+        objc.internal_dependencies = vec!["ExpoModulesCore".to_owned()];
+    }
+    planned.sort_by_key(|t| match t.kind {
+        DerivedTargetKind::Assembly => 0,
+        DerivedTargetKind::Swift => 1,
+        DerivedTargetKind::ObjcCxx => 2,
+    });
+}
+
 fn emit_planned_podspec_targets(
     ctx: &BuildContext<'_>,
     pkg_root: &Path,
@@ -3456,6 +3547,15 @@ fn emit_planned_podspec_targets(
     planned: &mut [DerivedPodTarget],
     out: &mut GeneratedTargetSet,
 ) -> Result<Vec<String>, XdevError> {
+    if emit.spec.name == "ExpoModulesCore" {
+        reorient_expo_modules_core_targets(planned);
+        emit_standard_podspec_targets(ctx, emit, planned, out)?;
+        return Ok(planned
+            .iter()
+            .filter(|t| t.kind != DerivedTargetKind::Assembly)
+            .map(|t| t.name.clone())
+            .collect());
+    }
     if (has_nitrogen_generated_ios(pkg_root) || spec_enables_cxx_interop(emit.spec))
         && planned.len() >= 2
     {
@@ -4324,6 +4424,17 @@ fn emit_standard_podspec_targets(
     let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
     let mut merged_c_flags = tokenize_compiler_flags(&emit.spec.compiler_flags);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
+    if emit.spec.name == "ExpoModulesCore" {
+        if !merged_c_flags
+            .iter()
+            .any(|f| f.starts_with("-DREACT_NATIVE_TARGET_VERSION="))
+        {
+            merged_c_flags.push(format!("-DREACT_NATIVE_TARGET_VERSION={}", ctx.rn_minor));
+        }
+        if !merged_c_flags.iter().any(|f| f == "-DUSE_HERMES") {
+            merged_c_flags.push("-DUSE_HERMES".to_owned());
+        }
+    }
     let swift_targets: BTreeSet<&str> = planned
         .iter()
         .filter(|t| t.kind == DerivedTargetKind::Swift)
@@ -4331,6 +4442,9 @@ fn emit_standard_podspec_targets(
         .collect();
     for derived_target in planned {
         let mut deps = normalize_base_deps(ctx.core_frameworks, emit.is_expo_module);
+        if derived_target.name == "ExpoModulesCore" {
+            deps.retain(|d| d != "ExpoModulesCore");
+        }
         append_unique_deps(&mut deps, &local_pod_deps);
         append_unique_deps(&mut deps, emit.vendored_deps);
         append_unique_deps(&mut deps, &derived_target.internal_dependencies);
@@ -4805,7 +4919,7 @@ fn emit_podspec_swift_target(
         &mut swift_flags,
     )?);
     let import_header = build_swift_import_header(
-        is_expo_module,
+        is_expo_module && target.name != "ExpoModulesCore",
         &target.internal_dependencies,
         bridge_name.as_deref(),
         detect_podspec_react_import(spec_base, target),
@@ -5788,7 +5902,53 @@ pub fn propagate_swift_bridge_flags(merged: &mut GeneratedTargetSet) {
         &merged.swift_bridge_flags,
         None,
     );
+    strip_conflicting_derived_modulemaps(&mut merged.app_swift_flags, &app_extra);
     append_unique_xcc_flags(&mut merged.app_swift_flags, &app_extra);
+}
+
+fn bridge_modulemap_names(extra: &[String]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for arg in extra {
+        if let Some(path) = arg.strip_prefix("-fmodule-map-file=")
+            && path.contains("/Bridges/")
+            && let Some(file_name) = Path::new(path).file_name().and_then(|n| n.to_str())
+        {
+            names.insert(file_name.to_owned());
+        }
+    }
+    names
+}
+
+fn strip_conflicting_derived_modulemaps(flags: &mut Vec<String>, extra: &[String]) {
+    let bridge_names = bridge_modulemap_names(extra);
+    if bridge_names.is_empty() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(flags.len());
+    let mut iter = flags.drain(..);
+    while let Some(flag) = iter.next() {
+        if flag == "-Xcc" {
+            let Some(arg) = iter.next() else {
+                kept.push(flag);
+                break;
+            };
+            let is_conflicting = arg.strip_prefix("-fmodule-map-file=").is_some_and(|path| {
+                path.contains("/GeneratedModuleMaps-")
+                    && Path::new(path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| bridge_names.contains(name))
+            });
+            if !is_conflicting {
+                kept.push(flag);
+                kept.push(arg);
+            }
+        } else {
+            kept.push(flag);
+        }
+    }
+    drop(iter);
+    *flags = kept;
 }
 
 fn collect_transitive_bridge_flags(
@@ -5869,6 +6029,7 @@ fn splice_target_swift_flags(snippet: &mut String, extra: &[String]) {
     else {
         return;
     };
+    strip_conflicting_derived_modulemaps(&mut flags, extra);
     append_unique_xcc_flags(&mut flags, extra);
     *snippet = format!(
         "{before_settings}swiftSettings: [{settings_prefix}.unsafeFlags({}){rest}",
@@ -5885,9 +6046,13 @@ fn header_imports_own_swift_header(text: &str, spec: &PodSpec, target_name: &str
     if let Some(mod_name) = podspec_module_name(spec) {
         candidates.push(mod_name);
     }
-    candidates
-        .into_iter()
-        .any(|name| text.contains(&format!("{name}-Swift.h")))
+    text.lines().any(|raw| {
+        let code = raw.split("//").next().unwrap_or(raw).trim();
+        (code.starts_with("#import") || code.starts_with("#include"))
+            && candidates
+                .iter()
+                .any(|name| code.contains(&format!("{name}-Swift.h")))
+    })
 }
 
 fn append_remote_product_clauses(
@@ -10627,5 +10792,167 @@ let package = Package(
                 .hermes_target_name(),
             "hermesvm"
         );
+    }
+
+    #[test]
+    fn prepare_codegen_targets_supports_flat_rn81_layout() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        for (rel, body) in [
+            ("RCTAppDependencyProvider.h", "// dep h\n"),
+            ("RCTAppDependencyProvider.mm", "// dep mm\n"),
+            ("ReactAppDependencyProvider.podspec", "# podspec\n"),
+            ("RCTModuleProviders.h", "// mod h\n"),
+            ("RCTModuleProviders.mm", "// mod mm\n"),
+            ("ReactCodegen.podspec", "# podspec\n"),
+            ("DemoSpec/Spec.h", "// spec h\n"),
+        ] {
+            let path = h.codegen_ios_dir.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let ctx = h.ctx();
+        let out = prepare_codegen_targets(&ctx).unwrap();
+        let dep_dir = h.app_root.path().join("Sources/ReactAppDependencyProvider");
+        let codegen_dir = h.app_root.path().join("Sources/ReactCodegen");
+        assert!(dep_dir.join("RCTAppDependencyProvider.h").is_file());
+        assert!(dep_dir.join("RCTAppDependencyProvider.mm").is_file());
+        assert!(!codegen_dir.join("RCTAppDependencyProvider.h").exists());
+        assert!(!codegen_dir.join("RCTAppDependencyProvider.mm").exists());
+        assert!(codegen_dir.join("RCTModuleProviders.h").is_file());
+        assert!(codegen_dir.join("DemoSpec/Spec.h").is_file());
+        assert!(codegen_dir.join("module.modulemap").is_file());
+        assert!(
+            h.app_root
+                .path()
+                .join("Headers/ReactAppDependencyProvider/RCTAppDependencyProvider.h")
+                .is_file()
+        );
+        assert!(
+            h.app_root
+                .path()
+                .join("Headers/ReactCodegen/RCTModuleProviders.h")
+                .is_file()
+        );
+        assert_eq!(out.app_dependencies, vec!["ReactAppDependencyProvider"]);
+    }
+
+    fn write_expo_modules_core_fixture(project_dir: &Path) -> (PathBuf, PathBuf) {
+        let core_pkg = project_dir.join("node_modules/expo-modules-core");
+        let expo_pkg = project_dir.join("node_modules/expo");
+        fs::create_dir_all(core_pkg.join("ios")).unwrap();
+        fs::create_dir_all(expo_pkg.join("ios")).unwrap();
+        fs::write(
+            core_pkg.join("package.json"),
+            r#"{"name":"expo-modules-core","version":"3.0.20"}"#,
+        )
+        .unwrap();
+        fs::write(
+            core_pkg.join("ExpoModulesCore.podspec"),
+            "Pod::Spec.new do |s|\n  s.name = 'ExpoModulesCore'\n  s.version = '3.0.20'\n  s.source_files = 'ios/**/*.{h,m,mm,swift}'\nend\n",
+        )
+        .unwrap();
+        fs::write(
+            core_pkg.join("ios/AppContext.swift"),
+            "@objc(EXAppContext)\npublic class AppContext {}\n",
+        )
+        .unwrap();
+        fs::write(
+            core_pkg.join("ios/EXEventEmitter.h"),
+            "// Swift compatibility headers (e.g. `ExpoModulesCore-Swift.h`) are unavailable.\n@class EXAppContext;\n@interface EXEventEmitter : NSObject\n@end\n",
+        )
+        .unwrap();
+        fs::write(
+            core_pkg.join("ios/Bridge.mm"),
+            "#import <ExpoModulesCore/Swift.h>\n",
+        )
+        .unwrap();
+        fs::write(expo_pkg.join("ios/Expo.swift"), "public struct Expo {}\n").unwrap();
+        (core_pkg, expo_pkg)
+    }
+
+    fn assert_expo_core_fallback_output(app_root: &Path, merged: &GeneratedTargetSet) {
+        let swift_idx = merged
+            .targets
+            .iter()
+            .position(|t| t.starts_with(".target(name: \"ExpoModulesCore\","))
+            .unwrap();
+        let objc_idx = merged
+            .targets
+            .iter()
+            .position(|t| t.starts_with(".target(name: \"ExpoModulesCore_ObjC\","))
+            .unwrap();
+        assert!(swift_idx < objc_idx);
+        assert!(merged.targets[swift_idx].contains("-import-underlying-module"));
+        assert!(!merged.targets[swift_idx].contains("dependencies: [\"ExpoModulesCore\""));
+        assert!(merged.targets[objc_idx].contains("\"ExpoModulesCore\""));
+        assert!(
+            merged
+                .app_dependencies
+                .contains(&"ExpoModulesCore".to_owned())
+        );
+        assert!(
+            merged
+                .app_dependencies
+                .contains(&"ExpoModulesCore_ObjC".to_owned())
+        );
+        let staged_swift =
+            fs::read_to_string(app_root.join("Sources/ExpoModulesCore/ios/AppContext.swift"))
+                .unwrap();
+        assert!(!staged_swift.contains("import ExpoModulesCore"));
+        let bridge_map =
+            fs::read_to_string(app_root.join("Bridges/ExpoModulesCore.modulemap")).unwrap();
+        assert!(bridge_map.contains("EXEventEmitter.h"), "{bridge_map}");
+        let expo_snippet = merged
+            .targets
+            .iter()
+            .find(|t| t.starts_with(".target(name: \"Expo\","))
+            .unwrap();
+        assert!(expo_snippet.contains("Bridges/ExpoModulesCore.modulemap"));
+        assert!(!expo_snippet.contains("GeneratedModuleMaps-iphoneos/ExpoModulesCore.modulemap"));
+        assert!(
+            merged
+                .app_swift_flags
+                .iter()
+                .any(|f| f.contains("Bridges/ExpoModulesCore.modulemap"))
+        );
+        assert!(
+            !merged
+                .app_swift_flags
+                .iter()
+                .any(|f| f.contains("GeneratedModuleMaps-iphoneos/ExpoModulesCore.modulemap"))
+        );
+    }
+
+    #[test]
+    fn expo_modules_core_podspec_fallback_emits_swift_then_objc_and_dedups_modulemap() {
+        let mut h = PodFallbackHarness::new(&[], &[]);
+        h.core_fw.expo_core = None;
+        let (core_pkg, expo_pkg) = write_expo_modules_core_fixture(&h.project_dir);
+        let manifest = ExpoAutolinkingManifest {
+            modules: vec![ExpoModuleEntry {
+                package_name: "expo-modules-core".to_owned(),
+                package_version: "3.0.20".to_owned(),
+                pods: vec![xdev_core::autolinking::ExpoPodEntry {
+                    pod_name: "ExpoModulesCore".to_owned(),
+                    podspec_dir: core_pkg,
+                }],
+                swift_module_names: Vec::new(),
+                debug_only: false,
+                modules: Vec::new(),
+                app_delegate_subscribers: Vec::new(),
+                react_delegate_handlers: Vec::new(),
+            }],
+        };
+        let ctx = h.ctx();
+        let mut merged = prepare_expo_bootstrap_targets(&ctx, &expo_pkg).unwrap();
+        let core_out = prepare_expo_module_targets(&ctx, &manifest).unwrap();
+        merged.targets.extend(core_out.targets);
+        merged.app_dependencies.extend(core_out.app_dependencies);
+        merged.swift_target_deps.extend(core_out.swift_target_deps);
+        merged
+            .swift_bridge_flags
+            .extend(core_out.swift_bridge_flags);
+        propagate_swift_bridge_flags(&mut merged);
+        assert_expo_core_fallback_output(h.app_root.path(), &merged);
     }
 }
