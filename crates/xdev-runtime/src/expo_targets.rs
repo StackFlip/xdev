@@ -5417,7 +5417,7 @@ fn write_objc_podspec_target(
     }
     for rel in &cfg.target.sources {
         let src = cfg.spec_base.join(rel);
-        let stub = render_c_include_forwarding_stub(&src)?;
+        let stub = render_staged_c_source(&src, &mut header_dirs)?;
         expected_files.insert(
             ctx.app_root
                 .write_if_changed(&source_target.join("native").join(rel), &stub)?,
@@ -5472,6 +5472,42 @@ fn resolve_forwarding_source_path(src: &Path) -> Result<PathBuf, XdevError> {
         ));
     }
     Ok(abs)
+}
+
+fn adapt_objcxx_constexpr_objc_literals(raw: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.split_inclusive('\n') {
+        let code = line.split("//").next().unwrap_or(line);
+        let trimmed = code.trim_start();
+        let is_objc_constexpr = trimmed.starts_with("static constexpr ")
+            && code
+                .split_once('=')
+                .is_some_and(|(_, rhs)| rhs.trim_start().starts_with('@'));
+        if is_objc_constexpr {
+            out.push_str(&line.replacen("static constexpr ", "static const ", 1));
+            changed = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    changed.then_some(out)
+}
+
+fn render_staged_c_source(
+    src: &Path,
+    header_dirs: &mut BTreeSet<PathBuf>,
+) -> Result<Vec<u8>, XdevError> {
+    if has_ext(src, "mm")
+        && let Ok(raw) = fs::read_to_string(src)
+        && let Some(adapted) = adapt_objcxx_constexpr_objc_literals(&raw)
+    {
+        if let Some(parent) = src.parent() {
+            header_dirs.insert(parent.to_path_buf());
+        }
+        return Ok(adapted.into_bytes());
+    }
+    render_c_include_forwarding_stub(src)
 }
 
 fn render_c_include_forwarding_stub(src: &Path) -> Result<Vec<u8>, XdevError> {
@@ -11004,5 +11040,38 @@ let package = Package(
         let headers_dir = h.app_root.path().join("Headers");
         let flags = base_native_c_flags(&h.ctx(), &headers_dir, &codegen_dir);
         assert!(flags.contains(&format!("-I{}", codegen_components.display())));
+    }
+
+    #[test]
+    fn adapts_objcxx_constexpr_objc_literals_without_mutating_source() {
+        assert_eq!(
+            adapt_objcxx_constexpr_objc_literals(
+                "static constexpr int X = 42;\n// static constexpr auto Y = @1;\n"
+            ),
+            None
+        );
+        let dir = TempDir::new().unwrap();
+        let mm_dir = dir.path().join("ios");
+        fs::create_dir_all(&mm_dir).unwrap();
+        let src = mm_dir.join("Header.mm");
+        let original = "static constexpr auto DEFAULT_TITLE_FONT_SIZE = @17;\nstatic constexpr auto DEFAULT_TITLE_LARGE_FONT_SIZE = @34;\n";
+        fs::write(&src, original).unwrap();
+        let mut header_dirs = BTreeSet::new();
+        let staged =
+            String::from_utf8(render_staged_c_source(&src, &mut header_dirs).unwrap()).unwrap();
+        assert_eq!(
+            staged,
+            "static const auto DEFAULT_TITLE_FONT_SIZE = @17;\nstatic const auto DEFAULT_TITLE_LARGE_FONT_SIZE = @34;\n"
+        );
+        assert!(header_dirs.contains(&mm_dir));
+        assert_eq!(fs::read_to_string(&src).unwrap(), original);
+
+        let normal = mm_dir.join("Normal.mm");
+        fs::write(&normal, "int ok = 1;\n").unwrap();
+        let mut normal_dirs = BTreeSet::new();
+        let normal_staged =
+            String::from_utf8(render_staged_c_source(&normal, &mut normal_dirs).unwrap()).unwrap();
+        assert!(normal_staged.starts_with("#include "));
+        assert!(normal_dirs.is_empty());
     }
 }
