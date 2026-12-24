@@ -1162,7 +1162,12 @@ pub fn prepare_expo_bootstrap_targets(
     ctx.app_root
         .link_readonly(&objc_inc, &headers_dir.join("Expo"))?;
 
-    Ok(render_expo_bootstrap_snippets(ctx, &headers_dir))
+    let expo_swift_v6 = detect_podspec_swift_v6(&expo_pkg_root.join("Expo.podspec"));
+    Ok(render_expo_bootstrap_snippets(
+        ctx,
+        &headers_dir,
+        expo_swift_v6,
+    ))
 }
 
 fn write_expo_objc_modulemap(
@@ -1422,6 +1427,7 @@ fn expo_bootstrap_c_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<Str
 fn render_expo_bootstrap_snippets(
     ctx: &BuildContext<'_>,
     headers_dir: &Path,
+    expo_swift_v6: bool,
 ) -> GeneratedTargetSet {
     let c_flags = expo_bootstrap_c_flags(ctx, headers_dir);
     let mut cxx_flags = c_flags.clone();
@@ -1460,8 +1466,9 @@ fn render_expo_bootstrap_snippets(
         json_array(&c_flags),
         json_array(&cxx_flags),
     ));
+    let mode = if expo_swift_v6 { ".v6" } else { ".v5" };
     out.targets.push(format!(
-        ".target(name: \"Expo\", dependencies: {}, swiftSettings: [.unsafeFlags({})])",
+        ".target(name: \"Expo\", dependencies: {}, swiftSettings: [.swiftLanguageMode({mode}), .unsafeFlags({})])",
         json_array(&expo_swift_deps),
         json_array(&swift_flags),
     ));
@@ -9640,7 +9647,7 @@ let package = Package(name: "expo-modules-core", targets: [
         assert_eq!(reexports, "@_exported public import ExpoModulesCoreObjC\n");
         assert!(!reexports.contains("ExpoModulesCore_common_cpp"));
 
-        let bootstrap = render_expo_bootstrap_snippets(&ctx, &app.join("Headers"))
+        let bootstrap = render_expo_bootstrap_snippets(&ctx, &app.join("Headers"), false)
             .targets
             .join("\n");
         assert!(
@@ -11544,5 +11551,47 @@ let package = Package(
                 .join("Headers/rnscreens/FrameCorrectionModes.h")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn expo_bootstrap_respects_expo_podspec_swift_language_mode() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let expo_pkg = h.project_dir.join("node_modules/expo");
+        fs::create_dir_all(expo_pkg.join("ios")).unwrap();
+        fs::write(expo_pkg.join("ios/Expo.swift"), "public struct Expo {}\n").unwrap();
+
+        let absent = prepare_expo_bootstrap_targets(&h.ctx(), &expo_pkg).unwrap();
+        let absent_target = absent
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"Expo\""))
+            .unwrap();
+        assert!(absent_target.contains(".swiftLanguageMode(.v5)"));
+
+        fs::write(
+            expo_pkg.join("Expo.podspec"),
+            "Pod::Spec.new do |s|\n  s.swift_version = '5.9'\nend\n",
+        )
+        .unwrap();
+        let v5 = prepare_expo_bootstrap_targets(&h.ctx(), &expo_pkg).unwrap();
+        let v5_target = v5
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"Expo\""))
+            .unwrap();
+        assert!(v5_target.contains(".swiftLanguageMode(.v5)"));
+
+        fs::write(
+            expo_pkg.join("Expo.podspec"),
+            "Pod::Spec.new do |s|\n  s.swift_version = '6.0'\nend\n",
+        )
+        .unwrap();
+        let v6 = prepare_expo_bootstrap_targets(&h.ctx(), &expo_pkg).unwrap();
+        let v6_target = v6
+            .targets
+            .iter()
+            .find(|t| t.contains("name: \"Expo\""))
+            .unwrap();
+        assert!(v6_target.contains(".swiftLanguageMode(.v6)"));
     }
 }
