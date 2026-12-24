@@ -236,3 +236,12 @@ live App Store Connect uploads, macOS passthrough, and hosted CI runs.
   - Full Linux asset-catalog (`Assets.car`, AppIcon, and light/dark splash variants) and LaunchScreen compilation parity.
   - App Store binary metadata parity. (Symbol stripping and `.dSYM` bundles for `Release` builds are done.)
   - Native `xtoolbox upload` (Stage 2.3) App Store Connect and TestFlight submission directly over Apple's REST Build Uploads API (without Java `iTMSTransporter` or `AppStoreInfo.plist`), plus optional remote/local build-number increment and `expo-updates` channel wiring.
+
+## Tracked Decisions & Upcoming Polish
+
+- **Locked in — Free + Paid Apple Developer Accounts:** Keep both free Apple IDs (`xtool`) and paid Apple Developer accounts (`xtool` today; native App Store Connect API-key provisioning + Rust dev signing long-term) first-class.
+- **Future — Multi-Profile Apple Auth:** Global profile store with stable UUID/named identifiers supporting multiple Apple accounts/teams (free + paid), auto-selecting when only 1 profile exists, prompting when multiple exist and none is pinned, and optional per-project profile selection via `xdev.json` (local equivalent of Expo's `eas.json` credential profiles).
+- **Upcoming — Replace `xtool dev build` before `xtool 2.0`:** Invoke Apple's `swift build --build-system swiftbuild --swift-sdk darwin` CLI directly + Rust `.app` packing (no `libSwiftPM` embedding required), isolating `xtool` to free-account signing/install and one-time SDK extraction.
+- **Pre-Release Polish Backlog:**
+  - Full interactive TUI overhaul across `xtoolbox setup` and `xdev` device selection.
+  - Follow-up check on `C03` (`expo-audio` / `expo-video` HLS timeout test behavior).

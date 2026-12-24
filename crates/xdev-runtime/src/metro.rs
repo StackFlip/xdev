@@ -16,12 +16,15 @@ use xdev_core::model::{
     InstallPolicy, MetroHostMode, MinifyPolicy, NetworkMode, OutputFormat, ProjectKind,
     RunIosOptions, StartOptions, StartPlatforms, StartRuntimeTarget, TransportScheme,
 };
+use xdev_core::overlay::SafeOutputRoot;
 
-use crate::build_common::{discover_ios_app_target, find_file_in_ancestor_node_modules};
+use crate::build_common::{
+    discover_ios_app_target, find_file_in_ancestor_node_modules, resolve_build_root,
+};
 use crate::dev_client::{DevClientIpaInfo, inspect_dev_client};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
-use crate::xtool_install::XtoolInstallContext;
+use crate::xtool_install::{XtoolInstallContext, run_captured};
 
 /// Default maximum wait time for Metro `/status` readiness before failing launch.
 pub const DEFAULT_METRO_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -31,6 +34,10 @@ pub const DEFAULT_METRO_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 const STATUS_RESPONSE_BYTES_MAX: usize = 4096;
 const READY_POLL_ITERATIONS_MAX: usize = 6_000;
+const WATCHMAN_MIN_INOTIFY_WATCHES: u64 = 524_288;
+const WATCHMAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const INOTIFY_MAX_WATCHES_PATH: &str = "/proc/sys/fs/inotify/max_user_watches";
+const INOTIFY_READ_BYTES_MAX: u64 = 64;
 
 /// Result of probing `http://127.0.0.1:<port>/status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -659,6 +666,7 @@ pub fn ensure_dev_server_ready_before_launch(
     attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
     attach_expo_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
+    bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
     drop(writeln!(
         stderr,
         "starting Metro on :{} ({}) before launch...",
@@ -740,6 +748,7 @@ pub fn run_linux_start(
     attach_nitro_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
     attach_expo_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
+    bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
     let (_bonjour, _) = spawn_bonjour_advertiser(
         kind,
         &options.project_dir,
@@ -1325,6 +1334,108 @@ fn disable_expo_js_bonjour_if_avahi_available(
     {
         plan.env_overrides
             .insert("EXPO_UNSTABLE_BONJOUR".to_owned(), "0".to_owned());
+    }
+}
+
+fn read_inotify_max_user_watches(path: &Path) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(INOTIFY_READ_BYTES_MAX)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    std::str::from_utf8(&bytes).ok()?.trim().parse::<u64>().ok()
+}
+
+fn probe_watchman_health(watchman_bin: &Path, timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new(watchman_bin);
+    cmd.args(["--no-pretty", "watch-list"]);
+    let Ok(run) = run_captured(&mut cmd, timeout, &mut |_| {}) else {
+        return Some("host watchman is unavailable".to_owned());
+    };
+    let Some(status) = run.status else {
+        return Some("host watchman timed out".to_owned());
+    };
+    if !status.success() {
+        return Some("host watchman is unavailable".to_owned());
+    }
+    let out = String::from_utf8_lossy(&run.stdout).to_ascii_lowercase();
+    let err = String::from_utf8_lossy(&run.stderr).to_ascii_lowercase();
+    let unhealthy = ["\"error\"", "poison", "inotify", "unable to talk"]
+        .iter()
+        .any(|needle| out.contains(needle) || err.contains(needle));
+    unhealthy.then(|| "host watchman reported an inotify or daemon error".to_owned())
+}
+
+fn diagnose_watchman_bypass_reason(
+    watchman_bin: &Path,
+    inotify_path: &Path,
+    timeout: Duration,
+) -> Option<String> {
+    if let Some(limit) = read_inotify_max_user_watches(inotify_path)
+        && limit < WATCHMAN_MIN_INOTIFY_WATCHES
+    {
+        return Some(format!(
+            "fs.inotify.max_user_watches={limit} is below {WATCHMAN_MIN_INOTIFY_WATCHES}"
+        ));
+    }
+    probe_watchman_health(watchman_bin, timeout)
+}
+
+fn prepend_path_override(plan: &mut DevServerPlan, dir: &Path, env: &EnvSnapshot) {
+    let existing = plan
+        .env_overrides
+        .get("PATH")
+        .map_or(env.path.as_str(), String::as_str);
+    let combined = if existing.is_empty() {
+        dir.to_string_lossy().into_owned()
+    } else {
+        format!("{}:{existing}", dir.display())
+    };
+    plan.env_overrides.insert("PATH".to_owned(), combined);
+}
+
+fn write_watchman_bypass_shim(project_dir: &Path, env: &EnvSnapshot) -> Result<PathBuf, XdevError> {
+    let build_root = SafeOutputRoot::open_or_create(&resolve_build_root(project_dir, env))?;
+    let shim_root = build_root.open_subdir(Path::new("shims/no-watchman"))?;
+    let shim_path = shim_root.path().join("watchman");
+    shim_root.write_if_changed(&shim_path, b"#!/bin/sh\nexit 1\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|err| XdevError::io(&shim_path, &err))?;
+    }
+    Ok(shim_root.path().to_path_buf())
+}
+
+fn bypass_unhealthy_watchman_if_needed(
+    plan: &mut DevServerPlan,
+    kind: ProjectKind,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) {
+    if !matches!(kind, ProjectKind::Expo | ProjectKind::BareReactNative)
+        || probe.host != HostPlatform::Linux
+    {
+        return;
+    }
+    let Some(watchman_bin) = find_executable_in_env(env, "watchman") else {
+        return;
+    };
+    let Some(reason) = diagnose_watchman_bypass_reason(
+        &watchman_bin,
+        Path::new(INOTIFY_MAX_WATCHES_PATH),
+        WATCHMAN_PROBE_TIMEOUT,
+    ) else {
+        return;
+    };
+    if let Ok(shim_dir) = write_watchman_bypass_shim(&plan.cwd, env) {
+        prepend_path_override(plan, &shim_dir, env);
+        drop(writeln!(
+            stderr,
+            "note: bypassing host watchman ({reason}); using Metro's built-in file watcher"
+        ));
     }
 }
 
@@ -2001,6 +2112,87 @@ mod tests {
         let mut p3 = base_plan;
         disable_expo_js_bonjour_if_avahi_available(&mut p3, ProjectKind::NitroUi, &env_with);
         assert!(!p3.env_overrides.contains_key("EXPO_UNSTABLE_BONJOUR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnose_watchman_bypass_detects_low_inotify_limit_and_unhealthy_daemon() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let make_mock = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        let low_inotify = dir.path().join("inotify-low");
+        let ok_inotify = dir.path().join("inotify-ok");
+        std::fs::write(&low_inotify, "65536\n").unwrap();
+        std::fs::write(&ok_inotify, "524288\n").unwrap();
+
+        let healthy = make_mock(
+            "watchman-ok",
+            "printf '%s\\n' '{\"version\":\"1\",\"roots\":[]}'",
+        );
+        let error_json = make_mock(
+            "watchman-err",
+            "printf '%s\\n' '{\"error\":\"inotify poison-opendir\"}'",
+        );
+        let nonzero = make_mock("watchman-fail", "exit 1");
+        let slow = make_mock("watchman-slow", "sleep 2");
+        let timeout = Duration::from_millis(120);
+
+        let low_reason = diagnose_watchman_bypass_reason(&healthy, &low_inotify, timeout).unwrap();
+        assert!(low_reason.contains("65536"), "{low_reason}");
+        assert!(diagnose_watchman_bypass_reason(&healthy, &ok_inotify, timeout).is_none());
+        let err_reason =
+            diagnose_watchman_bypass_reason(&error_json, &ok_inotify, timeout).unwrap();
+        assert!(err_reason.contains("inotify"), "{err_reason}");
+        assert!(diagnose_watchman_bypass_reason(&nonzero, &ok_inotify, timeout).is_some());
+        let slow_reason = diagnose_watchman_bypass_reason(&slow, &ok_inotify, timeout).unwrap();
+        assert!(slow_reason.contains("timed out"), "{slow_reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_watchman_bypass_shim_and_prepend_path_preserves_existing_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("app");
+        let build_dir = dir.path().join("build");
+        std::fs::create_dir_all(&proj).unwrap();
+        let env = EnvSnapshot {
+            path: "/usr/bin:/bin".to_owned(),
+            xdev_build_dir: Some(build_dir.clone()),
+            ..EnvSnapshot::default()
+        };
+        let shim_dir = write_watchman_bypass_shim(&proj, &env).unwrap();
+        assert!(shim_dir.starts_with(&build_dir));
+        let shim_bin = shim_dir.join("watchman");
+        assert!(shim_bin.is_file());
+        assert_ne!(
+            std::fs::metadata(&shim_bin).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        let status = std::process::Command::new(&shim_bin).status().unwrap();
+        assert_eq!(status.code(), Some(1));
+
+        let mut plan = DevServerPlan {
+            program: PathBuf::from("/usr/bin/node"),
+            args: Vec::new(),
+            cwd: proj,
+            env_overrides: BTreeMap::from([("PATH".to_owned(), "/custom/bin:/usr/bin".to_owned())]),
+            advertise_host: "192.168.1.50".to_owned(),
+            port: 8081,
+        };
+        prepend_path_override(&mut plan, &shim_dir, &env);
+        assert_eq!(
+            plan.env_overrides.get("PATH").map(String::as_str),
+            Some(format!("{}:/custom/bin:/usr/bin", shim_dir.display()).as_str())
+        );
     }
 
     #[cfg(unix)]
