@@ -20,8 +20,8 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::glob::matches_glob;
 use xdev_core::model::BuildConfiguration;
 use xdev_core::overlay::{
-    ReactHeaderBridge, SafeOutputRoot, StagingDir, is_swift_importable_objc_header, relative_path,
-    write_swift_interop_headers,
+    ReactHeaderBridge, ReactHeaderLayout, SafeOutputRoot, StagingDir,
+    is_swift_importable_objc_header, relative_path, write_swift_interop_headers,
 };
 use xdev_core::plist_util::build_bundle_info_plist;
 use xdev_core::podspec::{
@@ -1412,6 +1412,9 @@ fn expo_bootstrap_c_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<Str
     ];
     if ctx.configuration == BuildConfiguration::Release {
         flags.push(RELEASE_DEFINE.to_owned());
+    }
+    if ctx.header_bridge.layout == ReactHeaderLayout::SynthesizedVfs {
+        flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
     }
     flags
 }
@@ -6398,6 +6401,10 @@ fn base_swift_cc_flags(ctx: &BuildContext<'_>, headers_dir: &Path) -> Vec<String
         "-DRCT_NEW_ARCH_ENABLED".to_owned(),
     ];
     flags.extend(release_swift_flags(ctx.configuration));
+    if ctx.header_bridge.layout == ReactHeaderLayout::SynthesizedVfs {
+        flags.push("-Xcc".to_owned());
+        flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
+    }
     flags
 }
 
@@ -6476,6 +6483,9 @@ fn base_native_c_flags(
     ]);
     if ctx.configuration == BuildConfiguration::Release {
         flags.push(RELEASE_DEFINE.to_owned());
+    }
+    if ctx.header_bridge.layout == ReactHeaderLayout::SynthesizedVfs {
+        flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
     }
     flags
 }
@@ -11386,5 +11396,53 @@ let package = Package(
             "EXLegacyAppDelegateWrapper.m",
             b"#import <Expo/EXLegacyAppDelegateWrapper.h>\n",
         ));
+    }
+
+    #[test]
+    fn synthesized_vfs_allows_non_modular_includes_in_framework_modules() {
+        const FLAG: &str = "-Wno-non-modular-include-in-framework-module";
+        let h = PodFallbackHarness::new(&[], &[]);
+        let headers_dir = h.app_root.path().join("Headers");
+        let codegen_dir = h.app_root.path().join("Sources/ReactCodegen");
+
+        let mut synth_bridge = h.header_bridge.clone();
+        synth_bridge.layout = ReactHeaderLayout::SynthesizedVfs;
+        let mut synth_ctx = h.ctx();
+        synth_ctx.header_bridge = &synth_bridge;
+        assert!(
+            base_native_c_flags(&synth_ctx, &headers_dir, &codegen_dir)
+                .iter()
+                .any(|f| f == FLAG)
+        );
+        assert!(
+            expo_bootstrap_c_flags(&synth_ctx, &headers_dir)
+                .iter()
+                .any(|f| f == FLAG)
+        );
+        assert!(
+            base_swift_cc_flags(&synth_ctx, &headers_dir)
+                .windows(2)
+                .any(|w| w == ["-Xcc", FLAG])
+        );
+
+        let mut legacy_bridge = h.header_bridge.clone();
+        legacy_bridge.layout = ReactHeaderLayout::LegacyVfsTemplate;
+        let mut legacy_ctx = h.ctx();
+        legacy_ctx.header_bridge = &legacy_bridge;
+        assert!(
+            !base_native_c_flags(&legacy_ctx, &headers_dir, &codegen_dir)
+                .iter()
+                .any(|f| f == FLAG)
+        );
+        assert!(
+            !expo_bootstrap_c_flags(&legacy_ctx, &headers_dir)
+                .iter()
+                .any(|f| f == FLAG)
+        );
+        assert!(
+            !base_swift_cc_flags(&legacy_ctx, &headers_dir)
+                .iter()
+                .any(|f| f == FLAG)
+        );
     }
 }

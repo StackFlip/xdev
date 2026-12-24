@@ -24,7 +24,7 @@ use xdev_core::model::{
     RunIosOptions,
 };
 use xdev_core::overlay::{
-    SafeOutputRoot, prepare_react_header_bridge_with_rn_root, relative_path,
+    ReactHeaderLayout, SafeOutputRoot, prepare_react_header_bridge_with_rn_root, relative_path,
     render_app_package_swift_with_linker_flags, render_xtool_yml, write_swift_interop_headers,
 };
 use xdev_core::plist_util::{
@@ -1316,6 +1316,9 @@ fn emit_app_objc_helper_target(
     if ctx.configuration == BuildConfiguration::Release {
         c_flags.push(RELEASE_DEFINE.to_owned());
     }
+    if header_bridge.layout == ReactHeaderLayout::SynthesizedVfs {
+        c_flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
+    }
     let mut cxx_flags = c_flags.clone();
     cxx_flags.push("-std=c++20".to_owned());
     let deps_json = serde_json::to_string(&merged.app_dependencies).unwrap_or_default();
@@ -1563,7 +1566,7 @@ fn collect_bare_rn_flags(
     let mut swift_flags = if has_staged_spm {
         Vec::new()
     } else {
-        vec![
+        let mut flags = vec![
             "-Xcc".to_owned(),
             "-ivfsoverlay".to_owned(),
             "-Xcc".to_owned(),
@@ -1577,7 +1580,12 @@ fn collect_bare_rn_flags(
             ),
             "-Xcc".to_owned(),
             "-Wno-incomplete-umbrella".to_owned(),
-        ]
+        ];
+        if header_bridge.layout == ReactHeaderLayout::SynthesizedVfs {
+            flags.push("-Xcc".to_owned());
+            flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
+        }
+        flags
     };
     swift_flags.extend(merged.app_swift_flags.clone());
 

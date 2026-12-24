@@ -29,7 +29,8 @@ use xdev_core::model::{
     RunIosOptions,
 };
 use xdev_core::overlay::{
-    SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge_with_rn_root, relative_path,
+    ReactHeaderLayout, SafeOutputRoot, clean_swiftinterface,
+    prepare_react_header_bridge_with_rn_root, relative_path,
     render_app_package_swift_with_linker_flags, render_xtool_yml,
     transform_expo_jsi_java_script_error,
 };
@@ -1209,6 +1210,48 @@ fn collect_app_binary_map(
     binary_map
 }
 
+fn build_app_swift_flags(
+    app_root: &Path,
+    header_bridge: &xdev_core::overlay::ReactHeaderBridge,
+    target: LinuxBuildTarget,
+) -> Vec<String> {
+    let mut flags = vec![
+        "-Xcc".to_owned(),
+        "-ivfsoverlay".to_owned(),
+        "-Xcc".to_owned(),
+        header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
+        "-Xcc".to_owned(),
+        format!("-I{}", header_bridge.react_headers_dir.display()),
+        "-Xcc".to_owned(),
+        format!(
+            "-fmodule-map-file={}",
+            header_bridge.app_delegate_modulemap_path.display()
+        ),
+        "-Xcc".to_owned(),
+        "-Wno-incomplete-umbrella".to_owned(),
+    ];
+    if header_bridge.layout == ReactHeaderLayout::SynthesizedVfs {
+        flags.push("-Xcc".to_owned());
+        flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
+    }
+    flags.extend([
+        "-Xcc".to_owned(),
+        format!("-I{}", app_root.join("Headers/SwiftInterop").display()),
+        "-Xcc".to_owned(),
+        format!(
+            "-I{}",
+            app_root
+                .join(".build/out/Intermediates.noindex")
+                .join(format!(
+                    "GeneratedModuleMaps-{}",
+                    target.platform_dir_suffix()
+                ))
+                .display()
+        ),
+    ]);
+    flags
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "writes generated Package.swift and xtool.yml for the assembled app"
@@ -1234,38 +1277,7 @@ fn write_app_manifests(
             app_deps.push(dep.clone());
         }
     }
-    let mut app_swift_flags = vec![
-        "-Xcc".to_owned(),
-        "-ivfsoverlay".to_owned(),
-        "-Xcc".to_owned(),
-        header_bridge.vfs_yaml_path.to_string_lossy().into_owned(),
-        "-Xcc".to_owned(),
-        format!("-I{}", header_bridge.react_headers_dir.display()),
-        "-Xcc".to_owned(),
-        format!(
-            "-fmodule-map-file={}",
-            header_bridge.app_delegate_modulemap_path.display()
-        ),
-        "-Xcc".to_owned(),
-        "-Wno-incomplete-umbrella".to_owned(),
-        "-Xcc".to_owned(),
-        format!(
-            "-I{}",
-            app_root.path().join("Headers/SwiftInterop").display()
-        ),
-        "-Xcc".to_owned(),
-        format!(
-            "-I{}",
-            app_root
-                .path()
-                .join(".build/out/Intermediates.noindex")
-                .join(format!(
-                    "GeneratedModuleMaps-{}",
-                    target.platform_dir_suffix()
-                ))
-                .display()
-        ),
-    ];
+    let mut app_swift_flags = build_app_swift_flags(app_root.path(), header_bridge, target);
     if configuration == BuildConfiguration::Debug {
         app_swift_flags.push("-DEXPO_CONFIGURATION_DEBUG".to_owned());
     }
@@ -2005,6 +2017,11 @@ fn build_expo_jsi_compile_flags(
         "-Xcc".to_owned(),
         format!("-DREACT_NATIVE_VERSION_MINOR={rn_minor}"),
     ]);
+    if bridge.layout == ReactHeaderLayout::SynthesizedVfs {
+        cxx_flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
+        swift_flags.push("-Xcc".to_owned());
+        swift_flags.push("-Wno-non-modular-include-in-framework-module".to_owned());
+    }
     (cxx_flags, swift_flags)
 }
 
