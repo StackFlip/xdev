@@ -3,7 +3,7 @@
 //! Per ADR-002, `.podspec.json`, `.xdev/podspecs.lock.json`, and declarative pure-Rust parsing are
 //! attempted before falling back to an explicit Ruby `Pod::Spec` stub.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 #[cfg(unix)]
@@ -545,6 +545,10 @@ pub struct DerivedPodTarget {
     pub headers: Vec<String>,
     /// Sibling target dependencies inside the same pod (for example ObjC depending on Swift).
     pub internal_dependencies: Vec<String>,
+    /// Per-subspec compiler flags when isolated from the parent pod (for example `-fno-objc-arc`
+    /// or `-x objective-c++` subspecs such as `expo-dev-launcher/Unsafe`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolated_compiler_flags: Vec<String>,
 }
 
 fn de_dep_map_requirements<'de, D>(
@@ -1718,30 +1722,87 @@ fn read_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
 }
 
 const MAX_SUBSPEC_DEPTH: usize = 16;
+const MAX_ACTIVE_SUBSPECS: usize = 256;
 
-/// Returns active subspecs recursively, honoring `default_subspecs` filters (including nested paths).
+/// Returns active subspecs recursively, honoring `default_subspecs` filters (including nested paths)
+/// and intra-pod subspec dependencies (`Pod/Subspec`).
 #[must_use]
 pub fn active_subspecs(spec: &PodSpec) -> Vec<&PodSpec> {
+    let mut seen_paths = BTreeSet::new();
     let mut out = Vec::new();
-    collect_active_subspecs(spec, None, 0, &mut out);
+    collect_active_subspecs(spec, "", None, 0, &mut seen_paths, &mut out);
+    let spec_prefix = format!("{}/", spec.name);
+    let mut idx = 0;
+    while idx < out.len() && out.len() < MAX_ACTIVE_SUBSPECS {
+        let Some(&current) = out.get(idx) else {
+            break;
+        };
+        idx = idx.saturating_add(1);
+        for dep in &current.dependencies {
+            if out.len() >= MAX_ACTIVE_SUBSPECS {
+                break;
+            }
+            let Some(rel_path) = dep.strip_prefix(&spec_prefix) else {
+                continue;
+            };
+            let Some((target, canon_path)) = resolve_subspec_by_path(spec, rel_path) else {
+                continue;
+            };
+            if seen_paths.insert(canon_path.clone()) {
+                out.push(target);
+                collect_active_subspecs(target, &canon_path, None, 0, &mut seen_paths, &mut out);
+            }
+        }
+    }
     out
+}
+
+fn resolve_subspec_by_path<'a>(spec: &'a PodSpec, rel_path: &str) -> Option<(&'a PodSpec, String)> {
+    let mut current = spec;
+    let mut canon = String::new();
+    let mut depth = 0usize;
+    for seg in rel_path.split('/').map(str::trim).filter(|s| !s.is_empty()) {
+        if depth >= MAX_SUBSPEC_DEPTH {
+            return None;
+        }
+        let next = current.subspecs.iter().find(|s| s.name == seg)?;
+        if !canon.is_empty() {
+            canon.push('/');
+        }
+        canon.push_str(&next.name);
+        current = next;
+        depth = depth.saturating_add(1);
+    }
+    (!canon.is_empty()).then_some((current, canon))
 }
 
 fn collect_active_subspecs<'a>(
     spec: &'a PodSpec,
+    parent_path: &str,
     filter_override: Option<&[String]>,
     depth: usize,
+    seen_paths: &mut BTreeSet<String>,
     out: &mut Vec<&'a PodSpec>,
 ) {
-    if depth >= MAX_SUBSPEC_DEPTH {
+    if depth >= MAX_SUBSPEC_DEPTH || out.len() >= MAX_ACTIVE_SUBSPECS {
         return;
     }
     let filters = filter_override.unwrap_or(spec.default_subspecs.as_slice());
     let spec_prefix = format!("{}/", spec.name);
     for sub in &spec.subspecs {
+        if out.len() >= MAX_ACTIVE_SUBSPECS {
+            break;
+        }
+        let child_path = if parent_path.is_empty() {
+            sub.name.clone()
+        } else {
+            format!("{parent_path}/{}", sub.name)
+        };
         if filters.is_empty() {
-            out.push(sub);
-            collect_active_subspecs(sub, None, depth + 1, out);
+            if seen_paths.insert(child_path.clone()) {
+                out.push(sub);
+            }
+            collect_active_subspecs(sub, &child_path, None, depth + 1, seen_paths, out);
             continue;
         }
         let sub_prefix = format!("{}/", sub.name);
@@ -1759,12 +1820,83 @@ fn collect_active_subspecs<'a>(
             }
         }
         if direct_match {
-            out.push(sub);
-            collect_active_subspecs(sub, None, depth + 1, out);
+            if seen_paths.insert(child_path.clone()) {
+                out.push(sub);
+            }
+            collect_active_subspecs(sub, &child_path, None, depth + 1, seen_paths, out);
         } else if !nested_filters.is_empty() {
-            out.push(sub);
-            collect_active_subspecs(sub, Some(&nested_filters), depth + 1, out);
+            if seen_paths.insert(child_path.clone()) {
+                out.push(sub);
+            }
+            collect_active_subspecs(
+                sub,
+                &child_path,
+                Some(&nested_filters),
+                depth + 1,
+                seen_paths,
+                out,
+            );
         }
+    }
+}
+
+fn compiler_flag_tokens(raw_flags: &[String]) -> Vec<&str> {
+    raw_flags
+        .iter()
+        .flat_map(|entry| entry.split_whitespace())
+        .collect()
+}
+
+fn has_language_override_pair(tokens: &[&str], lang: &str) -> bool {
+    tokens.windows(2).any(|pair| {
+        matches!(pair.first(), Some(&"-x"))
+            && pair.get(1).is_some_and(|v| v.eq_ignore_ascii_case(lang))
+    })
+}
+
+/// Returns `true` when `sub` introduces ARC or language compiler flags incompatible with `parent`
+/// (for example `-fno-objc-arc`, `-fobjc-arc`, or `-x objective-c++`).
+#[must_use]
+pub fn is_isolated_objc_subspec(parent: &PodSpec, sub: &PodSpec) -> bool {
+    let parent_tokens = compiler_flag_tokens(&parent.compiler_flags);
+    let sub_tokens = compiler_flag_tokens(&sub.compiler_flags);
+    for arc_flag in ["-fno-objc-arc", "-fobjc-arc"] {
+        if sub_tokens.contains(&arc_flag) && !parent_tokens.contains(&arc_flag) {
+            return true;
+        }
+    }
+    sub_tokens.windows(2).any(|pair| {
+        if let (Some(&"-x"), Some(&lang)) = (pair.first(), pair.get(1)) {
+            !has_language_override_pair(&parent_tokens, lang)
+        } else {
+            false
+        }
+    })
+}
+
+fn spec_matches_rel(spec: &PodSpec, rel: &str) -> bool {
+    spec.source_files.iter().any(|g| matches_glob(rel, g))
+        && !spec
+            .exclude_files
+            .iter()
+            .any(|g| matches_podspec_exclude(rel, g))
+}
+
+fn sanitize_subspec_name(name: &str) -> String {
+    let out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "Subspec".to_owned()
+    } else {
+        out
     }
 }
 
@@ -1775,32 +1907,52 @@ pub fn plan_targets_from_podspec(
     spec: &PodSpec,
     relative_files: &[String],
 ) -> Vec<DerivedPodTarget> {
-    let mut active_specs = vec![spec];
-    active_specs.extend(active_subspecs(spec));
+    let mut normal_specs = vec![spec];
+    let mut isolated_subspecs: Vec<&PodSpec> = Vec::new();
+    for sub in active_subspecs(spec) {
+        if is_isolated_objc_subspec(spec, sub) {
+            isolated_subspecs.push(sub);
+        } else {
+            normal_specs.push(sub);
+        }
+    }
 
     let mut swift_sources = Vec::new();
     let mut objc_cxx_sources = Vec::new();
     let mut asm_sources = Vec::new();
     let mut headers = Vec::new();
+    let mut isolated_buckets: Vec<(&PodSpec, Vec<String>)> = isolated_subspecs
+        .into_iter()
+        .map(|sub| (sub, Vec::new()))
+        .collect();
 
     for rel in relative_files {
-        let included = active_specs.iter().any(|s| {
-            s.source_files.iter().any(|g| matches_glob(rel, g))
-                && !s
-                    .exclude_files
-                    .iter()
-                    .any(|g| matches_podspec_exclude(rel, g))
-        });
-        if !included {
+        let normal_match = normal_specs.iter().any(|s| spec_matches_rel(s, rel));
+        let isolated_idx = isolated_buckets
+            .iter()
+            .position(|(sub, _)| spec_matches_rel(sub, rel));
+        if !normal_match && isolated_idx.is_none() {
             continue;
         }
-        classify_source_file(
-            rel,
-            &mut swift_sources,
-            &mut objc_cxx_sources,
-            &mut asm_sources,
-            &mut headers,
-        );
+        let ext = Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("h" | "hpp") => headers.push(rel.to_owned()),
+            Some("swift") => swift_sources.push(rel.to_owned()),
+            Some("s") => asm_sources.push(rel.to_owned()),
+            Some("m" | "mm" | "c" | "cpp" | "cc") => {
+                if normal_match {
+                    objc_cxx_sources.push(rel.to_owned());
+                } else if let Some(idx) = isolated_idx
+                    && let Some((_, bucket)) = isolated_buckets.get_mut(idx)
+                {
+                    bucket.push(rel.to_owned());
+                }
+            }
+            _ => {}
+        }
     }
 
     build_derived_targets(
@@ -1809,6 +1961,7 @@ pub fn plan_targets_from_podspec(
         objc_cxx_sources,
         asm_sources,
         headers,
+        isolated_buckets,
     )
 }
 
@@ -1824,35 +1977,17 @@ pub fn matches_podspec_exclude(rel: &str, pattern: &str) -> bool {
     matches_glob(rel_norm, norm) || matches_glob(rel_norm, &format!("{norm}/**"))
 }
 
-fn classify_source_file(
-    rel: &str,
-    swift_sources: &mut Vec<String>,
-    objc_cxx_sources: &mut Vec<String>,
-    asm_sources: &mut Vec<String>,
-    headers: &mut Vec<String>,
-) {
-    let ext = Path::new(rel)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match ext.as_deref() {
-        Some("swift") => swift_sources.push(rel.to_owned()),
-        Some("h" | "hpp") => headers.push(rel.to_owned()),
-        Some("s") => asm_sources.push(rel.to_owned()),
-        Some("m" | "mm" | "c" | "cpp" | "cc") => objc_cxx_sources.push(rel.to_owned()),
-        _ => {}
-    }
-}
-
 fn build_derived_targets(
     pod_name: &str,
     swift_sources: Vec<String>,
     objc_cxx_sources: Vec<String>,
     asm_sources: Vec<String>,
     headers: Vec<String>,
+    isolated_buckets: Vec<(&PodSpec, Vec<String>)>,
 ) -> Vec<DerivedPodTarget> {
     let mut targets = Vec::new();
     let mut objc_deps = Vec::new();
+    let mut isolated_deps = Vec::new();
 
     if !asm_sources.is_empty() {
         let asm_name = format!("{pod_name}_Assembly");
@@ -1863,6 +1998,7 @@ fn build_derived_targets(
             sources: asm_sources,
             headers: Vec::new(),
             internal_dependencies: Vec::new(),
+            isolated_compiler_flags: Vec::new(),
         });
     }
 
@@ -1876,22 +2012,40 @@ fn build_derived_targets(
         if is_mixed {
             objc_deps.push(swift_name.clone());
         }
+        isolated_deps.push(swift_name.clone());
         targets.push(DerivedPodTarget {
             name: swift_name,
             kind: DerivedTargetKind::Swift,
             sources: swift_sources,
             headers: headers.clone(),
             internal_dependencies: Vec::new(),
+            isolated_compiler_flags: Vec::new(),
         });
     }
 
     if !objc_cxx_sources.is_empty() {
+        isolated_deps.push(pod_name.to_owned());
         targets.push(DerivedPodTarget {
             name: pod_name.to_owned(),
             kind: DerivedTargetKind::ObjcCxx,
             sources: objc_cxx_sources,
             headers,
             internal_dependencies: objc_deps,
+            isolated_compiler_flags: Vec::new(),
+        });
+    }
+
+    for (sub, sources) in isolated_buckets {
+        if sources.is_empty() {
+            continue;
+        }
+        targets.push(DerivedPodTarget {
+            name: format!("{pod_name}_{}", sanitize_subspec_name(&sub.name)),
+            kind: DerivedTargetKind::ObjcCxx,
+            sources,
+            headers: Vec::new(),
+            internal_dependencies: isolated_deps.clone(),
+            isolated_compiler_flags: sub.compiler_flags.clone(),
         });
     }
 
@@ -2626,5 +2780,102 @@ end
         let paper_planned = plan_targets_from_podspec(&without_fabric, &files);
         assert_eq!(paper_planned.len(), 1);
         assert_eq!(paper_planned[0].sources, vec!["ios/RNCSafeAreaView.m"]);
+    }
+
+    #[test]
+    fn active_subspecs_follows_intra_pod_dependencies_without_cycles() {
+        let spec = PodSpec {
+            name: "expo-dev-launcher".to_owned(),
+            default_subspecs: vec!["Main".to_owned()],
+            subspecs: vec![
+                PodSpec {
+                    name: "Main".to_owned(),
+                    dependencies: vec!["expo-dev-launcher/Unsafe".to_owned()],
+                    ..Default::default()
+                },
+                PodSpec {
+                    name: "Unsafe".to_owned(),
+                    dependencies: vec!["expo-dev-launcher/Main".to_owned()],
+                    ..Default::default()
+                },
+                PodSpec {
+                    name: "Unused".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let names: Vec<&str> = active_subspecs(&spec)
+            .into_iter()
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Main", "Unsafe"]);
+    }
+
+    #[test]
+    fn plan_targets_isolates_unsafe_subspec_flags_and_shares_headers() {
+        let spec = PodSpec {
+            name: "expo-dev-launcher".to_owned(),
+            header_dir: Some("EXDevLauncher".to_owned()),
+            source_files: vec!["ios/**/*.{h,m,mm,swift}".to_owned()],
+            exclude_files: vec!["ios/Unsafe/**/*.{h,m,mm,swift}".to_owned()],
+            default_subspecs: vec!["Main".to_owned()],
+            subspecs: vec![
+                PodSpec {
+                    name: "Main".to_owned(),
+                    dependencies: vec!["expo-dev-launcher/Unsafe".to_owned()],
+                    ..Default::default()
+                },
+                PodSpec {
+                    name: "Unsafe".to_owned(),
+                    source_files: vec!["ios/Unsafe/**/*.{h,m,mm,swift}".to_owned()],
+                    compiler_flags: vec!["-x objective-c++ -std=c++20 -fno-objc-arc".to_owned()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let files = vec![
+            "ios/AppDelegate.swift".to_owned(),
+            "ios/EXDevLauncherController.h".to_owned(),
+            "ios/EXDevLauncherController.m".to_owned(),
+            "ios/Unsafe/Interceptor.h".to_owned(),
+            "ios/Unsafe/Interceptor.m".to_owned(),
+        ];
+        let planned = plan_targets_from_podspec(&spec, &files);
+        assert_eq!(planned.len(), 3);
+        let swift = planned
+            .iter()
+            .find(|t| t.name == "expo-dev-launcherSwift")
+            .unwrap();
+        let objc = planned
+            .iter()
+            .find(|t| t.name == "expo-dev-launcher")
+            .unwrap();
+        let unsafe_t = planned
+            .iter()
+            .find(|t| t.name == "expo-dev-launcher_Unsafe")
+            .unwrap();
+        assert!(
+            swift
+                .headers
+                .contains(&"ios/Unsafe/Interceptor.h".to_owned())
+        );
+        assert!(
+            objc.headers
+                .contains(&"ios/Unsafe/Interceptor.h".to_owned())
+        );
+        assert_eq!(objc.sources, vec!["ios/EXDevLauncherController.m"]);
+        assert_eq!(objc.isolated_compiler_flags, [] as [String; 0]);
+        assert_eq!(unsafe_t.sources, vec!["ios/Unsafe/Interceptor.m"]);
+        assert_eq!(unsafe_t.headers, [] as [String; 0]);
+        assert_eq!(
+            unsafe_t.internal_dependencies,
+            vec!["expo-dev-launcherSwift", "expo-dev-launcher"]
+        );
+        assert_eq!(
+            unsafe_t.isolated_compiler_flags,
+            vec!["-x objective-c++ -std=c++20 -fno-objc-arc"]
+        );
     }
 }
