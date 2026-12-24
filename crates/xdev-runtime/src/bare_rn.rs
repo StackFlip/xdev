@@ -1520,7 +1520,7 @@ fn collect_bare_rn_binaries_and_deps(
         for (name, path) in [
             ("React", &core_fw.react),
             ("ReactNativeDependencies", &core_fw.react_dependencies),
-            ("hermesvm", &core_fw.hermes),
+            (core_fw.hermes_target_name(), &core_fw.hermes),
         ] {
             binaries.insert(
                 name.to_owned(),

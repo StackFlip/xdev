@@ -1190,7 +1190,7 @@ fn collect_app_binary_map(
     insert_rel_binary(
         &mut binary_map,
         app_root,
-        "hermesvm",
+        core_frameworks.hermes_target_name(),
         &core_frameworks.hermes,
     );
     if let Some(jsi) = &core_frameworks.expo_jsi {
@@ -1770,7 +1770,13 @@ fn compile_expo_jsi_xcframework(
 
     run_expo_jsi_swiftbuild(build_root, &pkg_dir, tc, config, output_format, target, env)?;
 
-    relink_expo_jsi_dylib(&pkg_dir, &products_dir, tc.sdk, target)?;
+    relink_expo_jsi_dylib(
+        &pkg_dir,
+        &products_dir,
+        tc.sdk,
+        target,
+        base_fw.hermes_target_name(),
+    )?;
     package_expo_jsi_xcframework(&pkg_dir, &products_dir, platform_dir, out_xcfw, target)
 }
 
@@ -1914,8 +1920,9 @@ fn write_expo_jsi_package_swift(
     let rel_react = relative_path(pkg_dir.path(), &base_fw.react);
     let rel_deps = relative_path(pkg_dir.path(), &base_fw.react_dependencies);
     let rel_hermes = relative_path(pkg_dir.path(), &base_fw.hermes);
+    let hermes_name = base_fw.hermes_target_name();
     let manifest = format!(
-        "// swift-tools-version: 6.2\nimport PackageDescription\nlet package = Package(\n  name: \"ExpoModulesJSI\",\n  platforms: [.iOS(\"16.4\")],\n  products: [.library(name: \"ExpoModulesJSI\", type: .dynamic, targets: [\"ExpoModulesJSI\"])],\n  targets: [\n    .binaryTarget(name: \"React\", path: {:?}),\n    .binaryTarget(name: \"ReactNativeDependencies\", path: {:?}),\n    .binaryTarget(name: \"hermesvm\", path: {:?}),\n    .target(name: \"ExpoModulesJSI-Cxx\", dependencies: [\"React\", \"ReactNativeDependencies\", \"hermesvm\"], cxxSettings: [.headerSearchPath(\"include/Public\"), .unsafeFlags({})]),\n    .target(name: \"ExpoModulesJSI\", dependencies: [\"ExpoModulesJSI-Cxx\"], swiftSettings: [.interoperabilityMode(.Cxx), .enableUpcomingFeature(\"NonisolatedNonsendingByDefault\"), .enableUpcomingFeature(\"InferIsolatedConformances\"), .unsafeFlags({})], linkerSettings: [.linkedLibrary(\"c++\"), .unsafeFlags({})])\n  ],\n  swiftLanguageModes: [.v6],\n  cxxLanguageStandard: .cxx20\n)\n",
+        "// swift-tools-version: 6.2\nimport PackageDescription\nlet package = Package(\n  name: \"ExpoModulesJSI\",\n  platforms: [.iOS(\"16.4\")],\n  products: [.library(name: \"ExpoModulesJSI\", type: .dynamic, targets: [\"ExpoModulesJSI\"])],\n  targets: [\n    .binaryTarget(name: \"React\", path: {:?}),\n    .binaryTarget(name: \"ReactNativeDependencies\", path: {:?}),\n    .binaryTarget(name: {hermes_name:?}, path: {:?}),\n    .target(name: \"ExpoModulesJSI-Cxx\", dependencies: [\"React\", \"ReactNativeDependencies\", {hermes_name:?}], cxxSettings: [.headerSearchPath(\"include/Public\"), .unsafeFlags({})]),\n    .target(name: \"ExpoModulesJSI\", dependencies: [\"ExpoModulesJSI-Cxx\"], swiftSettings: [.interoperabilityMode(.Cxx), .enableUpcomingFeature(\"NonisolatedNonsendingByDefault\"), .enableUpcomingFeature(\"InferIsolatedConformances\"), .unsafeFlags({})], linkerSettings: [.linkedLibrary(\"c++\"), .unsafeFlags({})])\n  ],\n  swiftLanguageModes: [.v6],\n  cxxLanguageStandard: .cxx20\n)\n",
         rel_react.to_string_lossy(),
         rel_deps.to_string_lossy(),
         rel_hermes.to_string_lossy(),
@@ -2027,6 +2034,7 @@ fn relink_expo_jsi_dylib(
     products_dir: &Path,
     sdk: &DarwinSdkInfo,
     target: LinuxBuildTarget,
+    hermes_name: &str,
 ) -> Result<(), XdevError> {
     let (syslibroot, clang_rt, extra_lib_paths) = sdk_paths_for_target(sdk, target)?;
     let dylib_out = products_dir.join("libExpoModulesJSI.dylib");
@@ -2066,7 +2074,7 @@ fn relink_expo_jsi_dylib(
         "-framework".to_owned(),
         "ReactNativeDependencies".to_owned(),
         "-framework".to_owned(),
-        "hermesvm".to_owned(),
+        hermes_name.to_owned(),
         "-framework".to_owned(),
         "Foundation".to_owned(),
         "-lc++".to_owned(),

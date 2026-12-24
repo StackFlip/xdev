@@ -98,7 +98,7 @@ pub struct CoreFrameworkPaths {
     pub react: PathBuf,
     /// `ReactNativeDependencies.xcframework` path.
     pub react_dependencies: PathBuf,
-    /// `hermesvm.xcframework` path.
+    /// `hermesvm.xcframework` or `hermes.xcframework` path.
     pub hermes: PathBuf,
     /// Optional compiled `ExpoModulesJSI.xcframework` path.
     pub expo_jsi: Option<PathBuf>,
@@ -106,6 +106,18 @@ pub struct CoreFrameworkPaths {
     pub expo_core: Option<PathBuf>,
     /// Optional prebuilt `ExpoModulesWorklets.xcframework` path.
     pub expo_worklets: Option<PathBuf>,
+}
+
+impl CoreFrameworkPaths {
+    /// Returns the XCFramework/module target name for Hermes (`"hermes"` for V0, `"hermesvm"` for V1).
+    #[must_use]
+    pub fn hermes_target_name(&self) -> &'static str {
+        if self.hermes.file_name().and_then(|name| name.to_str()) == Some("hermes.xcframework") {
+            "hermes"
+        } else {
+            "hermesvm"
+        }
+    }
 }
 
 /// CocoaPods `s.resource_bundles` entry discovered during target generation.
@@ -5557,6 +5569,7 @@ fn collect_bridge_swift_dep_modulemaps(
                 dep.as_str(),
                 "React"
                     | "ReactNativeDependencies"
+                    | "hermes"
                     | "hermesvm"
                     | "ExpoModulesCore"
                     | "ExpoModulesJSI"
@@ -5920,7 +5933,7 @@ fn resolve_target_dependencies(
     let mut remote_clauses = Vec::new();
     for item in &target.dependencies {
         let mapped = if item == "Hermes" {
-            "hermesvm"
+            ctx.core_frameworks.hermes_target_name()
         } else if item.contains("_codegen_") {
             "ReactCodegen"
         } else {
@@ -6080,7 +6093,7 @@ fn core_framework_names(fw: &CoreFrameworkPaths) -> Vec<String> {
     let mut names = vec![
         "React".to_owned(),
         "ReactNativeDependencies".to_owned(),
-        "hermesvm".to_owned(),
+        fw.hermes_target_name().to_owned(),
     ];
     if fw.expo_jsi.is_some() {
         names.push("ExpoModulesJSI".to_owned());
@@ -10592,5 +10605,27 @@ let package = Package(
                 ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: {version:?})"
             )));
         }
+    }
+
+    #[test]
+    fn core_framework_paths_reports_hermes_target_name_for_v0_and_v1() {
+        let make = |hermes: &str| CoreFrameworkPaths {
+            react: PathBuf::from("/tmp/React.xcframework"),
+            react_dependencies: PathBuf::from("/tmp/ReactNativeDependencies.xcframework"),
+            hermes: PathBuf::from(hermes),
+            expo_jsi: None,
+            expo_core: None,
+            expo_worklets: None,
+        };
+        assert_eq!(
+            make("/tmp/destroot/Library/Frameworks/universal/hermes.xcframework")
+                .hermes_target_name(),
+            "hermes"
+        );
+        assert_eq!(
+            make("/tmp/destroot/Library/Frameworks/universal/hermesvm.xcframework")
+                .hermes_target_name(),
+            "hermesvm"
+        );
     }
 }
