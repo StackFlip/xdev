@@ -62,8 +62,9 @@ pub fn choose_device(
     }
 }
 
-/// Lists every device this build can run on: first the simulator that is picked automatically,
-/// then booted ones, other simulators with iOS first, and USB devices.
+/// Lists every device this build can run on: connected USB devices first (unless `--simulator`
+/// was requested), then the simulator that is picked automatically, booted simulators, and
+/// other simulators with iOS first.
 #[must_use]
 pub fn device_choices(
     options: &RunIosOptions,
@@ -78,6 +79,12 @@ pub fn device_choices(
         resolve_sim_device_for_host(inventory, &request).ok()
     };
     let mut choices = Vec::new();
+    if !is_simulator_run_ios(options) {
+        choices.extend(usb_devices.iter().map(|device| DeviceChoice {
+            label: format!("Connected device ({})", device.connection_type),
+            udid: device.udid.clone(),
+        }));
+    }
     if let Some(inventory) = inventory {
         let mut simulators: Vec<ResolvedSimDevice> = inventory
             .devices
@@ -97,12 +104,6 @@ pub fn device_choices(
         choices.extend(simulators.iter().map(|found| DeviceChoice {
             label: simulator_label(found),
             udid: found.device.udid.clone(),
-        }));
-    }
-    if !is_simulator_run_ios(options) {
-        choices.extend(usb_devices.iter().map(|device| DeviceChoice {
-            label: format!("Connected device ({})", device.connection_type),
-            udid: device.udid.clone(),
         }));
     }
     choices
@@ -224,9 +225,19 @@ mod tests {
     }
 
     #[test]
-    fn the_automatic_simulator_comes_first_and_usable_devices_only() {
-        assert_eq!(udids(&["-d"]), ["PAD-ON", "PHONE-OFF", "TV-OFF", "USB-1"]);
+    fn physical_devices_come_first_then_simulators_and_usable_devices_only() {
+        let inventory: SimFullInventory = serde_json::from_str(INVENTORY).unwrap();
+        assert_eq!(udids(&["-d"]), ["USB-1", "PAD-ON", "PHONE-OFF", "TV-OFF"]);
+        assert_eq!(
+            udids(&["-d", "--simulator"]),
+            ["PAD-ON", "PHONE-OFF", "TV-OFF"]
+        );
         assert_eq!(udids(&["-d", "--simulator", "--os", "tvos"]), ["TV-OFF"]);
+        let sim_only: Vec<String> = device_choices(&options(&["-d"]), Some(&inventory), &[])
+            .into_iter()
+            .map(|choice| choice.udid)
+            .collect();
+        assert_eq!(sim_only, ["PAD-ON", "PHONE-OFF", "TV-OFF"]);
         assert_eq!(
             device_choices(&options(&["-d"]), None, &usb())[0].label,
             "Connected device (USB)"
@@ -244,13 +255,17 @@ mod tests {
     #[test]
     fn an_empty_answer_takes_the_first_entry_and_a_number_any_other() {
         let (first, shown) = answer("\n");
-        assert_eq!(first.unwrap(), "PAD-ON");
+        assert_eq!(first.unwrap(), "USB-1");
         assert!(
-            shown.contains("   1) iPad Pro (iOS 26.5, booted)  PAD-ON\n"),
+            shown.contains("   1) Connected device (USB)  USB-1\n"),
             "{shown}"
         );
-        assert_eq!(answer("2\n").0.unwrap(), "PHONE-OFF");
-        assert_eq!(answer("x\n0\n 4 \n").0.unwrap(), "USB-1");
+        assert!(
+            shown.contains("   2) iPad Pro (iOS 26.5, booted)  PAD-ON\n"),
+            "{shown}"
+        );
+        assert_eq!(answer("2\n").0.unwrap(), "PAD-ON");
+        assert_eq!(answer("x\n0\n 4 \n").0.unwrap(), "TV-OFF");
     }
 
     #[test]
