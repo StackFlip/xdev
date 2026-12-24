@@ -40,10 +40,12 @@ import ExpoModulesCore
 import Foundation
 import UIKit
 
-/// Opens the default Metro server when the app starts without an explicit or remembered server.
+/// Opens the default Metro server when the app starts without an explicit or remembered server,
+/// and retries once after iOS's Local Network permission prompt interrupts initial launch.
 public final class XdevDevLauncherAutoConnectSubscriber: ExpoAppDelegateSubscriber {
   /// Server to try once more after iOS shows its Local Network prompt.
   private var retryURL: URL?
+  private var retryRequiresEmptyHistory = true
   private var isConnecting = false
   private var didResignActive = false
 
@@ -51,15 +53,26 @@ public final class XdevDevLauncherAutoConnectSubscriber: ExpoAppDelegateSubscrib
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
   ) -> Bool {
-    guard launchOptions?[.url] == nil,
-      !ProcessInfo.processInfo.arguments.contains("--initialUrl"),
+    guard launchOptions?[.url] == nil else {
+      return false
+    }
+    let controller = EXDevLauncherController.sharedInstance()
+    if let initialUrl = Self.initialUrlFromProcessInfo() {
+      if !controller.isAppRunning() {
+        retryURL = initialUrl
+        retryRequiresEmptyHistory = false
+        didResignActive = false
+      }
+      return false
+    }
+    guard
       let value = Bundle.main.object(
         forInfoDictionaryKey: "DEV_CLIENT_DEFAULT_LAUNCHER_URL") as? String,
       let url = URL(string: value)
     else {
       return false
     }
-    let controller = EXDevLauncherController.sharedInstance()
+    retryRequiresEmptyHistory = true
     if canConnect(controller) {
       connect(controller: controller, url: url, allowPermissionRetry: true)
     }
@@ -67,20 +80,54 @@ public final class XdevDevLauncherAutoConnectSubscriber: ExpoAppDelegateSubscrib
   }
 
   public func applicationWillResignActive(_ application: UIApplication) {
+    let controller = EXDevLauncherController.sharedInstance()
+    if !isConnecting && !canConnect(controller) {
+      retryURL = nil
+      didResignActive = false
+      return
+    }
     didResignActive = retryURL != nil
   }
 
   public func applicationDidBecomeActive(_ application: UIApplication) {
     // A request that is still running decides in `connectionDidFail` instead, so that two loads
     // never overlap.
-    if didResignActive && !isConnecting {
+    guard didResignActive && !isConnecting else {
+      return
+    }
+    if retryRequiresEmptyHistory {
       retryAfterPermissionPrompt()
+      return
+    }
+    // For `--initialUrl`, `EXDevLauncherController` owns the first `loadApp` request; wait
+    // briefly after the permission prompt closes so a resumed request can finish first.
+    didResignActive = false
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+      self.retryAfterPermissionPrompt()
     }
   }
 
+  private static func initialUrlFromProcessInfo() -> URL? {
+    var nextIsUrl = false
+    for arg in ProcessInfo.processInfo.arguments {
+      if nextIsUrl, let url = URL(string: arg) {
+        return url
+      }
+      if arg == "--initialUrl" {
+        nextIsUrl = true
+      }
+    }
+    return nil
+  }
+
   private func canConnect(_ controller: EXDevLauncherController) -> Bool {
-    return controller.recentlyOpenedAppsRegistry.mostRecentApp() == nil
-      && !controller.isAppRunning()
+    if controller.isAppRunning() {
+      return false
+    }
+    if retryRequiresEmptyHistory {
+      return controller.recentlyOpenedAppsRegistry.mostRecentApp() == nil
+    }
+    return true
   }
 
   private func connect(
@@ -449,14 +496,27 @@ mod tests {
             "import ExpoModulesCore\n",
             "public final class XdevDevLauncherAutoConnectSubscriber: ExpoAppDelegateSubscriber {",
             "launchOptions?[.url] == nil",
-            "!ProcessInfo.processInfo.arguments.contains(\"--initialUrl\")",
+            "if let initialUrl = Self.initialUrlFromProcessInfo()",
+            "retryURL = initialUrl",
+            "retryRequiresEmptyHistory = false",
+            "private static func initialUrlFromProcessInfo() -> URL?",
+            "if !isConnecting && !canConnect(controller)",
+            "DispatchQueue.main.asyncAfter(deadline: .now() + 0.3)",
             "forInfoDictionaryKey: \"DEV_CLIENT_DEFAULT_LAUNCHER_URL\"",
             "controller.recentlyOpenedAppsRegistry.mostRecentApp() == nil",
-            "!controller.isAppRunning()",
+            "controller.isAppRunning()",
             "public func applicationWillResignActive(_ application: UIApplication)",
             "public func applicationDidBecomeActive(_ application: UIApplication)",
         ] {
             assert!(body.contains(required), "missing {required}");
         }
+        let (_, after_initial) = body
+            .split_once("if let initialUrl = Self.initialUrlFromProcessInfo()")
+            .unwrap();
+        let (initial_branch, _) = after_initial.split_once("forInfoDictionaryKey:").unwrap();
+        assert!(
+            initial_branch.contains("return false") && !initial_branch.contains("connect("),
+            "initialUrl branch must arm retry and return without calling connect()"
+        );
     }
 }
