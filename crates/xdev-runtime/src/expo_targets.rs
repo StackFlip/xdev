@@ -1263,8 +1263,12 @@ fn is_expo_registration_objc_source(rel: &Path, file_name: &str, source_bytes: &
     {
         return true;
     }
-    std::str::from_utf8(source_bytes)
-        .is_ok_and(|src| src.contains("Expo-Swift.h") || src.contains("@import Expo;"))
+    std::str::from_utf8(source_bytes).is_ok_and(|src| {
+        src.contains("Expo-Swift.h")
+            || src.contains("Expo/Swift.h")
+            || src.contains("\"Swift.h\"")
+            || src.contains("@import Expo;")
+    })
 }
 
 fn prune_stale_bootstrap_files(
@@ -1461,7 +1465,7 @@ fn render_expo_bootstrap_snippets(
     out.swift_target_deps
         .insert("Expo".to_owned(), expo_swift_deps);
     out.targets.push(format!(
-        ".target(name: \"ExpoRegistration\", dependencies: {}, publicHeadersPath: \".\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])",
+        ".target(name: \"ExpoRegistration\", dependencies: {}, publicHeadersPath: \".\", cSettings: [.unsafeFlags({})], cxxSettings: [.unsafeFlags({})], linkerSettings: [.linkedFramework(\"Foundation\"), .linkedFramework(\"UIKit\"), .linkedLibrary(\"c++\"), .unsafeFlags([\"-Xlinker\", \"-ObjC\"])])",
         json_array(&expo_reg_deps),
         json_array(&c_flags),
         json_array(&cxx_flags),
@@ -11358,5 +11362,29 @@ let package = Package(
                 .join("Sources/RNWorklets/native/apple/worklets/apple/WorkletsModule.mm")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn expo_bootstrap_routes_expo_swift_h_importers_to_registration() {
+        assert!(is_expo_registration_objc_source(
+            Path::new("AppDelegates/EXAppDelegateWrapper.mm"),
+            "EXAppDelegateWrapper.mm",
+            b"#import <Expo/EXAppDelegateWrapper.h>\n#import <Expo/Swift.h>\n",
+        ));
+        assert!(is_expo_registration_objc_source(
+            Path::new("AppDelegates/EXReactRootViewFactory.mm"),
+            "EXReactRootViewFactory.mm",
+            b"#import <Expo/EXReactRootViewFactory.h>\n#import \"Swift.h\"\n",
+        ));
+        assert!(!is_expo_registration_objc_source(
+            Path::new("EXAppDefinesLoader.m"),
+            "EXAppDefinesLoader.m",
+            b"#import <Expo/EXAppDefinesLoader.h>\n",
+        ));
+        assert!(!is_expo_registration_objc_source(
+            Path::new("AppDelegates/EXLegacyAppDelegateWrapper.m"),
+            "EXLegacyAppDelegateWrapper.m",
+            b"#import <Expo/EXLegacyAppDelegateWrapper.h>\n",
+        ));
     }
 }
