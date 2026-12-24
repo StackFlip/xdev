@@ -24,7 +24,7 @@ use xdev_core::model::{
     RunIosOptions,
 };
 use xdev_core::overlay::{
-    SafeOutputRoot, prepare_react_header_bridge, relative_path,
+    SafeOutputRoot, prepare_react_header_bridge_with_rn_root, relative_path,
     render_app_package_swift_with_linker_flags, render_xtool_yml, write_swift_interop_headers,
 };
 use xdev_core::plist_util::{
@@ -488,7 +488,8 @@ fn build_and_record_bare_rn(
         options.output_format,
         env,
     )?;
-    let header_bridge = prepare_react_header_bridge(build_root, &core_fw.react)?;
+    let header_bridge =
+        prepare_react_header_bridge_with_rn_root(build_root, &core_fw.react, Some(&rn_root))?;
     timings.artifacts = t_artifacts.elapsed();
 
     let mut report = assemble_and_build_bare_rn(

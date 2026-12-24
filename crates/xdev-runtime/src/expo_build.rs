@@ -29,7 +29,7 @@ use xdev_core::model::{
     RunIosOptions,
 };
 use xdev_core::overlay::{
-    SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge, relative_path,
+    SafeOutputRoot, clean_swiftinterface, prepare_react_header_bridge_with_rn_root, relative_path,
     render_app_package_swift_with_linker_flags, render_xtool_yml,
     transform_expo_jsi_java_script_error,
 };
@@ -331,7 +331,8 @@ fn fetch_and_prepare_expo_frameworks(
         options.output_format,
         env,
     )?;
-    let header_bridge = prepare_react_header_bridge(build_root, &base_fw.react)?;
+    let header_bridge =
+        prepare_react_header_bridge_with_rn_root(build_root, &base_fw.react, Some(rn_root))?;
     let expo_core = build_and_verify_expo_core(
         build_root,
         frameworks_dir,
