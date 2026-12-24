@@ -240,7 +240,7 @@ live App Store Connect uploads, macOS passthrough, and hosted CI runs.
 ## Tracked Decisions & Upcoming Polish
 
 - **Locked in — Free + Paid Apple Developer Accounts:** Keep both free Apple IDs (`xtool`) and paid Apple Developer accounts (`xtool` today; native App Store Connect API-key provisioning + Rust dev signing long-term) first-class.
-- **Future — Multi-Profile Apple Auth:** Global profile store with stable UUID/named identifiers supporting multiple Apple accounts/teams (free + paid), auto-selecting when only 1 profile exists, prompting when multiple exist and none is pinned, and optional per-project profile selection via `xdev.json` (local equivalent of Expo's `eas.json` credential profiles).
+- **Future — Multi-Profile Apple Auth & Unified Config ([ADR-0004](adr/0004-unified-stackflip-config-and-auth-profiles.md)):** COSMIC-style shared `~/.config/stackflip/` (`auth/v1/`, `xtoolbox/v1/`, `xdev/v1/`, `xsim/v1/`) + `0700` `~/.local/share/stackflip/auth/<profile-uuid>/` across `xtoolbox`, `xdev`, and `xsim` (clean pre-RC developer-preview break, no permanent legacy `xtoolbox/` fallback), supporting multiple free + paid profiles with auto-select for a single profile, interactive prompt when multiple exist, and optional per-project pinning via `xdev.json` (local equivalent of Expo's `eas.json` credential profiles).
 - **Upcoming — Replace `xtool dev build` before `xtool 2.0`:** Invoke Apple's `swift build --build-system swiftbuild --swift-sdk darwin` CLI directly + Rust `.app` packing (no `libSwiftPM` embedding required), isolating `xtool` to free-account signing/install and one-time SDK extraction.
 - **Pre-Release Polish Backlog:**
   - Full interactive TUI overhaul across `xtoolbox setup` and `xdev` device selection.
