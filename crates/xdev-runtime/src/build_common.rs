@@ -2357,8 +2357,10 @@ pub fn install_and_launch_app_in_context(
     if *device == DeviceSelector::GenericBuildOnly {
         return Ok(());
     }
-    let install_path = install_staged_with_retry(ctx, artifact_path, device)?;
-    let plist_bundle_id = resolve_launch_bundle_identifier(&install_path.0, bundle_identifier);
+    let plist_bundle_id = {
+        let install_path = install_staged_with_retry(ctx, artifact_path, device)?;
+        resolve_launch_bundle_identifier(&install_path.0, bundle_identifier)
+    };
     let launch_bundle_id =
         resolve_xtool_bundle_identifier(ctx.xtool_bin, &plist_bundle_id, ctx.swift_path);
     if let Some(hook) = before_launch {
@@ -3439,6 +3441,64 @@ mod tests {
         assert!(lines[0].starts_with("install "));
         assert_eq!(lines[1], "auth status");
         assert!(lines[2].starts_with("launch "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_launch_removes_staging_dir_before_before_launch_hook() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>",
+        )
+        .unwrap();
+
+        let mock_xtool = dir.path().join("xtool");
+        let log_path = dir.path().join("xtool.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            log_path.to_string_lossy().replace('\'', "'\\''")
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
+
+        let mut stages_during_hook = Vec::new();
+        let mut hook = |_: Option<&str>| {
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                if name.starts_with(".xdev-stage-") {
+                    stages_during_hook.push(name);
+                }
+            }
+            Ok(())
+        };
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some(dir.path().join("absent.sock").display().to_string()),
+            ..EnvSnapshot::default()
+        };
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env),
+            &app_dir,
+            "com.example.Demo",
+            &DeviceSelector::Named("USB-1".to_owned()),
+            &[],
+            Some(&mut hook),
+        )
+        .unwrap();
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged.lines().next().is_some_and(|line| {
+                line.starts_with("install ") && line.contains(".xdev-stage-")
+            }),
+            "expected staged install call, got: {logged}"
+        );
+        assert!(
+            stages_during_hook.is_empty(),
+            "staging dir still existed during before_launch: {stages_during_hook:?}"
+        );
     }
 
     #[cfg(unix)]
