@@ -40,8 +40,7 @@ use crate::artifacts::extract_tar_gz_safely;
 use crate::bare_rn::{has_nitrogen_generated_ios, is_nitrogen_registration_source};
 use crate::build_common::find_pkg_in_ancestor_node_modules;
 use crate::pod_quirks::{
-    apply_cocoapods_version_requirement, lookup_expo_quirk, lookup_remote_spm_product,
-    lookup_rn_quirk_with_packages,
+    lookup_expo_quirk, lookup_remote_spm_product, lookup_rn_quirk_with_packages,
 };
 
 /// Resolution strategy chosen for an autolinked iOS native package.
@@ -4836,7 +4835,7 @@ fn collect_podspec_remote_deps(
         {
             let pkg_clause = dep_reqs.map_or_else(
                 || remote.package_clause.to_owned(),
-                |reqs| apply_cocoapods_version_requirement(remote.package_clause, reqs),
+                |reqs| remote.resolve_package_clause(reqs),
             );
             out.remote_packages.insert(pkg_clause);
             push_unique_clause(&mut clauses, remote.product_clause);
@@ -7352,6 +7351,75 @@ mod tests {
         assert!(!fix.project_dir.join(".xdev").exists());
         assert!(build_root.path().join("podspecs.lock.json").is_file());
         assert_mmkv_objcxx_targets(&generated, app_root.path());
+    }
+
+    #[test]
+    fn mmkv_podspec_pinning_below_spm_floor_uses_first_spm_release() {
+        let dir = TempDir::new().unwrap();
+        let mut fix = setup_nitro_mmkv_fixture(dir.path());
+        attach_objcxx_nitro_modules(&mut fix);
+        let podspec_path = fix
+            .project_dir
+            .join("node_modules/react-native-mmkv/NitroMmkv.podspec");
+        let podspec = fs::read_to_string(&podspec_path)
+            .unwrap()
+            .replace("'MMKVCore', '2.4.0'", "'MMKVCore', '2.2.4'");
+        fs::write(&podspec_path, podspec).unwrap();
+
+        let build_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let header_bridge = prepare_react_header_bridge(&build_root, &fix.react_xcfw).unwrap();
+        let app_root = build_root.open_subdir(Path::new("app")).unwrap();
+        let swift_cpp = dir.path().join("swift_inc");
+        fs::create_dir_all(&swift_cpp).unwrap();
+        let core_fw = CoreFrameworkPaths {
+            react: fix.react_xcfw,
+            react_dependencies: fix.deps_xcfw,
+            hermes: fix.hermes_xcfw,
+            expo_jsi: None,
+            expo_core: None,
+            expo_worklets: None,
+        };
+        let react_subdirs = collect_header_dirs(&header_bridge.react_headers_dir).unwrap();
+        let installed: BTreeSet<String> = fix.manifest.dependencies.keys().cloned().collect();
+        let empty_pods = BTreeSet::new();
+        let empty_aliases = BTreeMap::new();
+        let ctx = BuildContext {
+            project_dir: &fix.project_dir,
+            app_root: &app_root,
+            frameworks_root: dir.path(),
+            codegen_ios_dir: &dir.path().join("codegen"),
+            header_bridge: &header_bridge,
+            react_header_subdirs: &react_subdirs,
+            core_frameworks: &core_fw,
+            swift_cpp_include: &swift_cpp,
+            macro_plugin_flags: &[],
+            rn_minor: "81",
+            configuration: BuildConfiguration::Debug,
+            project_ios_dir: Some(&fix.ios_dir),
+            ruby_bin: None,
+            platform_dir_suffix: "iphoneos",
+            installed_rn_packages: &installed,
+            installed_pod_names: &empty_pods,
+            pod_target_aliases: &empty_aliases,
+            darwin_sdk_version: None,
+        };
+        let generated =
+            prepare_rn_library_targets(&ctx, &fix.manifest, None, &BTreeSet::new()).unwrap();
+        assert!(
+            generated
+                .remote_packages
+                .contains(r#".package(url: "https://github.com/Tencent/MMKV.git", from: "2.4.0")"#),
+            "remote_packages={:?}",
+            generated.remote_packages
+        );
+        assert!(
+            !generated
+                .remote_packages
+                .iter()
+                .any(|pkg| pkg.contains("2.2.4")),
+            "remote_packages={:?}",
+            generated.remote_packages
+        );
     }
 
     #[test]

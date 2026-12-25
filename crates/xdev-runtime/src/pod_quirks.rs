@@ -7,6 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use semver::Version;
 use xdev_core::spm_config::{
     SpmCompilerFlags, SpmFileMapping, SpmProduct, SpmSwiftHeader, SpmTarget,
 };
@@ -18,6 +19,21 @@ pub struct RemoteSpmProduct {
     pub package_clause: &'static str,
     /// `.product(name: ..., package: ...)` clause for target `dependencies:`.
     pub product_clause: &'static str,
+    /// Earliest upstream release tag that ships a `Package.swift`, if older CocoaPods tags lack one.
+    pub min_spm_version: Option<&'static str>,
+}
+
+impl RemoteSpmProduct {
+    /// Resolves the root `Package.swift` `.package(...)` clause for CocoaPods dependency
+    /// constraints while respecting [`Self::min_spm_version`].
+    #[must_use]
+    pub fn resolve_package_clause(&self, requirements: &[String]) -> String {
+        apply_cocoapods_version_requirement_with_floor(
+            self.package_clause,
+            requirements,
+            self.min_spm_version,
+        )
+    }
 }
 
 /// Resolves a well-known remote SwiftPM product name used by pod dependencies.
@@ -27,30 +43,37 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
         "SwiftUIIntrospect" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/siteline/swiftui-introspect\", from: \"1.3.0\")",
             product_clause: ".product(name: \"SwiftUIIntrospect\", package: \"swiftui-introspect\")",
+            min_spm_version: None,
         }),
         "Reachability" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/ashleymills/Reachability.swift\", from: \"5.2.4\")",
             product_clause: ".product(name: \"Reachability\", package: \"Reachability.swift\")",
+            min_spm_version: None,
         }),
         "MMKVCore" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/Tencent/MMKV.git\", from: \"2.4.0\")",
             product_clause: ".product(name: \"MMKVCore\", package: \"MMKV\")",
+            min_spm_version: Some("2.4.0"),
         }),
         "lottie-ios" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
             product_clause: ".product(name: \"Lottie\", package: \"lottie-spm\")",
+            min_spm_version: None,
         }),
         "Mantis" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")",
             product_clause: ".product(name: \"Mantis\", package: \"Mantis\")",
+            min_spm_version: None,
         }),
         "BitdriftCapture" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
             product_clause: ".product(name: \"Capture\", package: \"capture-ios\")",
+            min_spm_version: None,
         }),
         "MCEmojiPicker" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
             product_clause: ".product(name: \"MCEmojiPicker\", package: \"MCEmojiPicker\")",
+            min_spm_version: None,
         }),
         _ => None,
     }
@@ -74,19 +97,44 @@ fn parse_semver_version(raw: &str) -> Option<(String, usize)> {
     Some((normalized, parts.len()))
 }
 
-fn translate_single_cocoapods_req(url: &str, req: &str) -> Option<String> {
+fn parse_floor_version(raw: Option<&str>) -> Option<Version> {
+    let (normalized, _) = parse_semver_version(raw?)?;
+    Version::parse(&normalized).ok()
+}
+
+fn translate_pessimistic_req(url: &str, rest: &str, floor: Option<&Version>) -> Option<String> {
+    let (ver_str, count) = parse_semver_version(rest)?;
+    let ver = Version::parse(&ver_str).ok()?;
+    let upper = if count >= 3 {
+        Version::new(ver.major, ver.minor.saturating_add(1), 0)
+    } else {
+        Version::new(ver.major.saturating_add(1), 0, 0)
+    };
+    let effective = match floor {
+        Some(min_ver) if upper <= *min_ver => return None,
+        Some(min_ver) if ver < *min_ver => min_ver,
+        _ => &ver,
+    };
+    Some(if count >= 3 {
+        format!(".package(url: {url:?}, .upToNextMinor(from: \"{effective}\"))")
+    } else {
+        format!(".package(url: {url:?}, from: \"{effective}\")")
+    })
+}
+
+fn translate_single_cocoapods_req(url: &str, req: &str, floor: Option<&Version>) -> Option<String> {
     let t = req.trim();
     if let Some(rest) = t.strip_prefix("~>") {
-        let (ver, count) = parse_semver_version(rest)?;
-        return Some(if count >= 3 {
-            format!(".package(url: {url:?}, .upToNextMinor(from: {ver:?}))")
-        } else {
-            format!(".package(url: {url:?}, from: {ver:?})")
-        });
+        return translate_pessimistic_req(url, rest, floor);
     }
     if let Some(rest) = t.strip_prefix(">=") {
-        let (ver, _) = parse_semver_version(rest)?;
-        return Some(format!(".package(url: {url:?}, from: {ver:?})"));
+        let (ver_str, _) = parse_semver_version(rest)?;
+        let ver = Version::parse(&ver_str).ok()?;
+        let effective = match floor {
+            Some(min_ver) if ver < *min_ver => min_ver,
+            _ => &ver,
+        };
+        return Some(format!(".package(url: {url:?}, from: \"{effective}\")"));
     }
     let exact_raw = if let Some(rest) = t.strip_prefix('=') {
         rest.trim()
@@ -95,11 +143,20 @@ fn translate_single_cocoapods_req(url: &str, req: &str) -> Option<String> {
     } else {
         return None;
     };
-    let (ver, _) = parse_semver_version(exact_raw)?;
-    Some(format!(".package(url: {url:?}, exact: {ver:?})"))
+    let (ver_str, _) = parse_semver_version(exact_raw)?;
+    let ver = Version::parse(&ver_str).ok()?;
+    if floor.is_some_and(|min_ver| ver < *min_ver) {
+        return None;
+    }
+    Some(format!(".package(url: {url:?}, exact: {ver_str:?})"))
 }
 
-fn translate_pair_cocoapods_reqs(url: &str, a: &str, b: &str) -> Option<String> {
+fn translate_pair_cocoapods_reqs(
+    url: &str,
+    a: &str,
+    b: &str,
+    floor: Option<&Version>,
+) -> Option<String> {
     let parse_pair = |ge_raw: &str, lt_raw: &str| -> Option<String> {
         let lo_str = ge_raw.trim().strip_prefix(">=")?;
         let hi_trimmed = lt_raw.trim();
@@ -107,9 +164,18 @@ fn translate_pair_cocoapods_reqs(url: &str, a: &str, b: &str) -> Option<String> 
             return None;
         }
         let hi_str = hi_trimmed.strip_prefix('<')?;
-        let (lo, _) = parse_semver_version(lo_str)?;
-        let (hi, _) = parse_semver_version(hi_str)?;
-        Some(format!(".package(url: {url:?}, {lo:?}..<{hi:?})"))
+        let (lo_norm, _) = parse_semver_version(lo_str)?;
+        let (hi_norm, _) = parse_semver_version(hi_str)?;
+        let lo = Version::parse(&lo_norm).ok()?;
+        let hi = Version::parse(&hi_norm).ok()?;
+        let effective_lo = match floor {
+            Some(min_ver) if hi <= *min_ver => return None,
+            Some(min_ver) if lo < *min_ver => min_ver,
+            _ => &lo,
+        };
+        Some(format!(
+            ".package(url: {url:?}, \"{effective_lo}\"..<\"{hi}\")"
+        ))
     };
     parse_pair(a, b).or_else(|| parse_pair(b, a))
 }
@@ -121,6 +187,14 @@ fn translate_pair_cocoapods_reqs(url: &str, a: &str, b: &str) -> Option<String> 
 pub fn apply_cocoapods_version_requirement(
     default_package_clause: &str,
     requirements: &[String],
+) -> String {
+    apply_cocoapods_version_requirement_with_floor(default_package_clause, requirements, None)
+}
+
+fn apply_cocoapods_version_requirement_with_floor(
+    default_package_clause: &str,
+    requirements: &[String],
+    min_spm_version: Option<&str>,
 ) -> String {
     let is_versioned = default_package_clause.contains(", from:")
         || default_package_clause.contains(", exact:")
@@ -135,9 +209,10 @@ pub fn apply_cocoapods_version_requirement(
     let Some((url, _)) = after_prefix.split_once('"') else {
         return default_package_clause.to_owned();
     };
+    let floor = parse_floor_version(min_spm_version);
     match requirements {
-        [single] => translate_single_cocoapods_req(url, single),
-        [first, second] => translate_pair_cocoapods_reqs(url, first, second),
+        [single] => translate_single_cocoapods_req(url, single, floor.as_ref()),
+        [first, second] => translate_pair_cocoapods_reqs(url, first, second, floor.as_ref()),
         _ => None,
     }
     .unwrap_or_else(|| default_package_clause.to_owned())
@@ -753,6 +828,39 @@ mod tests {
             apply_cocoapods_version_requirement(base, &["<= 2.0.0".to_owned()]),
             base
         );
+    }
+
+    #[test]
+    fn clamps_cocoapods_requirements_to_min_spm_version_floor() {
+        let mmkv = lookup_remote_spm_product("MMKVCore").unwrap();
+        assert_eq!(mmkv.min_spm_version, Some("2.4.0"));
+        let default = r#".package(url: "https://github.com/Tencent/MMKV.git", from: "2.4.0")"#;
+        for (reqs, expected) in [
+            (vec!["2.2.4"], default.to_owned()),
+            (vec!["= 2.2.4"], default.to_owned()),
+            (
+                vec!["2.4.2"],
+                r#".package(url: "https://github.com/Tencent/MMKV.git", exact: "2.4.2")"#
+                    .to_owned(),
+            ),
+            (vec!["~> 2.2.4"], default.to_owned()),
+            (vec!["~> 2.2"], default.to_owned()),
+            (vec![">= 2.2.0"], default.to_owned()),
+            (vec![">= 2.0.0", "< 2.4.0"], default.to_owned()),
+            (
+                vec![">= 2.2.0", "< 3.0.0"],
+                r#".package(url: "https://github.com/Tencent/MMKV.git", "2.4.0"..<"3.0.0")"#
+                    .to_owned(),
+            ),
+            (
+                vec![">= 2.4.1", "< 3.0.0"],
+                r#".package(url: "https://github.com/Tencent/MMKV.git", "2.4.1"..<"3.0.0")"#
+                    .to_owned(),
+            ),
+        ] {
+            let owned: Vec<String> = reqs.into_iter().map(str::to_owned).collect();
+            assert_eq!(mmkv.resolve_package_clause(&owned), expected, "{owned:?}");
+        }
     }
 
     #[test]
