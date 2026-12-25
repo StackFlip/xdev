@@ -9,7 +9,8 @@ use std::path::Path;
 
 use semver::Version;
 use xdev_core::spm_config::{
-    SpmCompilerFlags, SpmFileMapping, SpmProduct, SpmSwiftHeader, SpmTarget,
+    AutolinkWhen, SpmCompilerFlags, SpmFileMapping, SpmManifestPatch, SpmPackageDep,
+    SpmPackageVariant, SpmPackageVersion, SpmProduct, SpmSwiftHeader, SpmTarget,
 };
 
 /// Remote SwiftPM package declaration + `.product(...)` dependency reference.
@@ -73,6 +74,26 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
         "MCEmojiPicker" => Some(RemoteSpmProduct {
             package_clause: ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
             product_clause: ".product(name: \"MCEmojiPicker\", package: \"MCEmojiPicker\")",
+            min_spm_version: None,
+        }),
+        "SDWebImage" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImage.git\", from: \"5.21.0\")",
+            product_clause: ".product(name: \"SDWebImage\", package: \"SDWebImage\")",
+            min_spm_version: None,
+        }),
+        "SDWebImageAVIFCoder" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImageAVIFCoder.git\", from: \"0.11.0\")",
+            product_clause: ".product(name: \"SDWebImageAVIFCoder\", package: \"SDWebImageAVIFCoder\")",
+            min_spm_version: None,
+        }),
+        "SDWebImageSVGCoder" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImageSVGCoder.git\", from: \"1.7.0\")",
+            product_clause: ".product(name: \"SDWebImageSVGCoder\", package: \"SDWebImageSVGCoder\")",
+            min_spm_version: None,
+        }),
+        "SDWebImageWebPCoder" => Some(RemoteSpmProduct {
+            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImageWebPCoder.git\", from: \"0.14.6\")",
+            product_clause: ".product(name: \"SDWebImageWebPCoder\", package: \"SDWebImageWebPCoder\")",
             min_spm_version: None,
         }),
         _ => None,
@@ -268,6 +289,7 @@ pub fn lookup_expo_quirk(pkg_name: &str, pod_name: &str, pkg_root: &Path) -> Opt
             spm_packages: Vec::new(),
             targets: vec![target_swift(pod_name, "ios", Some("**/*.swift"))],
         }),
+        "expo-image" if pkg_root.join("ios").is_dir() => Some(expo_image_quirk(pod_name)),
         "expo-router" => Some(expo_router_quirk(pod_name, pkg_root)),
         "expo-updates" if pkg_root.join("vendor/bspatch/bspatch.c").is_file() => {
             Some(expo_updates_quirk(pod_name, pkg_root))
@@ -570,6 +592,157 @@ fn dir_has_c_family_sources(dir: &Path) -> bool {
         }
     }
     false
+}
+
+fn spm_exact_pkg(url: &str, product_name: &str, exact: &str) -> SpmPackageDep {
+    SpmPackageDep {
+        url: url.to_owned(),
+        product_name: product_name.to_owned(),
+        package_name: None,
+        version: Some(SpmPackageVersion {
+            exact: Some(exact.to_owned()),
+            from: None,
+            branch: None,
+            revision: None,
+        }),
+        exact: None,
+        from: None,
+        branch: None,
+        revision: None,
+        autolink_when: None,
+        manifest_patches: Vec::new(),
+        variants: Vec::new(),
+    }
+}
+
+fn spm_patch(find: &str, replace: &str) -> SpmManifestPatch {
+    SpmManifestPatch {
+        find: find.to_owned(),
+        replace: replace.to_owned(),
+    }
+}
+
+fn expo_image_libavif_dep() -> SpmPackageDep {
+    let mut dep = spm_exact_pkg(
+        "https://github.com/SDWebImage/libavif-Xcode.git",
+        "libavif",
+        "1.0.0",
+    );
+    dep.manifest_patches = vec![
+        spm_patch(
+            ".package(url: \"https://github.com/SDWebImage/libaom-Xcode.git\", from: \"3.0.0\")",
+            ".package(url: \"https://github.com/SDWebImage/libdav1d-Xcode.git\", from: \"1.2.0\")",
+        ),
+        spm_patch("dependencies: [\"libaom\"]", "dependencies: [\"libdav1d\"]"),
+        spm_patch("\"src/codec_dav1d.c\"", "\"src/codec_aom.c\""),
+        spm_patch(
+            "cSettings: [.define(\"AVIF_CODEC_AOM\", to: \"1\"), .define(\"AVIF_CODEC_AOM_DECODE\", to: \"1\"), .define(\"AVIF_CODEC_AOM_ENCODE\", to: \"1\")]",
+            "cSettings: [.define(\"AVIF_CODEC_DAV1D\", to: \"1\")]",
+        ),
+    ];
+    dep.variants = vec![SpmPackageVariant {
+        name: "core".to_owned(),
+        when: AutolinkWhen {
+            podfile_property: Some("expo-image.disable-libdav1d".to_owned()),
+            disabled_value: None,
+            equals: Some("true".to_owned()),
+            pod_name: None,
+            npm_package: None,
+        },
+        manifest_patches: vec![
+            spm_patch(
+                ".package(url: \"https://github.com/SDWebImage/libaom-Xcode.git\", from: \"3.0.0\")",
+                "",
+            ),
+            spm_patch("dependencies: [\"libaom\"]", "dependencies: []"),
+            spm_patch(
+                "\"src/codec_dav1d.c\"",
+                "\"src/codec_aom.c\", \"src/codec_dav1d.c\"",
+            ),
+            spm_patch(
+                "cSettings: [.define(\"AVIF_CODEC_AOM\", to: \"1\"), .define(\"AVIF_CODEC_AOM_DECODE\", to: \"1\"), .define(\"AVIF_CODEC_AOM_ENCODE\", to: \"1\")]",
+                "cSettings: []",
+            ),
+        ],
+    }];
+    dep
+}
+
+fn expo_image_libdav1d_dep() -> SpmPackageDep {
+    let mut dep = spm_exact_pkg(
+        "https://github.com/SDWebImage/libdav1d-Xcode.git",
+        "libdav1d",
+        "1.2.0",
+    );
+    dep.autolink_when = Some(AutolinkWhen {
+        podfile_property: Some("expo-image.disable-libdav1d".to_owned()),
+        disabled_value: Some("true".to_owned()),
+        equals: None,
+        pod_name: None,
+        npm_package: None,
+    });
+    dep.manifest_patches = vec![spm_patch(
+        "\"dav1d/src/arm\", ",
+        "\"dav1d/src/arm/32\", \"dav1d/src/arm/64\", \"dav1d/src/arm/asm.S\", ",
+    )];
+    dep
+}
+
+fn expo_image_spm_packages() -> Vec<SpmPackageDep> {
+    vec![
+        spm_exact_pkg(
+            "https://github.com/SDWebImage/SDWebImage.git",
+            "SDWebImage",
+            "5.21.6",
+        ),
+        spm_exact_pkg(
+            "https://github.com/SDWebImage/SDWebImageAVIFCoder.git",
+            "SDWebImageAVIFCoder",
+            "0.12.0",
+        ),
+        spm_exact_pkg(
+            "https://github.com/SDWebImage/SDWebImageSVGCoder.git",
+            "SDWebImageSVGCoder",
+            "1.8.0",
+        ),
+        spm_exact_pkg(
+            "https://github.com/SDWebImage/SDWebImageWebPCoder.git",
+            "SDWebImageWebPCoder",
+            "0.15.0",
+        ),
+        expo_image_libavif_dep(),
+        expo_image_libdav1d_dep(),
+        spm_exact_pkg(
+            "https://github.com/SDWebImage/libwebp-Xcode.git",
+            "libwebp",
+            "1.6.0",
+        ),
+    ]
+}
+
+fn expo_image_quirk(pod_name: &str) -> SpmProduct {
+    SpmProduct {
+        name: pod_name.to_owned(),
+        codegen_name: None,
+        autolink_when: None,
+        source_only: false,
+        swift_language_versions: Vec::new(),
+        exclude_from_umbrella: Vec::new(),
+        spm_packages: expo_image_spm_packages(),
+        targets: vec![SpmTarget {
+            exclude: vec!["Tests".to_owned()],
+            dependencies: vec![
+                "SDWebImage".to_owned(),
+                "SDWebImageAVIFCoder".to_owned(),
+                "SDWebImageSVGCoder".to_owned(),
+                "SDWebImageWebPCoder".to_owned(),
+                "libavif".to_owned(),
+                "libwebp".to_owned(),
+            ],
+            linked_frameworks: vec!["Foundation".to_owned(), "UIKit".to_owned()],
+            ..target_swift(pod_name, "ios", Some("**/*.swift"))
+        }],
+    }
 }
 
 fn expo_router_quirk(pod_name: &str, pkg_root: &Path) -> SpmProduct {
@@ -901,5 +1074,53 @@ mod tests {
             mixed.targets[1].dependencies,
             vec!["ExpoHead_ObjC", "RNScreens"]
         );
+    }
+
+    #[test]
+    fn expo_image_quirk_declares_sdwebimage_and_patched_codec_packages() {
+        let dir = TempDir::new().unwrap();
+        assert!(lookup_expo_quirk("expo-image", "ExpoImage", dir.path()).is_none());
+        std::fs::create_dir_all(dir.path().join("ios")).unwrap();
+
+        let prod = lookup_expo_quirk("expo-image", "ExpoImage", dir.path()).unwrap();
+        assert_eq!(prod.name, "ExpoImage");
+        assert_eq!(prod.spm_packages.len(), 7);
+        let libavif = prod
+            .spm_packages
+            .iter()
+            .find(|p| p.product_name == "libavif")
+            .unwrap();
+        assert_eq!(libavif.manifest_patches.len(), 4);
+        assert_eq!(libavif.variants.len(), 1);
+        assert_eq!(libavif.variants[0].name, "core");
+        let libdav1d = prod
+            .spm_packages
+            .iter()
+            .find(|p| p.product_name == "libdav1d")
+            .unwrap();
+        assert!(libdav1d.autolink_when.is_some());
+        assert_eq!(libdav1d.manifest_patches.len(), 1);
+        assert_eq!(prod.targets[0].exclude, vec!["Tests"]);
+        assert_eq!(
+            prod.targets[0].dependencies,
+            vec![
+                "SDWebImage",
+                "SDWebImageAVIFCoder",
+                "SDWebImageSVGCoder",
+                "SDWebImageWebPCoder",
+                "libavif",
+                "libwebp",
+            ]
+        );
+        for name in [
+            "SDWebImage",
+            "SDWebImageAVIFCoder",
+            "SDWebImageSVGCoder",
+            "SDWebImageWebPCoder",
+        ] {
+            let remote = lookup_remote_spm_product(name).unwrap();
+            assert!(remote.product_clause.contains(name), "{name}");
+            assert!(remote.min_spm_version.is_none(), "{name}");
+        }
     }
 }
