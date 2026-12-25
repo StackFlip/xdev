@@ -7748,7 +7748,10 @@ mod tests {
             rn_minor: "88",
             configuration: BuildConfiguration::Debug,
             project_ios_dir: None,
-            ruby_bin: Some(Path::new("ruby")),
+            ruby_bin: Some(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../xdev-core/tests/fixtures/isolated-ruby"
+            ))),
             platform_dir_suffix: "iphoneos",
             installed_rn_packages: &installed,
             installed_pod_names: &pods,

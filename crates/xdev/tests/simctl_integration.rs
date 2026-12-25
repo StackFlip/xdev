@@ -105,6 +105,7 @@ fn run_xdev_isolated_with_usbmuxd(
         .env_remove("XDEV_BUILD_DIR")
         .env_remove("XDEV_CACHE_DIR")
         .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_DATA_HOME")
         .env_remove("XTOOLBOX_HOME")
         .env_remove("XTOOLBOX_DATA_DIR")
         .env_remove("XTOOLBOX_CACHE_DIR")
@@ -1895,6 +1896,7 @@ fn run_sim_build_cmd(
         .env_remove("XDEV_BUILD_DIR")
         .env_remove("XDEV_CACHE_DIR")
         .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_DATA_HOME")
         .env_remove("XTOOLBOX_HOME")
         .env_remove("XTOOLBOX_DATA_DIR")
         .env_remove("XTOOLBOX_CACHE_DIR");

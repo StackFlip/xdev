@@ -150,17 +150,9 @@ fn run_mock_lldb_usb_attach(
     mock_lldb: &Path,
     py_home: &Path,
 ) -> io::Result<std::process::Output> {
-    let mut cmd = Command::new(xdev_bin());
-    for var in [
-        "XDEV_BUILD_DIR",
-        "XDEV_CACHE_DIR",
-        "XTOOLBOX_HOME",
-        "XTOOLBOX_CACHE_DIR",
-    ] {
-        cmd.env_remove(var);
-    }
     let exe = proj.join("Demo.app/Demo");
-    cmd.args(["debug", "lldb"])
+    isolated_debug(home)
+        .args(["debug", "lldb"])
         .arg(proj)
         .args([
             "--target",
@@ -173,7 +165,6 @@ fn run_mock_lldb_usb_attach(
         .args(["--pid", "777", "--cmd", "bt", "--batch", "--json"])
         .env("XDEV_LLDB", mock_lldb)
         .env("XDEV_PRIVATE_PYTHON_HOME", py_home)
-        .env("HOME", home)
         .env("XDG_CACHE_HOME", xdg_cache)
         .output()
 }
@@ -318,7 +309,7 @@ fn tailnet_rejects_ios26_and_insecure_0644_pairing_record_without_leaking_secret
     .unwrap();
     fs::set_permissions(&rec, fs::Permissions::from_mode(0o644)).unwrap();
 
-    let ios26 = Command::new(xdev_bin())
+    let ios26 = isolated_debug(dir.path())
         .args([
             "debug",
             "tailnet",
@@ -340,7 +331,7 @@ fn tailnet_rejects_ios26_and_insecure_0644_pairing_record_without_leaking_secret
     assert_eq!(j26["code"], "invalid_argument");
     assert!(j26["hint"].as_str().unwrap().contains("USB"));
 
-    let bad_perm = Command::new(xdev_bin())
+    let bad_perm = isolated_debug(dir.path())
         .args([
             "debug",
             "tailnet",
@@ -386,7 +377,7 @@ fn tailnet_deploys_ios27_with_0600_record_and_redacts_json_and_human_output() {
     fs::create_dir_all(&bin_dir).unwrap();
     write_exec(&bin_dir.join("xtool"), "#!/bin/sh\necho 'installed'\n").unwrap();
 
-    let ok_out = Command::new(xdev_bin())
+    let ok_out = isolated_debug(dir.path())
         .args([
             "debug",
             "tailnet",
@@ -401,7 +392,6 @@ fn tailnet_deploys_ios27_with_0600_record_and_redacts_json_and_human_output() {
             "com.stackflip.demo",
             "--json",
         ])
-        .env("PATH", &bin_dir)
         .env("XDEV_TAILNET_PAIRING_DIR", &pair_dir)
         .output()
         .unwrap();
@@ -451,7 +441,7 @@ fn symbolicate_resolves_ips_with_mock_llvm_symbolizer() {
     )
     .unwrap();
 
-    let out = Command::new(xdev_bin())
+    let out = isolated_debug(dir.path())
         .args([
             "debug",
             "symbolicate",
@@ -491,7 +481,7 @@ fn symbolicate_resolves_legacy_crash_via_local_symtab_fallback() {
         "Process: Demo [100]\nIdentifier: dev.demo\nVersion: 1.0\nOS Version: iPhone OS 27.0\nTriggered by Thread: 0\n\nThread 0 Crashed:\n0   Demo   0x0000000104a00120 0x104a00000 + 288\n\nBinary Images:\n0x104a00000 - 0x104a0ffff Demo arm64 <11223344556677889900AABBCCDDEEFF> /var/Demo\n",
     )
     .unwrap();
-    let legacy_out = Command::new(xdev_bin())
+    let legacy_out = isolated_debug(dir.path())
         .args([
             "debug",
             "symbolicate",
@@ -500,10 +490,6 @@ fn symbolicate_resolves_legacy_crash_via_local_symtab_fallback() {
             macho_path.to_str().unwrap(),
             "--json",
         ])
-        .env("HOME", dir.path())
-        .env("PATH", "")
-        .env_remove("XDEV_LLVM_SYMBOLIZER")
-        .env_remove("XTOOLBOX_SWIFT")
         .output()
         .unwrap();
     assert!(
@@ -544,7 +530,7 @@ fn symbolicate_falls_back_when_symbolizer_returns_unknown_and_rejects_malformed_
     let mock_sym = dir.path().join("mock-sym-unknown");
     write_exec(&mock_sym, "#!/bin/sh\nprintf '??\\n??:0:0\\n\\n'\n").unwrap();
 
-    let out = Command::new(xdev_bin())
+    let out = isolated_debug(dir.path())
         .args([
             "debug",
             "symbolicate",
@@ -566,7 +552,7 @@ fn symbolicate_falls_back_when_symbolizer_returns_unknown_and_rejects_malformed_
 
     let bad_ips = dir.path().join("bad.ips");
     fs::write(&bad_ips, "not valid json or legacy crash").unwrap();
-    let bad_out = Command::new(xdev_bin())
+    let bad_out = isolated_debug(dir.path())
         .args(["debug", "symbolicate", bad_ips.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -632,7 +618,7 @@ fn xsim_network_hook_validates_rules_and_rejects_escape_and_invalid_faults() {
     let mock_simctl = dir.path().join("mock-simctl");
     write_exec(&mock_simctl, "#!/bin/sh\necho 'network hook ok'\n").unwrap();
 
-    let net = Command::new(xdev_bin())
+    let net = isolated_debug(dir.path())
         .args([
             "debug",
             "network",
@@ -655,7 +641,7 @@ fn xsim_network_hook_validates_rules_and_rejects_escape_and_invalid_faults() {
     let net_json: serde_json::Value = serde_json::from_slice(&net.stdout).unwrap();
     assert_eq!(net_json["config"]["listen_host"], "127.0.0.1");
 
-    let bad_fault = Command::new(xdev_bin())
+    let bad_fault = isolated_debug(dir.path())
         .args([
             "debug",
             "network",
@@ -671,7 +657,7 @@ fn xsim_network_hook_validates_rules_and_rejects_escape_and_invalid_faults() {
     assert!(!bad_fault.status.success());
     assert_eq!(bad_fault.stderr, [] as [u8; 0]);
 
-    let bad_escape = Command::new(xdev_bin())
+    let bad_escape = isolated_debug(dir.path())
         .args([
             "debug",
             "network",
@@ -720,7 +706,7 @@ install-name:    '/usr/lib/libSystem.B.dylib'
     fs::write(&uikit_src, uikit_tbd).unwrap();
     fs::write(stubs_dir.join("libSystem.B.dylib.tbd"), sys_tbd).unwrap();
 
-    let ok = Command::new(xdev_bin())
+    let ok = isolated_debug(dir.path())
         .args([
             "debug",
             "no-xcode",
@@ -736,12 +722,7 @@ install-name:    '/usr/lib/libSystem.B.dylib'
             "--json",
         ])
         .env("XDEV_NO_XCODE_STUBS_DIR", &stubs_dir)
-        .env("HOME", dir.path())
         .env("XDG_CACHE_HOME", dir.path().join("xdg-cache"))
-        .env_remove("XDEV_BUILD_DIR")
-        .env_remove("XDEV_CACHE_DIR")
-        .env_remove("XTOOLBOX_HOME")
-        .env_remove("XTOOLBOX_CACHE_DIR")
         .output()
         .unwrap();
     assert!(ok.status.success());
@@ -781,7 +762,7 @@ fn no_xcode_rejects_unsupported_boundaries_and_non_v4_tbd() {
     )
     .unwrap();
 
-    let bad_widget = Command::new(xdev_bin())
+    let bad_widget = isolated_debug(dir.path())
         .args([
             "debug",
             "no-xcode",
@@ -805,7 +786,7 @@ fn no_xcode_rejects_unsupported_boundaries_and_non_v4_tbd() {
         "--- !tapi-tbd\ntbd-version: 3\ntargets: [ arm64-ios ]\ninstall-name: '/usr/lib/libBad.dylib'\n...\n",
     )
     .unwrap();
-    let bad_tbd = Command::new(xdev_bin())
+    let bad_tbd = isolated_debug(dir.path())
         .args([
             "debug",
             "no-xcode",
@@ -828,7 +809,7 @@ fn lldb_tailnet_target_enforces_ios27_gate_and_dry_run_writes_nothing() {
     let proj = dir.path().join("app");
     fs::create_dir_all(&proj).unwrap();
 
-    let bad_26 = Command::new(xdev_bin())
+    let bad_26 = isolated_debug(dir.path())
         .args([
             "debug",
             "lldb",
@@ -844,7 +825,6 @@ fn lldb_tailnet_target_enforces_ios27_gate_and_dry_run_writes_nothing() {
             "--dry-run",
             "--json",
         ])
-        .env("HOME", dir.path())
         .output()
         .unwrap();
     assert!(!bad_26.status.success());
@@ -853,7 +833,7 @@ fn lldb_tailnet_target_enforces_ios27_gate_and_dry_run_writes_nothing() {
     assert_eq!(err_json["code"], "invalid_argument");
     assert!(!proj.join(".xdev").exists());
 
-    let ok_27 = Command::new(xdev_bin())
+    let ok_27 = isolated_debug(dir.path())
         .args([
             "debug",
             "lldb",
@@ -869,7 +849,6 @@ fn lldb_tailnet_target_enforces_ios27_gate_and_dry_run_writes_nothing() {
             "--dry-run",
             "--json",
         ])
-        .env("HOME", dir.path())
         .output()
         .unwrap();
     assert!(ok_27.status.success());
@@ -888,7 +867,7 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
 
     let folded = dir.path().join("in.folded");
     fs::write(&folded, "root;work 10\n").unwrap();
-    let profile_out = Command::new(xdev_bin())
+    let profile_out = isolated_debug(dir.path())
         .args([
             "debug",
             "profile",
@@ -898,12 +877,6 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
             "--svg-out",
             "debug/from-folded.svg",
         ])
-        .env("HOME", dir.path())
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDEV_BUILD_DIR")
-        .env_remove("XDEV_CACHE_DIR")
-        .env_remove("XTOOLBOX_HOME")
-        .env_remove("XTOOLBOX_CACHE_DIR")
         .output()
         .unwrap();
     assert!(profile_out.status.success());
@@ -926,7 +899,7 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
         r#"[{"id":"r1","url_pattern":"https://api.local/*","method":"POST","fault":{"kind":"reset"},"response_headers":{"Authorization":"Basic opaque-auth-value"}}]"#,
     )
     .unwrap();
-    let net_dry = Command::new(xdev_bin())
+    let net_dry = isolated_debug(dir.path())
         .args([
             "debug",
             "network",
@@ -938,7 +911,6 @@ fn profile_input_folded_and_network_rules_file_work_offline() {
             "--dry-run",
             "--json",
         ])
-        .env("HOME", dir.path())
         .output()
         .unwrap();
     assert!(net_dry.status.success());
@@ -1448,6 +1420,8 @@ echo '{"commands":["script"]}'
         fs::create_dir_all(&repo).unwrap();
         let git_init = Command::new("git")
             .args(["init", "-q"])
+            .env("HOME", dir.path())
+            .env_remove("XDG_CONFIG_HOME")
             .current_dir(&repo)
             .output()
             .unwrap();
@@ -1477,6 +1451,8 @@ echo '{"commands":["script"]}'
 
         let status = Command::new("git")
             .args(["-C", repo.to_str().unwrap(), "status", "--porcelain"])
+            .env("HOME", dir.path())
+            .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap();
         assert!(status.status.success());

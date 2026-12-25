@@ -2058,6 +2058,10 @@ mod tests {
 
     use super::*;
 
+    /// Ruby wrapper that keeps `RubyGems` out of the developer's home directory.
+    const ISOLATED_RUBY: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/isolated-ruby");
+
     #[test]
     fn evaluates_realistic_mixed_podspec_with_ruby_stub() {
         let dir = TempDir::new().unwrap();
@@ -2089,7 +2093,8 @@ end
         .unwrap();
 
         let parsed =
-            evaluate_podspec_with_ruby(Path::new("ruby"), &podspec, Some(dir.path())).unwrap();
+            evaluate_podspec_with_ruby(Path::new(ISOLATED_RUBY), &podspec, Some(dir.path()))
+                .unwrap();
         assert_eq!(parsed.name, "DemoPod");
         assert_eq!(parsed.version.as_deref(), Some("1.2.3"));
         assert_eq!(parsed.swift_version.as_deref(), Some("5.9"));
@@ -2208,7 +2213,7 @@ end
             cache_dir: None,
             project_dir: Some(&proj),
             ios_dir: None,
-            ruby_bin: Some(Path::new("ruby")),
+            ruby_bin: Some(Path::new(ISOLATED_RUBY)),
             env_fingerprint: None,
         };
         let evaled = resolve_podspec(&podspec, &ctx).unwrap();
@@ -2276,7 +2281,7 @@ end
         let dir = TempDir::new().unwrap();
         let missing = dir.path().join("Missing.podspec");
         assert_eq!(
-            evaluate_podspec_with_ruby(Path::new("ruby"), &missing, None)
+            evaluate_podspec_with_ruby(Path::new(ISOLATED_RUBY), &missing, None)
                 .unwrap_err()
                 .code(),
             ErrorCode::ProjectNotFound
@@ -2379,7 +2384,7 @@ end
             cache_dir: None,
             project_dir: Some(&proj),
             ios_dir: None,
-            ruby_bin: Some(Path::new("ruby")),
+            ruby_bin: Some(Path::new(ISOLATED_RUBY)),
             env_fingerprint: None,
         };
         let evaled = resolve_podspec(&podspec, &ctx).unwrap();
@@ -2497,7 +2502,7 @@ end
                 cache_dir: Some(&cache),
                 project_dir: Some(&proj),
                 ios_dir: None,
-                ruby_bin: Some(Path::new("ruby")),
+                ruby_bin: Some(Path::new(ISOLATED_RUBY)),
                 env_fingerprint: None,
             },
         )
@@ -2579,7 +2584,7 @@ end
                 cache_dir: None,
                 project_dir: Some(&proj),
                 ios_dir: None,
-                ruby_bin: Some(Path::new("ruby")),
+                ruby_bin: Some(Path::new(ISOLATED_RUBY)),
                 env_fingerprint: None,
             },
         )
@@ -2620,7 +2625,8 @@ end
         .unwrap();
 
         let parsed =
-            evaluate_podspec_with_ruby(Path::new("ruby"), &podspec, Some(dir.path())).unwrap();
+            evaluate_podspec_with_ruby(Path::new(ISOLATED_RUBY), &podspec, Some(dir.path()))
+                .unwrap();
         assert_eq!(parsed.subspecs.len(), 1);
         assert_eq!(
             parsed.subspecs[0].header_mappings_dir.as_deref(),
@@ -2740,7 +2746,8 @@ end
         )
         .unwrap();
         let from_ruby =
-            evaluate_podspec_with_ruby(Path::new("ruby"), &podspec, Some(dir.path())).unwrap();
+            evaluate_podspec_with_ruby(Path::new(ISOLATED_RUBY), &podspec, Some(dir.path()))
+                .unwrap();
         assert_eq!(
             from_ruby.project_header_files,
             vec!["ios/bridging/Swift-Bridging.h"]
