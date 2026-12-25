@@ -245,3 +245,4 @@ live App Store Connect uploads, macOS passthrough, and hosted CI runs.
 - **Pre-Release Polish Backlog:**
   - Full interactive TUI overhaul across `xtoolbox setup` and `xdev` device selection.
   - Follow-up check on `C03` (`expo-audio` / `expo-video` HLS timeout test behavior).
+  - Explore explicit/guided USB developer trust & Developer Mode flows via `idevice`'s `amfi` service (`AmfiClient::trust_app_signer` when an untrusted free-team profile blocks launch, plus `reveal_developer_mode_option_in_ui` / `enable_developer_mode` on fresh devices — test on real iOS/iPadOS 26.5 hardware before shipping).
