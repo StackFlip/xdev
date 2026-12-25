@@ -22,6 +22,9 @@ pub struct RemoteSpmProduct {
     pub product_clause: &'static str,
     /// Earliest upstream release tag that ships a `Package.swift`, if older CocoaPods tags lack one.
     pub min_spm_version: Option<&'static str>,
+    /// Optional `(relative_path, content)` header shim written under a `-iquote` compat directory
+    /// when CocoaPods consumers use quoted imports that differ from SwiftPM's public header layout.
+    pub quoted_header_shim: Option<(&'static str, &'static str)>,
 }
 
 impl RemoteSpmProduct {
@@ -37,65 +40,80 @@ impl RemoteSpmProduct {
     }
 }
 
+const fn remote_spm(
+    package_clause: &'static str,
+    product_clause: &'static str,
+) -> RemoteSpmProduct {
+    RemoteSpmProduct {
+        package_clause,
+        product_clause,
+        min_spm_version: None,
+        quoted_header_shim: None,
+    }
+}
+
 /// Resolves a well-known remote SwiftPM product name used by pod dependencies.
 #[must_use]
 pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
     match product_name {
-        "SwiftUIIntrospect" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/siteline/swiftui-introspect\", from: \"1.3.0\")",
-            product_clause: ".product(name: \"SwiftUIIntrospect\", package: \"swiftui-introspect\")",
-            min_spm_version: None,
-        }),
-        "Reachability" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/ashleymills/Reachability.swift\", from: \"5.2.4\")",
-            product_clause: ".product(name: \"Reachability\", package: \"Reachability.swift\")",
-            min_spm_version: None,
-        }),
+        "SwiftUIIntrospect" => Some(remote_spm(
+            ".package(url: \"https://github.com/siteline/swiftui-introspect\", from: \"1.3.0\")",
+            ".product(name: \"SwiftUIIntrospect\", package: \"swiftui-introspect\")",
+        )),
+        "Reachability" => Some(remote_spm(
+            ".package(url: \"https://github.com/ashleymills/Reachability.swift\", from: \"5.2.4\")",
+            ".product(name: \"Reachability\", package: \"Reachability.swift\")",
+        )),
         "MMKVCore" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/Tencent/MMKV.git\", from: \"2.4.0\")",
-            product_clause: ".product(name: \"MMKVCore\", package: \"MMKV\")",
             min_spm_version: Some("2.4.0"),
+            ..remote_spm(
+                ".package(url: \"https://github.com/Tencent/MMKV.git\", from: \"2.4.0\")",
+                ".product(name: \"MMKVCore\", package: \"MMKV\")",
+            )
         }),
-        "lottie-ios" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
-            product_clause: ".product(name: \"Lottie\", package: \"lottie-spm\")",
-            min_spm_version: None,
+        "lottie-ios" => Some(remote_spm(
+            ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
+            ".product(name: \"Lottie\", package: \"lottie-spm\")",
+        )),
+        "Mantis" => Some(remote_spm(
+            ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")",
+            ".product(name: \"Mantis\", package: \"Mantis\")",
+        )),
+        "BitdriftCapture" => Some(remote_spm(
+            ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
+            ".product(name: \"Capture\", package: \"capture-ios\")",
+        )),
+        "MCEmojiPicker" => Some(remote_spm(
+            ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
+            ".product(name: \"MCEmojiPicker\", package: \"MCEmojiPicker\")",
+        )),
+        "SDWebImage" => Some(remote_spm(
+            ".package(url: \"https://github.com/SDWebImage/SDWebImage.git\", from: \"5.21.0\")",
+            ".product(name: \"SDWebImage\", package: \"SDWebImage\")",
+        )),
+        "SDWebImageAVIFCoder" => Some(remote_spm(
+            ".package(url: \"https://github.com/SDWebImage/SDWebImageAVIFCoder.git\", from: \"0.11.0\")",
+            ".product(name: \"SDWebImageAVIFCoder\", package: \"SDWebImageAVIFCoder\")",
+        )),
+        "SDWebImageSVGCoder" => Some(remote_spm(
+            ".package(url: \"https://github.com/SDWebImage/SDWebImageSVGCoder.git\", from: \"1.7.0\")",
+            ".product(name: \"SDWebImageSVGCoder\", package: \"SDWebImageSVGCoder\")",
+        )),
+        "SDWebImageWebPCoder" => Some(remote_spm(
+            ".package(url: \"https://github.com/SDWebImage/SDWebImageWebPCoder.git\", from: \"0.14.6\")",
+            ".product(name: \"SDWebImageWebPCoder\", package: \"SDWebImageWebPCoder\")",
+        )),
+        "SSZipArchive" => Some(RemoteSpmProduct {
+            quoted_header_shim: Some(("SSZipArchive/SSZipArchive.h", "#import <ZipArchive.h>\n")),
+            ..remote_spm(
+                ".package(url: \"https://github.com/ZipArchive/ZipArchive.git\", from: \"2.5.5\")",
+                ".product(name: \"ZipArchive\", package: \"ZipArchive\")",
+            )
         }),
-        "Mantis" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")",
-            product_clause: ".product(name: \"Mantis\", package: \"Mantis\")",
-            min_spm_version: None,
-        }),
-        "BitdriftCapture" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
-            product_clause: ".product(name: \"Capture\", package: \"capture-ios\")",
-            min_spm_version: None,
-        }),
-        "MCEmojiPicker" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
-            product_clause: ".product(name: \"MCEmojiPicker\", package: \"MCEmojiPicker\")",
-            min_spm_version: None,
-        }),
-        "SDWebImage" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImage.git\", from: \"5.21.0\")",
-            product_clause: ".product(name: \"SDWebImage\", package: \"SDWebImage\")",
-            min_spm_version: None,
-        }),
-        "SDWebImageAVIFCoder" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImageAVIFCoder.git\", from: \"0.11.0\")",
-            product_clause: ".product(name: \"SDWebImageAVIFCoder\", package: \"SDWebImageAVIFCoder\")",
-            min_spm_version: None,
-        }),
-        "SDWebImageSVGCoder" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImageSVGCoder.git\", from: \"1.7.0\")",
-            product_clause: ".product(name: \"SDWebImageSVGCoder\", package: \"SDWebImageSVGCoder\")",
-            min_spm_version: None,
-        }),
-        "SDWebImageWebPCoder" => Some(RemoteSpmProduct {
-            package_clause: ".package(url: \"https://github.com/SDWebImage/SDWebImageWebPCoder.git\", from: \"0.14.6\")",
-            product_clause: ".product(name: \"SDWebImageWebPCoder\", package: \"SDWebImageWebPCoder\")",
-            min_spm_version: None,
-        }),
+        "SwiftDraw" => Some(remote_spm(
+            ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")",
+            ".product(name: \"SwiftDraw\", package: \"SwiftDraw\")",
+        )),
         _ => None,
     }
 }
@@ -1122,5 +1140,33 @@ mod tests {
             assert!(remote.product_clause.contains(name), "{name}");
             assert!(remote.min_spm_version.is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn maps_ssziparchive_with_quoted_shim_and_swiftdraw() {
+        let zip = lookup_remote_spm_product("SSZipArchive").unwrap();
+        assert_eq!(
+            zip.product_clause,
+            ".product(name: \"ZipArchive\", package: \"ZipArchive\")"
+        );
+        assert_eq!(
+            zip.quoted_header_shim,
+            Some(("SSZipArchive/SSZipArchive.h", "#import <ZipArchive.h>\n"))
+        );
+        assert_eq!(
+            zip.resolve_package_clause(&["~>2.5.5".to_owned()]),
+            ".package(url: \"https://github.com/ZipArchive/ZipArchive.git\", .upToNextMinor(from: \"2.5.5\"))"
+        );
+
+        let draw = lookup_remote_spm_product("SwiftDraw").unwrap();
+        assert_eq!(
+            draw.product_clause,
+            ".product(name: \"SwiftDraw\", package: \"SwiftDraw\")"
+        );
+        assert_eq!(draw.quoted_header_shim, None);
+        assert_eq!(
+            draw.resolve_package_clause(&["~> 0.27".to_owned()]),
+            ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")"
+        );
     }
 }

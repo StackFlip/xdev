@@ -4553,15 +4553,30 @@ fn collect_merged_podspec_c_flags(
     merged
 }
 
+fn push_quoted_compat_flag(ctx: &BuildContext<'_>, has_shims: bool, flags: &mut Vec<String>) {
+    if has_shims {
+        flags.push("-iquote".to_owned());
+        flags.push(
+            ctx.app_root
+                .path()
+                .join("Headers/QuotedCompat")
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+}
+
 fn emit_standard_podspec_targets(
     ctx: &BuildContext<'_>,
     emit: &PodspecEmitContext<'_>,
     planned: &[DerivedPodTarget],
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
-    let remote_clauses = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
+    let (remote_clauses, has_quoted_shims) =
+        collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
     let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
-    let merged_c_flags = collect_merged_podspec_c_flags(ctx, emit);
+    let mut merged_c_flags = collect_merged_podspec_c_flags(ctx, emit);
+    push_quoted_compat_flag(ctx, has_quoted_shims, &mut merged_c_flags);
     let swift_targets: BTreeSet<&str> = planned
         .iter()
         .filter(|t| t.kind == DerivedTargetKind::Swift)
@@ -4674,10 +4689,12 @@ fn emit_nitro_three_stage_podspec_targets(
     let swift_name = emit.spec.name.clone();
     let reg_name = format!("{}Registration", emit.spec.name);
     let base_deps = prepare_nitro_base_deps(ctx, emit)?;
-    let remote_clauses = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
+    let (remote_clauses, has_quoted_shims) =
+        collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
     let pub_headers = resolve_cxx_interop_public_headers(emit.spec, &objc_t.headers);
     let mut merged_c_flags = collect_podspec_compiler_flags(emit.spec);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
+    push_quoted_compat_flag(ctx, has_quoted_shims, &mut merged_c_flags);
 
     let stage_cfg = NitroStageConfig {
         spec_base: emit.spec_base,
@@ -4812,9 +4829,10 @@ fn collect_podspec_remote_deps(
     spec_base: &Path,
     spec: &PodSpec,
     out: &mut GeneratedTargetSet,
-) -> Result<Vec<String>, XdevError> {
+) -> Result<(Vec<String>, bool), XdevError> {
     let extra_pods = read_extra_pod_remotes(ctx.project_ios_dir);
     let mut clauses = Vec::new();
+    let mut has_quoted_shims = false;
     let dep_pairs = spec
         .dependencies
         .iter()
@@ -4839,6 +4857,16 @@ fn collect_podspec_remote_deps(
             );
             out.remote_packages.insert(pkg_clause);
             push_unique_clause(&mut clauses, remote.product_clause);
+            if let Some((rel_path, content)) = remote.quoted_header_shim {
+                ctx.app_root.write_if_changed(
+                    &ctx.app_root
+                        .path()
+                        .join("Headers/QuotedCompat")
+                        .join(rel_path),
+                    content.as_bytes(),
+                )?;
+                has_quoted_shims = true;
+            }
         }
     }
     for spm_dep in spec
@@ -4866,7 +4894,7 @@ fn collect_podspec_remote_deps(
             push_unique_clause(&mut clauses, &clause);
         }
     }
-    Ok(clauses)
+    Ok((clauses, has_quoted_shims))
 }
 
 fn resolve_cxx_interop_public_headers(spec: &PodSpec, all_headers: &[String]) -> Vec<String> {
@@ -11315,7 +11343,9 @@ let package = Package(
                 ..Default::default()
             };
             let mut out = GeneratedTargetSet::default();
-            let clauses = collect_podspec_remote_deps(&ctx, spec_base, &podspec, &mut out).unwrap();
+            let (clauses, has_quoted_shims) =
+                collect_podspec_remote_deps(&ctx, spec_base, &podspec, &mut out).unwrap();
+            assert!(!has_quoted_shims);
             assert_eq!(
                 clauses,
                 vec![".product(name: \"Capture\", package: \"capture-ios\")"]
@@ -11324,6 +11354,70 @@ let package = Package(
                 ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: {version:?})"
             )));
         }
+    }
+
+    #[test]
+    fn ssziparchive_podspec_stages_iquote_compat_shim_and_remote_dep() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg_ios = h.project_dir.join("node_modules/rn-zip/ios");
+        fs::create_dir_all(&pkg_ios).unwrap();
+        fs::write(
+            pkg_ios.join("RNZipArchive.h"),
+            "#import \"SSZipArchive/SSZipArchive.h\"\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg_ios.join("RNZipArchive.mm"),
+            "#import \"RNZipArchive.h\"\n",
+        )
+        .unwrap();
+        let spec_base = h.project_dir.join("node_modules/rn-zip");
+        let mut dep_reqs = BTreeMap::new();
+        dep_reqs.insert("SSZipArchive".to_owned(), vec!["~>2.5.5".to_owned()]);
+        let podspec = PodSpec {
+            name: "RNZipArchive".to_owned(),
+            dependencies: vec!["SSZipArchive".to_owned()],
+            dependency_requirements: dep_reqs,
+            ..Default::default()
+        };
+        let planned = vec![DerivedPodTarget {
+            name: "RNZipArchive".to_owned(),
+            kind: DerivedTargetKind::ObjcCxx,
+            sources: vec!["ios/RNZipArchive.mm".to_owned()],
+            headers: vec!["ios/RNZipArchive.h".to_owned()],
+            internal_dependencies: Vec::new(),
+            isolated_compiler_flags: Vec::new(),
+        }];
+        let ctx = h.ctx();
+        let headers_dir = ctx.app_root.path().join("Headers/RNZipArchive");
+        let emit = PodspecEmitContext {
+            spec_base: &spec_base,
+            spec: &podspec,
+            headers_dir: &headers_dir,
+            shared_dirs: &[],
+            xcconfig_flags: &[],
+            vendored_deps: &[],
+            pod_resource_files: &[],
+            is_expo_module: false,
+        };
+        let mut out = GeneratedTargetSet::default();
+        emit_standard_podspec_targets(&ctx, &emit, &planned, &mut out).unwrap();
+
+        assert!(out.remote_packages.contains(
+            r#".package(url: "https://github.com/ZipArchive/ZipArchive.git", .upToNextMinor(from: "2.5.5"))"#
+        ));
+        let rendered = out.targets.join("\n");
+        assert!(rendered.contains(r#".product(name: "ZipArchive", package: "ZipArchive")"#));
+        let shim_root = ctx.app_root.path().join("Headers/QuotedCompat");
+        let shim_header = shim_root.join("SSZipArchive/SSZipArchive.h");
+        assert_eq!(
+            fs::read_to_string(&shim_header).unwrap(),
+            "#import <ZipArchive.h>\n"
+        );
+        let iquote_pair = format!(r#""-iquote","{}""#, shim_root.display());
+        let inc_pair = format!(r#""-I{}""#, shim_root.display());
+        assert!(rendered.contains(&iquote_pair), "{rendered}");
+        assert!(!rendered.contains(&inc_pair), "{rendered}");
     }
 
     #[test]
