@@ -4,6 +4,7 @@
 //! `LC_RPATH`), and `LC_SYMTAB` symbol tables via bounded seeks so multi-hundred-megabyte `.app`
 //! executables are verified in milliseconds with zero external `llvm-objdump` or `llvm-nm` tools.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -45,6 +46,9 @@ const SYMBOLS_COUNT_MAX: usize = 4_000_000;
 
 /// Maximum string table bytes read from `LC_SYMTAB` (128 MiB).
 const STR_TABLE_BYTES_MAX: usize = 128 * 1024 * 1024;
+
+/// Symbol table offset, symbol count, string table offset, and string table size.
+type SymtabLocation = (u32, u32, u32, u32);
 
 /// Parsed Mach-O load-command dependencies and symbol summary.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
@@ -145,7 +149,72 @@ pub fn inspect_macho_file_for_cputype(
         .map_err(|err| XdevError::io(path, &err))?
         .len();
     let slice_offset = locate_slice_offset(&mut file, file_len, preferred_cputype, path)?;
-    parse_macho_slice(&mut file, slice_offset, file_len, include_symbols, path)
+    let (mut inspection, symtab) = parse_macho_slice(&mut file, slice_offset, path)?;
+    if include_symbols && let Some(location) = symtab {
+        read_symtab(
+            &mut file,
+            slice_offset,
+            file_len,
+            location,
+            path,
+            |symbol| {
+                if !symbol.external {
+                    return;
+                }
+                if symbol.defined {
+                    inspection
+                        .defined_external_symbols
+                        .insert(symbol.name.into_owned());
+                } else {
+                    inspection
+                        .undefined_symbols
+                        .insert(symbol.name.into_owned());
+                }
+            },
+        )?;
+    }
+    Ok(inspection)
+}
+
+/// Lists the Swift types whose nominal type descriptor the `cputype` slice of a Mach-O binary
+/// defines, as mangled names without the `$s` prefix.
+///
+/// Private types and every type of a release build have local symbols, which count too.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the file cannot be read, lacks a `cputype` slice, or violates header
+/// bounds.
+pub fn defined_swift_types(path: &Path, cputype: u32) -> Result<BTreeSet<String>, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| XdevError::io(path, &err))?
+        .len();
+    let slice_offset = locate_slice_offset(&mut file, file_len, Some(cputype), path)?;
+    let (_, symtab) = parse_macho_slice(&mut file, slice_offset, path)?;
+    let mut types = BTreeSet::new();
+    if let Some(location) = symtab {
+        read_symtab(
+            &mut file,
+            slice_offset,
+            file_len,
+            location,
+            path,
+            |symbol| {
+                let descriptor = symbol
+                    .name
+                    .strip_prefix("_$s")
+                    .and_then(|name| name.strip_suffix("Mn"));
+                if symbol.defined
+                    && let Some(name) = descriptor
+                {
+                    types.insert(name.to_owned());
+                }
+            },
+        )?;
+    }
+    Ok(types)
 }
 
 /// Verifies every `@rpath/...` required dylib across the main `.app` binary and all embedded
@@ -706,13 +775,12 @@ fn cputype_label(cputype: u32) -> &'static str {
     }
 }
 
+/// Reads the header and load commands of one slice, and where its `LC_SYMTAB` tables are.
 fn parse_macho_slice(
     file: &mut File,
     slice_offset: u64,
-    file_len: u64,
-    include_symbols: bool,
     path: &Path,
-) -> Result<MachOInspection, XdevError> {
+) -> Result<(MachOInspection, Option<SymtabLocation>), XdevError> {
     file.seek(SeekFrom::Start(slice_offset))
         .map_err(|err| XdevError::io(path, &err))?;
     let mut header = [0u8; 32];
@@ -745,28 +813,17 @@ fn parse_macho_slice(
         cputype: read_le_u32(&header, 4)?,
         ..MachOInspection::default()
     };
-    let mut symtab_cmd: Option<(u32, u32, u32, u32)> = None;
+    let mut symtab_cmd = None;
     parse_load_commands(&cmds_buf, ncmds, &mut inspection, &mut symtab_cmd)?;
 
-    if include_symbols && let Some((symoff, nsyms, stroff, strsize)) = symtab_cmd {
-        read_symtab(
-            file,
-            slice_offset,
-            file_len,
-            (symoff, nsyms, stroff, strsize),
-            &mut inspection,
-            path,
-        )?;
-    }
-
-    Ok(inspection)
+    Ok((inspection, symtab_cmd))
 }
 
 fn parse_load_commands(
     cmds_buf: &[u8],
     ncmds: usize,
     inspection: &mut MachOInspection,
-    symtab_cmd: &mut Option<(u32, u32, u32, u32)>,
+    symtab_cmd: &mut Option<SymtabLocation>,
 ) -> Result<(), XdevError> {
     let mut cursor: usize = 0;
     for _ in 0..ncmds {
@@ -885,15 +942,22 @@ fn parse_build_version_command(
     Ok(())
 }
 
+/// One defined or undefined symbol from `LC_SYMTAB`; debugging entries are never reported.
+struct Symbol<'a> {
+    name: Cow<'a, str>,
+    external: bool,
+    defined: bool,
+}
+
 fn read_symtab(
     file: &mut File,
     slice_offset: u64,
     file_len: u64,
-    params: (u32, u32, u32, u32),
-    inspection: &mut MachOInspection,
+    location: SymtabLocation,
     path: &Path,
+    mut visit: impl FnMut(Symbol<'_>),
 ) -> Result<(), XdevError> {
-    let (symoff, nsyms_u32, stroff, strsize_u32) = params;
+    let (symoff, nsyms_u32, stroff, strsize_u32) = location;
     let nsyms = usize::try_from(nsyms_u32).unwrap_or(0);
     let strsize = usize::try_from(strsize_u32).unwrap_or(0);
     if nsyms > SYMBOLS_COUNT_MAX || strsize > STR_TABLE_BYTES_MAX {
@@ -934,19 +998,16 @@ fn read_symtab(
         let off = idx.saturating_mul(16);
         let n_strx = usize::try_from(read_le_u32(&sym_buf, off)?).unwrap_or(usize::MAX);
         let n_type = sym_buf.get(off + 4).copied().unwrap_or(0);
-        if (n_type & N_STAB) != 0 || (n_type & N_EXT) == 0 {
+        if (n_type & N_STAB) != 0 {
             continue;
         }
-        let Some(name) = read_c_string(&str_buf, n_strx) else {
-            continue;
-        };
-        if name.is_empty() {
-            continue;
-        }
-        if (n_type & N_TYPE) == N_UNDF {
-            inspection.undefined_symbols.insert(name);
-        } else {
-            inspection.defined_external_symbols.insert(name);
+        let name = c_string(&str_buf, n_strx).unwrap_or_default();
+        if !name.is_empty() {
+            visit(Symbol {
+                name,
+                external: (n_type & N_EXT) != 0,
+                defined: (n_type & N_TYPE) != N_UNDF,
+            });
         }
     }
 
@@ -959,10 +1020,13 @@ fn read_lc_string(cmd_slice: &[u8], offset_field_pos: usize) -> Option<String> {
 }
 
 fn read_c_string(buf: &[u8], start: usize) -> Option<String> {
+    c_string(buf, start).map(Cow::into_owned)
+}
+
+fn c_string(buf: &[u8], start: usize) -> Option<Cow<'_, str>> {
     let tail = buf.get(start..)?;
     let nul_pos = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    let slice = tail.get(..nul_pos)?;
-    Some(String::from_utf8_lossy(slice).into_owned())
+    Some(String::from_utf8_lossy(tail.get(..nul_pos)?))
 }
 
 fn read_le_u32(buf: &[u8], offset: usize) -> Result<u32, XdevError> {
@@ -1117,6 +1181,49 @@ mod tests {
         }
         let nsyms = u32::try_from(defined.len() + undefined.len()).unwrap();
         (nlists, strtab, nsyms)
+    }
+
+    #[test]
+    fn lists_swift_types_the_binary_defines() {
+        const N_SECT: u8 = 0x0e;
+        const N_GSYM: u8 = 0x20;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("Widget");
+        let defined = [
+            "_$s6Widget6ConfigVMn",
+            "_$s6Widget6Secret33_0123456789ABCDEF0123456789ABCDEFLLVMn",
+            "_$s6Widget5StaleVMn",
+            "_$s6Widget6ConfigVMa",
+            "_main",
+        ];
+        let mut bytes = build_synthetic_macho(&[], &defined, &["_$s10AppIntents6WidgetVMn"]);
+        let config = "6Widget6ConfigV".to_owned();
+        let secret = "6Widget6Secret33_0123456789ABCDEF0123456789ABCDEFLLV".to_owned();
+        let stale = "6Widget5StaleV".to_owned();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            defined_swift_types(&path, CPU_TYPE_ARM64).unwrap(),
+            BTreeSet::from([config.clone(), secret.clone(), stale])
+        );
+
+        // A private type has a local symbol, and a debugging entry defines nothing.
+        let load_commands = usize::try_from(read_le_u32(&bytes, 20).unwrap()).unwrap();
+        let symbol_type = |index: usize| 32 + load_commands + 16 * index + 4;
+        bytes[symbol_type(1)] = N_SECT;
+        bytes[symbol_type(2)] = N_GSYM;
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            defined_swift_types(&path, CPU_TYPE_ARM64).unwrap(),
+            BTreeSet::from([config, secret])
+        );
+        let external = inspect_macho_file(&path, true).unwrap();
+        assert_eq!(external.defined_external_symbols.len(), 3);
+
+        bytes.truncate(bytes.len() - 1);
+        fs::write(&path, &bytes).unwrap();
+        assert!(defined_swift_types(&path, CPU_TYPE_ARM64).is_err());
+        fs::write(&path, b"#!/bin/sh").unwrap();
+        assert!(defined_swift_types(&path, CPU_TYPE_ARM64).is_err());
     }
 
     #[test]

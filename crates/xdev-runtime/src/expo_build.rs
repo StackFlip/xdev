@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::IsTerminal as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -36,6 +36,7 @@ use xdev_core::overlay::{
 };
 use xdev_core::plist_util::{build_bundle_info_plist, build_xcframework_info_plist_for_slice};
 
+use crate::app_intents::stage_app_intents_metadata;
 use crate::artifacts::{
     extract_tar_gz_safely_with_progress, fetch_maven_artifact_set_with_progress,
     maven_artifact_urls_with_base, resolve_hermes_version, resolve_maven_base_url,
@@ -1340,6 +1341,7 @@ fn verify_and_install_built_app(
         &format!("[4/4] Verifying Mach-O gates and preparing {app_name}..."),
     );
     deduplicate_extension_frameworks(&built_app_path)?;
+    stage_app_intents(options, app_root, &built_app_path, app_name, target)?;
     embed_staged_entitlements(app_root, &built_app_path, app_name, bundle_id)?;
     if target.is_simulator() {
         prepare_simulator_app_bundle(
@@ -1676,6 +1678,23 @@ fn expo_jsi_cache_key(
         out.push(hex_nibble(*b));
     }
     out
+}
+
+/// Registers the App Intents of the built app and its extensions, and warns about any it cannot.
+fn stage_app_intents(
+    options: &RunIosOptions,
+    app_root: &SafeOutputRoot,
+    built_app_path: &Path,
+    app_name: &str,
+    target: LinuxBuildTarget,
+) -> Result<(), XdevError> {
+    let platform_dir = swiftbuild_platform_dir(options.configuration, target);
+    let report =
+        stage_app_intents_metadata(app_root, built_app_path, app_name, platform_dir, target)?;
+    for warning in report.warnings {
+        drop(writeln!(std::io::stderr(), "[xdev] warning: {warning}"));
+    }
+    Ok(())
 }
 
 const fn swiftbuild_platform_dir(

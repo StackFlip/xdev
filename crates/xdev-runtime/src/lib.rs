@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod app_intents;
 pub mod artifacts;
 pub mod automation;
 pub mod bare_rn;

@@ -13,6 +13,15 @@ project of an **Application Project**.
 
 _Avoid:_ plugin, app plugin, widget (unless it is one).
 
+## App Intents Metadata
+
+The `Metadata.appintents/` directory of an app or **App Extension**, from which iOS learns
+the App Intents, parameters, enums, and entities the bundle offers to widgets and
+Shortcuts. `xdev` renders it from the constant values the Swift compiler extracts
+(`*.swiftconstvalues`), limited to the types the linked executable defines.
+
+_Avoid:_ intents manifest, SiriKit intent definition.
+
 ## Application Project
 
 A mobile application workspace targeted by `xdev`. An **Application Project** is
