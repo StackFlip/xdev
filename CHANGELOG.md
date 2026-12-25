@@ -35,3 +35,4 @@ Upgrade everything together with `xtoolbox update`. Preview 4 of [xsim](https://
 - Release builds of Expo apps with native modules now link cleanly again.
 - Fixed App Group identifiers in `Info.plist` for Xcode-signed `xtool` installs so widgets and extensions share data with the host app, and automatically retried `xtool` first-install App Group registration races.
 - SVG and PDF images in asset catalogs, such as widget icons, now appear in Expo and React Native apps and their extensions, and `xdev` warns which converter to install when none is available.
+- Transient Anisette server busy responses (HTTP 503) during device installation now automatically retry with backoff and report the server as temporarily busy instead of suggesting an `xtool` update.

@@ -393,6 +393,17 @@ mod tests {
     }
 
     #[test]
+    fn anisette_server_busy_warns_without_stopping_or_caching() {
+        let busy = r#"printf '%s\n' 'POST https://ani.sidestore.io/v3/get_headers failed: HTTP 503. Details:' '{"message":"server busy","result":"Busy"}' >&2; exit 1"#;
+        let fx = Fixture::new(LOGGED_IN, busy);
+        let (outcome, stderr) = fx.run("1.26.0", NOW);
+        assert_eq!(outcome.unwrap(), PreflightOutcome::Inconclusive);
+        assert!(stderr.contains("continuing with the build"), "{stderr}");
+        assert!(!stderr.contains("xtoolbox update xtool"), "{stderr}");
+        assert_eq!(fx.stamp(), None);
+    }
+
+    #[test]
     fn api_key_sessions_need_no_anisette_data() {
         let auth = "echo 'Logged in.'; echo '- ASC key ID: K'; echo '- Issuer ID: I'";
         let fx = Fixture::new(auth, "exit 1");

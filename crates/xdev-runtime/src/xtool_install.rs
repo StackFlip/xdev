@@ -25,6 +25,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const INSTALL_TIMEOUT: Duration = Duration::from_mins(30);
 const INSTALL_HEARTBEAT: Duration = Duration::from_secs(60);
 const INSTALL_LOG_FILE: &str = "xtool-install.log";
+const TRANSIENT_INSTALL_ATTEMPTS_MAX: u32 = 2;
+const ANISETTE_BUSY_INSTALL_ATTEMPTS_MAX: u32 = 3;
+const DEFAULT_ANISETTE_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 
 /// Actionable cause of a failed `xtool` signing, provisioning, or USB install step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -32,6 +35,8 @@ const INSTALL_LOG_FILE: &str = "xtool-install.log";
 pub enum XtoolFailureClass {
     /// Apple's sign-in service or its Anisette requirements no longer match this `xtool`.
     AnisetteOrAuthServiceChanged,
+    /// The remote Anisette sign-in data server is temporarily busy or unreachable.
+    AnisetteServerBusy,
     /// No usable Apple session: logged out, expired, or waiting for two-factor authentication.
     AuthSessionInvalid,
     /// The device does not trust the developer certificate yet.
@@ -49,10 +54,26 @@ pub enum XtoolFailureClass {
 }
 
 impl XtoolFailureClass {
+    /// Returns the maximum number of install attempts for this failure class.
+    #[must_use]
+    pub const fn max_install_attempts(self) -> u32 {
+        match self {
+            Self::AnisetteServerBusy => ANISETTE_BUSY_INSTALL_ATTEMPTS_MAX,
+            Self::Transient => TRANSIENT_INSTALL_ATTEMPTS_MAX,
+            Self::AnisetteOrAuthServiceChanged
+            | Self::AuthSessionInvalid
+            | Self::UntrustedCertificate
+            | Self::DeviceLocked
+            | Self::AccountLimitReached
+            | Self::UsbmuxdUnavailable
+            | Self::Unknown => 1,
+        }
+    }
+
     /// Returns whether running the same command again may succeed without user action.
     #[must_use]
     pub const fn is_transient(self) -> bool {
-        matches!(self, Self::Transient)
+        self.max_install_attempts() > 1
     }
 
     /// Returns the command or action that resolves this failure, when one is known.
@@ -70,6 +91,9 @@ impl XtoolFailureClass {
                     "Apple sign-in data service changed; run `{command}`{fixed}, \
                      then re-run `xdev run:ios -d`"
                 ));
+            }
+            Self::AnisetteServerBusy => {
+                "the Anisette sign-in server is temporarily busy; wait a few seconds and re-run `xdev run:ios -d`"
             }
             Self::AuthSessionInvalid => "run `xtoolbox xtool auth login`",
             Self::UntrustedCertificate => {
@@ -178,6 +202,9 @@ const PHRASES: &[(XtoolFailureClass, &[&str])] = &[
 
 fn classify_lowercase_output(text: &str) -> XtoolFailureClass {
     use XtoolFailureClass as Class;
+    if is_anisette_server_busy(text) {
+        return Class::AnisetteServerBusy;
+    }
     for (class, phrases) in PHRASES {
         if phrases.iter().any(|phrase| text.contains(phrase)) {
             return *class;
@@ -193,6 +220,46 @@ fn classify_lowercase_output(text: &str) -> XtoolFailureClass {
         return Class::Transient;
     }
     Class::Unknown
+}
+
+fn is_anisette_server_busy(text: &str) -> bool {
+    let busy_body = text.contains("server busy")
+        || text.contains("\"result\":\"busy\"")
+        || text.contains("\"result\": \"busy\"");
+    if busy_body {
+        return true;
+    }
+    let mentions_anisette = text.contains("anisette")
+        || text.contains("ani.sidestore.io")
+        || text.contains("/get_headers");
+    if !mentions_anisette {
+        return false;
+    }
+    text.lines().any(is_transient_http_status_line)
+        || [
+            "too many requests",
+            "rate limit",
+            "service unavailable",
+            "temporarily unavailable",
+            "bad gateway",
+            "gateway timeout",
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "connection closed",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+}
+
+fn is_transient_http_status_line(line: &str) -> bool {
+    ["429", "502", "503", "504"]
+        .iter()
+        .any(|code| has_token(line, code))
+        && ["http", "status", "service", "response"]
+            .iter()
+            .any(|word| line.contains(word))
 }
 
 fn has_token(line: &str, token: &str) -> bool {
@@ -330,6 +397,7 @@ pub struct XtoolInstallContext<'a> {
     xtool_version: Option<&'a str>,
     cached_fingerprint: Option<&'a str>,
     rerun_reuses_build: bool,
+    pub(crate) retry_backoff: Duration,
 }
 
 impl<'a> XtoolInstallContext<'a> {
@@ -344,7 +412,15 @@ impl<'a> XtoolInstallContext<'a> {
             xtool_version: None,
             cached_fingerprint: None,
             rerun_reuses_build: false,
+            retry_backoff: DEFAULT_ANISETTE_RETRY_BACKOFF,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_retry_backoff(mut self, retry_backoff: Duration) -> Self {
+        self.retry_backoff = retry_backoff;
+        self
     }
 
     /// Replaces the `PATH` handed to `xtool`.
@@ -590,6 +666,27 @@ impl TailReader {
 mod tests {
     use super::*;
 
+    fn assert_classified(stderr: &str, expected: XtoolFailureClass) {
+        use XtoolFailureClass as Class;
+        let failure = classify_xtool_install_failure(stderr.as_bytes(), b"", Some(1));
+        assert_eq!(failure.class, expected, "{stderr}");
+        assert_eq!(
+            failure.class.is_transient(),
+            matches!(expected, Class::Transient | Class::AnisetteServerBusy),
+            "{stderr}"
+        );
+        let expected_attempts = match expected {
+            Class::AnisetteServerBusy => 3,
+            Class::Transient => 2,
+            _ => 1,
+        };
+        assert_eq!(
+            failure.class.max_install_attempts(),
+            expected_attempts,
+            "{stderr}"
+        );
+    }
+
     #[test]
     fn classifies_install_failures_by_actionable_signature() {
         use XtoolFailureClass as Class;
@@ -646,13 +743,36 @@ mod tests {
             ),
             ("Error: invalid Info.plist", Class::Unknown),
         ] {
-            let failure = classify_xtool_install_failure(stderr.as_bytes(), b"", Some(1));
-            assert_eq!(failure.class, expected, "{stderr}");
-            assert_eq!(
-                failure.class.is_transient(),
-                expected == Class::Transient,
-                "{stderr}"
-            );
+            assert_classified(stderr, expected);
+        }
+    }
+
+    #[test]
+    fn classifies_anisette_server_busy_separately_from_service_changes() {
+        use XtoolFailureClass as Class;
+        for (stderr, expected) in [
+            (
+                "Error: Client error - cause description: 'Middleware of type 'DeveloperAPIXcodeAuthMiddleware' threw an error.', underlying error: POST https://ani.sidestore.io/v3/get_headers failed: HTTP 503. Details:\n{\"message\":\"server busy\",\"result\":\"Busy\"}",
+                Class::AnisetteServerBusy,
+            ),
+            (
+                "Error: POST https://ani.example.com/v3/get_headers failed: HTTP 503",
+                Class::AnisetteServerBusy,
+            ),
+            (
+                "Error: Client error - cause description: 'Middleware of type 'DeveloperAPIXcodeAuthMiddleware' threw an error.', underlying error: POST https://ani.sidestore.io/v3/get_headers failed: timed out",
+                Class::AnisetteServerBusy,
+            ),
+            (
+                "Error: Client error - cause description: 'Middleware of type 'DeveloperAPIXcodeAuthMiddleware' threw an error.', underlying error: POST https://ani.sidestore.io/v3/get_headers failed: DecodingError: keyNotFound CodingKeys(stringValue: \"X-Apple-I-MD-M\")",
+                Class::AnisetteOrAuthServiceChanged,
+            ),
+            (
+                "Error: Client error - cause description: 'Middleware of type 'DeveloperAPIXcodeAuthMiddleware' threw an error.', underlying error: POST https://ani.sidestore.io/v3/get_headers failed: HTTP 404",
+                Class::AnisetteOrAuthServiceChanged,
+            ),
+        ] {
+            assert_classified(stderr, expected);
         }
     }
 
@@ -660,6 +780,7 @@ mod tests {
     mod runner {
         use std::fs;
         use std::path::{Path, PathBuf};
+        use std::time::Duration;
 
         use tempfile::TempDir;
         use xdev_core::error::XdevError;
@@ -714,7 +835,8 @@ mod tests {
             fn install(&self) -> Result<(), XdevError> {
                 let build_root = self.dir.path().join("build");
                 let ctx = XtoolInstallContext::new(&self.xtool, "", &self.env)
-                    .with_build_root(&build_root);
+                    .with_build_root(&build_root)
+                    .with_retry_backoff(Duration::ZERO);
                 install_and_launch_app_in_context(
                     &ctx,
                     &self.app,
@@ -800,6 +922,26 @@ mod tests {
             let fx = fixture("echo 'Error: Connection reset by peer' >&2; exit 1");
             fx.install().unwrap_err();
             assert_eq!(fx.install_calls(), 2);
+        }
+
+        #[test]
+        fn anisette_server_busy_retries_up_to_three_times_and_gives_busy_hint() {
+            let busy_output = "printf '%s\\n' \"Error: Client error - cause description: 'Middleware of type 'DeveloperAPIXcodeAuthMiddleware' threw an error.', underlying error: POST https://ani.sidestore.io/v3/get_headers failed: HTTP 503. Details:\" '{\"message\":\"server busy\",\"result\":\"Busy\"}' >&2; exit 1;";
+            let fx = fixture(&format!(
+                "count=0; [ -e \"$0.count\" ] && count=$(cat \"$0.count\"); count=$((count + 1)); echo \"$count\" > \"$0.count\"; if [ \"$count\" -lt 3 ]; then {busy_output} fi"
+            ));
+            fx.install().unwrap();
+            assert_eq!(fx.install_calls(), 3);
+
+            let fx = fixture(busy_output);
+            let err = fx.install().unwrap_err();
+            assert_eq!(fx.install_calls(), 3);
+            let hint = err.hint().unwrap();
+            assert!(
+                hint.contains("Anisette sign-in server is temporarily busy"),
+                "{hint}"
+            );
+            assert!(!hint.contains("xtoolbox update xtool"), "{hint}");
         }
 
         #[test]

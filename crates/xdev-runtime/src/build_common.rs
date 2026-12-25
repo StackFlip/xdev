@@ -39,7 +39,9 @@ use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_usbmuxd_socket};
 use crate::usb_launch::{UsbLaunchRequest, launch_usb_app_with_fallback};
 use crate::usbmux::{UsbDevice, list_usb_devices};
-use crate::xtool_install::{XtoolInstallContext, XtoolInstallError, run_xtool_install_attempt};
+use crate::xtool_install::{
+    XtoolFailureClass, XtoolInstallContext, XtoolInstallError, run_xtool_install_attempt,
+};
 
 /// Target Apple architecture and SDK slice for Linux cross-compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -1232,9 +1234,6 @@ pub fn default_fingerprint_context(
         extra_native_dirs,
     }
 }
-
-/// Number of attempts for transient USB `xtool install` calls.
-const INSTALL_RETRIES_MAX: u32 = 2;
 
 /// Resolves the shared `xdev` cache base directory without falling back to `build_root`.
 pub(crate) fn resolve_cache_base(env: &EnvSnapshot) -> Option<PathBuf> {
@@ -2526,7 +2525,9 @@ pub(crate) fn install_with_retry(
     artifact_path: &Path,
     device: &DeviceSelector,
 ) -> Result<(), XdevError> {
-    retry_transient_install(|| run_xtool_install_attempt(ctx, artifact_path, device))
+    retry_transient_install(ctx.retry_backoff, || {
+        run_xtool_install_attempt(ctx, artifact_path, device)
+    })
 }
 
 /// Installs a fresh staged copy per attempt, returning the installed bundle and its guard.
@@ -2545,7 +2546,7 @@ fn install_staged_with_retry(
     } else {
         None
     };
-    retry_transient_install(|| {
+    retry_transient_install(ctx.retry_backoff, || {
         let staged = stage_unsigned_app_for_xtool_install(artifact_path)?;
         if staged.1.is_some()
             && let Some(prefix) = app_group_prefix.as_deref()
@@ -2558,13 +2559,27 @@ fn install_staged_with_retry(
 }
 
 fn retry_transient_install<T>(
+    backoff: Duration,
     mut attempt: impl FnMut() -> Result<T, XtoolInstallError>,
 ) -> Result<T, XdevError> {
     let mut attempts = 1;
     loop {
         match attempt() {
             Ok(installed) => return Ok(installed),
-            Err(failed) if failed.class.is_transient() && attempts < INSTALL_RETRIES_MAX => {
+            Err(failed) if attempts < failed.class.max_install_attempts() => {
+                if failed.class == XtoolFailureClass::AnisetteServerBusy {
+                    let delay = backoff.saturating_mul(attempts);
+                    if !delay.is_zero() {
+                        drop(writeln!(
+                            std::io::stderr(),
+                            "note: Anisette sign-in server is temporarily busy; retrying install in {}s (attempt {}/{})...",
+                            delay.as_secs(),
+                            attempts + 1,
+                            failed.class.max_install_attempts(),
+                        ));
+                        std::thread::sleep(delay);
+                    }
+                }
                 attempts += 1;
             }
             Err(failed) => return Err(failed.error),
