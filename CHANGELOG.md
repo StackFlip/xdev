@@ -34,3 +34,4 @@ Upgrade everything together with `xtoolbox update`. Preview 4 of [xsim](https://
 - Relative project and output paths, such as `xdev build app`, now work instead of breaking codegen.
 - Release builds of Expo apps with native modules now link cleanly again.
 - Fixed App Group identifiers in `Info.plist` for Xcode-signed `xtool` installs so widgets and extensions share data with the host app, and automatically retried `xtool` first-install App Group registration races.
+- SVG and PDF images in asset catalogs, such as widget icons, now appear in Expo and React Native apps and their extensions, and `xdev` warns which converter to install when none is available.

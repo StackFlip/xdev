@@ -751,6 +751,7 @@ fn prepare_and_stage_expo_app(
     rn_minor: &str,
     target: LinuxBuildTarget,
     packager_host: Option<&str>,
+    env: &EnvSnapshot,
 ) -> Result<(String, String), XdevError> {
     let (app_name, app_ios_src, pbx_bundle_id, deployment_target) = discover_app_target(
         project_ios,
@@ -791,6 +792,7 @@ fn prepare_and_stage_expo_app(
         target,
         packager_host,
         &tc.sdk.sdk_version,
+        env,
     )?;
     Ok((app_name, bundle_id))
 }
@@ -839,6 +841,7 @@ fn assemble_and_compile_app(
         rn_minor,
         target,
         packager_host,
+        env,
     )?;
     timings.package = timings.package.saturating_add(t_stage.elapsed());
 
@@ -931,6 +934,7 @@ fn stage_all_expo_manifests(
     target: LinuxBuildTarget,
     packager_host: Option<&str>,
     sdk_version: &str,
+    env: &EnvSnapshot,
 ) -> Result<(), XdevError> {
     let dev_launcher_autoconnect =
         copy_app_swift_sources(app_root, app_ios_src, app_name, options, target, js_stage)?;
@@ -956,6 +960,7 @@ fn stage_all_expo_manifests(
             embed_js_bundle: should_embed_js_bundle(options, target),
             dev_launcher_autoconnect,
             sdk_version: Some(sdk_version),
+            env,
         },
     )?;
     append_staged_pod_resource_bundles(
@@ -974,6 +979,7 @@ fn stage_all_expo_manifests(
             target,
             sdk_version,
             node_bin,
+            env,
         },
         core_frameworks,
         header_bridge,

@@ -30,6 +30,7 @@ use crate::expo_widgets_bundle::{
     stage_expo_widgets_bundle,
 };
 use crate::swift_scan::SourceFacts;
+use crate::toolchain::EnvSnapshot;
 
 const EXTENSIONS_DIR: &str = "Extensions";
 const APP_ENTITLEMENTS: &str = "App.entitlements";
@@ -49,6 +50,7 @@ pub(crate) struct ExtensionContext<'a> {
     pub target: LinuxBuildTarget,
     pub sdk_version: &'a str,
     pub node_bin: &'a Path,
+    pub env: &'a EnvSnapshot,
 }
 
 /// What the generated app package already contains.
@@ -547,6 +549,7 @@ impl<'a> Extension<'a> {
                 context.target.is_simulator(),
                 &device_families(&self.settings),
                 &mut plist,
+                context.env,
             )?;
         }
         let project_root = fs::canonicalize(context.project_dir)
@@ -822,7 +825,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_support::make_executable;
+    use crate::test_support::{make_executable, mock_rasterizer_env, write_vector_imageset};
 
     const WIDGET_SWIFT: &str = "import WidgetKit\nimport SwiftUI\ninternal import ExpoWidgets\n\n\
         @main\nstruct ExportWidgets0: WidgetBundle {}\n";
@@ -853,6 +856,7 @@ mod tests {
         dir: TempDir,
         app_root: SafeOutputRoot,
         node: PathBuf,
+        env: EnvSnapshot,
     }
 
     impl Fixture {
@@ -866,6 +870,7 @@ mod tests {
                 dir,
                 app_root,
                 node,
+                env: EnvSnapshot::default(),
             };
             fixture.write("ios/Demo/AppDelegate.swift", "import Expo\n");
             fixture.write_project(extensions);
@@ -950,6 +955,7 @@ mod tests {
                     target,
                     sdk_version: "26.0",
                     node_bin: &self.node,
+                    env: &self.env,
                 },
                 PackageModules {
                     targets: &targets,
@@ -1057,6 +1063,23 @@ mod tests {
     }
 
     #[test]
+    fn compiles_svg_images_into_the_extension_assets_car() {
+        let mut fixture = widgets_fixture();
+        fixture.env = mock_rasterizer_env(fixture.dir.path(), &["rsvg-convert"]).unwrap();
+        let catalog = fixture
+            .project()
+            .join("ios/ExpoWidgetsTarget/Assets.xcassets");
+        write_vector_imageset(&catalog, "WidgetIcon", "svg").unwrap();
+        let staged = fixture.stage(&["ExpoModulesCore", "ExpoWidgets"]).unwrap();
+
+        let car_path = "Extensions/ExpoWidgetsTarget/Resources/Assets.car";
+        assert!(staged.manifests[0].resources.contains(&car_path.to_owned()));
+        let car = fs::read(fixture.app_root.path().join(car_path)).unwrap();
+        let summary = xdev_core::car::validate_car_bytes(&car).unwrap();
+        assert_eq!((summary.facets, summary.renditions), (1, 3));
+    }
+
+    #[test]
     fn stages_principal_class_extensions_as_config_plugins_write_them() {
         let fixture = Fixture::new(&[
             Target::extension(
@@ -1161,6 +1184,7 @@ mod tests {
             target: LinuxBuildTarget::DeviceArm64,
             sdk_version: "",
             node_bin: &fixture.node,
+            env: &fixture.env,
         };
         assert_eq!(
             extension_bundle_id(&project, &settings, "Service", &context),

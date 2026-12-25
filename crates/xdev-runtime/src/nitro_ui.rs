@@ -30,6 +30,7 @@ use crate::build_common::{
     reset_generated, resolve_build_root, resolve_default_packager_host_for_target, run_checked_cmd,
     run_xtool_build_for_triple_with_output, verify_rpath_for_target,
 };
+use crate::darwin_tools::run_rasterizer;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::xtool_install::XtoolInstallContext;
 use crate::xtool_preflight::resolve_checked_build_target;
@@ -626,21 +627,22 @@ fn nitro_dev_server_url(options: &RunIosOptions, packager_host: Option<&str>) ->
 }
 
 pub(crate) enum SvgRasterizer {
-    ImageMagick(PathBuf),
     RsvgConvert(PathBuf),
+    Resvg(PathBuf),
+    ImageMagick(PathBuf),
     Inkscape(PathBuf),
 }
 
+/// Finds an SVG converter, preferring dedicated renderers: `ImageMagick` without librsvg falls back
+/// to an internal renderer that ignores much of SVG.
 pub(crate) fn find_svg_rasterizer(env: &EnvSnapshot) -> Option<SvgRasterizer> {
-    if let Some(bin) =
-        find_executable_in_env(env, "magick").or_else(|| find_executable_in_env(env, "convert"))
-    {
-        return Some(SvgRasterizer::ImageMagick(bin));
-    }
-    if let Some(bin) = find_executable_in_env(env, "rsvg-convert") {
-        return Some(SvgRasterizer::RsvgConvert(bin));
-    }
-    find_executable_in_env(env, "inkscape").map(SvgRasterizer::Inkscape)
+    let find = |name| find_executable_in_env(env, name);
+    find("rsvg-convert")
+        .map(SvgRasterizer::RsvgConvert)
+        .or_else(|| find("resvg").map(SvgRasterizer::Resvg))
+        .or_else(|| find("magick").map(SvgRasterizer::ImageMagick))
+        .or_else(|| find("convert").map(SvgRasterizer::ImageMagick))
+        .or_else(|| find("inkscape").map(SvgRasterizer::Inkscape))
 }
 
 fn find_jpeg_converter(env: &EnvSnapshot) -> Option<PathBuf> {
@@ -663,44 +665,29 @@ pub(crate) fn rasterize_svg_to_png(
         3 => "3",
         _ => "1",
     };
-    let status = match tool {
-        SvgRasterizer::ImageMagick(bin) => Command::new(bin)
-            .arg("-background")
-            .arg("none")
-            .arg("-density")
-            .arg(dpi)
-            .arg(svg_path)
-            .arg(dst_png)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-        SvgRasterizer::RsvgConvert(bin) => Command::new(bin)
-            .arg("-z")
-            .arg(zoom)
-            .arg("-o")
-            .arg(dst_png)
-            .arg(svg_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-        SvgRasterizer::Inkscape(bin) => Command::new(bin)
-            .arg(svg_path)
-            .arg("--export-type=png")
-            .arg(format!("--export-dpi={dpi}"))
-            .arg(format!("--export-filename={}", dst_png.display()))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status(),
-    };
-    let ok = status.is_ok_and(|s| s.success())
-        && fs::symlink_metadata(dst_png).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-    if !ok {
-        drop(fs::remove_file(dst_png));
+    match tool {
+        SvgRasterizer::RsvgConvert(bin) => run_rasterizer(bin, dst_png, |command, out| {
+            command.args(["-z", zoom]).arg(svg_path).arg("-o").arg(out);
+        }),
+        SvgRasterizer::Resvg(bin) => run_rasterizer(bin, dst_png, |command, out| {
+            command.args(["--zoom", zoom]).arg(svg_path).arg(out);
+        }),
+        SvgRasterizer::ImageMagick(bin) => run_rasterizer(bin, dst_png, |command, out| {
+            command
+                .args(["-background", "none", "-density", dpi])
+                .arg(svg_path)
+                // Timestamps would make the PNG differ between builds.
+                .arg("-strip")
+                .arg(out);
+        }),
+        SvgRasterizer::Inkscape(bin) => run_rasterizer(bin, dst_png, |command, out| {
+            command
+                .arg(svg_path)
+                .arg("--export-type=png")
+                .arg(format!("--export-dpi={dpi}"))
+                .arg(format!("--export-filename={}", out.display()));
+        }),
     }
-    ok
 }
 
 fn convert_jpeg_to_png(tool: &Path, src: &Path, dst_png: &Path) -> bool {

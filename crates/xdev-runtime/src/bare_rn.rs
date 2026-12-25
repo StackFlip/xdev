@@ -509,6 +509,7 @@ fn build_and_record_bare_rn(
         packager_host,
         should_install,
         before_launch,
+        env,
         timings,
     )?;
     timings.emit_if_human(options.output_format);
@@ -539,6 +540,7 @@ fn assemble_and_build_bare_rn(
     packager_host: Option<&str>,
     should_install: bool,
     before_launch: Option<BeforeLaunchHook<'_>>,
+    env: &EnvSnapshot,
     timings: &mut BuildPhaseTimings,
 ) -> Result<BareRnBuildReport, XdevError> {
     let t_stage = Instant::now();
@@ -589,6 +591,7 @@ fn assemble_and_build_bare_rn(
         embed_js,
         options.port,
         packager_host,
+        env,
     )?;
     let guard_swift_path = staged
         .swift_objc_guard_dir
@@ -644,6 +647,7 @@ fn stage_bare_rn_package(
     embed_js: bool,
     metro_port: u16,
     packager_host: Option<&str>,
+    env: &EnvSnapshot,
 ) -> Result<StagedBareRnPackage, XdevError> {
     let staged_spm = if let Some((rn_headers, rn_deps_headers, spm_pkgs)) =
         discover_rn_swiftpm_packages(rn_manifest, ctx.core_frameworks)?
@@ -670,11 +674,9 @@ fn stage_bare_rn_package(
         target.platform_dir_suffix(),
         &skip_packages,
     )?;
-    if let Some(spm) = &staged_spm {
-        for name in &spm.nitro_modules {
-            if !nitro_modules.contains(name) {
-                nitro_modules.push(name.clone());
-            }
+    for name in staged_spm.iter().flat_map(|spm| &spm.nitro_modules) {
+        if !nitro_modules.contains(name) {
+            nitro_modules.push(name.clone());
         }
     }
 
@@ -699,6 +701,7 @@ fn stage_bare_rn_package(
         packager_host,
         ctx.darwin_sdk_version,
         target.is_simulator(),
+        env,
     )?;
     append_staged_pod_resource_bundles(ctx.app_root, &mut resources, &merged.pod_resource_bundles)?;
     write_bare_rn_manifests(
@@ -1363,6 +1366,7 @@ fn stage_bare_rn_resources(
     packager_host: Option<&str>,
     darwin_sdk_version: Option<&str>,
     is_simulator: bool,
+    env: &EnvSnapshot,
 ) -> Result<Vec<String>, XdevError> {
     let raw_plist = fs::read(discovered.app_ios_src.join("Info.plist"))
         .map_err(|err| XdevError::io(&discovered.app_ios_src.join("Info.plist"), &err))?;
@@ -1394,6 +1398,7 @@ fn stage_bare_rn_resources(
         is_simulator,
         &device_family,
         &mut prepared,
+        env,
     )?;
     if let Some(sdk_ver) = darwin_sdk_version {
         prepared = stamp_ios_sdk_info_plist(&prepared, sdk_ver, is_simulator)?;
@@ -1772,6 +1777,7 @@ mod tests {
             None,
             Some("27.0"),
             false,
+            &EnvSnapshot::default(),
         )
         .unwrap();
 
