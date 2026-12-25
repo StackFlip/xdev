@@ -19,9 +19,12 @@ mod dvt_launch;
 pub mod ecosystem;
 pub mod expo_build;
 pub mod expo_dev_launcher_autoconnect;
+mod expo_extension_plist;
+pub mod expo_extensions;
 pub mod expo_resources;
 pub mod expo_shim;
 pub mod expo_targets;
+mod expo_widgets_bundle;
 pub mod hermes;
 pub mod metro;
 #[cfg(test)]
@@ -36,6 +39,7 @@ pub mod pod_quirks;
 pub mod release;
 pub mod rn_spm;
 pub mod simctl;
+mod swift_scan;
 pub mod swift_sdk_compat;
 #[cfg(all(test, unix))]
 mod test_support;

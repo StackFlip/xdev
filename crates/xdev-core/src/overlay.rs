@@ -1428,6 +1428,43 @@ pub fn render_app_package_swift_with_linker_flags(
     app_swift_flags: &[String],
     app_linker_flags: &[String],
 ) -> String {
+    render_app_package_swift_with_extensions(
+        app_name,
+        deployment_target,
+        remote_packages,
+        binary_targets,
+        extra_targets,
+        app_dependencies,
+        app_swift_flags,
+        app_linker_flags,
+        &[],
+    )
+}
+
+/// Renders a deterministic SwiftPM `Package.swift` manifest that also exposes one library product
+/// per name in `extra_products`, each backed by the target of the same name in `extra_targets`.
+///
+/// `xtool` links every App Extension from its own library product, next to the app's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct template rendering across SwiftPM manifest fields"
+)]
+#[must_use]
+pub fn render_app_package_swift_with_extensions(
+    app_name: &str,
+    deployment_target: &str,
+    remote_packages: &[String],
+    binary_targets: &BTreeMap<String, String>,
+    extra_targets: &[String],
+    app_dependencies: &[String],
+    app_swift_flags: &[String],
+    app_linker_flags: &[String],
+    extra_products: &[String],
+) -> String {
+    let products: Vec<String> = std::iter::once(app_name)
+        .chain(extra_products.iter().map(String::as_str))
+        .map(|name| format!(".library(name: {name:?}, targets: [{name:?}])"))
+        .collect();
     let mut lines = vec![
         "// swift-tools-version: 6.0".to_owned(),
         "import PackageDescription".to_owned(),
@@ -1435,7 +1472,7 @@ pub fn render_app_package_swift_with_linker_flags(
         "let package = Package(".to_owned(),
         format!("    name: {app_name:?},"),
         format!("    platforms: [.iOS({deployment_target:?})],"),
-        format!("    products: [.library(name: {app_name:?}, targets: [{app_name:?}])],"),
+        format!("    products: [{}],", products.join(", ")),
         format!("    dependencies: [{}],", remote_packages.join(", ")),
         "    targets: [".to_owned(),
     ];
@@ -1475,6 +1512,40 @@ pub fn render_app_package_swift_with_linker_flags(
     lines.join("\n")
 }
 
+/// One `extensions:` item of an `xtool.yml` packaging manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XtoolExtensionManifest {
+    /// SwiftPM library product holding the extension, also the `.appex` and executable name.
+    pub product: String,
+    /// Extension bundle identifier; `xtool` derives one from the app's when absent.
+    pub bundle_id: Option<String>,
+    /// Extension `Info.plist` path relative to the package root.
+    pub info_path: String,
+    /// Files and directories copied into the root of the `.appex`.
+    pub resources: Vec<String>,
+    /// Extension entitlements path relative to the package root.
+    pub entitlements_path: Option<String>,
+}
+
+/// Fields of an `xtool.yml` packaging manifest (schema version 1).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XtoolYmlManifest<'a> {
+    /// App bundle identifier.
+    pub bundle_id: &'a str,
+    /// App library product; required by `xtool` once `Package.swift` exposes several libraries.
+    pub product: Option<&'a str>,
+    /// App `Info.plist` path relative to the package root.
+    pub info_path: Option<&'a str>,
+    /// App entitlements path relative to the package root.
+    pub entitlements_path: Option<&'a str>,
+    /// App icon path.
+    pub icon_path: Option<&'a str>,
+    /// Files and directories copied into the root of the `.app`.
+    pub resources: &'a [String],
+    /// App Extensions embedded into `<App>.app/PlugIns/`.
+    pub extensions: &'a [XtoolExtensionManifest],
+}
+
 /// Renders an `xtool.yml` packaging manifest for `xtool dev build` / `xtool dev run`.
 #[must_use]
 pub fn render_xtool_yml(
@@ -1483,25 +1554,67 @@ pub fn render_xtool_yml(
     icon_path: Option<&str>,
     resources: &[String],
 ) -> String {
+    render_xtool_yml_manifest(&XtoolYmlManifest {
+        bundle_id,
+        info_path,
+        icon_path,
+        resources,
+        ..XtoolYmlManifest::default()
+    })
+}
+
+/// Renders every field of an `xtool.yml` packaging manifest, omitting the absent ones.
+#[must_use]
+pub fn render_xtool_yml_manifest(manifest: &XtoolYmlManifest<'_>) -> String {
     let mut lines = vec![
         "version: 1".to_owned(),
-        format!("bundleID: {bundle_id:?}"),
-        "skipLSP: true".to_owned(),
+        format!("bundleID: {:?}", manifest.bundle_id),
     ];
-    if let Some(info) = info_path {
-        lines.push(format!("infoPath: {info:?}"));
+    push_yml_scalar(&mut lines, "", "product", manifest.product);
+    lines.push("skipLSP: true".to_owned());
+    push_yml_scalar(&mut lines, "", "infoPath", manifest.info_path);
+    push_yml_scalar(
+        &mut lines,
+        "",
+        "entitlementsPath",
+        manifest.entitlements_path,
+    );
+    push_yml_scalar(&mut lines, "", "iconPath", manifest.icon_path);
+    push_yml_list(&mut lines, "", "resources", manifest.resources);
+    if !manifest.extensions.is_empty() {
+        lines.push("extensions:".to_owned());
     }
-    if let Some(icon) = icon_path {
-        lines.push(format!("iconPath: {icon:?}"));
-    }
-    if !resources.is_empty() {
-        lines.push("resources:".to_owned());
-        for item in resources {
-            lines.push(format!("  - {item:?}"));
-        }
+    for ext in manifest.extensions {
+        const INDENT: &str = "    ";
+        lines.push(format!("  - product: {:?}", ext.product));
+        push_yml_scalar(&mut lines, INDENT, "bundleID", ext.bundle_id.as_deref());
+        push_yml_scalar(&mut lines, INDENT, "infoPath", Some(&ext.info_path));
+        push_yml_scalar(
+            &mut lines,
+            INDENT,
+            "entitlementsPath",
+            ext.entitlements_path.as_deref(),
+        );
+        push_yml_list(&mut lines, INDENT, "resources", &ext.resources);
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+fn push_yml_scalar(lines: &mut Vec<String>, indent: &str, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        lines.push(format!("{indent}{key}: {value:?}"));
+    }
+}
+
+fn push_yml_list(lines: &mut Vec<String>, indent: &str, key: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    lines.push(format!("{indent}{key}:"));
+    for item in items {
+        lines.push(format!("{indent}  - {item:?}"));
+    }
 }
 
 #[cfg(test)]
@@ -2117,5 +2230,94 @@ mod tests {
         ] {
             assert!(!forwarding.join(excluded).exists(), "unexpected {excluded}");
         }
+    }
+
+    #[test]
+    fn render_app_package_swift_exposes_one_library_per_extension() {
+        let render = |extra_products: &[String]| {
+            render_app_package_swift_with_extensions(
+                "Demo",
+                "16.4",
+                &[],
+                &BTreeMap::new(),
+                &[".target(name: \"Widgets\", dependencies: [])".to_owned()],
+                &[],
+                &[],
+                &[],
+                extra_products,
+            )
+        };
+        assert!(render(&["Widgets".to_owned(), "Share".to_owned()]).contains(
+            "    products: [.library(name: \"Demo\", targets: [\"Demo\"]), .library(name: \"Widgets\", targets: [\"Widgets\"]), .library(name: \"Share\", targets: [\"Share\"])],\n"
+        ));
+        assert!(
+            render(&[])
+                .contains("    products: [.library(name: \"Demo\", targets: [\"Demo\"])],\n")
+        );
+    }
+
+    #[test]
+    fn render_xtool_yml_keeps_the_minimal_layout_without_extensions() {
+        assert_eq!(
+            render_xtool_yml(
+                "dev.demo.app",
+                Some("Info.plist"),
+                Some("/icon.png"),
+                &["Resources/main.jsbundle".to_owned()],
+            ),
+            r#"version: 1
+bundleID: "dev.demo.app"
+skipLSP: true
+infoPath: "Info.plist"
+iconPath: "/icon.png"
+resources:
+  - "Resources/main.jsbundle"
+"#
+        );
+    }
+
+    #[test]
+    fn render_xtool_yml_manifest_lists_extensions_and_entitlements() {
+        let extensions = [
+            XtoolExtensionManifest {
+                product: "Widgets".to_owned(),
+                bundle_id: Some("dev.demo.app.widgets".to_owned()),
+                info_path: "Extensions/Widgets/Info.plist".to_owned(),
+                resources: vec!["Resources/ExpoWidgets.bundle".to_owned()],
+                entitlements_path: Some("Extensions/Widgets/Entitlements.plist".to_owned()),
+            },
+            XtoolExtensionManifest {
+                product: "Share".to_owned(),
+                info_path: "Extensions/Share/Info.plist".to_owned(),
+                ..XtoolExtensionManifest::default()
+            },
+        ];
+        let yml = render_xtool_yml_manifest(&XtoolYmlManifest {
+            bundle_id: "dev.demo.app",
+            product: Some("Demo"),
+            info_path: Some("Info.plist"),
+            entitlements_path: Some("App.entitlements"),
+            extensions: &extensions,
+            ..XtoolYmlManifest::default()
+        });
+        assert_eq!(
+            yml,
+            r#"version: 1
+bundleID: "dev.demo.app"
+product: "Demo"
+skipLSP: true
+infoPath: "Info.plist"
+entitlementsPath: "App.entitlements"
+extensions:
+  - product: "Widgets"
+    bundleID: "dev.demo.app.widgets"
+    infoPath: "Extensions/Widgets/Info.plist"
+    entitlementsPath: "Extensions/Widgets/Entitlements.plist"
+    resources:
+      - "Resources/ExpoWidgets.bundle"
+  - product: "Share"
+    infoPath: "Extensions/Share/Info.plist"
+"#
+        );
     }
 }

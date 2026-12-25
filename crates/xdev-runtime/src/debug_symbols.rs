@@ -7,6 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use xdev_core::codesign::{has_restorable_adhoc_signature, restore_adhoc_signature};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::macho::{app_binaries, inspect_macho_file};
 use xdev_core::overlay::StagingDir;
@@ -99,10 +100,11 @@ fn is_executable(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
 }
 
-/// Writes a `.dSYM` for every unsigned binary in `app` to `directory` and strips those binaries.
+/// Writes a `.dSYM` for every binary in `app` to `directory` and strips those binaries.
 ///
-/// `app` must be a private copy, because its binaries are replaced. A binary that is already
-/// signed, or whose tools fail, keeps its symbols and is listed in
+/// `app` must be a private copy, because its binaries are replaced. A binary that was signed ad hoc
+/// (as xdev does for apps with entitlements) keeps its identifier and entitlements. A binary
+/// signed with a certificate, or whose tools fail, keeps its symbols and is listed in
 /// [`DebugSymbolsReport::unstripped`].
 ///
 /// # Errors
@@ -188,7 +190,14 @@ impl SeparationJob<'_> {
             return Err("it is a link".to_owned());
         }
         let built = inspect(binary)?;
-        if built.has_code_signature {
+        let signed = built
+            .has_code_signature
+            .then(|| fs::read(binary).map_err(|err| err.to_string()))
+            .transpose()?;
+        if signed
+            .as_deref()
+            .is_some_and(|bytes| !has_restorable_adhoc_signature(bytes))
+        {
             return Err("it is already signed, and stripping would break the signature".to_owned());
         }
         let uuid = built.uuid.ok_or("it has no UUID to match symbols with")?;
@@ -212,15 +221,7 @@ impl SeparationJob<'_> {
         }
 
         let stripped = strip_stage.path().join("stripped");
-        let strip_flags: &[&str] = if is_app {
-            &["--strip-all"]
-        } else {
-            // Other binaries link against a framework's exported names.
-            &["--strip-debug", "--discard-all"]
-        };
-        let mut args: Vec<&Path> = strip_flags.iter().map(Path::new).collect();
-        args.extend([binary, stripped.as_path()]);
-        run_tool(&self.tools.objcopy, &args)?;
+        self.strip(binary, &stripped, is_app, signed.as_deref())?;
         if inspect(&stripped)?.uuid.as_deref() != Some(uuid.as_str()) {
             return Err("llvm-objcopy changed the binary's UUID".to_owned());
         }
@@ -254,6 +255,32 @@ impl SeparationJob<'_> {
             size_before.saturating_sub(size_after),
         ))
     }
+
+    /// Writes `binary` without its debug symbols to `stripped`. `signed` holds the original bytes
+    /// of an ad-hoc signed binary, whose signature `llvm-objcopy` replaces by a bare one.
+    fn strip(
+        &self,
+        binary: &Path,
+        stripped: &Path,
+        is_app: bool,
+        signed: Option<&[u8]>,
+    ) -> Result<(), String> {
+        let strip_flags: &[&str] = if is_app {
+            &["--strip-all"]
+        } else {
+            // Other binaries link against a framework's exported names.
+            &["--strip-debug", "--discard-all"]
+        };
+        let mut args: Vec<&Path> = strip_flags.iter().map(Path::new).collect();
+        args.extend([binary, stripped]);
+        run_tool(&self.tools.objcopy, &args)?;
+        let Some(original) = signed else {
+            return Ok(());
+        };
+        let bare = fs::read(stripped).map_err(|err| err.to_string())?;
+        let restored = restore_adhoc_signature(original, &bare).map_err(|err| message(&err))?;
+        fs::write(stripped, restored).map_err(|err| err.to_string())
+    }
 }
 
 fn inspect(path: &Path) -> Result<xdev_core::macho::MachOInspection, String> {
@@ -264,7 +291,8 @@ fn message(err: &XdevError) -> String {
     err.message().to_owned()
 }
 
-/// Names a `.dSYM` as Xcode does: `App.app.dSYM`, `Kit.framework.dSYM`, `lib.dylib.dSYM`.
+/// Names a `.dSYM` as Xcode does: `App.app.dSYM`, `Kit.framework.dSYM`, `lib.dylib.dSYM`,
+/// `Widgets.appex.dSYM`.
 fn dsym_name(app_root: &Path, label: &str) -> String {
     let owner = label.split('/').nth(1).map_or_else(
         || {
@@ -314,7 +342,7 @@ fn run_tool(program: &Path, args: &[&Path]) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     use tempfile::TempDir;
@@ -546,5 +574,70 @@ mod tests {
         let linked = fixture.dir.path().join("linked.dSYMs");
         std::os::unix::fs::symlink(fixture.dir.path(), &linked).unwrap();
         assert!(separate_debug_symbols(&fixture.app, "Demo", &linked, &fixture.tools).is_err());
+    }
+
+    /// A signable arm64 Mach-O with a UUID and `__TEXT` and `__LINKEDIT` segments.
+    pub(crate) fn signable_macho() -> Vec<u8> {
+        let segment = |name: &[u8], offset: u64, size: u64| {
+            let mut command = [0x19u32, 72].map(u32::to_le_bytes).concat();
+            command.resize(72, 0);
+            command[8..8 + name.len()].copy_from_slice(name);
+            command[24..32].copy_from_slice(&offset.to_le_bytes());
+            command[32..40].copy_from_slice(&4096u64.to_le_bytes());
+            command[40..48].copy_from_slice(&offset.to_le_bytes());
+            command[48..56].copy_from_slice(&size.to_le_bytes());
+            command
+        };
+        let mut body = [0x1bu32, 24].map(u32::to_le_bytes).concat();
+        body.extend(UUID_A);
+        body.extend(segment(b"__TEXT", 0, 4096));
+        body.extend(segment(b"__LINKEDIT", 4096, 64));
+        let size = u32::try_from(body.len()).unwrap();
+        let mut bytes = [0xfeed_facfu32, 0x0100_000c, 0, 2, 3, size, 0, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        bytes.extend(body);
+        bytes.resize(4096 + 64, 0);
+        bytes
+    }
+
+    #[test]
+    fn stripping_an_adhoc_signed_extension_keeps_its_entitlements() {
+        use xdev_core::codesign::{
+            SimulatorEntitlements, adhoc_sign_macho_bytes, adhoc_sign_macho_bytes_with_entitlements,
+        };
+
+        let built = macho(Some(UUID_A), false, false, "codeSYMBOLS");
+        let fixture = fixture(&built, &macho(Some(UUID_A), false, true, ""));
+        let entitlements = SimulatorEntitlements::for_bundle_id("dev.demo.app.widgets");
+        let unsigned = signable_macho();
+        let (signed, _, _) = adhoc_sign_macho_bytes_with_entitlements(
+            &unsigned,
+            "dev.demo.app.widgets",
+            None,
+            Some(&entitlements),
+        )
+        .unwrap();
+        let appex = fixture.app.join("PlugIns/Widgets.appex");
+        fs::create_dir_all(&appex).unwrap();
+        fs::write(appex.join("Widgets"), &signed).unwrap();
+        let (bare, _, _) = adhoc_sign_macho_bytes(&unsigned, "bare", None).unwrap();
+        let bare_path = fixture.dir.path().join("bare");
+        fs::write(&bare_path, &bare).unwrap();
+        write_tool(
+            &fixture.tools.objcopy,
+            &format!(
+                "for last do output=$last; done\ncp '{}' \"$output\"",
+                bare_path.display()
+            ),
+        );
+        let report = separate(&fixture);
+
+        assert_eq!(report.unstripped, []);
+        assert_eq!(
+            report.bundles[2].path,
+            fixture.symbols.join("Widgets.appex.dSYM")
+        );
+        assert_eq!(fs::read(appex.join("Widgets")).unwrap(), signed);
     }
 }

@@ -19,6 +19,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 of [xsim](https://
 - Expo and React Native release builds now compile JavaScript to Hermes bytecode when the installed `hermesc` matches the app's Hermes version, avoiding parse time on launch and keeping the source map beside the `.dSYM` bundles.
 - Support for building Expo SDK 54 and React Native 0.81 apps, including development clients.
 - Expo development clients opened manually on a device now connect to your Metro server automatically.
+- Expo apps now include their iOS App Extensions, such as `expo-widgets` widgets, share extensions, and notification service extensions, and keep entitlements such as App Groups from the Xcode project.
 
 ### Changed
 

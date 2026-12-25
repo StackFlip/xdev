@@ -4,6 +4,15 @@ Canonical domain vocabulary for `xdev`. Every term here is used consistently acr
 code, CLI flags, JSON fields, ADRs, and documentation. Words listed under _Avoid_
 must not appear in new code or docs.
 
+## App Extension
+
+A separately launched `.appex` bundle in an app's `PlugIns/` directory, such as a widget,
+share extension, or notification service extension. It has its own bundle identifier,
+`Info.plist`, and entitlements, and is built from an app-extension target of the Xcode
+project of an **Application Project**.
+
+_Avoid:_ plugin, app plugin, widget (unless it is one).
+
 ## Application Project
 
 A mobile application workspace targeted by `xdev`. An **Application Project** is

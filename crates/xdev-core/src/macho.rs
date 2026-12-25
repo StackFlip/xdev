@@ -9,6 +9,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::app_extension::{AppExtensionBundle, app_extension_bundles};
 use crate::error::{ErrorCode, XdevError};
 
 const MH_MAGIC_64: u32 = 0xfeed_facf;
@@ -64,6 +65,9 @@ pub struct MachOInspection {
     /// lines has.
     #[serde(skip)]
     pub has_debug_info: bool,
+    /// Size of the `__TEXT,__text` section, zero when the linker stripped all code.
+    #[serde(skip)]
+    pub text_bytes: u64,
     /// Dynamic libraries required by `LC_LOAD_DYLIB` and `LC_REEXPORT_DYLIB`.
     pub required_dylibs: Vec<String>,
     /// Weakly linked dynamic libraries (`LC_LOAD_WEAK_DYLIB`).
@@ -84,7 +88,7 @@ pub struct RpathAuditReport {
     /// SDK version reported by the main app binary's `LC_BUILD_VERSION` (for example `"27.0"`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sdk_version: Option<String>,
-    /// Number of Mach-O binaries inspected (app executable + embedded frameworks).
+    /// Number of Mach-O binaries inspected (app executable, App Extensions, embedded frameworks).
     pub binaries_checked: usize,
     /// Missing `@rpath/...` dependencies or missing `LC_RPATH` entries that would abort in `dyld`.
     pub missing_libraries: Vec<String>,
@@ -158,7 +162,11 @@ pub fn verify_app_rpath_dependencies(
     verify_app_rpath_for_cpu(app_bundle_dir, executable_name, None)
 }
 
-/// Audits the requested CPU slice of the app and each embedded framework.
+/// Audits the requested CPU slice of the app, each embedded framework, and each App Extension
+/// (`PlugIns/*.appex`) with its own frameworks.
+///
+/// An App Extension runs as its own process, so its `@rpath` dependencies must resolve through its
+/// own `LC_RPATH` entries, and its executable must still hold code after dead stripping.
 ///
 /// # Errors
 ///
@@ -188,27 +196,17 @@ pub fn verify_app_rpath_for_cpu(
             continue;
         }
         let info = inspect_macho_file_for_cputype(bin_path, main_cputype, false)?;
-        if let Some(expected) = main_cputype
-            && info.cputype != expected
-        {
-            missing.push(format!(
-                "architecture mismatch in {label}: expected {}, got {}",
-                cputype_label(expected),
-                cputype_label(info.cputype)
-            ));
-        }
+        let expected = ExpectedImage {
+            cputype: main_cputype,
+            platform: platform.as_deref(),
+        };
+        missing.extend(image_mismatches(label, &info, expected));
         let own_usable_rpath = has_frameworks_rpath(&info.rpaths, is_main);
         if is_main {
             platform.clone_from(&info.platform);
             sdk_version.clone_from(&info.sdk_version);
             main_cputype = Some(info.cputype);
             main_has_frameworks_rpath = own_usable_rpath;
-        } else if let (Some(expected), Some(actual)) = (&platform, &info.platform)
-            && actual != expected
-        {
-            missing.push(format!(
-                "platform mismatch in {label}: expected {expected}, got {actual}"
-            ));
         }
         // In dyld, embedded frameworks inherit the main executable's `@executable_path/Frameworks`
         // (or `@loader_path/Frameworks`) LC_RPATH at process load time. Prebuilt React Native
@@ -229,28 +227,176 @@ pub fn verify_app_rpath_for_cpu(
         }
     }
 
+    let mut binaries_checked = binaries.len();
+    let expected = ExpectedImage {
+        cputype: main_cputype,
+        platform: platform.as_deref(),
+    };
+    for extension in app_extension_bundles(app_bundle_dir)? {
+        let (checked, problems) = audit_app_extension(app_bundle_dir, &extension, expected)?;
+        binaries_checked = binaries_checked.saturating_add(checked);
+        missing.extend(problems);
+    }
+
     Ok(RpathAuditReport {
         platform,
         sdk_version,
-        binaries_checked: binaries.len(),
+        binaries_checked,
         missing_libraries: missing,
     })
 }
 
+/// Properties of the app executable that every other image in the bundle must share.
+#[derive(Clone, Copy)]
+struct ExpectedImage<'a> {
+    cputype: Option<u32>,
+    platform: Option<&'a str>,
+}
+
+/// Audits one `.appex` and returns the number of binaries inspected with the problems found.
+fn audit_app_extension(
+    app_bundle_dir: &Path,
+    extension: &AppExtensionBundle,
+    expected: ExpectedImage<'_>,
+) -> Result<(usize, Vec<String>), XdevError> {
+    let label = extension.label();
+    let executable = extension.executable_path();
+    if executable.is_symlink() || !executable.is_file() {
+        return Ok((0, vec![format!("missing executable in {label}")]));
+    }
+    let mut binaries = vec![(extension.executable.clone(), executable)];
+    let frameworks_dir = extension.path.join("Frameworks");
+    if frameworks_dir.is_dir() {
+        binaries.extend(collect_framework_binaries(&frameworks_dir)?);
+    }
+
+    let canonical_app =
+        fs::canonicalize(app_bundle_dir).map_err(|err| XdevError::io(app_bundle_dir, &err))?;
+    let mut problems = Vec::new();
+    let mut host_rpaths = Vec::new();
+    for (idx, (relative, path)) in binaries.iter().enumerate() {
+        let name = format!("{label}/{relative}");
+        if !fs::canonicalize(path).is_ok_and(|real| real.starts_with(&canonical_app)) {
+            problems.push(format!("binary outside app: {name}"));
+            continue;
+        }
+        let info = inspect_macho_file_for_cputype(path, expected.cputype, false)?;
+        problems.extend(image_mismatches(&name, &info, expected));
+        if idx == 0 && info.text_bytes == 0 {
+            problems.push(format!(
+                "empty or missing __text section in {name}: the linker stripped the extension's code"
+            ));
+        }
+        // As for the app, frameworks also search the rpaths of the executable that loads them.
+        let loader_dir = path.parent().unwrap_or(&extension.path);
+        let search = RpathSearch {
+            canonical_app: &canonical_app,
+            executable_dir: &extension.path,
+            loader_dir,
+        };
+        let mut dirs = host_rpaths.clone();
+        dirs.extend(info.rpaths.iter().filter_map(|rpath| search.resolve(rpath)));
+        problems.extend(search.unresolved(&name, &info.required_dylibs, &dirs));
+        if idx == 0 {
+            host_rpaths = dirs;
+        }
+    }
+    Ok((binaries.len(), problems))
+}
+
+fn image_mismatches(
+    label: &str,
+    info: &MachOInspection,
+    expected: ExpectedImage<'_>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(cputype) = expected.cputype
+        && info.cputype != cputype
+    {
+        problems.push(format!(
+            "architecture mismatch in {label}: expected {}, got {}",
+            cputype_label(cputype),
+            cputype_label(info.cputype)
+        ));
+    }
+    if let (Some(platform), Some(actual)) = (expected.platform, info.platform.as_deref())
+        && actual != platform
+    {
+        problems.push(format!(
+            "platform mismatch in {label}: expected {platform}, got {actual}"
+        ));
+    }
+    problems
+}
+
+/// Resolves `LC_RPATH` entries of one image to directories inside the app bundle.
+struct RpathSearch<'a> {
+    canonical_app: &'a Path,
+    executable_dir: &'a Path,
+    loader_dir: &'a Path,
+}
+
+impl RpathSearch<'_> {
+    /// Maps `@executable_path/...` or `@loader_path/...` to a directory. Other search paths name
+    /// the build machine or the OS and cannot supply an embedded framework.
+    fn resolve(&self, rpath: &str) -> Option<PathBuf> {
+        let (base, rest) = rpath
+            .strip_prefix("@executable_path")
+            .map(|rest| (self.executable_dir, rest))
+            .or_else(|| {
+                rpath
+                    .strip_prefix("@loader_path")
+                    .map(|rest| (self.loader_dir, rest))
+            })?;
+        let rest = rest.trim_matches('/');
+        Some(if rest.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(rest)
+        })
+    }
+
+    fn unresolved(&self, label: &str, dylibs: &[String], dirs: &[PathBuf]) -> Vec<String> {
+        dylibs
+            .iter()
+            .filter_map(|dylib| Some((dylib, dylib.strip_prefix("@rpath/")?)))
+            .filter(|(_, relative)| !relative.starts_with("libswift"))
+            .filter(|(_, relative)| {
+                !dirs.iter().any(|dir| {
+                    let candidate = dir.join(relative);
+                    candidate.is_file()
+                        && fs::canonicalize(&candidate)
+                            .is_ok_and(|real| real.starts_with(self.canonical_app))
+                })
+            })
+            .map(|(dylib, _)| format!("{dylib} (needed by {label})"))
+            .collect()
+    }
+}
+
 type BundleBinaries = (Vec<(String, PathBuf)>, Option<PathBuf>);
 
-/// Lists the app executable and every binary embedded in `<app_bundle>/Frameworks/`, each with its
-/// path relative to the bundle. The executable is always first.
+/// Lists the app executable, every binary embedded in `<app_bundle>/Frameworks/`, and the
+/// executable of every App Extension, each with its path relative to the bundle. The app executable
+/// is always first.
 ///
 /// # Errors
 ///
 /// Returns [`XdevError`] when `executable_name` is not a plain filename, is missing, or the
-/// frameworks directory cannot be read.
+/// frameworks or extensions cannot be read.
 pub fn app_binaries(
     app_bundle_dir: &Path,
     executable_name: &str,
 ) -> Result<Vec<(String, PathBuf)>, XdevError> {
-    bundle_binaries(app_bundle_dir, executable_name).map(|(binaries, _)| binaries)
+    let (mut binaries, _) = bundle_binaries(app_bundle_dir, executable_name)?;
+    for extension in app_extension_bundles(app_bundle_dir)? {
+        let path = extension.executable_path();
+        if path.is_file() {
+            let label = format!("{}/{}", extension.label(), extension.executable);
+            binaries.push((label, path));
+        }
+    }
+    Ok(binaries)
 }
 
 fn bundle_binaries(
@@ -658,7 +804,12 @@ fn parse_load_commands(
                 }
             }
             LC_UUID => inspection.uuid = cmd_slice.get(8..24).map(hex_upper),
-            LC_SEGMENT_64 if segment_has_debug_info(cmd_slice) => inspection.has_debug_info = true,
+            LC_SEGMENT_64 => {
+                inspection.has_debug_info |= section_bytes(cmd_slice, b"__debug_info\0") > 0;
+                inspection.text_bytes = inspection
+                    .text_bytes
+                    .saturating_add(section_bytes(cmd_slice, b"__text\0"));
+            }
             LC_BUILD_VERSION if cmd_slice.len() >= 12 => {
                 parse_build_version_command(cmd_slice, inspection)?;
             }
@@ -687,23 +838,20 @@ fn hex_upper(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Reports whether an `LC_SEGMENT_64` command lists a `__debug_info` section with content.
-fn segment_has_debug_info(cmd_slice: &[u8]) -> bool {
+/// Returns the size of the section an `LC_SEGMENT_64` command lists under the NUL-terminated
+/// `name`, or zero when it lists none.
+fn section_bytes(cmd_slice: &[u8], name: &[u8]) -> u64 {
     const SEGMENT_HEADER_BYTES: usize = 72;
     const SECTION_BYTES: usize = 80;
-    let Some(sections) = cmd_slice.get(SEGMENT_HEADER_BYTES..) else {
-        return false;
-    };
+    let sections = cmd_slice.get(SEGMENT_HEADER_BYTES..).unwrap_or_default();
     sections
         .as_chunks::<SECTION_BYTES>()
         .0
         .iter()
-        .any(|section| {
-            section.starts_with(b"__debug_info\0")
-                && section
-                    .get(40..48)
-                    .is_some_and(|size| size.iter().any(|byte| *byte != 0))
-        })
+        .filter(|section| section.starts_with(name))
+        .filter_map(|section| section.get(40..48)?.try_into().ok())
+        .map(u64::from_le_bytes)
+        .fold(0, u64::saturating_add)
 }
 
 fn format_macho_packed_version(word: u32) -> String {
@@ -1427,5 +1575,136 @@ mod tests {
         fs::write(&path, plain).unwrap();
         let plain = inspect_macho_file(&path, false).unwrap();
         assert_eq!((plain.uuid, plain.has_debug_info), (None, false));
+    }
+
+    /// A Mach-O executable with several rpaths and a `__text` section of `text_bytes`.
+    fn extension_macho(
+        cputype: u32,
+        dylibs: &[&str],
+        rpaths: &[&str],
+        text_bytes: Option<u64>,
+    ) -> Vec<u8> {
+        let (mut commands, mut count) = encode_test_load_commands(dylibs, Some(2), None);
+        for rpath in rpaths {
+            let (command, added) = encode_test_load_commands(&[], None, Some(rpath));
+            commands.extend(command);
+            count += added;
+        }
+        if let Some(size) = text_bytes {
+            let mut segment = [LC_SEGMENT_64, 152].map(u32::to_le_bytes).concat();
+            segment.resize(152, 0);
+            segment[8..14].copy_from_slice(b"__TEXT");
+            segment[72..78].copy_from_slice(b"__text");
+            segment[88..94].copy_from_slice(b"__TEXT");
+            segment[112..120].copy_from_slice(&size.to_le_bytes());
+            commands.extend(segment);
+            count += 1;
+        }
+        let ncmds = u32::try_from(count).unwrap();
+        let size = u32::try_from(commands.len()).unwrap();
+        let mut bytes = [MH_MAGIC_64, cputype, 0, 2, ncmds, size, 0, 0]
+            .map(u32::to_le_bytes)
+            .concat();
+        bytes.extend(commands);
+        bytes
+    }
+
+    const XTOOL_EXTENSION_RPATHS: [&str; 2] = [
+        "@executable_path/../../Frameworks",
+        "@executable_path/Frameworks",
+    ];
+
+    /// An app with an embedded `Shared.framework` and `PlugIns/Widgets.appex/Widgets`.
+    fn app_with_extension(root: &Path, extension: &[u8]) -> PathBuf {
+        let app = root.join("Demo.app");
+        let shared = app.join("Frameworks/Shared.framework");
+        let appex = app.join("PlugIns/Widgets.appex");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&appex).unwrap();
+        fs::write(app.join("Demo"), build_synthetic_macho(&[], &[], &[])).unwrap();
+        fs::write(shared.join("Shared"), build_synthetic_macho(&[], &[], &[])).unwrap();
+        fs::write(appex.join("Widgets"), extension).unwrap();
+        app
+    }
+
+    fn audit_problems(app: &Path) -> Vec<String> {
+        verify_app_rpath_dependencies(app, "Demo")
+            .unwrap()
+            .missing_libraries
+    }
+
+    #[test]
+    fn app_extension_resolves_frameworks_of_the_app_and_its_own() {
+        let dir = TempDir::new().unwrap();
+        let extension = extension_macho(
+            CPU_TYPE_ARM64,
+            &[
+                "@rpath/Shared.framework/Shared",
+                "@rpath/Own.framework/Own",
+                "@rpath/libswiftCore.dylib",
+            ],
+            &XTOOL_EXTENSION_RPATHS,
+            Some(64),
+        );
+        let app = app_with_extension(dir.path(), &extension);
+        assert_eq!(
+            audit_problems(&app),
+            ["@rpath/Own.framework/Own (needed by PlugIns/Widgets.appex/Widgets)"]
+        );
+
+        // The extension's framework finds the app's through the extension's rpaths.
+        let own = app.join("PlugIns/Widgets.appex/Frameworks/Own.framework");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(
+            own.join("Own"),
+            build_synthetic_macho_with_opts(
+                &["@rpath/Shared.framework/Shared"],
+                &[],
+                &[],
+                Some(2),
+                None,
+            ),
+        )
+        .unwrap();
+        let report = verify_app_rpath_dependencies(&app, "Demo").unwrap();
+        assert_eq!(report.missing_libraries, Vec::<String>::new());
+        assert_eq!(report.binaries_checked, 4);
+    }
+
+    #[test]
+    fn app_extension_needs_its_own_rpath_to_the_app_frameworks() {
+        let dir = TempDir::new().unwrap();
+        let extension = extension_macho(
+            CPU_TYPE_ARM64,
+            &["@rpath/Shared.framework/Shared"],
+            &["@executable_path/Frameworks", "/usr/lib/swift"],
+            Some(64),
+        );
+        let problems = audit_problems(&app_with_extension(dir.path(), &extension));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("Shared.framework"));
+    }
+
+    #[test]
+    fn rejects_dead_stripped_mismatched_and_missing_app_extension_executables() {
+        for text_bytes in [None, Some(0)] {
+            let dir = TempDir::new().unwrap();
+            let extension =
+                extension_macho(CPU_TYPE_ARM64, &[], &XTOOL_EXTENSION_RPATHS, text_bytes);
+            let problems = audit_problems(&app_with_extension(dir.path(), &extension));
+            assert_eq!(problems.len(), 1);
+            assert!(problems[0].contains("__text section in PlugIns/Widgets.appex/Widgets"));
+        }
+
+        let dir = TempDir::new().unwrap();
+        let intel = extension_macho(CPU_TYPE_X86_64, &[], &[], Some(64));
+        let app = app_with_extension(dir.path(), &intel);
+        assert!(audit_problems(&app)[0].contains("architecture mismatch"));
+
+        fs::remove_file(app.join("PlugIns/Widgets.appex/Widgets")).unwrap();
+        assert_eq!(
+            audit_problems(&app),
+            ["missing executable in PlugIns/Widgets.appex"]
+        );
     }
 }

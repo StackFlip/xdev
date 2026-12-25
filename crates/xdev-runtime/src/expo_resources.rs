@@ -584,7 +584,7 @@ fn should_skip_pbxproj_resource(rel: &str) -> bool {
     )
 }
 
-fn stage_one_pbxproj_resource(
+pub(crate) fn stage_one_pbxproj_resource(
     app_root: &SafeOutputRoot,
     res_dir: &Path,
     app_ios_src: &Path,

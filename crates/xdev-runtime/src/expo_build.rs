@@ -29,9 +29,9 @@ use xdev_core::model::{
     BuildConfiguration, BundlerPolicy, OutputFormat, ProjectKind, RunIosOptions,
 };
 use xdev_core::overlay::{
-    ReactHeaderLayout, SafeOutputRoot, clean_swiftinterface,
+    ReactHeaderLayout, SafeOutputRoot, XtoolYmlManifest, clean_swiftinterface,
     prepare_react_header_bridge_with_rn_root, relative_path,
-    render_app_package_swift_with_linker_flags, render_xtool_yml,
+    render_app_package_swift_with_extensions, render_xtool_yml_manifest,
     transform_expo_jsi_java_script_error,
 };
 use xdev_core::plist_util::{build_bundle_info_plist, build_xcframework_info_plist_for_slice};
@@ -66,6 +66,10 @@ use crate::darwin_tools::{
     build_swift_tool_path_cached, prepare_darwin_platform_overlay_for_build,
 };
 use crate::expo_dev_launcher_autoconnect::{cache_matches_autoconnect, stage_modules_provider};
+use crate::expo_extensions::{
+    ExtensionContext, PackageModules, cache_matches_extensions, deduplicate_extension_frameworks,
+    embed_staged_entitlements, stage_app_extensions,
+};
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
     BuildContext, CoreFrameworkPaths, GeneratedTargetSet, PodAliasDiscoveryContext,
@@ -483,6 +487,7 @@ fn expo_cache_matches(
             options.configuration,
             embed_js,
         )
+        && cache_matches_extensions(&options.project_dir, &hit.app_bundle_path)
 }
 
 #[expect(
@@ -960,16 +965,21 @@ fn stage_all_expo_manifests(
     )?;
     write_app_manifests(
         app_root,
-        app_name,
-        bundle_id,
-        deployment_target,
+        &ExtensionContext {
+            project_dir: &options.project_dir,
+            app_name,
+            app_bundle_id: bundle_id,
+            app_deployment_target: deployment_target,
+            configuration: options.configuration,
+            target,
+            sdk_version,
+            node_bin,
+        },
         core_frameworks,
         header_bridge,
         merged,
-        &staged.entries,
+        staged.entries,
         staged.icon_path.as_deref(),
-        target,
-        options.configuration,
     )
 }
 
@@ -1219,22 +1229,14 @@ fn build_app_swift_flags(
     flags
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "writes generated Package.swift and xtool.yml for the assembled app"
-)]
 fn write_app_manifests(
     app_root: &SafeOutputRoot,
-    app_name: &str,
-    bundle_id: &str,
-    deployment_target: &str,
+    app: &ExtensionContext<'_>,
     core_frameworks: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
     merged: GeneratedTargetSet,
-    resources: &[String],
+    mut resources: Vec<String>,
     icon_path: Option<&str>,
-    target: LinuxBuildTarget,
-    configuration: BuildConfiguration,
 ) -> Result<(), XdevError> {
     let binary_map =
         collect_app_binary_map(app_root.path(), core_frameworks, &merged.binary_targets);
@@ -1244,32 +1246,63 @@ fn write_app_manifests(
             app_deps.push(dep.clone());
         }
     }
-    let mut app_swift_flags = build_app_swift_flags(app_root.path(), header_bridge, target);
-    if configuration == BuildConfiguration::Debug {
+    let mut app_swift_flags = build_app_swift_flags(app_root.path(), header_bridge, app.target);
+    if app.configuration == BuildConfiguration::Debug {
         app_swift_flags.push("-DEXPO_CONFIGURATION_DEBUG".to_owned());
     }
-    app_swift_flags.extend(release_swift_flags(configuration));
+    app_swift_flags.extend(release_swift_flags(app.configuration));
     app_swift_flags.extend(merged.app_swift_flags);
 
-    let mut linker_flags: Vec<String> = if target.is_simulator() {
+    let mut linker_flags: Vec<String> = if app.target.is_simulator() {
         vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
     } else {
         Vec::new()
     };
     linker_flags.extend(merged.app_linker_flags);
+    let extensions = stage_app_extensions(
+        app_root,
+        app,
+        PackageModules {
+            targets: &merged.targets,
+            binaries: &binary_map,
+            swift_flags: &app_swift_flags,
+        },
+    )?;
+    let extension_products: Vec<String> = extensions
+        .manifests
+        .iter()
+        .map(|extension| extension.product.clone())
+        .collect();
+    let targets = [merged.targets, extensions.targets].concat();
     let remote_pkgs = deduplicate_remote_package_clauses(&merged.remote_packages);
-    let pkg_swift = render_app_package_swift_with_linker_flags(
-        app_name,
-        deployment_target,
+    let pkg_swift = render_app_package_swift_with_extensions(
+        app.app_name,
+        app.app_deployment_target,
         &remote_pkgs,
         &binary_map,
-        &merged.targets,
+        &targets,
         &app_deps,
         &app_swift_flags,
         &linker_flags,
+        &extension_products,
     );
     write_app_package_swift_and_invalidate_resolved(app_root, &pkg_swift)?;
-    let xtool_yml = render_xtool_yml(bundle_id, Some("Info.plist"), icon_path, resources);
+    for resource in extensions.app_resources {
+        if !resources.contains(&resource) {
+            resources.push(resource);
+        }
+    }
+    let xtool_yml = render_xtool_yml_manifest(&XtoolYmlManifest {
+        bundle_id: app.app_bundle_id,
+        // xtool cannot pick the app's library itself once extensions add theirs.
+        product: (!extensions.manifests.is_empty()).then_some(app.app_name),
+        info_path: Some("Info.plist"),
+        // `embed_staged_entitlements` applies them instead.
+        entitlements_path: None,
+        icon_path,
+        resources: &resources,
+        extensions: &extensions.manifests,
+    });
     app_root.write_if_changed(&app_root.path().join("xtool.yml"), xtool_yml.as_bytes())?;
     Ok(())
 }
@@ -1300,6 +1333,8 @@ fn verify_and_install_built_app(
         options.output_format,
         &format!("[4/4] Verifying Mach-O gates and preparing {app_name}..."),
     );
+    deduplicate_extension_frameworks(&built_app_path)?;
+    embed_staged_entitlements(app_root, &built_app_path, app_name, bundle_id)?;
     if target.is_simulator() {
         prepare_simulator_app_bundle(
             &built_app_path,

@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actool;
+pub mod app_extension;
 pub mod autolinking;
 pub mod automation;
 pub mod car;

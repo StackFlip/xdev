@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use plist::Value;
 use sha2::{Digest, Sha256};
+use xdev_core::app_extension::app_extension_bundles;
 use xdev_core::codesign::adhoc_sign_app_bundle;
 use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
@@ -849,7 +850,18 @@ pub(crate) fn cache_matches_target(
 }
 
 fn prune_static_frameworks_in_app_bundle(root: &SafeOutputRoot) -> Result<(), XdevError> {
-    let fws_dir = root.path().join("Frameworks");
+    prune_static_frameworks_in_dir(root, Path::new("Frameworks"))?;
+    for extension in app_extension_bundles(root.path())? {
+        prune_static_frameworks_in_dir(root, &Path::new(&extension.label()).join("Frameworks"))?;
+    }
+    Ok(())
+}
+
+fn prune_static_frameworks_in_dir(
+    root: &SafeOutputRoot,
+    relative_dir: &Path,
+) -> Result<(), XdevError> {
+    let fws_dir = root.path().join(relative_dir);
     if !non_symlink_dir(&fws_dir) {
         return Ok(());
     }
@@ -869,7 +881,7 @@ fn prune_static_frameworks_in_app_bundle(root: &SafeOutputRoot) -> Result<(), Xd
         }
         let fw_bin = fw_path.join(stem);
         if is_regular_non_symlink_file(&fw_bin, u64::MAX) && is_static_archive_binary(&fw_bin)? {
-            let contained = root.assert_contained(&Path::new("Frameworks").join(&name))?;
+            let contained = root.assert_contained(&relative_dir.join(&name))?;
             fs::remove_dir_all(&contained).map_err(|err| XdevError::io(&contained, &err))?;
         }
     }
@@ -4095,6 +4107,9 @@ mod tests {
         fat_bytes.extend_from_slice(&0u32.to_be_bytes());
         fat_bytes.extend_from_slice(ar_bytes);
         fs::write(static_fat.join("Sentry"), &fat_bytes).unwrap();
+        let extension_static = app_dir.join("PlugIns/Widgets.appex/Frameworks/Sentry.framework");
+        fs::create_dir_all(&extension_static).unwrap();
+        fs::write(extension_static.join("Sentry"), &fat_bytes).unwrap();
 
         let dynamic_fw = fws_dir.join("ExpoImage.framework");
         fs::create_dir_all(&dynamic_fw).unwrap();
@@ -4113,6 +4128,7 @@ mod tests {
         finalize_app_bundle_info_plist(&app_dir).unwrap();
         assert!(!static_thin.exists());
         assert!(!static_fat.exists());
+        assert!(!extension_static.exists());
         assert!(dynamic_fw.is_dir());
         assert!(has_binary_info_plist(&app_dir));
         #[cfg(unix)]
