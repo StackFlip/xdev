@@ -23,7 +23,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Time allowed for output readers after exit, in case a helper process keeps the pipe open.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const INSTALL_TIMEOUT: Duration = Duration::from_mins(30);
-const INSTALL_HEARTBEAT: Duration = Duration::from_secs(15);
+const INSTALL_HEARTBEAT: Duration = Duration::from_secs(60);
 const INSTALL_LOG_FILE: &str = "xtool-install.log";
 
 /// Actionable cause of a failed `xtool` signing, provisioning, or USB install step.
