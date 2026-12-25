@@ -38,6 +38,21 @@ impl RemoteSpmProduct {
             self.min_spm_version,
         )
     }
+
+    /// Extracts the SwiftPM product name from [`Self::product_clause`] (e.g. `"OpenSSL"`).
+    #[must_use]
+    pub fn product_name(&self) -> Option<&str> {
+        extract_spm_product_name(self.product_clause)
+    }
+}
+
+/// Extracts the quoted `name:` argument from a SwiftPM `.product(name: "...", ...)` clause.
+#[must_use]
+pub fn extract_spm_product_name(product_clause: &str) -> Option<&str> {
+    let (_, after_name) = product_clause.split_once("name:")?;
+    let quoted = after_name.trim_start().strip_prefix('"')?;
+    let (name, _) = quoted.split_once('"')?;
+    (!name.is_empty()).then_some(name)
 }
 
 const fn remote_spm(
@@ -113,6 +128,14 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
         "SwiftDraw" => Some(remote_spm(
             ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")",
             ".product(name: \"SwiftDraw\", package: \"SwiftDraw\")",
+        )),
+        "OpenSSL-Universal" | "OpenSSL-Universal/Framework" => Some(remote_spm(
+            ".package(url: \"https://github.com/krzyzanowskim/OpenSSL-Package.git\", from: \"3.6.5000\")",
+            ".product(name: \"OpenSSL\", package: \"OpenSSL-Package\")",
+        )),
+        "Sentry" | "Sentry/HybridSDK" => Some(remote_spm(
+            ".package(url: \"https://github.com/getsentry/sentry-cocoa.git\", from: \"8.0.0\")",
+            ".product(name: \"Sentry\", package: \"sentry-cocoa\")",
         )),
         _ => None,
     }
@@ -1168,5 +1191,34 @@ mod tests {
             draw.resolve_package_clause(&["~> 0.27".to_owned()]),
             ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")"
         );
+    }
+
+    #[test]
+    fn maps_openssl_universal_and_sentry_hybridsdk() {
+        for name in ["OpenSSL-Universal", "OpenSSL-Universal/Framework"] {
+            let openssl = lookup_remote_spm_product(name).unwrap();
+            assert_eq!(
+                openssl.package_clause,
+                ".package(url: \"https://github.com/krzyzanowskim/OpenSSL-Package.git\", from: \"3.6.5000\")"
+            );
+            assert_eq!(
+                openssl.product_clause,
+                ".product(name: \"OpenSSL\", package: \"OpenSSL-Package\")"
+            );
+            assert_eq!(openssl.product_name(), Some("OpenSSL"));
+        }
+
+        for name in ["Sentry", "Sentry/HybridSDK"] {
+            let sentry = lookup_remote_spm_product(name).unwrap();
+            assert_eq!(sentry.product_name(), Some("Sentry"));
+            assert_eq!(
+                sentry.product_clause,
+                ".product(name: \"Sentry\", package: \"sentry-cocoa\")"
+            );
+            assert_eq!(
+                sentry.resolve_package_clause(&["8.58.0".to_owned()]),
+                ".package(url: \"https://github.com/getsentry/sentry-cocoa.git\", exact: \"8.58.0\")"
+            );
+        }
     }
 }

@@ -11,9 +11,12 @@ use std::path::{Component, Path, PathBuf};
 
 use xdev_core::app_extension::app_extension_bundles;
 use xdev_core::codesign::embed_entitlements;
+use xdev_core::ecosystem::{
+    ECOSYSTEM_MANIFEST_BYTES_MAX, PodfilePodDep, parse_podfile_target_pods,
+};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::BuildConfiguration;
-use xdev_core::overlay::{SafeOutputRoot, XtoolExtensionManifest};
+use xdev_core::overlay::{SafeOutputRoot, XtoolExtensionManifest, format_swiftpm_dependency_list};
 use xdev_core::pbxproj::{PbxAppTarget, PbxProjectMetadata};
 use xdev_core::plist_util::INFO_PLIST_BYTES_MAX;
 
@@ -25,10 +28,12 @@ use crate::expo_extension_plist::{
     render_extension_info_plist,
 };
 use crate::expo_resources::{stage_asset_catalogs, stage_one_pbxproj_resource};
+use crate::expo_targets::read_extra_pod_remotes;
 use crate::expo_widgets_bundle::{
     EXPO_WIDGETS_BUNDLE, EXPO_WIDGETS_MODULE, ExpoWidgetsRequest, LAYOUT_CONFIG_FILE,
     stage_expo_widgets_bundle,
 };
+use crate::pod_quirks::{extract_spm_product_name, lookup_remote_spm_product};
 use crate::swift_scan::SourceFacts;
 use crate::toolchain::EnvSnapshot;
 
@@ -73,6 +78,81 @@ pub(crate) struct StagedExtensions {
     pub manifests: Vec<XtoolExtensionManifest>,
     /// Resources the app needs in addition to its own.
     pub app_resources: Vec<String>,
+    /// Remote SwiftPM `.package(...)` clauses required by extension `Podfile` dependencies.
+    pub remote_packages: BTreeSet<String>,
+}
+
+/// Resolved remote SwiftPM dependency for a `Podfile` entry.
+pub(crate) struct ResolvedPodfilePod {
+    pub package_clause: String,
+    pub product_clause: String,
+    pub quoted_header_shim: Option<(&'static str, &'static str)>,
+}
+
+/// Target-scoped `Podfile` pods paired with `apple.extraPods` remote overrides.
+pub(crate) struct PodfileRemoteDeps {
+    targets: BTreeMap<String, Vec<PodfilePodDep>>,
+    extra_pods: BTreeMap<String, (String, String)>,
+}
+
+impl PodfileRemoteDeps {
+    pub(crate) fn load(ios_dir: &Path) -> Result<Self, XdevError> {
+        let targets = load_podfile_target_pods(ios_dir)?;
+        let extra_pods = read_extra_pod_remotes(Some(ios_dir));
+        Ok(Self {
+            targets,
+            extra_pods,
+        })
+    }
+
+    pub(crate) fn pods_for(&self, primary: &str, fallback: &str) -> &[PodfilePodDep] {
+        if let Some(pods) = self.targets.get(primary) {
+            return pods;
+        }
+        if fallback != primary
+            && let Some(pods) = self.targets.get(fallback)
+        {
+            return pods;
+        }
+        &[]
+    }
+
+    pub(crate) fn resolve_pod(&self, dep: &PodfilePodDep) -> Option<ResolvedPodfilePod> {
+        let pod_base = dep.name.split('/').next().unwrap_or(&dep.name).trim();
+        if let Some((pkg_clause, prod_clause)) = self.extra_pods.get(pod_base) {
+            return Some(ResolvedPodfilePod {
+                package_clause: pkg_clause.clone(),
+                product_clause: prod_clause.clone(),
+                quoted_header_shim: None,
+            });
+        }
+        let remote =
+            lookup_remote_spm_product(&dep.name).or_else(|| lookup_remote_spm_product(pod_base))?;
+        Some(ResolvedPodfilePod {
+            package_clause: remote.resolve_package_clause(&dep.requirements),
+            product_clause: remote.product_clause.to_owned(),
+            quoted_header_shim: remote.quoted_header_shim,
+        })
+    }
+}
+
+/// Reads and parses `<ios_dir>/Podfile` target-scoped pod declarations, or returns an empty map.
+pub(crate) fn load_podfile_target_pods(
+    ios_dir: &Path,
+) -> Result<BTreeMap<String, Vec<PodfilePodDep>>, XdevError> {
+    let podfile = ios_dir.join("Podfile");
+    if !podfile.is_file() {
+        return Ok(BTreeMap::new());
+    }
+    let bytes = read_bounded_bytes(&podfile, ECOSYSTEM_MANIFEST_BYTES_MAX)
+        .map_err(|err| XdevError::io(&podfile, &err))?;
+    let text = String::from_utf8(bytes).map_err(|err| {
+        XdevError::new(
+            ErrorCode::InvalidManifest,
+            format!("{} is not valid UTF-8: {err}", podfile.display()),
+        )
+    })?;
+    parse_podfile_target_pods(&text)
 }
 
 /// Stages the app's entitlements and every iOS App Extension of the project into `app_root`.
@@ -91,6 +171,7 @@ pub(crate) fn stage_app_extensions(
     let Some(project) = XcodeProject::find(context.project_dir, context.app_name)? else {
         return Ok(StagedExtensions::default());
     };
+    let podfile = PodfileRemoteDeps::load(&project.srcroot)?;
     stage_app_entitlements(app_root, &project, context)?;
     let mut staged = StagedExtensions::default();
     let known = known_modules(modules);
@@ -107,8 +188,14 @@ pub(crate) fn stage_app_extensions(
             .with_hint("rename the extension target in the Xcode project or its config plugin"));
         }
         let extension = Extension::resolve(&project, target, product, context);
-        let imports =
-            extension.stage(app_root, context, &known, modules.swift_flags, &mut staged)?;
+        let imports = extension.stage(
+            app_root,
+            context,
+            &known,
+            &podfile,
+            modules.swift_flags,
+            &mut staged,
+        )?;
         if imports.contains(EXPO_WIDGETS_MODULE) {
             layout_configs.extend(extension.layout_config());
         }
@@ -430,6 +517,7 @@ impl<'a> Extension<'a> {
         app_root: &SafeOutputRoot,
         context: &ExtensionContext<'_>,
         known: &BTreeMap<String, String>,
+        podfile: &PodfileRemoteDeps,
         module_flags: &[String],
         staged: &mut StagedExtensions,
     ) -> Result<BTreeSet<String>, XdevError> {
@@ -456,12 +544,30 @@ impl<'a> Extension<'a> {
             context.target,
             &format!("{base}/{EXTENSION_ENTITLEMENTS}"),
         )?;
-        let dependencies: Vec<&String> = facts
+        let mut dependencies: Vec<String> = facts
             .imports
             .iter()
             .filter(|module| **module != self.product)
-            .filter_map(|module| known.get(module))
+            .filter_map(|module| known.get(module).cloned())
             .collect();
+        let mut linked_modules: BTreeSet<String> = dependencies.iter().cloned().collect();
+        let mut c_flags = self.resolve_extension_podfile_deps(
+            app_root,
+            &base,
+            podfile,
+            known,
+            &mut dependencies,
+            &mut linked_modules,
+            &mut staged.remote_packages,
+        )?;
+        if !sources.is_swift {
+            c_flags.extend(stage_case_compat_headers(
+                app_root,
+                &base,
+                &facts.header_includes,
+                &linked_modules,
+            )?);
+        }
         staged.targets.push(if sources.is_swift {
             let mut flags = self.swift_flags(context);
             if !dependencies.is_empty() {
@@ -469,7 +575,7 @@ impl<'a> Extension<'a> {
             }
             render_swift_target(&self.product, &dependencies, &flags, facts.has_main)
         } else {
-            render_objc_target(&self.product, &dependencies)
+            render_objc_target(&self.product, &dependencies, &c_flags)
         });
         staged.manifests.push(XtoolExtensionManifest {
             product: self.product.clone(),
@@ -480,6 +586,55 @@ impl<'a> Extension<'a> {
             entitlements_path: None,
         });
         Ok(facts.imports)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "resolves one extension's Podfile pods into its manifest outputs"
+    )]
+    fn resolve_extension_podfile_deps(
+        &self,
+        app_root: &SafeOutputRoot,
+        base: &str,
+        podfile: &PodfileRemoteDeps,
+        known: &BTreeMap<String, String>,
+        dependencies: &mut Vec<String>,
+        linked_modules: &mut BTreeSet<String>,
+        remote_packages: &mut BTreeSet<String>,
+    ) -> Result<Vec<String>, XdevError> {
+        let mut c_flags = Vec::new();
+        let mut wrote_quoted_shim = false;
+        let quoted_rel = format!("{base}/Headers/QuotedCompat");
+        for dep in podfile.pods_for(&self.target.name, &self.product) {
+            let pod_base = dep.name.split('/').next().unwrap_or(&dep.name).trim();
+            if known.contains_key(&c99_identifier(pod_base)) {
+                continue;
+            }
+            let Some(resolved) = podfile.resolve_pod(dep) else {
+                continue;
+            };
+            remote_packages.insert(resolved.package_clause);
+            if !dependencies.contains(&resolved.product_clause) {
+                dependencies.push(resolved.product_clause.clone());
+            }
+            if let Some(product_name) = extract_spm_product_name(&resolved.product_clause) {
+                linked_modules.insert(product_name.to_owned());
+            }
+            if let Some((rel, content)) = resolved.quoted_header_shim {
+                let shim_rel = Path::new(&quoted_rel).join(rel);
+                if let Some(parent) = shim_rel.parent() {
+                    app_root.open_subdir(parent)?;
+                }
+                app_root.write_if_changed(&app_root.path().join(shim_rel), content.as_bytes())?;
+                wrote_quoted_shim = true;
+            }
+        }
+        if wrote_quoted_shim {
+            let dir = app_root.path().join(quoted_rel);
+            c_flags.push("-iquote".to_owned());
+            c_flags.push(dir.display().to_string());
+        }
+        Ok(c_flags)
     }
 
     fn error(&self, problem: &str) -> XdevError {
@@ -759,9 +914,45 @@ fn version_key(version: &str) -> Vec<u32> {
     parts
 }
 
+fn stage_case_compat_headers(
+    app_root: &SafeOutputRoot,
+    base: &str,
+    header_includes: &BTreeSet<(String, String)>,
+    linked_modules: &BTreeSet<String>,
+) -> Result<Vec<String>, XdevError> {
+    let compat_rel = format!("{base}/Headers/CaseCompat");
+    let mut wrote_any = false;
+    for (inc_module, inc_subpath) in header_includes {
+        let Some(canonical) = linked_modules
+            .iter()
+            .find(|name| *name != inc_module && name.eq_ignore_ascii_case(inc_module))
+        else {
+            continue;
+        };
+        let rel = Path::new(&compat_rel).join(inc_module).join(inc_subpath);
+        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            continue;
+        }
+        if let Some(parent) = rel.parent() {
+            app_root.open_subdir(parent)?;
+        }
+        let content = format!("#include <{canonical}/{inc_subpath}>\n");
+        app_root.write_if_changed(&app_root.path().join(rel), content.as_bytes())?;
+        wrote_any = true;
+    }
+    if wrote_any {
+        Ok(vec![format!(
+            "-I{}",
+            app_root.path().join(compat_rel).display()
+        )])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 fn render_swift_target(
     product: &str,
-    dependencies: &[&String],
+    dependencies: &[String],
     swift_flags: &[String],
     has_main: bool,
 ) -> String {
@@ -772,14 +963,22 @@ fn render_swift_target(
     } else {
         &["-Xlinker", "-ObjC"]
     };
+    let deps_expr = format_swiftpm_dependency_list(dependencies);
     format!(
-        ".target(name: {product:?}, dependencies: {dependencies:?}, swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({swift_flags:?})], linkerSettings: [.unsafeFlags({linker_flags:?})])"
+        ".target(name: {product:?}, dependencies: {deps_expr}, swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({swift_flags:?})], linkerSettings: [.unsafeFlags({linker_flags:?})])"
     )
 }
 
-fn render_objc_target(product: &str, dependencies: &[&String]) -> String {
+fn render_objc_target(product: &str, dependencies: &[String], c_flags: &[String]) -> String {
+    let deps_expr = format_swiftpm_dependency_list(dependencies);
+    if c_flags.is_empty() {
+        return format!(
+            ".target(name: {product:?}, dependencies: {deps_expr}, publicHeadersPath: \".\", linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
+        );
+    }
+    let flags_json = serde_json::to_string(c_flags).unwrap_or_else(|_| "[]".to_owned());
     format!(
-        ".target(name: {product:?}, dependencies: {dependencies:?}, publicHeadersPath: \".\", linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
+        ".target(name: {product:?}, dependencies: {deps_expr}, publicHeadersPath: \".\", cSettings: [.unsafeFlags({flags_json})], cxxSettings: [.unsafeFlags({flags_json})], linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
     )
 }
 
@@ -1384,5 +1583,56 @@ mod tests {
         let widgets = signed("PlugIns/Widgets.appex/Widgets");
         assert!(holds(&widgets, "group.of.widgets") && holds(&widgets, "dev.demo.app.Widgets\0"));
         assert_eq!(signed("PlugIns/Share.appex/Share"), unsigned);
+    }
+
+    #[test]
+    fn resolves_extension_podfile_deps_and_case_compat_headers() {
+        let fixture = Fixture::new(&[Target::extension(
+            "NotificationServiceExtension",
+            &["NotificationServiceExtension/NotificationService.m"],
+            "PRODUCT_BUNDLE_IDENTIFIER = \"dev.demo.app.NotificationServiceExtension\"; \
+             INFOPLIST_FILE = NotificationServiceExtension/Info.plist;",
+        )]);
+        fixture.write(
+            "ios/NotificationServiceExtension/NotificationService.m",
+            "#import <openssl/evp.h>\n#import <openssl/hmac.h>\n",
+        );
+        fixture.write_plist(
+            "ios/NotificationServiceExtension/Info.plist",
+            "<key>NSExtension</key><dict>\
+             <key>NSExtensionPointIdentifier</key>\
+             <string>com.apple.usernotifications.service</string></dict>",
+        );
+        fixture.write(
+            "ios/Podfile",
+            "target 'NotificationServiceExtension' do\n  pod 'OpenSSL-Universal'\nend\n",
+        );
+
+        let staged = fixture.stage(&[]).unwrap();
+        assert!(
+            staged
+                .remote_packages
+                .iter()
+                .any(|pkg| pkg.contains("krzyzanowskim/OpenSSL-Package.git"))
+        );
+        let target = &staged.targets[0];
+        assert!(
+            target.contains(
+                "dependencies: [.product(name: \"OpenSSL\", package: \"OpenSSL-Package\")]"
+            ),
+            "{target}"
+        );
+        assert!(target.contains("Headers/CaseCompat"), "{target}");
+        assert_eq!(
+            fixture
+                .staged("Extensions/NotificationServiceExtension/Headers/CaseCompat/openssl/evp.h"),
+            "#include <OpenSSL/evp.h>\n"
+        );
+        assert_eq!(
+            fixture.staged(
+                "Extensions/NotificationServiceExtension/Headers/CaseCompat/openssl/hmac.h"
+            ),
+            "#include <OpenSSL/hmac.h>\n"
+        );
     }
 }

@@ -4780,7 +4780,9 @@ fn format_extra_pod_package_clause(
     }
 }
 
-fn read_extra_pod_remotes(project_ios_dir: Option<&Path>) -> BTreeMap<String, (String, String)> {
+pub(crate) fn read_extra_pod_remotes(
+    project_ios_dir: Option<&Path>,
+) -> BTreeMap<String, (String, String)> {
     let props = read_podfile_properties(project_ios_dir);
     let Some(raw_json) = props.get("apple.extraPods") else {
         return BTreeMap::new();

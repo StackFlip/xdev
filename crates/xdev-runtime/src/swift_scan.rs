@@ -26,6 +26,8 @@ const IMPORT_KINDS: [&str; 8] = [
 pub(crate) struct SourceFacts {
     /// Top-level names of all imported modules.
     pub imports: BTreeSet<String>,
+    /// Safe `(module, subpath)` pairs from `#import <Module/Subpath>` or `#include <Module/Subpath>`.
+    pub header_includes: BTreeSet<(String, String)>,
     /// Whether a type is annotated `@main`.
     pub has_main: bool,
 }
@@ -42,23 +44,55 @@ impl SourceFacts {
     /// Adds the modules one C-family file includes with `@import X` or `#import <X/...>`.
     pub(crate) fn scan_objc(&mut self, source: &str) {
         for line in source.lines().map(str::trim) {
-            let module = if let Some(rest) = line.strip_prefix("@import ") {
-                rest.split(['.', ';']).next()
-            } else if let Some(rest) = line.strip_prefix('#') {
+            if let Some(rest) = line.strip_prefix("@import ") {
+                if let Some(module) = rest
+                    .split(['.', ';'])
+                    .next()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
+                    self.imports.insert(module.to_owned());
+                }
+                continue;
+            }
+            let Some(angle) = line.strip_prefix('#').and_then(|rest| {
                 let rest = rest.trim_start();
                 rest.strip_prefix("import")
                     .or_else(|| rest.strip_prefix("include"))
                     .and_then(|path| path.trim_start().strip_prefix('<'))
-                    .and_then(|path| path.split_once('/'))
-                    .map(|(module, _)| module)
-            } else {
-                None
+            }) else {
+                continue;
             };
-            if let Some(module) = module.map(str::trim).filter(|name| !name.is_empty()) {
-                self.imports.insert(module.to_owned());
+            let Some(inside) = angle.split_once('>').map(|(inside, _)| inside) else {
+                continue;
+            };
+            let Some((module, subpath)) = inside.split_once('/') else {
+                continue;
+            };
+            let module = module.trim();
+            if module.is_empty() {
+                continue;
+            }
+            self.imports.insert(module.to_owned());
+            let subpath = subpath.trim();
+            if is_safe_header_subpath(subpath) {
+                self.header_includes
+                    .insert((module.to_owned(), subpath.to_owned()));
             }
         }
     }
+}
+
+fn is_safe_header_subpath(subpath: &str) -> bool {
+    !subpath.is_empty()
+        && subpath.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+                })
+        })
 }
 
 const fn is_identifier_byte(byte: u8) -> bool {
@@ -251,12 +285,31 @@ let important = importer
         let mut facts = SourceFacts::default();
         facts.scan_objc(
             "#import <OneSignalExtension/OneSignalExtension.h>\n# include <React/RCT.h>\n\
+             #import <openssl/evp.h>\n#include <openssl/sub/kdf.h>\n#import <openssl/../secret.h>\n\
              @import UserNotifications;\n@import UIKit.UIView;\n#import \"Local/Local.h\"\n\
              #import <stdio.h>\n",
         );
         assert_eq!(
             names(&facts),
-            ["OneSignalExtension", "React", "UIKit", "UserNotifications"]
+            [
+                "OneSignalExtension",
+                "React",
+                "UIKit",
+                "UserNotifications",
+                "openssl"
+            ]
+        );
+        assert_eq!(
+            facts.header_includes,
+            BTreeSet::from([
+                (
+                    "OneSignalExtension".to_owned(),
+                    "OneSignalExtension.h".to_owned()
+                ),
+                ("React".to_owned(), "RCT.h".to_owned()),
+                ("openssl".to_owned(), "evp.h".to_owned()),
+                ("openssl".to_owned(), "sub/kdf.h".to_owned()),
+            ])
         );
     }
 }

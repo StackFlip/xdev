@@ -67,9 +67,10 @@ use crate::darwin_tools::{
     build_swift_tool_path_cached, prepare_darwin_platform_overlay_for_build,
 };
 use crate::expo_dev_launcher_autoconnect::{cache_matches_autoconnect, stage_modules_provider};
+use crate::expo_extension_plist::c99_identifier;
 use crate::expo_extensions::{
-    ExtensionContext, PackageModules, cache_matches_extensions, deduplicate_extension_frameworks,
-    embed_staged_entitlements, stage_app_extensions,
+    ExtensionContext, PackageModules, PodfileRemoteDeps, cache_matches_extensions,
+    deduplicate_extension_frameworks, embed_staged_entitlements, stage_app_extensions,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
 use crate::expo_targets::{
@@ -1236,12 +1237,41 @@ fn build_app_swift_flags(
     flags
 }
 
+fn append_app_podfile_deps(
+    app: &ExtensionContext<'_>,
+    binary_map: &BTreeMap<String, String>,
+    app_deps: &mut Vec<String>,
+    remote_packages: &mut BTreeSet<String>,
+) -> Result<(), XdevError> {
+    let podfile = PodfileRemoteDeps::load(&app.project_dir.join("ios"))?;
+    let mut known_app_names: BTreeSet<String> = binary_map
+        .keys()
+        .chain(app_deps.iter())
+        .map(|name| c99_identifier(name))
+        .collect();
+    for dep in podfile.pods_for(app.app_name, &c99_identifier(app.app_name)) {
+        let pod_base = dep.name.split('/').next().unwrap_or(&dep.name).trim();
+        if known_app_names.contains(&c99_identifier(pod_base)) {
+            continue;
+        }
+        let Some(resolved) = podfile.resolve_pod(dep) else {
+            continue;
+        };
+        remote_packages.insert(resolved.package_clause);
+        if !app_deps.contains(&resolved.product_clause) {
+            app_deps.push(resolved.product_clause);
+        }
+        known_app_names.insert(c99_identifier(pod_base));
+    }
+    Ok(())
+}
+
 fn write_app_manifests(
     app_root: &SafeOutputRoot,
     app: &ExtensionContext<'_>,
     core_frameworks: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    merged: GeneratedTargetSet,
+    mut merged: GeneratedTargetSet,
     mut resources: Vec<String>,
     icon_path: Option<&str>,
 ) -> Result<(), XdevError> {
@@ -1253,6 +1283,7 @@ fn write_app_manifests(
             app_deps.push(dep.clone());
         }
     }
+    append_app_podfile_deps(app, &binary_map, &mut app_deps, &mut merged.remote_packages)?;
     let mut app_swift_flags = build_app_swift_flags(app_root.path(), header_bridge, app.target);
     if app.configuration == BuildConfiguration::Debug {
         app_swift_flags.push("-DEXPO_CONFIGURATION_DEBUG".to_owned());
@@ -1275,6 +1306,7 @@ fn write_app_manifests(
             swift_flags: &app_swift_flags,
         },
     )?;
+    merged.remote_packages.extend(extensions.remote_packages);
     let extension_products: Vec<String> = extensions
         .manifests
         .iter()

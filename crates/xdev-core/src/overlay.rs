@@ -1394,7 +1394,10 @@ pub fn render_app_package_swift(
     )
 }
 
-fn format_swiftpm_dependency_list(deps: &[String]) -> String {
+/// Formats SwiftPM target dependency entries, keeping raw `.product(...)`, `.target(...)`, and
+/// `.byName(...)` expressions unquoted.
+#[must_use]
+pub fn format_swiftpm_dependency_list(deps: &[String]) -> String {
     let entries: Vec<String> = deps
         .iter()
         .map(|dep| {
