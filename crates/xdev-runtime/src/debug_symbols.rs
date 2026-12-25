@@ -355,7 +355,7 @@ mod tests {
 
     fn write_tool(path: &Path, body: &str) {
         fs::write(path, format!("#!/bin/sh\nset -e\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(path).unwrap();
     }
 
     struct Fixture {
