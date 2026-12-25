@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use plist::Value;
 use sha2::{Digest, Sha256};
 use xdev_core::app_extension::app_extension_bundles;
-use xdev_core::codesign::adhoc_sign_app_bundle;
+use xdev_core::codesign::{adhoc_sign_app_bundle, read_app_group_entitlements};
 use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
@@ -2210,13 +2210,8 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn parse_xtool_signing_identity_prefix(stdout: &str) -> Option<String> {
-    let raw_value = stdout.lines().find_map(|raw_line| {
-        let trimmed = raw_line.trim();
-        trimmed
-            .strip_prefix("- Team ID:")
-            .or_else(|| trimmed.strip_prefix("- Issuer ID:"))
-    })?;
+fn extract_identity_prefix_from_line(trimmed: &str, label: &str) -> Option<String> {
+    let raw_value = trimmed.strip_prefix(label)?;
     let segment = raw_value.trim().split('-').next()?.trim();
     if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         return None;
@@ -2224,7 +2219,23 @@ fn parse_xtool_signing_identity_prefix(stdout: &str) -> Option<String> {
     Some(segment.to_ascii_uppercase())
 }
 
-fn query_xtool_signing_identity_prefix(xtool_bin: &Path, swift_path: &str) -> Option<String> {
+fn parse_xtool_signing_identity_prefix(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|raw_line| {
+        let trimmed = raw_line.trim();
+        extract_identity_prefix_from_line(trimmed, "- Team ID:")
+            .or_else(|| extract_identity_prefix_from_line(trimmed, "- Issuer ID:"))
+    })
+}
+
+/// Extracts the `XTL-` prefix segment only for Xcode-signed (Team ID) sessions, since `xtool`
+/// assigns App Groups solely in `.xcode` auth mode (`DeveloperServicesAssignAppGroupsOperation`).
+fn parse_xtool_xcode_app_group_prefix(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|raw_line| extract_identity_prefix_from_line(raw_line.trim(), "- Team ID:"))
+}
+
+fn query_xtool_auth_status(xtool_bin: &Path, swift_path: &str) -> Option<String> {
     let output = Command::new(xtool_bin)
         .args(["auth", "status"])
         .env("PATH", swift_path)
@@ -2234,8 +2245,135 @@ fn query_xtool_signing_identity_prefix(xtool_bin: &Path, swift_path: &str) -> Op
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn query_xtool_signing_identity_prefix(xtool_bin: &Path, swift_path: &str) -> Option<String> {
+    let stdout = query_xtool_auth_status(xtool_bin, swift_path)?;
     parse_xtool_signing_identity_prefix(&stdout)
+}
+
+fn query_xtool_xcode_app_group_prefix(xtool_bin: &Path, swift_path: &str) -> Option<String> {
+    let stdout = query_xtool_auth_status(xtool_bin, swift_path)?;
+    parse_xtool_xcode_app_group_prefix(&stdout)
+}
+
+fn apply_xtool_app_group_prefix(group_id: &str, identity_prefix: &str) -> Option<String> {
+    let rest = group_id.strip_prefix("group.")?;
+    if rest.is_empty() || rest.starts_with("XTL-") || identity_prefix.is_empty() {
+        return None;
+    }
+    Some(format!("group.XTL-{identity_prefix}.{rest}"))
+}
+
+const PLIST_REWRITE_DEPTH_MAX: usize = 32;
+
+fn rewrite_plist_strings(
+    value: &mut Value,
+    replacements: &BTreeMap<String, String>,
+    depth: usize,
+) -> bool {
+    if depth >= PLIST_REWRITE_DEPTH_MAX {
+        return false;
+    }
+    match value {
+        Value::String(text) => {
+            if let Some(updated) = replacements.get(text.as_str()) {
+                *text = updated.clone();
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= rewrite_plist_strings(item, replacements, depth.saturating_add(1));
+            }
+            changed
+        }
+        Value::Dictionary(dict) => {
+            let mut changed = false;
+            for (_, entry) in dict.iter_mut() {
+                changed |= rewrite_plist_strings(entry, replacements, depth.saturating_add(1));
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn collect_staged_bundle_executables(
+    staged_app: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), XdevError> {
+    let mut plists = Vec::new();
+    let mut executables = Vec::new();
+    let main_plist = staged_app.join("Info.plist");
+    if main_plist.is_file() {
+        plists.push(main_plist.clone());
+        if let Ok(Value::Dictionary(dict)) = Value::from_file(&main_plist)
+            && let Some(exe) = dict.get("CFBundleExecutable").and_then(Value::as_string)
+            && !exe.is_empty()
+            && !exe.contains('/')
+            && !exe.contains('\\')
+            && !exe.contains('\0')
+            && exe != "."
+            && exe != ".."
+        {
+            executables.push(staged_app.join(exe));
+        }
+    }
+    for ext in app_extension_bundles(staged_app)? {
+        plists.push(ext.path.join("Info.plist"));
+        executables.push(ext.executable_path());
+    }
+    Ok((plists, executables))
+}
+
+fn collect_bundle_app_groups(app_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), XdevError> {
+    let (plists, executables) = collect_staged_bundle_executables(app_dir)?;
+    let mut groups = Vec::new();
+    for exe in executables {
+        if !exe.is_file() {
+            continue;
+        }
+        groups.extend(read_app_group_entitlements(&exe)?);
+    }
+    Ok((plists, groups))
+}
+
+fn rewrite_staged_app_group_plists(
+    staged_app: &Path,
+    identity_prefix: &str,
+) -> Result<usize, XdevError> {
+    let (plists, groups) = collect_bundle_app_groups(staged_app)?;
+    let mut replacements = BTreeMap::new();
+    for group in groups {
+        if let Some(prefixed) = apply_xtool_app_group_prefix(&group, identity_prefix) {
+            replacements.insert(group, prefixed);
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(0);
+    }
+    let mut updated_count = 0usize;
+    for plist_path in plists {
+        if !plist_path.is_file() {
+            continue;
+        }
+        let Ok(mut doc) = Value::from_file(&plist_path) else {
+            continue;
+        };
+        if rewrite_plist_strings(&mut doc, &replacements, 0) {
+            doc.to_file_xml(&plist_path).map_err(|err| {
+                XdevError::new(
+                    ErrorCode::IoError,
+                    format!("failed writing {}: {err}", plist_path.display()),
+                )
+            })?;
+            updated_count = updated_count.saturating_add(1);
+        }
+    }
+    Ok(updated_count)
 }
 
 fn apply_xtool_bundle_id_prefix(base_bundle_id: &str, identity_prefix: Option<&str>) -> String {
@@ -2397,8 +2535,23 @@ fn install_staged_with_retry(
     artifact_path: &Path,
     device: &DeviceSelector,
 ) -> Result<(PathBuf, Option<StagingDir>), XdevError> {
+    let app_group_prefix = if artifact_path.is_dir()
+        && !artifact_path.join("_CodeSignature").exists()
+        && collect_bundle_app_groups(artifact_path)?.1.iter().any(|g| {
+            g.strip_prefix("group.")
+                .is_some_and(|rest| !rest.is_empty() && !rest.starts_with("XTL-"))
+        }) {
+        query_xtool_xcode_app_group_prefix(ctx.xtool_bin, ctx.swift_path)
+    } else {
+        None
+    };
     retry_transient_install(|| {
         let staged = stage_unsigned_app_for_xtool_install(artifact_path)?;
+        if staged.1.is_some()
+            && let Some(prefix) = app_group_prefix.as_deref()
+        {
+            rewrite_staged_app_group_plists(&staged.0, prefix)?;
+        }
         run_xtool_install_attempt(ctx, &staged.0, device)?;
         Ok(staged)
     })
@@ -3923,6 +4076,111 @@ mod tests {
             lines[2],
             "launch -- XTL-67Y3DWNY2B.com.example.Demo --initialUrl http://192.168.10.210:8081"
         );
+    }
+
+    #[test]
+    fn parses_xcode_app_group_prefix_and_formats_group_id() {
+        let apple_id = "Logged in.\n- Apple ID: dev@example.com\n- Team ID: 67y3dwny2b\n";
+        assert_eq!(
+            parse_xtool_xcode_app_group_prefix(apple_id).as_deref(),
+            Some("67Y3DWNY2B")
+        );
+        let asc = "Logged in.\n- ASC key ID: ABC123\n- Issuer ID: 1a2b3c4d-5678-90ab-cdef\n";
+        assert_eq!(parse_xtool_xcode_app_group_prefix(asc), None);
+
+        assert_eq!(
+            apply_xtool_app_group_prefix("group.com.otalog.app", "67Y3DWNY2B").as_deref(),
+            Some("group.XTL-67Y3DWNY2B.com.otalog.app")
+        );
+        assert_eq!(
+            apply_xtool_app_group_prefix("group.XTL-67Y3DWNY2B.com.otalog.app", "67Y3DWNY2B"),
+            None
+        );
+        assert_eq!(
+            apply_xtool_app_group_prefix("com.otalog.app", "67Y3DWNY2B"),
+            None
+        );
+        assert_eq!(
+            apply_xtool_app_group_prefix("group.com.otalog.app", ""),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rewrites_staged_app_group_plists_without_mutating_cached_app() {
+        use xdev_core::codesign::embed_entitlements;
+
+        fn minimal_arm64_macho() -> Vec<u8> {
+            let mut buf = vec![0u8; 4096];
+            buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+            buf[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+            buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+            buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+            buf[20..24].copy_from_slice(&72u32.to_le_bytes());
+            let mut seg = [0u8; 72];
+            seg[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+            seg[4..8].copy_from_slice(&72u32.to_le_bytes());
+            seg[8..18].copy_from_slice(b"__LINKEDIT");
+            seg[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+            seg[32..40].copy_from_slice(&4096u64.to_le_bytes());
+            seg[40..48].copy_from_slice(&0u64.to_le_bytes());
+            seg[48..56].copy_from_slice(&4096u64.to_le_bytes());
+            buf[32..104].copy_from_slice(&seg);
+            buf
+        }
+
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        let ext_dir = app_dir.join("PlugIns/ExpoWidgetsTarget.appex");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let entitlements = br#"<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.com.otalog.app</string></array></dict></plist>"#;
+        let main_exe = app_dir.join("Demo");
+        let ext_exe = ext_dir.join("ExpoWidgetsTarget");
+        fs::write(&main_exe, minimal_arm64_macho()).unwrap();
+        fs::write(&ext_exe, minimal_arm64_macho()).unwrap();
+        embed_entitlements(&main_exe, "com.otalog.app", entitlements).unwrap();
+        embed_entitlements(&ext_exe, "com.otalog.app.ExpoWidgetsTarget", entitlements).unwrap();
+
+        let main_plist = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.otalog.app</string><key>CFBundleExecutable</key><string>Demo</string><key>ExpoWidgetsAppGroupIdentifier</key><string>group.com.otalog.app</string></dict></plist>\n";
+        let ext_plist = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.otalog.app.ExpoWidgetsTarget</string><key>CFBundleExecutable</key><string>ExpoWidgetsTarget</string><key>ExpoWidgetsAppGroupIdentifier</key><string>group.com.otalog.app</string><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict></dict></plist>\n";
+        fs::write(app_dir.join("Info.plist"), main_plist).unwrap();
+        fs::write(ext_dir.join("Info.plist"), ext_plist).unwrap();
+
+        let captured_main = dir.path().join("captured-main.plist");
+        let captured_ext = dir.path().join("captured-ext.plist");
+        let mock_xtool = dir.path().join("xtool");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = \"auth\" ] && [ \"${{2:-}}\" = \"status\" ]; then\n  printf 'Logged in.\\n- Team ID: 67Y3DWNY2B\\n'\nelif [ \"$1\" = \"install\" ]; then\n  cp \"$2/Info.plist\" '{}'\n  cp \"$2/PlugIns/ExpoWidgetsTarget.appex/Info.plist\" '{}'\nfi\n",
+            captured_main.display(),
+            captured_ext.display()
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
+
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
+            &app_dir,
+            "com.otalog.app",
+            &DeviceSelector::Auto,
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let cached_main = fs::read_to_string(app_dir.join("Info.plist")).unwrap();
+        let cached_ext = fs::read_to_string(ext_dir.join("Info.plist")).unwrap();
+        assert!(cached_main.contains("<string>group.com.otalog.app</string>"));
+        assert!(cached_ext.contains("<string>group.com.otalog.app</string>"));
+        assert!(!cached_main.contains("XTL-67Y3DWNY2B"));
+        assert!(!cached_ext.contains("XTL-67Y3DWNY2B"));
+
+        let sent_main = fs::read_to_string(&captured_main).unwrap();
+        let sent_ext = fs::read_to_string(&captured_ext).unwrap();
+        assert!(sent_main.contains("<string>group.XTL-67Y3DWNY2B.com.otalog.app</string>"));
+        assert!(sent_ext.contains("<string>group.XTL-67Y3DWNY2B.com.otalog.app</string>"));
+        assert!(sent_main.contains("<string>com.otalog.app</string>"));
+        assert!(sent_ext.contains("<string>com.apple.widgetkit-extension</string>"));
     }
 
     #[test]

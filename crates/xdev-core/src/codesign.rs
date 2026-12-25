@@ -6,6 +6,7 @@
 //! `CS_ADHOC | CS_LINKER_SIGNED` for bare binaries/frameworks) matching the target
 //! architecture without external tools.
 
+use std::collections::BTreeSet;
 use std::fs::{self, DirEntry, File};
 use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -41,6 +42,7 @@ const SUPERBLOB_BASE_HEADER_LEN: usize = 12;
 const SUPERBLOB_INDEX_LEN: usize = 8;
 const SUPERBLOB_COUNT_MAX: usize = 64;
 const ENTITLEMENTS_DEPTH_MAX: usize = 16;
+const ENTITLEMENT_BLOB_BYTES_MAX: usize = 256 * 1024;
 const LOAD_COMMANDS_BYTES_MAX: usize = 8 * 1024 * 1024;
 const IDENT_READ_MAX: usize = 4096;
 const CS_SHA256_LEN: usize = 32;
@@ -761,6 +763,123 @@ fn is_already_signed_thin_macho(
     }
     let info = inspect_macho_file_for_cputype(path, target_cputype, false)?;
     Ok(info.has_code_signature && target_cputype.is_none_or(|req| info.cputype == req))
+}
+
+/// Reads `com.apple.security.application-groups` from the embedded XML entitlements slot of a
+/// thin 64-bit little-endian Mach-O executable using bounded seeks.
+///
+/// Returns an empty vector when the file is not a thin 64-bit Mach-O, lacks an `LC_CODE_SIGNATURE`
+/// XML entitlements blob, or declares no App Groups.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `path` cannot be opened or read.
+pub fn read_app_group_entitlements(path: &Path) -> Result<Vec<String>, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let Some((dataoff, xml_rel)) = read_xml_entitlements_offset(&mut file, path)? else {
+        return Ok(Vec::new());
+    };
+    let Some(xml_off) = dataoff.checked_add(u64::from(xml_rel)) else {
+        return Ok(Vec::new());
+    };
+    let Some(xml_bytes) = read_xml_entitlements_blob(&mut file, path, xml_off)? else {
+        return Ok(Vec::new());
+    };
+    Ok(parse_app_group_entitlements_xml(&xml_bytes))
+}
+
+fn read_xml_entitlements_offset(
+    file: &mut File,
+    path: &Path,
+) -> Result<Option<(u64, u32)>, XdevError> {
+    let mut header = [0u8; 32];
+    if !read_exact_or_eof(file, path, &mut header)? {
+        return Ok(None);
+    }
+    if read_le_u32(&header, 0).ok() != Some(MH_MAGIC_64) {
+        return Ok(None);
+    }
+    let ncmds = read_le_u32(&header, 16)?;
+    let sizeofcmds = usize::try_from(read_le_u32(&header, 20)?).unwrap_or(usize::MAX);
+    if sizeofcmds > LOAD_COMMANDS_BYTES_MAX {
+        return Ok(None);
+    }
+    let mut cmds_buf = vec![0u8; sizeofcmds];
+    if !read_exact_or_eof(file, path, &mut cmds_buf)? {
+        return Ok(None);
+    }
+    let Some(dataoff) = find_codesig_dataoff(&cmds_buf, ncmds) else {
+        return Ok(None);
+    };
+    file.seek(SeekFrom::Start(dataoff))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut sb_hdr = [0u8; SUPERBLOB_BASE_HEADER_LEN];
+    if !read_exact_or_eof(file, path, &mut sb_hdr)? {
+        return Ok(None);
+    }
+    if read_be_u32(&sb_hdr, 0).ok() != Some(CSMAGIC_EMBEDDED_SIGNATURE) {
+        return Ok(None);
+    }
+    let count = usize::try_from(read_be_u32(&sb_hdr, 8).unwrap_or(0)).unwrap_or(0);
+    if count == 0 || count > SUPERBLOB_COUNT_MAX {
+        return Ok(None);
+    }
+    let mut index = vec![0u8; count.saturating_mul(SUPERBLOB_INDEX_LEN)];
+    if !read_exact_or_eof(file, path, &mut index)? {
+        return Ok(None);
+    }
+    let (_, xml_off, _) = parse_superblob_offsets(&index, count);
+    Ok(xml_off.map(|rel| (dataoff, rel)))
+}
+
+fn read_xml_entitlements_blob(
+    file: &mut File,
+    path: &Path,
+    xml_off: u64,
+) -> Result<Option<Vec<u8>>, XdevError> {
+    file.seek(SeekFrom::Start(xml_off))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut blob_hdr = [0u8; 8];
+    if !read_exact_or_eof(file, path, &mut blob_hdr)? {
+        return Ok(None);
+    }
+    if read_be_u32(&blob_hdr, 0).ok() != Some(CSMAGIC_EMBEDDED_ENTITLEMENTS) {
+        return Ok(None);
+    }
+    let Ok(length) = usize::try_from(read_be_u32(&blob_hdr, 4).unwrap_or(0)) else {
+        return Ok(None);
+    };
+    if !(8..=ENTITLEMENT_BLOB_BYTES_MAX).contains(&length) {
+        return Ok(None);
+    }
+    let payload_len = length.saturating_sub(8);
+    let mut xml_bytes = vec![0u8; payload_len];
+    if !read_exact_or_eof(file, path, &mut xml_bytes)? {
+        return Ok(None);
+    }
+    Ok(Some(xml_bytes))
+}
+
+fn parse_app_group_entitlements_xml(xml_bytes: &[u8]) -> Vec<String> {
+    let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader_xml(Cursor::new(xml_bytes))
+    else {
+        return Vec::new();
+    };
+    let Some(plist::Value::Array(groups)) = dict.get("com.apple.security.application-groups")
+    else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for entry in groups {
+        if let plist::Value::String(id) = entry
+            && !id.is_empty()
+            && seen.insert(id.clone())
+        {
+            out.push(id.clone());
+        }
+    }
+    out
 }
 
 /// Bounded seek-based check for whether an existing thin Mach-O already contains `SuperBlob`
@@ -2619,5 +2738,32 @@ mod tests {
         let directory = usize::try_from(read_be_u32(&certified, sig_off + 16).unwrap()).unwrap();
         certified[sig_off + directory + 15] &= !2;
         assert!(!has_restorable_adhoc_signature(&certified));
+    }
+
+    #[test]
+    fn reads_app_group_entitlements_from_thin_macho_without_loading_full_binary() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("App");
+        let unsigned = build_synthetic_segment_macho(CPU_TYPE_ARM64, false);
+        fs::write(&path, &unsigned).unwrap();
+        assert_eq!(
+            read_app_group_entitlements(&path).unwrap(),
+            Vec::<String>::new()
+        );
+
+        let no_groups =
+            br#"<plist version="1.0"><dict><key>get-task-allow</key><true/></dict></plist>"#;
+        embed_entitlements(&path, "com.otalog.app", no_groups).unwrap();
+        assert_eq!(
+            read_app_group_entitlements(&path).unwrap(),
+            Vec::<String>::new()
+        );
+
+        let with_groups = br#"<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.com.otalog.app</string><string>group.com.otalog.app</string><string></string></array></dict></plist>"#;
+        embed_entitlements(&path, "com.otalog.app", with_groups).unwrap();
+        assert_eq!(
+            read_app_group_entitlements(&path).unwrap(),
+            vec!["group.com.otalog.app"]
+        );
     }
 }
