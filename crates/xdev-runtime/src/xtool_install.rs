@@ -224,21 +224,24 @@ fn is_usbmuxd_unavailable_line(line: &str) -> bool {
 }
 
 fn is_transient_output(text: &str) -> bool {
-    [
-        "timed out",
-        "timeout",
-        "connection reset",
-        "connection refused",
-        "connection closed",
-        "connection lost",
-        "connection interrupted",
-        "broken pipe",
-        "lockdown",
-        "device disconnected",
-        "mux error",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
+    let app_group_race =
+        text.contains("an application group with identifier") && text.contains("is not available");
+    app_group_race
+        || [
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection refused",
+            "connection closed",
+            "connection lost",
+            "connection interrupted",
+            "broken pipe",
+            "lockdown",
+            "device disconnected",
+            "mux error",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
 }
 
 fn summarize_output(stderr: &str, stdout: &str, status_code: Option<i32>) -> String {
@@ -637,6 +640,10 @@ mod tests {
             ),
             ("Error: lockdown receive timeout", Class::Transient),
             ("Error: Connection reset by peer", Class::Transient),
+            (
+                "Error: Error(code: 35, reason: Optional(\"An Application Group with Identifier 'group.XTL-67Y3DWNY2B.com.otalog.app' is not available. Please enter a different string.\"))",
+                Class::Transient,
+            ),
             ("Error: invalid Info.plist", Class::Unknown),
         ] {
             let failure = classify_xtool_install_failure(stderr.as_bytes(), b"", Some(1));

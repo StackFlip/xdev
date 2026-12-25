@@ -33,3 +33,4 @@ Upgrade everything together with `xtoolbox update`. Preview 4 of [xsim](https://
 - The first simulator build no longer hangs while downloading React Native frameworks.
 - Relative project and output paths, such as `xdev build app`, now work instead of breaking codegen.
 - Release builds of Expo apps with native modules now link cleanly again.
+- Fixed App Group identifiers in `Info.plist` for Xcode-signed `xtool` installs so widgets and extensions share data with the host app, and automatically retried `xtool` first-install App Group registration races.
