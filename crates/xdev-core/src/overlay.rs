@@ -3,7 +3,7 @@
 //! Enforces strict canonical containment inside `.xdev/build/` so generated files and header
 //! symlinks can never follow a symlink into `node_modules/` or user source files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -914,6 +914,19 @@ impl VfsDirNode {
     }
 }
 
+const REACT_POD_HEADER_DIRS: &[&str] = &[
+    "React_Core",
+    "React_RCTFabric",
+    "React_RCTRuntime",
+    "React_CoreModules",
+    "React_RCTAnimation",
+    "React_RCTBlob",
+    "React_RCTImage",
+    "React_RCTSettings",
+    "React_RCTText",
+    "React_RCTVibration",
+];
+
 fn populate_xc_pod_vfs_entries(
     collector: &mut VfsCollector,
     xc_headers: &Path,
@@ -938,22 +951,10 @@ fn populate_xc_pod_vfs_entries(
         ),
         ("react/renderer/components/rncore", "FBReactNativeSpec"),
     ];
-    const REACT_PODS: &[&str] = &[
-        "React_Core",
-        "React_RCTFabric",
-        "React_RCTRuntime",
-        "React_CoreModules",
-        "React_RCTAnimation",
-        "React_RCTBlob",
-        "React_RCTImage",
-        "React_RCTSettings",
-        "React_RCTText",
-        "React_RCTVibration",
-    ];
     for (ns, pod) in POD_NAMESPACES {
         collector.add_flat_dir(ns, &xc_headers.join(pod))?;
     }
-    for pod in REACT_PODS {
+    for pod in REACT_POD_HEADER_DIRS {
         collector.add_flat_dir("React", &xc_headers.join(pod))?;
     }
     Ok(())
@@ -1089,23 +1090,70 @@ fn locate_xcframework_subpath(xcframework: &Path, suffix: &str) -> Option<PathBu
     .find(|candidate| candidate.exists())
 }
 
+fn is_forwardable_react_pod_header(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
+        && (name.starts_with("RCT") || name.starts_with("UIView+") || name.starts_with("NS"))
+        && name != "RCTComponentViewHelpers.h"
+        && !name.ends_with("-umbrella.h")
+}
+
+fn write_forwarding_headers_from_dir(
+    output_root: &SafeOutputRoot,
+    source_dir: &Path,
+    forwarding_dir: &Path,
+    seen: &mut BTreeSet<String>,
+    filter: fn(&str) -> bool,
+) -> Result<(), XdevError> {
+    let entries = fs::read_dir(source_dir).map_err(|err| XdevError::io(source_dir, &err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| XdevError::io(source_dir, &err))?;
+        let ft = entry
+            .file_type()
+            .map_err(|err| XdevError::io(&entry.path(), &err))?;
+        if !ft.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if filter(name.as_ref()) && seen.insert(name.clone().into_owned()) {
+            let content = format!("#import <React/{name}>\n");
+            output_root.write_if_changed(&forwarding_dir.join(&file_name), content.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn is_header_filename(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
+}
+
 fn write_react_forwarding_headers(
     output_root: &SafeOutputRoot,
     framework_headers: &Path,
     forwarding_dir: &Path,
 ) -> Result<(), XdevError> {
-    let entries =
-        fs::read_dir(framework_headers).map_err(|err| XdevError::io(framework_headers, &err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| XdevError::io(framework_headers, &err))?;
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if Path::new(name.as_ref())
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
-        {
-            let content = format!("#import <React/{name}>\n");
-            output_root.write_if_changed(&forwarding_dir.join(&file_name), content.as_bytes())?;
+    let mut seen = BTreeSet::new();
+    write_forwarding_headers_from_dir(
+        output_root,
+        framework_headers,
+        forwarding_dir,
+        &mut seen,
+        is_header_filename,
+    )?;
+    for pod in REACT_POD_HEADER_DIRS {
+        let pod_dir = framework_headers.join(pod);
+        if is_real_dir(&pod_dir) {
+            write_forwarding_headers_from_dir(
+                output_root,
+                &pod_dir,
+                forwarding_dir,
+                &mut seen,
+                is_forwardable_react_pod_header,
+            )?;
         }
     }
     Ok(())
@@ -2021,5 +2069,53 @@ mod tests {
         assert!(proj_tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
         assert!(!cache_base.join(".gitignore").exists());
         assert!(!proj_cache.join(".gitignore").exists());
+    }
+
+    #[test]
+    fn react_forwarding_headers_supports_per_pod_react_xcframework_layout() {
+        let dir = TempDir::new().unwrap();
+        let fw_headers = dir
+            .path()
+            .join("React.xcframework/ios-arm64/React.framework/Headers");
+        let core = fw_headers.join("React_Core");
+        let fabric = fw_headers.join("React_RCTFabric");
+        fs::create_dir_all(&core).unwrap();
+        fs::create_dir_all(&fabric).unwrap();
+        for (dir_path, name) in [
+            (&core, "RCTBridge.h"),
+            (&core, "UIView+React.h"),
+            (&core, "NSDataBigString.h"),
+            (&core, "Props.h"),
+            (&core, "States.h"),
+            (&core, "RCTComponentViewHelpers.h"),
+            (&core, "React_Core-umbrella.h"),
+            (&fabric, "RCTFabricComponentsPlugins.h"),
+        ] {
+            fs::write(dir_path.join(name), "// header\n").unwrap();
+        }
+        let output_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let forwarding = output_root.path().join("Headers/ReactForwarding");
+        write_react_forwarding_headers(&output_root, &fw_headers, &forwarding).unwrap();
+
+        for expected in [
+            "RCTBridge.h",
+            "RCTFabricComponentsPlugins.h",
+            "UIView+React.h",
+            "NSDataBigString.h",
+        ] {
+            assert_eq!(
+                fs::read_to_string(forwarding.join(expected)).unwrap(),
+                format!("#import <React/{expected}>\n"),
+                "{expected}"
+            );
+        }
+        for excluded in [
+            "Props.h",
+            "States.h",
+            "RCTComponentViewHelpers.h",
+            "React_Core-umbrella.h",
+        ] {
+            assert!(!forwarding.join(excluded).exists(), "unexpected {excluded}");
+        }
     }
 }
