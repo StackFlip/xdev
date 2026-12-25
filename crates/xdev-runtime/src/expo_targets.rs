@@ -4553,8 +4553,12 @@ fn collect_merged_podspec_c_flags(
     merged
 }
 
-fn push_quoted_compat_flag(ctx: &BuildContext<'_>, has_shims: bool, flags: &mut Vec<String>) {
-    if has_shims {
+fn push_remote_compat_flags(
+    ctx: &BuildContext<'_>,
+    remote_deps: &PodspecRemoteDeps,
+    flags: &mut Vec<String>,
+) {
+    if remote_deps.has_quoted_shims {
         flags.push("-iquote".to_owned());
         flags.push(
             ctx.app_root
@@ -4564,6 +4568,10 @@ fn push_quoted_compat_flag(ctx: &BuildContext<'_>, has_shims: bool, flags: &mut 
                 .into_owned(),
         );
     }
+    for prefix_header in &remote_deps.prefix_headers {
+        flags.push("-include".to_owned());
+        flags.push(prefix_header.to_string_lossy().into_owned());
+    }
 }
 
 fn emit_standard_podspec_targets(
@@ -4572,11 +4580,11 @@ fn emit_standard_podspec_targets(
     planned: &[DerivedPodTarget],
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
-    let (remote_clauses, has_quoted_shims) =
-        collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
+    let remote_deps = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
+    let remote_clauses = remote_deps.clauses.as_slice();
     let local_pod_deps = collect_podspec_local_pod_deps(ctx, emit.spec);
     let mut merged_c_flags = collect_merged_podspec_c_flags(ctx, emit);
-    push_quoted_compat_flag(ctx, has_quoted_shims, &mut merged_c_flags);
+    push_remote_compat_flags(ctx, &remote_deps, &mut merged_c_flags);
     let swift_targets: BTreeSet<&str> = planned
         .iter()
         .filter(|t| t.kind == DerivedTargetKind::Swift)
@@ -4597,7 +4605,7 @@ fn emit_standard_podspec_targets(
                 emit.spec,
                 derived_target,
                 &deps,
-                &remote_clauses,
+                remote_clauses,
                 emit.headers_dir,
                 emit.pod_resource_files,
                 emit.is_expo_module,
@@ -4623,7 +4631,7 @@ fn emit_standard_podspec_targets(
                     extra_flags,
                     target: derived_target,
                     deps: &deps,
-                    remote_clauses: &remote_clauses,
+                    remote_clauses,
                     headers_dir: emit.headers_dir,
                     shared_dirs: emit.shared_dirs,
                     cxx_public_headers: None,
@@ -4689,12 +4697,12 @@ fn emit_nitro_three_stage_podspec_targets(
     let swift_name = emit.spec.name.clone();
     let reg_name = format!("{}Registration", emit.spec.name);
     let base_deps = prepare_nitro_base_deps(ctx, emit)?;
-    let (remote_clauses, has_quoted_shims) =
-        collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
+    let remote_deps = collect_podspec_remote_deps(ctx, emit.spec_base, emit.spec, out)?;
+    let remote_clauses = remote_deps.clauses.as_slice();
     let pub_headers = resolve_cxx_interop_public_headers(emit.spec, &objc_t.headers);
     let mut merged_c_flags = collect_podspec_compiler_flags(emit.spec);
     merged_c_flags.extend(emit.xcconfig_flags.iter().cloned());
-    push_quoted_compat_flag(ctx, has_quoted_shims, &mut merged_c_flags);
+    push_remote_compat_flags(ctx, &remote_deps, &mut merged_c_flags);
 
     let stage_cfg = NitroStageConfig {
         spec_base: emit.spec_base,
@@ -4702,7 +4710,7 @@ fn emit_nitro_three_stage_podspec_targets(
         swift_t,
         objc_t,
         base_deps: &base_deps,
-        remote_clauses: &remote_clauses,
+        remote_clauses,
         pub_headers: &pub_headers,
         merged_c_flags: &merged_c_flags,
         cxx_name: &cxx_name,
@@ -4826,15 +4834,53 @@ pub(crate) fn read_extra_pod_remotes(
     out
 }
 
+struct PodspecRemoteDeps {
+    clauses: Vec<String>,
+    has_quoted_shims: bool,
+    prefix_headers: Vec<PathBuf>,
+}
+
+fn stage_remote_compat_shims(
+    ctx: &BuildContext<'_>,
+    remote: &crate::pod_quirks::RemoteSpmProduct,
+    deps: &mut PodspecRemoteDeps,
+) -> Result<(), XdevError> {
+    if let Some((rel_path, content)) = remote.quoted_header_shim {
+        ctx.app_root.write_if_changed(
+            &ctx.app_root
+                .path()
+                .join("Headers/QuotedCompat")
+                .join(rel_path),
+            content.as_bytes(),
+        )?;
+        deps.has_quoted_shims = true;
+    }
+    if let Some((rel_path, content)) = remote.prefix_header_shim {
+        let path = ctx
+            .app_root
+            .path()
+            .join("Headers/QuotedCompat")
+            .join(rel_path);
+        ctx.app_root.write_if_changed(&path, content.as_bytes())?;
+        if !deps.prefix_headers.contains(&path) {
+            deps.prefix_headers.push(path);
+        }
+    }
+    Ok(())
+}
+
 fn collect_podspec_remote_deps(
     ctx: &BuildContext<'_>,
     spec_base: &Path,
     spec: &PodSpec,
     out: &mut GeneratedTargetSet,
-) -> Result<(Vec<String>, bool), XdevError> {
+) -> Result<PodspecRemoteDeps, XdevError> {
     let extra_pods = read_extra_pod_remotes(ctx.project_ios_dir);
-    let mut clauses = Vec::new();
-    let mut has_quoted_shims = false;
+    let mut deps = PodspecRemoteDeps {
+        clauses: Vec::new(),
+        has_quoted_shims: false,
+        prefix_headers: Vec::new(),
+    };
     let dep_pairs = spec
         .dependencies
         .iter()
@@ -4848,7 +4894,7 @@ fn collect_podspec_remote_deps(
         let pod_base = dep_name.split('/').next().unwrap_or(dep_name).trim();
         if let Some((pkg_clause, prod_clause)) = extra_pods.get(pod_base) {
             out.remote_packages.insert(pkg_clause.clone());
-            push_unique_clause(&mut clauses, prod_clause);
+            push_unique_clause(&mut deps.clauses, prod_clause);
         } else if !ctx.installed_pod_names.contains(pod_base)
             && let Some(remote) =
                 lookup_remote_spm_product(dep_name).or_else(|| lookup_remote_spm_product(pod_base))
@@ -4858,19 +4904,20 @@ fn collect_podspec_remote_deps(
                 |reqs| remote.resolve_package_clause(reqs),
             );
             out.remote_packages.insert(pkg_clause);
-            push_unique_clause(&mut clauses, remote.product_clause);
-            if let Some((rel_path, content)) = remote.quoted_header_shim {
-                ctx.app_root.write_if_changed(
-                    &ctx.app_root
-                        .path()
-                        .join("Headers/QuotedCompat")
-                        .join(rel_path),
-                    content.as_bytes(),
-                )?;
-                has_quoted_shims = true;
-            }
+            push_unique_clause(&mut deps.clauses, remote.product_clause);
+            stage_remote_compat_shims(ctx, &remote, &mut deps)?;
         }
     }
+    append_podspec_spm_deps(spec_base, spec, out, &mut deps.clauses)?;
+    Ok(deps)
+}
+
+fn append_podspec_spm_deps(
+    spec_base: &Path,
+    spec: &PodSpec,
+    out: &mut GeneratedTargetSet,
+    clauses: &mut Vec<String>,
+) -> Result<(), XdevError> {
     for spm_dep in spec
         .spm_dependencies
         .iter()
@@ -4893,10 +4940,10 @@ fn collect_podspec_remote_deps(
                 ));
             }
             let clause = format!(".product(name: {trimmed:?}, package: {slug:?})");
-            push_unique_clause(&mut clauses, &clause);
+            push_unique_clause(clauses, &clause);
         }
     }
-    Ok((clauses, has_quoted_shims))
+    Ok(())
 }
 
 fn resolve_cxx_interop_public_headers(spec: &PodSpec, all_headers: &[String]) -> Vec<String> {
@@ -11348,11 +11395,12 @@ let package = Package(
                 ..Default::default()
             };
             let mut out = GeneratedTargetSet::default();
-            let (clauses, has_quoted_shims) =
+            let remote_deps =
                 collect_podspec_remote_deps(&ctx, spec_base, &podspec, &mut out).unwrap();
-            assert!(!has_quoted_shims);
+            assert!(!remote_deps.has_quoted_shims);
+            assert_eq!(remote_deps.prefix_headers, Vec::<PathBuf>::new());
             assert_eq!(
-                clauses,
+                remote_deps.clauses,
                 vec![".product(name: \"Capture\", package: \"capture-ios\")"]
             );
             assert!(out.remote_packages.contains(&format!(
@@ -11423,6 +11471,62 @@ let package = Package(
         let inc_pair = format!(r#""-I{}""#, shim_root.display());
         assert!(rendered.contains(&iquote_pair), "{rendered}");
         assert!(!rendered.contains(&inc_pair), "{rendered}");
+    }
+
+    #[test]
+    fn sentry_hybridsdk_podspec_stages_prefix_header_shim_and_remote_dep() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let pkg_ios = h.project_dir.join("node_modules/@sentry/react-native/ios");
+        fs::create_dir_all(&pkg_ios).unwrap();
+        fs::write(pkg_ios.join("SentrySDKWrapper.h"), "").unwrap();
+        fs::write(pkg_ios.join("SentrySDKWrapper.m"), "@import Sentry;\n").unwrap();
+        let spec_base = h.project_dir.join("node_modules/@sentry/react-native");
+        let mut dep_reqs = BTreeMap::new();
+        dep_reqs.insert("Sentry/HybridSDK".to_owned(), vec!["8.58.0".to_owned()]);
+        let podspec = PodSpec {
+            name: "RNSentry".to_owned(),
+            dependencies: vec!["Sentry/HybridSDK".to_owned()],
+            dependency_requirements: dep_reqs,
+            ..Default::default()
+        };
+        let planned = vec![DerivedPodTarget {
+            name: "RNSentry".to_owned(),
+            kind: DerivedTargetKind::ObjcCxx,
+            sources: vec!["ios/SentrySDKWrapper.m".to_owned()],
+            headers: vec!["ios/SentrySDKWrapper.h".to_owned()],
+            internal_dependencies: Vec::new(),
+            isolated_compiler_flags: Vec::new(),
+        }];
+        let ctx = h.ctx();
+        let headers_dir = ctx.app_root.path().join("Headers/RNSentry");
+        let emit = PodspecEmitContext {
+            spec_base: &spec_base,
+            spec: &podspec,
+            headers_dir: &headers_dir,
+            shared_dirs: &[],
+            xcconfig_flags: &[],
+            vendored_deps: &[],
+            pod_resource_files: &[],
+            is_expo_module: false,
+        };
+        let mut out = GeneratedTargetSet::default();
+        emit_standard_podspec_targets(&ctx, &emit, &planned, &mut out).unwrap();
+
+        assert!(out.remote_packages.contains(
+            r#".package(url: "https://github.com/getsentry/sentry-cocoa.git", exact: "8.58.0")"#
+        ));
+        let rendered = out.targets.join("\n");
+        assert!(rendered.contains(r#".product(name: "Sentry", package: "sentry-cocoa")"#));
+        let shim_header = ctx
+            .app_root
+            .path()
+            .join("Headers/QuotedCompat/SentryHybridPrefix.h");
+        assert_eq!(
+            fs::read_to_string(&shim_header).unwrap(),
+            "#if defined(__OBJC__) && __has_feature(modules)\n@import Sentry._Hybrid;\n#endif\n"
+        );
+        let include_pair = format!(r#""-include","{}""#, shim_header.display());
+        assert!(rendered.contains(&include_pair), "{rendered}");
     }
 
     #[test]

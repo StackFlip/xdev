@@ -25,6 +25,10 @@ pub struct RemoteSpmProduct {
     /// Optional `(relative_path, content)` header shim written under a `-iquote` compat directory
     /// when CocoaPods consumers use quoted imports that differ from SwiftPM's public header layout.
     pub quoted_header_shim: Option<(&'static str, &'static str)>,
+    /// Optional `(relative_path, content)` prefix header written under `Headers/QuotedCompat` and
+    /// passed via `-include` when a CocoaPods subspec exposes symbols that SwiftPM places in an
+    /// explicit submodule (such as `Sentry/HybridSDK` -> `Sentry._Hybrid`).
+    pub prefix_header_shim: Option<(&'static str, &'static str)>,
 }
 
 impl RemoteSpmProduct {
@@ -64,6 +68,7 @@ const fn remote_spm(
         product_clause,
         min_spm_version: None,
         quoted_header_shim: None,
+        prefix_header_shim: None,
     }
 }
 
@@ -129,14 +134,30 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")",
             ".product(name: \"SwiftDraw\", package: \"SwiftDraw\")",
         )),
+        other => lookup_crypto_or_sentry_spm_product(other),
+    }
+}
+
+fn lookup_crypto_or_sentry_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
+    match product_name {
         "OpenSSL-Universal" | "OpenSSL-Universal/Framework" => Some(remote_spm(
             ".package(url: \"https://github.com/krzyzanowskim/OpenSSL-Package.git\", from: \"3.6.5000\")",
             ".product(name: \"OpenSSL\", package: \"OpenSSL-Package\")",
         )),
-        "Sentry" | "Sentry/HybridSDK" => Some(remote_spm(
+        "Sentry" => Some(remote_spm(
             ".package(url: \"https://github.com/getsentry/sentry-cocoa.git\", from: \"8.0.0\")",
             ".product(name: \"Sentry\", package: \"sentry-cocoa\")",
         )),
+        "Sentry/HybridSDK" => Some(RemoteSpmProduct {
+            prefix_header_shim: Some((
+                "SentryHybridPrefix.h",
+                "#if defined(__OBJC__) && __has_feature(modules)\n@import Sentry._Hybrid;\n#endif\n",
+            )),
+            ..remote_spm(
+                ".package(url: \"https://github.com/getsentry/sentry-cocoa.git\", from: \"8.0.0\")",
+                ".product(name: \"Sentry\", package: \"sentry-cocoa\")",
+            )
+        }),
         _ => None,
     }
 }
@@ -1208,17 +1229,30 @@ mod tests {
             assert_eq!(openssl.product_name(), Some("OpenSSL"));
         }
 
-        for name in ["Sentry", "Sentry/HybridSDK"] {
-            let sentry = lookup_remote_spm_product(name).unwrap();
-            assert_eq!(sentry.product_name(), Some("Sentry"));
-            assert_eq!(
-                sentry.product_clause,
-                ".product(name: \"Sentry\", package: \"sentry-cocoa\")"
-            );
-            assert_eq!(
-                sentry.resolve_package_clause(&["8.58.0".to_owned()]),
-                ".package(url: \"https://github.com/getsentry/sentry-cocoa.git\", exact: \"8.58.0\")"
-            );
-        }
+        let sentry = lookup_remote_spm_product("Sentry").unwrap();
+        assert_eq!(sentry.product_name(), Some("Sentry"));
+        assert_eq!(sentry.prefix_header_shim, None);
+        assert_eq!(
+            sentry.product_clause,
+            ".product(name: \"Sentry\", package: \"sentry-cocoa\")"
+        );
+        assert_eq!(
+            sentry.resolve_package_clause(&["8.58.0".to_owned()]),
+            ".package(url: \"https://github.com/getsentry/sentry-cocoa.git\", exact: \"8.58.0\")"
+        );
+
+        let hybrid = lookup_remote_spm_product("Sentry/HybridSDK").unwrap();
+        assert_eq!(hybrid.product_name(), Some("Sentry"));
+        assert_eq!(
+            hybrid.prefix_header_shim,
+            Some((
+                "SentryHybridPrefix.h",
+                "#if defined(__OBJC__) && __has_feature(modules)\n@import Sentry._Hybrid;\n#endif\n",
+            ))
+        );
+        assert_eq!(
+            hybrid.resolve_package_clause(&["8.58.0".to_owned()]),
+            ".package(url: \"https://github.com/getsentry/sentry-cocoa.git\", exact: \"8.58.0\")"
+        );
     }
 }
