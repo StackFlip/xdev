@@ -20,6 +20,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 of [xsim](https://
 - Support for building Expo SDK 54 and React Native 0.81 apps, including development clients.
 - Expo development clients opened manually on a device now connect to your Metro server automatically.
 - Expo apps now include their iOS App Extensions, such as `expo-widgets` widgets, share extensions, and notification service extensions, and keep entitlements such as App Groups from the Xcode project.
+- Configurable widgets and App Intents now work in Expo apps built on Linux: widget settings load their options and Shortcuts lists the app's actions.
 
 ### Changed
 
