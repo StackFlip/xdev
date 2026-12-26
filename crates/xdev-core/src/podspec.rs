@@ -696,48 +696,208 @@ pub fn resolve_podspec(
     podspec_path: &Path,
     ctx: &PodspecResolveContext<'_>,
 ) -> Result<PodSpec, XdevError> {
-    if !podspec_path.is_file() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!("podspec not found: {}", podspec_path.display()),
-        ));
+    ctx.with_resolver(|resolver| resolver.resolve(podspec_path))
+}
+
+/// Lock snapshots and pending updates for one resolution pass.
+#[derive(Debug)]
+pub struct PodspecResolver<'a> {
+    ctx: PodspecResolveContext<'a>,
+    cache: Option<PodspecLockFile>,
+    project: Option<PodspecLockFile>,
+    pending: BTreeMap<String, PodspecLockEntry>,
+    pending_bytes: u64,
+}
+
+impl<'a> PodspecResolveContext<'a> {
+    /// Share lock snapshots across a pass and publish completed evaluations even on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns the pass error, or the write error if the pass succeeded.
+    pub fn with_resolver<T>(
+        self,
+        run: impl FnOnce(&mut PodspecResolver<'a>) -> Result<T, XdevError>,
+    ) -> Result<T, XdevError> {
+        let mut resolver = PodspecResolver {
+            ctx: self,
+            cache: None,
+            project: None,
+            pending: BTreeMap::new(),
+            pending_bytes: 0,
+        };
+        let result = run(&mut resolver);
+        let flush = resolver.flush();
+        let value = result?;
+        flush?;
+        Ok(value)
     }
-    if let Some(json_path) = find_podspec_json_tier(podspec_path) {
-        let bytes = read_bounded_bytes(&json_path, PODSPEC_JSON_BYTES_MAX as u64)?;
-        return parse_podspec_json(&bytes);
+}
+
+impl PodspecResolver<'_> {
+    /// Resolve one podspec, rechecking its input and companion hashes on every lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same evaluation errors as [`resolve_podspec`].
+    pub fn resolve(&mut self, podspec_path: &Path) -> Result<PodSpec, XdevError> {
+        let ctx = self.ctx;
+        if !podspec_path.is_file() {
+            return Err(XdevError::new(
+                ErrorCode::ProjectNotFound,
+                format!("podspec not found: {}", podspec_path.display()),
+            ));
+        }
+        if let Some(json_path) = find_podspec_json_tier(podspec_path) {
+            let bytes = read_bounded_bytes(&json_path, PODSPEC_JSON_BYTES_MAX as u64)?;
+            return parse_podspec_json(&bytes);
+        }
+
+        let key = cache_key_for_podspec(podspec_path, ctx.project_dir);
+        let (spec_hash, comp_hash) =
+            hash_podspec_and_companions(podspec_path, ctx.ios_dir, ctx.env_fingerprint)?;
+        if let Some(cached) = self.lookup(&key, &spec_hash, &comp_hash)? {
+            return Ok(cached);
+        }
+
+        let source =
+            fs::read_to_string(podspec_path).map_err(|err| XdevError::io(podspec_path, &err))?;
+        let pkg_ver = read_sibling_package_version(podspec_path);
+        if let Some(parsed) = try_parse_declarative_podspec(&source, pkg_ver.as_deref()) {
+            self.store(key, spec_hash, comp_hash, &parsed)?;
+            return Ok(parsed);
+        }
+
+        let Some(ruby_bin) = ctx.ruby_bin else {
+            return Err(XdevError::new(
+                ErrorCode::IoError,
+                format!(
+                    "dynamic podspec requires ruby (no .podspec.json or lock entry): {}",
+                    podspec_path.display()
+                ),
+            )
+            .with_hint(
+                "install system ruby, commit .xdev/podspecs.lock.json, or add a .podspec.json",
+            ));
+        };
+        let evaluated = evaluate_podspec_with_ruby_with_cache(
+            ruby_bin,
+            podspec_path,
+            ctx.ios_dir,
+            ctx.cache_dir,
+        )?;
+        self.store(key, spec_hash, comp_hash, &evaluated)?;
+        Ok(evaluated)
     }
 
-    let key = cache_key_for_podspec(podspec_path, ctx.project_dir);
-    let (spec_hash, comp_hash) =
-        hash_podspec_and_companions(podspec_path, ctx.ios_dir, ctx.env_fingerprint)?;
-    if let Some(cached) = lookup_podspec_lock_in_ctx(ctx, &key, &spec_hash, &comp_hash)? {
-        return Ok(cached);
+    fn lookup(
+        &mut self,
+        key: &str,
+        spec: &str,
+        companion: &str,
+    ) -> Result<Option<PodSpec>, XdevError> {
+        if let Some(entry) = self.pending.get(key) {
+            if let Some(hit) = entry.validated(spec, companion) {
+                return Ok(Some(hit));
+            }
+            if self.ctx.cache_dir.is_none() {
+                return Ok(None);
+            }
+        } else if let Some(dir) = self.ctx.cache_dir
+            && let Some(hit) = lookup_snapshot(
+                &mut self.cache,
+                &dir.join("podspecs.lock.json"),
+                key,
+                spec,
+                companion,
+            )?
+        {
+            return Ok(Some(hit));
+        }
+        if let Some(dir) = self.ctx.project_dir {
+            return lookup_snapshot(
+                &mut self.project,
+                &dir.join(".xdev/podspecs.lock.json"),
+                key,
+                spec,
+                companion,
+            );
+        }
+        Ok(None)
     }
 
-    let source =
-        fs::read_to_string(podspec_path).map_err(|err| XdevError::io(podspec_path, &err))?;
-    let pkg_ver = read_sibling_package_version(podspec_path);
-    if let Some(parsed) = try_parse_declarative_podspec(&source, pkg_ver.as_deref()) {
-        store_podspec_lock_in_ctx(ctx, &key, &spec_hash, &comp_hash, &parsed)?;
-        return Ok(parsed);
+    fn store(
+        &mut self,
+        key: String,
+        input_sha256: String,
+        companion_sha256: String,
+        spec: &PodSpec,
+    ) -> Result<(), XdevError> {
+        if self.ctx.cache_dir.is_none() && self.ctx.project_dir.is_none() {
+            return Ok(());
+        }
+        let entry = PodspecLockEntry {
+            input_sha256,
+            companion_sha256,
+            spec: spec.clone(),
+        };
+        // Bound pending data before the final merge, including repeated changes to one key.
+        let old = self
+            .pending
+            .get(&key)
+            .map(|old| encoded_size(&key, old))
+            .transpose()?
+            .unwrap_or(0);
+        let size = self
+            .pending_bytes
+            .saturating_sub(old)
+            .saturating_add(encoded_size(&key, &entry)?);
+        if size > PODSPEC_CACHE_BYTES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                format!("podspec lock exceeds {PODSPEC_CACHE_BYTES_MAX} byte limit"),
+            ));
+        }
+        self.pending_bytes = size;
+        self.pending.insert(key, entry);
+        Ok(())
     }
 
-    let Some(ruby_bin) = ctx.ruby_bin else {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!(
-                "dynamic podspec requires ruby (no .podspec.json or lock entry): {}",
-                podspec_path.display()
-            ),
-        )
-        .with_hint(
-            "install system ruby, commit .xdev/podspecs.lock.json, or add a .podspec.json",
-        ));
-    };
-    let evaluated =
-        evaluate_podspec_with_ruby_with_cache(ruby_bin, podspec_path, ctx.ios_dir, ctx.cache_dir)?;
-    store_podspec_lock_in_ctx(ctx, &key, &spec_hash, &comp_hash, &evaluated)?;
-    Ok(evaluated)
+    fn flush(self) -> Result<(), XdevError> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let dir = match (self.ctx.cache_dir, self.ctx.project_dir) {
+            (Some(dir), _) => dir.to_owned(),
+            (None, Some(dir)) => dir.join(".xdev"),
+            (None, None) => return Ok(()),
+        };
+        fs::create_dir_all(&dir).map_err(|err| XdevError::io(&dir, &err))?;
+        // Atomic replacement changes the file inode. Lock the stable parent during
+        // the merge only, never while executing a podspec.
+        // Some filesystems cannot lock directories. Still publish atomically there.
+        let _guard = lock_podspec_directory(&dir, File::lock);
+        let path = dir.join("podspecs.lock.json");
+        let mut lock = read_podspec_lock(&path)?;
+        lock.entries.extend(self.pending);
+        lock.schema_version = PODSPEC_LOCK_SCHEMA;
+        let json = serde_json::to_vec_pretty(&lock).map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("failed encoding podspec lockfile: {err}"),
+            )
+        })?;
+        if json.len() as u64 > PODSPEC_CACHE_BYTES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                format!(
+                    "file exceeds {PODSPEC_CACHE_BYTES_MAX} byte limit: {}",
+                    path.display()
+                ),
+            ));
+        }
+        crate::overlay::StagedFile::write(&path, &json)
+    }
 }
 
 /// Returns `true` when `podspec_path` cannot be resolved purely via `.podspec.json`,
@@ -756,7 +916,8 @@ pub fn podspec_needs_ruby(
     {
         let key = cache_key_for_podspec(podspec_path, Some(proj));
         if matches!(
-            lookup_podspec_lock(
+            lookup_snapshot(
+                &mut None,
                 &proj.join(".xdev/podspecs.lock.json"),
                 &key,
                 &spec_hash,
@@ -897,106 +1058,58 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn lookup_podspec_lock_in_ctx(
-    ctx: &PodspecResolveContext<'_>,
-    key: &str,
-    spec_sha: &str,
-    comp_sha: &str,
-) -> Result<Option<PodSpec>, XdevError> {
-    if let Some(dir) = ctx.cache_dir
-        && let Some(hit) =
-            lookup_podspec_lock(&dir.join("podspecs.lock.json"), key, spec_sha, comp_sha)?
-    {
-        return Ok(Some(hit));
-    }
-    if let Some(proj) = ctx.project_dir {
-        return lookup_podspec_lock(
-            &proj.join(".xdev/podspecs.lock.json"),
-            key,
-            spec_sha,
-            comp_sha,
-        );
-    }
-    Ok(None)
+fn lock_podspec_directory(
+    dir: &Path,
+    lock: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Option<File> {
+    let file = File::open(dir).ok()?;
+    lock(&file).ok()?;
+    Some(file)
 }
 
-fn store_podspec_lock_in_ctx(
-    ctx: &PodspecResolveContext<'_>,
-    key: &str,
-    spec_sha: &str,
-    comp_sha: &str,
-    spec: &PodSpec,
-) -> Result<(), XdevError> {
-    let lock_path = match (ctx.cache_dir, ctx.project_dir) {
-        (Some(dir), _) => dir.join("podspecs.lock.json"),
-        (None, Some(proj)) => proj.join(".xdev/podspecs.lock.json"),
-        (None, None) => return Ok(()),
-    };
-    store_podspec_lock(&lock_path, key, spec_sha, comp_sha, spec)
+fn encoded_size(key: &str, entry: &PodspecLockEntry) -> Result<u64, XdevError> {
+    serde_json::to_vec(&(key, entry))
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|err| {
+            XdevError::new(
+                ErrorCode::InvalidManifest,
+                format!("failed encoding podspec lock entry: {err}"),
+            )
+        })
 }
 
-fn lookup_podspec_lock(
-    lock_path: &Path,
-    key: &str,
-    spec_sha: &str,
-    comp_sha: &str,
-) -> Result<Option<PodSpec>, XdevError> {
-    if !lock_path.is_file() {
-        return Ok(None);
+fn read_podspec_lock(path: &Path) -> Result<PodspecLockFile, XdevError> {
+    if !path.is_file() {
+        return Ok(PodspecLockFile::default());
     }
-    let bytes = read_bounded_bytes(lock_path, PODSPEC_CACHE_BYTES_MAX)?;
-    let Ok(lock) = serde_json::from_slice::<PodspecLockFile>(&bytes) else {
-        return Ok(None);
-    };
+    let bytes = read_bounded_bytes(path, PODSPEC_CACHE_BYTES_MAX)?;
+    let lock = serde_json::from_slice::<PodspecLockFile>(&bytes).unwrap_or_default();
     if lock.schema_version != PODSPEC_LOCK_SCHEMA {
-        return Ok(None);
+        return Ok(PodspecLockFile::default());
     }
-    let Some(entry) = lock.entries.get(key) else {
-        return Ok(None);
-    };
-    if entry.input_sha256 == spec_sha && entry.companion_sha256 == comp_sha {
-        Ok(Some(entry.spec.clone()))
-    } else {
-        Ok(None)
-    }
+    Ok(lock)
 }
 
-fn store_podspec_lock(
-    lock_path: &Path,
+fn lookup_snapshot(
+    snapshot: &mut Option<PodspecLockFile>,
+    path: &Path,
     key: &str,
-    spec_sha: &str,
-    comp_sha: &str,
-    spec: &PodSpec,
-) -> Result<(), XdevError> {
-    let parent = lock_path.parent().ok_or_else(|| {
-        XdevError::new(
-            ErrorCode::InvalidArgument,
-            format!("podspec lock path missing parent: {}", lock_path.display()),
-        )
-    })?;
-    fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
-    let mut lock = if lock_path.is_file() {
-        let bytes = read_bounded_bytes(lock_path, PODSPEC_CACHE_BYTES_MAX)?;
-        serde_json::from_slice::<PodspecLockFile>(&bytes).unwrap_or_default()
-    } else {
-        PodspecLockFile::default()
-    };
-    lock.schema_version = PODSPEC_LOCK_SCHEMA;
-    lock.entries.insert(
-        key.to_owned(),
-        PodspecLockEntry {
-            input_sha256: spec_sha.to_owned(),
-            companion_sha256: comp_sha.to_owned(),
-            spec: spec.clone(),
-        },
-    );
-    let json = serde_json::to_vec_pretty(&lock).map_err(|err| {
-        XdevError::new(
-            ErrorCode::InvalidManifest,
-            format!("failed encoding podspec lockfile: {err}"),
-        )
-    })?;
-    crate::overlay::StagedFile::write(lock_path, &json)
+    spec: &str,
+    companion: &str,
+) -> Result<Option<PodSpec>, XdevError> {
+    if snapshot.is_none() {
+        *snapshot = Some(read_podspec_lock(path)?);
+    }
+    Ok(snapshot
+        .as_ref()
+        .and_then(|lock| lock.entries.get(key))
+        .and_then(|entry| entry.validated(spec, companion)))
+}
+
+impl PodspecLockEntry {
+    fn validated(&self, spec: &str, companion: &str) -> Option<PodSpec> {
+        (self.input_sha256 == spec && self.companion_sha256 == companion).then(|| self.spec.clone())
+    }
 }
 
 fn read_sibling_package_version(podspec_path: &Path) -> Option<String> {
@@ -2188,6 +2301,78 @@ end
         let err = wait_with_timeout(&mut child, &podspec, Duration::from_millis(150)).unwrap_err();
         assert_eq!(err.code(), ErrorCode::IoError);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn directory_lock_is_optional_when_open_or_lock_fails() {
+        let dir = TempDir::new().unwrap();
+        assert!(lock_podspec_directory(&dir.path().join("missing"), File::lock).is_none());
+        let guard =
+            lock_podspec_directory(dir.path(), |_| Err(std::io::ErrorKind::Unsupported.into()));
+        assert!(guard.is_none());
+    }
+
+    #[test]
+    fn batch_defers_writes_merges_other_runs_and_flushes_on_error() {
+        let dir = TempDir::new().unwrap();
+        let ctx = PodspecResolveContext {
+            cache_dir: Some(dir.path()),
+            ..Default::default()
+        };
+        let lock = dir.path().join("podspecs.lock.json");
+        let a = dir.path().join("A.podspec");
+        let b = dir.path().join("B.podspec");
+        let c = dir.path().join("C.podspec");
+        for path in [&a, &b, &c] {
+            fs::write(path, "Pod::Spec.new do |s|\n s.name = 'Demo'\nend\n").unwrap();
+        }
+        let error = ctx
+            .with_resolver(|resolver| {
+                resolver.resolve(&a)?;
+                resolver.resolve(&b)?;
+                assert!(!lock.exists());
+                resolve_podspec(&c, &ctx)?;
+                assert_eq!(read_podspec_lock(&lock)?.entries.len(), 1);
+                fs::write(&a, "Pod::Spec.new do |s|\n s.name = 'Changed'\nend\n").unwrap();
+                assert_eq!(resolver.resolve(&a)?.name, "Changed");
+                resolver.resolve(&dir.path().join("missing.podspec"))
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::ProjectNotFound);
+        let merged = read_podspec_lock(&lock).unwrap();
+        assert_eq!(merged.entries.len(), 3);
+        assert_eq!(
+            merged.entries[&cache_key_for_podspec(&a, None)].spec.name,
+            "Changed"
+        );
+    }
+
+    #[test]
+    fn batch_reuses_validated_snapshot_without_rewriting_hits() {
+        let dir = TempDir::new().unwrap();
+        let ctx = PodspecResolveContext {
+            cache_dir: Some(dir.path()),
+            ..Default::default()
+        };
+        let path = dir.path().join("Demo.podspec");
+        let lock = dir.path().join("podspecs.lock.json");
+        fs::write(&path, "Pod::Spec.new do |s|\n s.name = 'Demo'\nend\n").unwrap();
+        fs::write(&lock, b"invalid").unwrap();
+        resolve_podspec(&path, &ctx).unwrap();
+        ctx.with_resolver(|resolver| {
+            resolver.resolve(&path)?;
+            File::create(&lock)
+                .unwrap()
+                .set_len(PODSPEC_CACHE_BYTES_MAX + 1)
+                .unwrap();
+            assert_eq!(resolver.resolve(&path)?.name, "Demo");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            resolve_podspec(&path, &ctx).unwrap_err().code(),
+            ErrorCode::ManifestTooLarge
+        );
     }
 
     #[test]
