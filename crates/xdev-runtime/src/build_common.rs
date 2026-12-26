@@ -3367,8 +3367,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolve_node_package_root_fast_fails_without_node_modules_and_adds_hint_on_missing_mod() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let proj = dir.path().join("app");
         fs::create_dir_all(&proj).unwrap();
@@ -3383,7 +3381,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&fake_node).unwrap();
 
         let err = resolve_node_package_root(&fake_node, &proj, "expo/package.json").unwrap_err();
         assert_eq!(err.code(), ErrorCode::ProjectNotFound);
@@ -4794,13 +4792,9 @@ mod tests {
 
     #[cfg(unix)]
     fn write_mock_simctl_with_script(dir: &Path, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-
         let path = dir.join("mock-simctl");
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let mut perms = fs::metadata(&path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).unwrap();
+        crate::test_support::make_executable(&path).unwrap();
         path
     }
 

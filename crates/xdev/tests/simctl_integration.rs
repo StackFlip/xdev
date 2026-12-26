@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "../../../test_support/executable.rs"]
+mod executable;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -74,10 +78,8 @@ fn multi_os_inventory_json() -> &'static str {
 
 #[cfg(unix)]
 fn write_executable(path: &Path, script: &str) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     fs::write(path, script)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    executable::make_executable(path)
 }
 
 fn run_xdev_isolated(

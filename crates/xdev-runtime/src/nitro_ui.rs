@@ -1897,8 +1897,7 @@ mod tests {
         fs::write(&mock_swift, script).unwrap();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::make_executable(&mock_swift).unwrap();
         }
 
         let no_inc =
@@ -1918,6 +1917,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::process::Command;
+            crate::test_support::prepare_generated_shim(&shim).unwrap();
+            crate::test_support::prepare_generated_shim(&build_shim).unwrap();
             assert!(
                 Command::new(&shim)
                     .arg("--version")
@@ -1948,7 +1949,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepares_nitro_swift_shim_redirects_extra_platforms_when_set() {
-        use std::os::unix::fs::PermissionsExt as _;
         use std::process::Command;
 
         let dir = TempDir::new().unwrap();
@@ -1969,7 +1969,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_swift).unwrap();
 
         let fake_xdev = dir.path().join("xdev-bin");
         prepare_nitro_swift_path(
@@ -1982,6 +1982,7 @@ mod tests {
         )
         .unwrap();
         let shim = root.path().join("shims/nitro-ui/swift");
+        crate::test_support::prepare_generated_shim(&shim).unwrap();
         assert!(
             Command::new(&shim)
                 .env_remove("XCODE_EXTRA_PLATFORM_FOLDERS")
@@ -2086,7 +2087,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepare_nitro_runtime_resources_passes_asset_catalog() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = TempDir::new().unwrap();
         let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("wrapper")).unwrap();
         let bun = dir.path().join("bun");
@@ -2096,7 +2096,7 @@ mod tests {
             shell_single_quote(&args_log.to_string_lossy())
         );
         fs::write(&bun, script).unwrap();
-        fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&bun).unwrap();
 
         let mut opts = RunIosOptions {
             project_dir: dir.path().to_path_buf(),
@@ -2206,8 +2206,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stages_nitro_asset_catalog_pngs_and_svg_rasterization() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let wrapper = SafeOutputRoot::open_or_create(&dir.path().join("wrapper")).unwrap();
         let xcassets = wrapper.path().join("Assets/NitroUIImages.xcassets");
@@ -2229,7 +2227,7 @@ mod tests {
             shell_single_quote(&log_file.to_string_lossy())
         );
         fs::write(&convert, script).unwrap();
-        fs::set_permissions(&convert, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&convert).unwrap();
 
         let env_with_convert = EnvSnapshot {
             path: bin_dir.to_string_lossy().into_owned(),
@@ -2277,8 +2275,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prepare_nitro_runtime_resources_stages_debug_asset_catalog_without_main_hbc() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let proj = dir.path().join("proj");
         fs::create_dir_all(&proj).unwrap();
@@ -2301,7 +2297,7 @@ printf 'js' > "$out"
 printf '<svg/>' > "$cat_dir/nitro_image_demo.imageset/image.svg"
 "#;
         fs::write(&bun, script).unwrap();
-        fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&bun).unwrap();
 
         let opts = RunIosOptions {
             project_dir: proj,

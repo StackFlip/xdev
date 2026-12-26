@@ -1237,7 +1237,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolves_swiftly_proxy_with_private_configuration() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
         let bin = root.join("bin");
@@ -1255,7 +1255,7 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
 "#,
         )
         .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&script).unwrap();
         symlink("swiftly", bin.join("swift")).unwrap();
         symlink("swiftly", bin.join("swiftc")).unwrap();
         symlink(&script, &real).unwrap();
@@ -1474,7 +1474,7 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
             ),
         )
         .unwrap();
-        fs::set_permissions(&fake_tb, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&fake_tb).unwrap();
 
         let env = EnvSnapshot {
             xtoolbox_home: Some(tb_home.clone()),
@@ -1588,7 +1588,7 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
         .unwrap();
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!executable(&bad));
-        fs::set_permissions(&bad, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&bad).unwrap();
         assert!(installed_rust_targets(&bad, dir.path()).is_none());
     }
 

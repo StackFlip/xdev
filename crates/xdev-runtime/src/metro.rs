@@ -1888,8 +1888,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn write_recording_avahi(bin_dir: &Path, calls_dir: &Path) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         std::fs::create_dir_all(calls_dir).unwrap();
         let avahi = bin_dir.join("avahi-publish-service");
         let quoted_dir = format!("'{}'", calls_dir.to_string_lossy().replace('\'', "'\\''"));
@@ -1897,7 +1895,7 @@ mod tests {
             "#!/bin/sh\nout={quoted_dir}/call-$$.args\nprintf '%s\\n' \"$@\" > \"$out.tmp\"\nmv \"$out.tmp\" \"$out\"\nexec /bin/sleep 30\n"
         );
         std::fs::write(&avahi, script).unwrap();
-        std::fs::set_permissions(&avahi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&avahi).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2204,19 +2202,9 @@ mod tests {
             std::fs::metadata(&shim_bin).unwrap().permissions().mode() & 0o111,
             0
         );
-        let mut status = None;
-        for _ in 0..10 {
-            match std::process::Command::new(&shim_bin).status() {
-                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                result => {
-                    status = Some(result.unwrap());
-                    break;
-                }
-            }
-        }
-        assert_eq!(status.unwrap().code(), Some(1));
+        crate::test_support::make_executable(&shim_bin).unwrap();
+        let status = std::process::Command::new(&shim_bin).status().unwrap();
+        assert_eq!(status.code(), Some(1));
 
         let mut plan = DevServerPlan {
             program: PathBuf::from("/usr/bin/node"),
@@ -2236,8 +2224,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolve_expo_bonjour_metadata_prefers_expo_cli_and_falls_back_to_app_json() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::TempDir::new().unwrap();
         let proj = dir.path().join("proj");
         std::fs::create_dir_all(proj.join("node_modules/expo/bin")).unwrap();
@@ -2254,7 +2240,7 @@ mod tests {
             "#!/bin/sh\nif [ \"$2\" = \"config\" ]; then\n  printf '%s' '{\"name\":\"Config Name\",\"slug\":\"cfg-slug\",\"ios\":{\"bundleIdentifier\":\"com.cfg.app\"}}'\n  exit 0\nfi\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&fake_node).unwrap();
 
         let meta = resolve_expo_bonjour_metadata(&proj, Some(&fake_node), None);
         assert_eq!(meta.service_name, "Config Name");
@@ -2630,8 +2616,6 @@ assert.strictEqual(re.test(path.join(root, '.xdev')), true);
     #[cfg(unix)]
     #[test]
     fn resolves_hoisted_monorepo_cli_scripts_across_ancestor_node_modules() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = tempfile::TempDir::new().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let rn_cli = root.join("node_modules/react-native/cli.js");
@@ -2679,7 +2663,7 @@ assert.strictEqual(re.test(path.join(root, '.xdev')), true);
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&fake_node).unwrap();
 
         let meta = resolve_expo_bonjour_metadata(&app_dir, Some(&fake_node), None);
         assert_eq!(meta.name.as_deref(), Some("MonorepoApp"));

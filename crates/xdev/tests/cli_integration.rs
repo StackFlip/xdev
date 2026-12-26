@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "../../../test_support/executable.rs"]
+mod executable;
+
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
@@ -209,8 +213,6 @@ fn invalid_flag_with_json_emits_valid_json_on_stdout_only() {
 fn write_mock_doctor_toolchain(
     root: &std::path::Path,
 ) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir)?;
 
@@ -248,7 +250,7 @@ fn write_mock_doctor_toolchain(
     ] {
         let p = bin_dir.join(name);
         fs::write(&p, body)?;
-        fs::set_permissions(&p, fs::Permissions::from_mode(0o755))?;
+        executable::make_executable(&p)?;
     }
     Ok((bin_dir, sdk_bundle))
 }
@@ -686,8 +688,6 @@ fn debug_rejects_invalid_inspector_inputs_and_simulator_selectors() {
 fn write_nitro_shim_cli_fixture(
     root: &std::path::Path,
 ) -> std::io::Result<(std::path::PathBuf, std::path::PathBuf)> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let bin_dir = root.join("bin");
     fs::create_dir_all(&bin_dir)?;
     let mock_simctl = bin_dir.join("simctl");
@@ -695,7 +695,7 @@ fn write_nitro_shim_cli_fixture(
         &mock_simctl,
         "#!/bin/sh\necho '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-5\":[{\"name\":\"iPhone 17 Pro\",\"udid\":\"SIM-CLI-1\",\"state\":\"Booted\",\"isAvailable\":true}]}}'\n",
     )?;
-    fs::set_permissions(&mock_simctl, fs::Permissions::from_mode(0o755))?;
+    executable::make_executable(&mock_simctl)?;
 
     let info_plist = root.join("Info.plist");
     fs::write(
@@ -1034,8 +1034,6 @@ fn darwin_tool_cli_ibtool_directory_and_link() {
 
 #[cfg(unix)]
 fn write_mock_plugin_server(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let mock_server = root.join("mock_plugin_server.py");
     fs::write(
         &mock_server,
@@ -1061,7 +1059,7 @@ while True:
     stdout.flush()
 "#,
     )?;
-    fs::set_permissions(&mock_server, fs::Permissions::from_mode(0o755))?;
+    executable::make_executable(&mock_server)?;
     Ok(mock_server)
 }
 
@@ -1128,8 +1126,6 @@ fn darwin_tool_cli_swift_plugin_server_proxies_optional_entry_default() {
 #[cfg(target_os = "linux")]
 #[test]
 fn cli_raises_low_nofile_soft_limit_for_child_processes() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let hard_out = Command::new("sh")
         .args(["-c", "ulimit -H -n"])
         .output()
@@ -1154,7 +1150,7 @@ fn cli_raises_low_nofile_soft_limit_for_child_processes() {
     let quoted_out = out_path.to_string_lossy().replace('\'', "'\\''");
     let script = format!("#!/bin/sh\nulimit -S -n > '{quoted_out}'\n");
     fs::write(&stub, script).unwrap();
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::make_executable(&stub).unwrap();
 
     let status = Command::new("sh")
         .env_clear()
@@ -1187,8 +1183,6 @@ fn cli_raises_low_nofile_soft_limit_for_child_processes() {
 #[cfg(unix)]
 #[test]
 fn expo_shim_cli_lists_devices_and_rejects_invalid_subcommand() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     let bin_dir = root.join("bin");
@@ -1199,7 +1193,7 @@ fn expo_shim_cli_lists_devices_and_rejects_invalid_subcommand() {
         "#!/bin/sh\necho '{\"devices\":{\"com.apple.CoreSimulator.SimRuntime.iOS-26-5\":[{\"name\":\"iPhone 17\",\"udid\":\"SIM-EXPO-1\",\"state\":\"Booted\",\"isAvailable\":true}]}}'\n",
     )
     .unwrap();
-    fs::set_permissions(&mock_simctl, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::make_executable(&mock_simctl).unwrap();
 
     let list_out = isolated(root)
         .env("XTOOLBOX_SIMCTL", &mock_simctl)

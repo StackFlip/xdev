@@ -3,6 +3,10 @@
 //! `Fastlane` / `Carthage` / `CocoaPods` isolated shims, `macOS` passthrough plans, and
 //! negative-space security / manifest rejections.
 
+#[cfg(target_os = "linux")]
+#[path = "../../../test_support/executable.rs"]
+mod executable;
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -226,12 +230,10 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn write_exec(dir: &Path, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         fs::create_dir_all(dir).unwrap();
         let path = dir.join(name);
         fs::write(&path, body).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::executable::make_executable(&path).unwrap();
     }
 
     const fn minimal_arm64_macho() -> [u8; 32] {

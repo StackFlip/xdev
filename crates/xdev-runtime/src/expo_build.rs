@@ -2744,8 +2744,6 @@ mod tests {
     #[cfg(unix)]
     use std::io::{Read, Write};
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
     #[cfg(unix)]
     use std::thread;
@@ -2817,7 +2815,7 @@ mod tests {
             inv_path.display()
         );
         fs::write(&simctl, script).unwrap();
-        fs::set_permissions(&simctl, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&simctl).unwrap();
         simctl
     }
 
@@ -3075,7 +3073,7 @@ exit 0\n",
             log_path.display()
         );
         fs::write(&simctl, script).unwrap();
-        fs::set_permissions(&simctl, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&simctl).unwrap();
         simctl
     }
 
@@ -3355,7 +3353,7 @@ exports.findModulesAsync = async ({ appRoot }) => ({
         ]
         .join("\n");
         fs::write(&mock_node, script).unwrap();
-        fs::set_permissions(&mock_node, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_node).unwrap();
         (proj, expo_root, rn_root, mock_node, log_path)
     }
 
@@ -3493,8 +3491,6 @@ exports.findModulesAsync = async ({ appRoot }) => ({
     #[cfg(unix)]
     #[test]
     fn ensure_ios_prebuild_omits_no_clean_for_older_expo_clis_and_skips_existing_ios() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let proj = dir.path().join("app");
         let bin_dir = proj.join("node_modules/.bin");
@@ -3506,7 +3502,7 @@ exports.findModulesAsync = async ({ appRoot }) => ({
             log_path.display()
         );
         fs::write(&mock_expo, script).unwrap();
-        fs::set_permissions(&mock_expo, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_expo).unwrap();
 
         ensure_ios_prebuild(Path::new("/usr/bin/node"), &proj, &proj).unwrap();
         assert!(proj.join("ios").is_dir());

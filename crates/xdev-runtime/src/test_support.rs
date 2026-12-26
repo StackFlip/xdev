@@ -1,12 +1,15 @@
 //! Helper shared by the unit tests of this crate.
 
 use std::path::Path;
-use std::process::Command;
 use std::{fs, io};
 
 use xdev_core::png_codec::{ColorSpaceHint, RgbaImage, encode_png};
 
 use crate::toolchain::EnvSnapshot;
+
+#[path = "../../../test_support/executable.rs"]
+mod executable;
+pub(crate) use executable::make_executable;
 
 /// Match the physical paths reported by build tools even when the temporary
 /// directory is an alias, such as /var on macOS. Keep links inside the fixture.
@@ -14,30 +17,10 @@ pub(crate) fn canonical_tempdir() -> io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(tempfile::env::temp_dir().canonicalize()?)
 }
 
-/// Make a script that this process has just written executable, so that it can be started at once.
-///
-/// A child forked by a concurrent test inherits every open descriptor until it executes its
-/// program. Such a child can still hold the script open for writing, and starting it then fails
-/// with `ETXTBSY`. A copy made by another process is a file that no test ever had open.
-pub(crate) fn make_executable(path: &Path) -> io::Result<()> {
-    let status = Command::new("/bin/sh")
-        .args([
-            "-c",
-            r#"cp "$1" "$1.new" && chmod 755 "$1.new" && mv "$1.new" "$1""#,
-            "sh",
-        ])
-        .arg(path)
-        // Some tests run with a `PATH` that contains only their mock programs.
-        .env("PATH", "/usr/bin:/bin")
-        .status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "copy {} failed: {status}",
-            path.display()
-        )))
-    }
+/// Check the generated mode before replacing a shim for immediate execution.
+pub(crate) fn prepare_generated_shim(path: &Path) -> io::Result<()> {
+    assert!(crate::toolchain::executable(path), "{}", path.display());
+    make_executable(path)
 }
 
 /// An environment whose `PATH`, home, and cache lie in `root`, holding only the mock converters

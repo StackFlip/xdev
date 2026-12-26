@@ -5,6 +5,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "../../../test_support/executable.rs"]
+mod executable;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -148,7 +152,7 @@ fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload(
         ),
     )
     .unwrap();
-    fs::set_permissions(&mock_xtoolbox, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::make_executable(&mock_xtoolbox).unwrap();
 
     let out_ipa = dir.path().join("dist/MedMate-Release.ipa");
     let out = isolated(dir.path())
@@ -755,7 +759,7 @@ fn rpc_unix_socket_enforces_0600_and_handles_controls() {
     let mock_simctl = dir.path().join("simctl");
     let simctl_script = "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  printf '{\"devices\":{\"iOS-26-5\":[{\"udid\":\"SIM-1\",\"name\":\"iPhone 16\",\"state\":\"Shutdown\"}]}}\\n'\nfi\n";
     fs::write(&mock_simctl, simctl_script).unwrap();
-    fs::set_permissions(&mock_simctl, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::make_executable(&mock_simctl).unwrap();
 
     let sock_path = dir.path().join("state/xdev-rpc.sock");
     let args = [
@@ -948,7 +952,7 @@ fn failed_upload_does_not_echo_child_credentials() {
     fs::write(app.join("embedded.mobileprovision"), b"opaque-profile").unwrap();
     let tool = dir.path().join("xtoolbox");
     fs::write(&tool, "#!/bin/sh\nprintf '%s\\n' 'Authorization: Bearer opaque-value' 'opaque-profile' >&2\nexit 1\n").unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::make_executable(&tool).unwrap();
     let out = Command::new(xdev_bin())
         .args(["build", "--release", "--app-bundle"])
         .arg(&app)
@@ -979,7 +983,7 @@ fn human_upload_forwards_live_stderr_and_failure_keeps_ipa_and_retry_cmd() {
         "#!/bin/sh\necho 'uploading Demo.ipa 50%...' >&2\necho 'simulated network drop' >&2\nexit 1\n",
     )
     .unwrap();
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    executable::make_executable(&tool).unwrap();
     let out = Command::new(xdev_bin())
         .args(["build", "--release", "--app-bundle"])
         .arg(&app)

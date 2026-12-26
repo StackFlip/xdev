@@ -1313,8 +1313,6 @@ mod tests {
     }
 
     fn create_mock_swift_logger(dir: &Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let swift_dir = dir.join("swift-bin");
         fs::create_dir_all(&swift_dir).unwrap();
         let log_file = dir.join("swift-invocations.log");
@@ -1327,7 +1325,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&mock_swift).unwrap();
         (mock_swift, log_file)
     }
 
@@ -1512,6 +1510,7 @@ mod tests {
     #[cfg(unix)]
     fn assert_wrapper_env_redirect(build_dir: &Path, log_file: &Path, overlay_platforms: &Path) {
         let wrapper_swift = build_dir.join("shims/swift/swift");
+        crate::test_support::prepare_generated_shim(&wrapper_swift).unwrap();
         assert!(
             Command::new(&wrapper_swift)
                 .env_remove("XCODE_EXTRA_PLATFORM_FOLDERS")
@@ -1626,7 +1625,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn swift_wrapper_syncs_package_resolved_into_xtool_tmp_safely() {
-        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        use std::os::unix::fs::symlink;
         use std::process::Command;
 
         let dir = TempDir::new().unwrap();
@@ -1638,7 +1637,7 @@ mod tests {
             shell_single_quote(&log_file.to_string_lossy())
         );
         fs::write(&mock_swift, body).unwrap();
-        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&mock_swift).unwrap();
 
         let opts = SwiftToolPathOptions {
             swift_bin: &mock_swift,
@@ -1653,6 +1652,8 @@ mod tests {
         let wrapper_dir =
             write_swift_wrapper_shims(&build_root, "/usr/bin", &opts, None, None).unwrap();
 
+        crate::test_support::prepare_generated_shim(&wrapper_dir.join("swift")).unwrap();
+        crate::test_support::prepare_generated_shim(&wrapper_dir.join("swift-build")).unwrap();
         let xtmp1 = seed_xtool_tmp_fixture(&dir.path().join("app1"));
         assert!(
             Command::new(wrapper_dir.join("swift"))
@@ -1758,8 +1759,6 @@ mod tests {
 
     #[cfg(unix)]
     fn setup_adapt_wrapper_fixture(dir: &Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let build_root = SafeOutputRoot::open_or_create(&dir.join("build")).unwrap();
         let sdk_root = dir.join("darwin.artifactbundle");
         write_compat_sdk_fixture(&sdk_root);
@@ -1774,7 +1773,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&mock_xdev, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&mock_xdev).unwrap();
 
         let mock_swift = dir.join("mock-swift");
         fs::write(
@@ -1785,7 +1784,7 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::set_permissions(&mock_swift, fs::Permissions::from_mode(0o755)).unwrap();
+        make_executable(&mock_swift).unwrap();
 
         let opts = SwiftToolPathOptions {
             swift_bin: &mock_swift,
@@ -1800,23 +1799,15 @@ mod tests {
         let path_env = build_swift_tool_path_with_options(&build_root, &opts).unwrap();
         let wrapper_dir = build_root.path().join("shims/adapt-checkouts-test");
         assert!(path_env.starts_with(&wrapper_dir.display().to_string()));
+        crate::test_support::prepare_generated_shim(&wrapper_dir.join("swift")).unwrap();
+        crate::test_support::prepare_generated_shim(&wrapper_dir.join("swift-build")).unwrap();
         (wrapper_dir, log_file)
     }
 
     #[cfg(unix)]
     fn run_logged_shim_call(shim: &Path, log_file: &Path, args: &[&str]) -> Vec<String> {
         fs::write(log_file, "").unwrap();
-        let mut status = Command::new(shim).args(args).status();
-        for _ in 0..8 {
-            match status {
-                Err(err) if err.kind() == io::ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    status = Command::new(shim).args(args).status();
-                }
-                _ => break,
-            }
-        }
-        assert!(status.unwrap().success());
+        assert!(Command::new(shim).args(args).status().unwrap().success());
         fs::read_to_string(log_file)
             .unwrap()
             .lines()
