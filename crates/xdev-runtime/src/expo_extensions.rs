@@ -625,7 +625,10 @@ impl<'a> Extension<'a> {
                 if let Some(parent) = shim_rel.parent() {
                     app_root.open_subdir(parent)?;
                 }
-                app_root.write_if_changed(&app_root.path().join(shim_rel), content.as_bytes())?;
+                app_root.write_regenerable_if_changed(
+                    &app_root.path().join(shim_rel),
+                    content.as_bytes(),
+                )?;
                 wrote_quoted_shim = true;
             }
         }
@@ -834,7 +837,7 @@ impl<'a> Extension<'a> {
             } else {
                 facts.scan_objc(&text);
             }
-            dir.write_if_changed(&dir.path().join(relative), &bytes)?;
+            dir.write_regenerable_if_changed(&dir.path().join(relative), &bytes)?;
         }
         for path in walk_source_dir(dir.path())? {
             let is_current = path
@@ -937,7 +940,7 @@ fn stage_case_compat_headers(
             app_root.open_subdir(parent)?;
         }
         let content = format!("#include <{canonical}/{inc_subpath}>\n");
-        app_root.write_if_changed(&app_root.path().join(rel), content.as_bytes())?;
+        app_root.write_regenerable_if_changed(&app_root.path().join(rel), content.as_bytes())?;
         wrote_any = true;
     }
     if wrote_any {

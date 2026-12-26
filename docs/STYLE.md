@@ -77,6 +77,9 @@ capping at fixed small stdout buffers).
 - Cache entries, downloaded archives, and state files are written to sibling temporary
   files under a per-entry file lock, verified by SHA-256 and size, synced, and atomically
   renamed so concurrent runs cannot corrupt downloads or caches.
+- Generated build inputs that every build derives again and compares byte for byte are renamed
+  into place without a sync (`write_regenerable_if_changed`). Everything that a stamp, an
+  existence check or a user relies on is synced (`write_if_changed`).
 
 ## Types and arithmetic
 

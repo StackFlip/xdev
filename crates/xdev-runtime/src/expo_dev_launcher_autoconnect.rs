@@ -281,7 +281,7 @@ pub(crate) fn stage_modules_provider(
         .and_then(inject_subscriber_into_provider_swift);
     let subscriber = target_dir.join(SUBSCRIBER_FILE);
     if injected.is_some() {
-        app_root.write_if_changed(
+        app_root.write_regenerable_if_changed(
             &subscriber,
             render_autoconnect_subscriber_swift().as_bytes(),
         )?;
@@ -290,7 +290,7 @@ pub(crate) fn stage_modules_provider(
     }
     let autoconnect = injected.is_some();
     if let Some(swift) = injected.or(provider) {
-        app_root.write_if_changed(&target_dir.join(PROVIDER_FILE), swift.as_bytes())?;
+        app_root.write_regenerable_if_changed(&target_dir.join(PROVIDER_FILE), swift.as_bytes())?;
     }
     Ok(autoconnect)
 }

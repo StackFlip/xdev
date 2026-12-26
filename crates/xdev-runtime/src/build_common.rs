@@ -3092,7 +3092,8 @@ pub fn copy_root_swift_if_needed(
                 .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
         {
             let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-            app_root.write_if_changed(&dest_swift_dir.join(entry.file_name()), &bytes)?;
+            app_root
+                .write_regenerable_if_changed(&dest_swift_dir.join(entry.file_name()), &bytes)?;
             copied += 1;
         }
     }
@@ -3777,7 +3778,9 @@ mod tests {
 
         fs::create_dir_all(msgpack.parent().unwrap()).unwrap();
         fs::write(&msgpack, b"fresh").unwrap();
+        let before = xdev_core::overlay::staged_files_synced();
         record_xcbuilddata_stamp(&pkg, &stamp_v1).unwrap();
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before + 1);
         invalidate_stale_xcbuilddata(&pkg, &stamp_v1).unwrap();
         assert!(msgpack.is_file());
 
@@ -4299,7 +4302,9 @@ mod tests {
         .unwrap();
 
         assert!(!has_binary_info_plist(&app_dir));
+        let before = xdev_core::overlay::staged_files_synced();
         finalize_app_bundle_info_plist(&app_dir).unwrap();
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before + 1);
         assert!(has_binary_info_plist(&app_dir));
 
         let (name, bundle_id) = read_prebuilt_bundle_metadata(&app_dir).unwrap();
@@ -4317,7 +4322,10 @@ mod tests {
         let manifest_platform_only = "// swift-tools-version: 6.0\nlet package = Package(\n    name: \"Demo\",\n    platforms: [.iOS(\"17.0\")],\n    dependencies: [.package(url: \"https://example.com/a.git\", from: \"0.17.26\")]\n)\n";
         let manifest_dep_changed = "// swift-tools-version: 6.0\nlet package = Package(\n    name: \"Demo\",\n    platforms: [.iOS(\"17.0\")],\n    dependencies: [.package(url: \"https://example.com/a.git\", exact: \"0.17.26\")]\n)\n";
 
+        // The next build reads the old manifest to decide whether `Package.resolved` is stale.
+        let before = xdev_core::overlay::staged_files_synced();
         write_app_package_swift_and_invalidate_resolved(&app_root, manifest_v1).unwrap();
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before + 1);
         let resolved = app_dir.join("Package.resolved");
         let xtmp = app_dir.join("xtool/.xtool-tmp");
         let xtmp_resolved = xtmp.join("Package.resolved");

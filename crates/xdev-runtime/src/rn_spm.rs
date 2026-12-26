@@ -463,7 +463,7 @@ fn write_xcframeworks_package(
         ")".to_owned(),
         String::new(),
     ];
-    xcfw_root.write_if_changed(
+    xcfw_root.write_regenerable_if_changed(
         &xcfw_root.path().join("Package.swift"),
         lines.join("\n").as_bytes(),
     )?;
@@ -588,16 +588,16 @@ fn stage_generated_code_package(
         let bytes = read_bounded_bytes(&source, GENERATED_SOURCE_BYTES_MAX)
             .map_err(|err| XdevError::io(&source, &err))?;
         for dest in destinations {
-            gen_root.write_if_changed(&dest, &bytes)?;
+            gen_root.write_regenerable_if_changed(&dest, &bytes)?;
         }
     }
-    gen_root.write_if_changed(
+    gen_root.write_regenerable_if_changed(
         Path::new(HEADER_STUB),
         b"// ReactAppHeaders header target anchor.\nstatic int ReactAppHeadersStub __attribute__((unused)) = 0;\n",
     )?;
     let has_codegen_headers = gen_root.path().join("ReactCodegen/headers").is_dir();
     let manifest = render_generated_code_package_swift(has_codegen_headers);
-    gen_root.write_if_changed(Path::new("Package.swift"), manifest.as_bytes())?;
+    gen_root.write_regenerable_if_changed(Path::new("Package.swift"), manifest.as_bytes())?;
     Ok(())
 }
 
@@ -852,7 +852,7 @@ fn sync_single_autolinking_lib(
     let pkg_root = libs_root.open_subdir(Path::new(&pkg.swift_name))?;
     let src_manifest = pkg.package_dir.join("Package.swift");
     let manifest_src = read_capped_utf8(&src_manifest, MAX_MANIFEST_BYTES, "Package.swift")?;
-    pkg_root.write_if_changed(
+    pkg_root.write_regenerable_if_changed(
         &pkg_root.path().join("Package.swift"),
         manifest_src.as_bytes(),
     )?;
@@ -935,7 +935,10 @@ fn stage_rn_swift_objc_guards(
 
     for (swift_name, file_name) in guarded_names.iter().zip(&wanted_files) {
         let content = render_swift_objc_guard_header(swift_name);
-        guards_root.write_if_changed(&guards_root.path().join(file_name), content.as_bytes())?;
+        guards_root.write_regenerable_if_changed(
+            &guards_root.path().join(file_name),
+            content.as_bytes(),
+        )?;
     }
     Ok(Some(guards_root.path().to_path_buf()))
 }
@@ -1164,6 +1167,32 @@ mod tests {
         )
         .unwrap();
         codegen_ios
+    }
+
+    #[test]
+    fn generated_package_is_staged_without_syncs_and_repaired_after_a_crash() {
+        let dir = TempDir::new().unwrap();
+        let app = SafeOutputRoot::open_or_create(&dir.path().join("app")).unwrap();
+        let src = setup_codegen_stub(dir.path());
+        let before = xdev_core::overlay::staged_files_synced();
+        stage_generated_code_package(&app, &src, &[]).unwrap();
+        let generated = app.path().join("build/generated/ios");
+        let staged = [
+            "Package.swift",
+            HEADER_STUB,
+            "ReactCodegen/DemoSpec/DemoSpec.h",
+        ]
+        .map(|rel| generated.join(rel))
+        .map(|path| (fs::read(&path).unwrap(), path));
+        for (_, path) in &staged {
+            fs::write(path, "").unwrap();
+        }
+        stage_generated_code_package(&app, &src, &[]).unwrap();
+        for (bytes, path) in &staged {
+            assert_ne!(bytes, b"");
+            assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before);
     }
 
     #[cfg(unix)]

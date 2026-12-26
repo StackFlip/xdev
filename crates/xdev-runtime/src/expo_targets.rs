@@ -1021,11 +1021,13 @@ module ReactCodegen {
   export *
 }
 ";
-    ctx.app_root
-        .write_if_changed(&codegen_dir.join("module.modulemap"), modulemap.as_bytes())?;
+    ctx.app_root.write_regenerable_if_changed(
+        &codegen_dir.join("module.modulemap"),
+        modulemap.as_bytes(),
+    )?;
 
     let prefix_path = ctx.app_root.path().join("ExpoPrefix.h");
-    ctx.app_root.write_if_changed(
+    ctx.app_root.write_regenerable_if_changed(
         &prefix_path,
         b"#ifdef __OBJC__\n#import <Foundation/Foundation.h>\n#import <UIKit/UIKit.h>\n#endif\n",
     )?;
@@ -1073,7 +1075,7 @@ fn stage_flat_codegen_targets(
         let src = codegen_ios_dir.join(name);
         if src.is_file() {
             let bytes = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
-            app_root.write_if_changed(&dep_dest.join(name), &bytes)?;
+            app_root.write_regenerable_if_changed(&dep_dest.join(name), &bytes)?;
             copied_dep = true;
         }
     }
@@ -1096,7 +1098,7 @@ fn stage_flat_codegen_targets(
             copy_dir_into_safe_root(app_root, &src, &codegen_dest.join(&name))?;
         } else if ft.is_file() {
             let bytes = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
-            app_root.write_if_changed(&codegen_dest.join(&name), &bytes)?;
+            app_root.write_regenerable_if_changed(&codegen_dest.join(&name), &bytes)?;
         }
     }
     if codegen_dest.is_dir() {
@@ -1143,7 +1145,7 @@ pub fn prepare_expo_bootstrap_targets(
         )?;
     }
 
-    expected_files.insert(ctx.app_root.write_if_changed(
+    expected_files.insert(ctx.app_root.write_regenerable_if_changed(
         &swift_dir.join("Exports.swift"),
         b"@_exported import Expo_ObjC\n@_exported import React_RCTAppDelegate\n",
     )?);
@@ -1190,7 +1192,7 @@ fn write_expo_objc_modulemap(
             "@import ExpoModulesCore;\n",
             "#endif\n",
         );
-        expected_files.insert(app_root.write_if_changed(
+        expected_files.insert(app_root.write_regenerable_if_changed(
             &objc_inc.join(EXPO_OBJC_PREFIX_HEADER),
             prefix_body.as_bytes(),
         )?);
@@ -1201,7 +1203,10 @@ fn write_expo_objc_modulemap(
         header_lines.join("\n")
     );
     expected_files.insert(
-        app_root.write_if_changed(&objc_inc.join("module.modulemap"), modulemap.as_bytes())?,
+        app_root.write_regenerable_if_changed(
+            &objc_inc.join("module.modulemap"),
+            modulemap.as_bytes(),
+        )?,
     );
     Ok(())
 }
@@ -1233,13 +1238,13 @@ fn stage_expo_bootstrap_entry(
             format!("import Expo_ObjC\nimport React_RCTAppDelegate\nimport ExpoModulesCore\n{raw}");
         let written = ctx
             .app_root
-            .write_if_changed(&dirs.swift_dir.join(rel), prefixed.as_bytes())?;
+            .write_regenerable_if_changed(&dirs.swift_dir.join(rel), prefixed.as_bytes())?;
         expected_files.insert(written);
     } else if has_ext(file_path, "h") {
         let raw = fs::read(file_path).map_err(|err| XdevError::io(file_path, &err))?;
         let written = ctx
             .app_root
-            .write_if_changed(&dirs.objc_inc.join(file_name), &raw)?;
+            .write_regenerable_if_changed(&dirs.objc_inc.join(file_name), &raw)?;
         expected_files.insert(written);
         if file_name != "Swift.h" {
             objc_headers.push(file_name.to_owned());
@@ -1253,7 +1258,7 @@ fn stage_expo_bootstrap_entry(
         };
         let written = ctx
             .app_root
-            .write_if_changed(&target_dir.join(file_name), &raw)?;
+            .write_regenerable_if_changed(&target_dir.join(file_name), &raw)?;
         expected_files.insert(written);
     }
     Ok(())
@@ -1949,7 +1954,7 @@ fn write_expo_swift_objc_reexports(
             .join("Sources")
             .join(&target.name)
             .join("_XdevExports.swift");
-        app_root.write_if_changed(&dest, body.as_bytes())?;
+        app_root.write_regenerable_if_changed(&dest, body.as_bytes())?;
     }
     Ok(())
 }
@@ -2477,7 +2482,7 @@ fn emit_asm_spm_target(
         if has_ext(path, "S") && matches_target_pattern(roots, path, target.pattern.as_deref()) {
             let rel = relative_target_name(pkg_root, roots, target.paths.is_some(), path);
             let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
-            app_root.write_if_changed(&source_target.join("native").join(rel), &raw)?;
+            app_root.write_regenerable_if_changed(&source_target.join("native").join(rel), &raw)?;
         }
     }
     let inc_vec: Vec<String> = include_dirs.into_iter().collect();
@@ -2598,7 +2603,7 @@ fn stage_spm_swift_sources(
         );
         let raw = fs::read_to_string(path).map_err(|err| XdevError::io(path, &err))?;
         let adapted = adapt_swift_future_ios_availability(&raw, ctx.darwin_sdk_version);
-        let written = ctx.app_root.write_if_changed(
+        let written = ctx.app_root.write_regenerable_if_changed(
             &source_target.join(rel),
             format!("{prefix}{adapted}").as_bytes(),
         )?;
@@ -2961,7 +2966,8 @@ fn stage_c_family_spm_files<'a>(
             && matches_target_pattern(roots, path, target.pattern.as_deref())
         {
             let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
-            app_root.write_if_changed(&source_target.join("native").join(&rel), &raw)?;
+            app_root
+                .write_regenerable_if_changed(&source_target.join("native").join(&rel), &raw)?;
         }
     }
     Ok(staged)
@@ -3054,7 +3060,7 @@ fn copy_extra_c_sources(
         let name = src
             .file_name()
             .map_or_else(|| PathBuf::from(rel), PathBuf::from);
-        app_root.write_if_changed(&source_target.join("native").join(name), &raw)?;
+        app_root.write_regenerable_if_changed(&source_target.join("native").join(name), &raw)?;
     }
     Ok(())
 }
@@ -3237,7 +3243,7 @@ fn write_c_family_modulemap(
                 "#import <UIKit/UIKit.h>\n",
                 "#endif\n",
             );
-            written.push(app_root.write_if_changed(
+            written.push(app_root.write_regenerable_if_changed(
                 &include_dir.join(OBJC_MODULE_PREFIX_HEADER),
                 prefix_body.as_bytes(),
             )?);
@@ -3252,8 +3258,10 @@ fn write_c_family_modulemap(
             format!("{fp}module {mod_name} {{\n  {umbrella}\n{excluded_lines}  export *\n}}\n")
         }
     };
-    written
-        .push(app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?);
+    written.push(
+        app_root
+            .write_regenerable_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?,
+    );
     Ok(written)
 }
 
@@ -3518,7 +3526,7 @@ fn stage_single_pod_bundle(
             has_info_plist = true;
         }
         let bytes = fs::read(src).map_err(|err| XdevError::io(src, &err))?;
-        app_root.write_if_changed(&bundle_dir.join(file_name), &bytes)?;
+        app_root.write_regenerable_if_changed(&bundle_dir.join(file_name), &bytes)?;
     }
     if seen_names.is_empty() {
         return Ok(false);
@@ -3541,7 +3549,7 @@ fn stage_single_pod_bundle(
             None,
             None,
         )?;
-        app_root.write_if_changed(&bundle_dir.join("Info.plist"), &info)?;
+        app_root.write_regenerable_if_changed(&bundle_dir.join("Info.plist"), &info)?;
     }
     Ok(true)
 }
@@ -4846,7 +4854,7 @@ fn stage_remote_compat_shims(
     deps: &mut PodspecRemoteDeps,
 ) -> Result<(), XdevError> {
     if let Some((rel_path, content)) = remote.quoted_header_shim {
-        ctx.app_root.write_if_changed(
+        ctx.app_root.write_regenerable_if_changed(
             &ctx.app_root
                 .path()
                 .join("Headers/QuotedCompat")
@@ -4861,7 +4869,8 @@ fn stage_remote_compat_shims(
             .path()
             .join("Headers/QuotedCompat")
             .join(rel_path);
-        ctx.app_root.write_if_changed(&path, content.as_bytes())?;
+        ctx.app_root
+            .write_regenerable_if_changed(&path, content.as_bytes())?;
         if !deps.prefix_headers.contains(&path) {
             deps.prefix_headers.push(path);
         }
@@ -5138,7 +5147,7 @@ fn emit_podspec_swift_target(
         let src = spec_base.join(rel);
         let raw = fs::read_to_string(&src).map_err(|err| XdevError::io(&src, &err))?;
         let adapted = adapt_swift_future_ios_availability(&raw, ctx.darwin_sdk_version);
-        let written = ctx.app_root.write_if_changed(
+        let written = ctx.app_root.write_regenerable_if_changed(
             &source_target.join(rel),
             format!("{import_header}{adapted}").as_bytes(),
         )?;
@@ -5320,7 +5329,7 @@ fn stage_target_resource_entries(
             continue;
         }
         let bytes = fs::read(src).map_err(|err| XdevError::io(src, &err))?;
-        app_root.write_if_changed(&res_dir.join(file_name), &bytes)?;
+        app_root.write_regenerable_if_changed(&res_dir.join(file_name), &bytes)?;
         let res_rel = format!("_XdevResources/{file_name}");
         clauses.push(format!(".{rule_fn}({res_rel:?})"));
     }
@@ -5574,7 +5583,7 @@ fn emit_podspec_asm_target(
     for rel in &target.sources {
         let src = spec_base.join(rel);
         let raw = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
-        app_root.write_if_changed(&source_target.join("native").join(rel), &raw)?;
+        app_root.write_regenerable_if_changed(&source_target.join("native").join(rel), &raw)?;
     }
     out.targets.push(format!(
         ".target(name: {:?}, sources: [\"native\"], publicHeadersPath: \"include\")",
@@ -5680,7 +5689,10 @@ fn stage_objc_podspec_files(
             PathBuf::from(rel)
         };
         expected_files.insert(
-            app_root.write_if_changed(&source_target.join("native").join(staged_rel), &stub)?,
+            app_root.write_regenerable_if_changed(
+                &source_target.join("native").join(staged_rel),
+                &stub,
+            )?,
         );
     }
     Ok((header_dirs, expected_files))
@@ -6008,12 +6020,12 @@ fn write_objc_umbrella_modulemap(
         header_body.push_str(&quoted);
         header_body.push('\n');
     }
-    let umbrella =
-        app_root.write_if_changed(&include_dir.join(&umbrella_name), header_body.as_bytes())?;
+    let umbrella = app_root
+        .write_regenerable_if_changed(&include_dir.join(&umbrella_name), header_body.as_bytes())?;
     let modmap =
         format!("module {mod_name} {{\n  umbrella header {umbrella_name:?}\n  export *\n}}\n");
-    let modulemap =
-        app_root.write_if_changed(&include_dir.join("module.modulemap"), modmap.as_bytes())?;
+    let modulemap = app_root
+        .write_regenerable_if_changed(&include_dir.join("module.modulemap"), modmap.as_bytes())?;
     Ok(vec![umbrella, modulemap])
 }
 
@@ -6040,7 +6052,7 @@ fn write_cxx_public_headers_modulemap(
         }
     }
     body.push_str("  export *\n}\n");
-    app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())
+    app_root.write_regenerable_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())
 }
 
 fn write_pod_cxx_modulemap(
@@ -6074,9 +6086,10 @@ fn write_pod_cxx_modulemap(
             .is_some_and(|base| cfg.target.internal_dependencies.iter().any(|d| d == base))
     {
         let body = format!("module {mod_name} {{\n  export *\n}}\n");
-        written.push(
-            app_root.write_if_changed(&include_dir.join("module.modulemap"), body.as_bytes())?,
-        );
+        written.push(app_root.write_regenerable_if_changed(
+            &include_dir.join("module.modulemap"),
+            body.as_bytes(),
+        )?);
     } else if cfg.target.name.ends_with("_ObjC") && !public_headers.is_empty() {
         written = write_objc_umbrella_modulemap(
             app_root,
@@ -6298,7 +6311,7 @@ fn write_bridge_react_prelude_if_needed(
         body.push_str(";\n");
     }
     body.push_str("#endif\n");
-    app_root.write_if_changed(&prelude_path, body.as_bytes())?;
+    app_root.write_regenerable_if_changed(&prelude_path, body.as_bytes())?;
     Ok(Some(prelude_path))
 }
 
@@ -6320,7 +6333,7 @@ fn write_bridge_modulemap(
         body.push('\n');
     }
     body.push_str("  export *\n}\n");
-    app_root.write_if_changed(&map_path, body.as_bytes())?;
+    app_root.write_regenerable_if_changed(&map_path, body.as_bytes())?;
     Ok(map_path)
 }
 
@@ -6987,7 +7000,7 @@ fn copy_dir_into_safe_root(
     for file in walk_package_files(src_dir)? {
         let rel = file.strip_prefix(src_dir).unwrap_or(&file);
         let bytes = fs::read(&file).map_err(|err| XdevError::io(&file, &err))?;
-        safe_root.write_if_changed(&dest_dir.join(rel), &bytes)?;
+        safe_root.write_regenerable_if_changed(&dest_dir.join(rel), &bytes)?;
     }
     Ok(())
 }
@@ -8247,6 +8260,76 @@ mod tests {
                 darwin_sdk_version: None,
             }
         }
+    }
+
+    fn collect_staged_files(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                collect_staged_files(&entry.path(), out);
+            } else if file_type.is_file() {
+                out.insert(entry.path(), fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn app_targets_are_staged_without_syncs_and_repaired_after_a_crash() {
+        let h = PodFallbackHarness::new(&["mixed-demo"], &["MixedDemo"]);
+        let pkg_root = h.project_dir.join("node_modules/mixed-demo");
+        fs::create_dir_all(pkg_root.join("ios")).unwrap();
+        fs::create_dir_all(h.codegen_ios_dir.join("ReactCodegen")).unwrap();
+        for (path, text) in [
+            (
+                pkg_root.join("MixedDemo.podspec"),
+                "Pod::Spec.new do |s|\nend\n",
+            ),
+            (
+                pkg_root.join("MixedDemo.podspec.json"),
+                r#"{"name":"MixedDemo","version":"1.0.0","source_files":"ios/**/*.{h,mm,swift}"}"#,
+            ),
+            (
+                pkg_root.join("ios/Demo.h"),
+                "#import <Foundation/Foundation.h>\n@interface Demo : NSObject\n@end\n",
+            ),
+            (pkg_root.join("ios/Demo.mm"), "int demo = 1;\n"),
+            (pkg_root.join("ios/Demo.swift"), "public class Demo {}\n"),
+            (
+                h.codegen_ios_dir.join("ReactCodegen/Spec.h"),
+                "#pragma once\n",
+            ),
+        ] {
+            fs::write(path, text).unwrap();
+        }
+        let stage = || {
+            prepare_codegen_targets(&h.ctx()).unwrap();
+            emit_podspec_fallback_targets(
+                &h.ctx(),
+                &pkg_root,
+                &pkg_root.join("MixedDemo.podspec"),
+                false,
+                &mut GeneratedTargetSet::default(),
+            )
+            .unwrap();
+            let mut files = BTreeMap::new();
+            collect_staged_files(h.app_root.path(), &mut files);
+            files
+        };
+        let before = xdev_core::overlay::staged_files_synced();
+        let cold = stage();
+        let names: Vec<_> = cold.keys().filter_map(|path| path.file_name()).collect();
+        for expected in ["Spec.h", "Demo.mm", "Demo.swift", "module.modulemap"] {
+            assert!(
+                names.contains(&std::ffi::OsStr::new(expected)),
+                "{expected}"
+            );
+        }
+        for path in cold.keys() {
+            fs::write(path, "").unwrap();
+        }
+        assert_eq!(stage(), cold);
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before);
     }
 
     #[test]

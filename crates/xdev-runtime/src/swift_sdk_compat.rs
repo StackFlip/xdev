@@ -1120,8 +1120,11 @@ mod tests {
         symlink(&outside_swift, checkouts.join("posthog-ios/Linked.swift")).unwrap();
         symlink(&outside_dir, checkouts.join("linked-pkg")).unwrap();
 
+        // The checkout is its own source, so no later build could repair it.
+        let before = xdev_core::overlay::staged_files_synced();
         let adapted = adapt_swift_checkouts_dir(&checkouts, "26.5", Some((6, 3))).unwrap();
         assert_eq!(adapted, vec!["posthog-ios".to_owned()]);
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before + 2);
         assert!(
             fs::read_to_string(&reporter)
                 .unwrap()
