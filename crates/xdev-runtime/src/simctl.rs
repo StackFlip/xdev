@@ -2390,8 +2390,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stream_logs_applies_drain_slack_for_flushing_logs() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let flush_bin = dir.path().join("simctl-flush");
         fs::write(
@@ -2399,7 +2397,7 @@ mod tests {
             "#!/bin/sh\nsleep 1.1\nprintf 'flushed-line\\n'\n",
         )
         .unwrap();
-        fs::set_permissions(&flush_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&flush_bin).unwrap();
 
         let flush_backend = SimctlBackend::discover(
             HostPlatform::Linux,
@@ -2422,8 +2420,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stream_logs_warns_on_timeout_and_truncation() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let slow_bin = dir.path().join("simctl-slow");
         fs::write(
@@ -2431,7 +2427,7 @@ mod tests {
             "#!/bin/sh\nprintf 'first\\n'\n/bin/sleep 5 & wait\n",
         )
         .unwrap();
-        fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&slow_bin).unwrap();
         let slow_backend = SimctlBackend::discover(
             HostPlatform::Linux,
             &EnvSnapshot {
@@ -2461,7 +2457,7 @@ mod tests {
 
         let noisy_bin = dir.path().join("simctl-noisy");
         fs::write(&noisy_bin, "#!/bin/sh\nprintf 'a\\nb\\nc\\nd\\ne\\n'\n").unwrap();
-        fs::set_permissions(&noisy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&noisy_bin).unwrap();
         let noisy_backend = SimctlBackend::discover(
             HostPlatform::Linux,
             &EnvSnapshot {

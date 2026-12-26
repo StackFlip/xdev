@@ -986,6 +986,10 @@ fn emit_json_str(
     if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }
 
+#[cfg(all(test, unix))]
+#[path = "../../../test_support/executable.rs"]
+mod executable;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -998,15 +1002,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn prebuilt_named_unmatched_device_fails_fast_and_auto_warns_when_simctl_missing() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = TempDir::new().unwrap();
         let app = dir.path().join("Demo.app");
         fs::create_dir_all(&app).unwrap();
         let simctl = dir.path().join("simctl");
         let inv_json = r#"{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-2","name":"iOS 26.2","version":"26.2","isAvailable":true,"supportedArchitectures":["x86_64","arm64"]}],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-2":[{"udid":"SIM-PREBUILT-1","name":"iPhone 17e","state":"Booted","isAvailable":true}]}}"#;
         fs::write(&simctl, format!("#!/bin/sh\nprintf '%s\\n' '{inv_json}'\n")).unwrap();
-        fs::set_permissions(&simctl, fs::Permissions::from_mode(0o755)).unwrap();
+        executable::make_executable(&simctl).unwrap();
 
         let missing_usbmux = dir
             .path()

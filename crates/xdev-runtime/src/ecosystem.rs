@@ -2807,6 +2807,8 @@ mod tests {
             )
         );
         let cc = shims.shim_dir.join("aarch64-apple-ios-cc");
+        crate::test_support::prepare_generated_shim(&swift.join("clang")).unwrap();
+        crate::test_support::prepare_generated_shim(&cc).unwrap();
         assert!(
             Command::new(&cc)
                 .env_clear()
@@ -2828,16 +2830,9 @@ mod tests {
             shims.path_env,
             format!("{}:{}", shims.shim_dir.display(), env.path)
         );
-        let mut cc_status = Command::new(&cc).env_clear().env("PATH", &bin).status();
-        for _ in 0..8 {
-            match cc_status {
-                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    cc_status = Command::new(&cc).env_clear().env("PATH", &bin).status();
-                }
-                _ => break,
-            }
-        }
+        crate::test_support::prepare_generated_shim(&bin.join("clang")).unwrap();
+        crate::test_support::prepare_generated_shim(&cc).unwrap();
+        let cc_status = Command::new(&cc).env_clear().env("PATH", &bin).status();
         assert!(!cc_status.unwrap().success());
     }
 
@@ -2919,8 +2914,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn simulator_shims_select_sim_sdk_root() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let sdk_bundle = dir.path().join("darwin.artifactbundle");
         let ios_sdk = sdk_bundle.join("iPhoneOS.sdk");
@@ -2966,11 +2959,7 @@ mod tests {
         assert!(x64_cc.contains("--target=x86_64-apple-ios-simulator"));
         assert!(x64_cc.contains(&sim_sdk.display().to_string()));
 
-        fs::set_permissions(
-            shims.shim_dir.join("xcrun"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        crate::test_support::prepare_generated_shim(&shims.shim_dir.join("xcrun")).unwrap();
         let out_sim = Command::new(shims.shim_dir.join("xcrun"))
             .args(["--sdk", "iphonesimulator", "--show-sdk-path"])
             .output()

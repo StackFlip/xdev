@@ -274,8 +274,6 @@ fn package_version(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -285,7 +283,7 @@ mod tests {
     fn write_compiler(path: &Path, body: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(path).unwrap();
     }
 
     /// `react-native` using the V1 engine at version [`VM`], with both kinds of compiler installed.

@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+#[path = "../../../test_support/executable.rs"]
+mod executable;
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -31,7 +35,7 @@ fn resolved_test_build_root(
 
 fn write_exec(path: &Path, body: &str) -> io::Result<()> {
     fs::write(path, body)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+    executable::make_executable(path)
 }
 
 fn isolated_debug(root: &Path) -> Command {

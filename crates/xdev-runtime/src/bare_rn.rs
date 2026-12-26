@@ -1663,7 +1663,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn standalone_bare_rn_reuses_codegen_until_a_spec_changes() {
-        use std::os::unix::fs::PermissionsExt as _;
         use xdev_core::cli::{Command, parse_command};
 
         let dir = TempDir::new().unwrap();
@@ -1685,7 +1684,7 @@ esac
 "#,
         )
         .unwrap();
-        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&node).unwrap();
         let args = ["run:ios".to_owned(), "--no-bundler".to_owned()];
         let Command::RunIos(opts) = parse_command(&args, &project).unwrap() else {
             panic!("expected run:ios");
