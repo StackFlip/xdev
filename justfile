@@ -2,6 +2,11 @@
 default:
     just --list
 
+# Run the local development CLI, e.g. just dev detect /path/to/app --json
+[positional-arguments]
+dev *args:
+    @cargo run --locked --offline --quiet --bin xdev -- "$@"
+
 # Check Rust workspace formatting, lints, docs, and tests offline
 rust-check:
     cargo fmt --check
