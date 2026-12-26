@@ -4344,10 +4344,22 @@ mod tests {
     #[test]
     fn run_checked_cmd_with_progress_streams_heartbeat_and_completion() {
         let dir = TempDir::new().unwrap();
-        let mut stderr = Vec::new();
+        let progress = dir.path().join("progress");
+        let mut stderr = fs::File::create(&progress).unwrap();
+        // Keep the child alive until it sees the first heartbeat. A fixed sleep
+        // can end before a busy host schedules the parent for its second poll.
+        let wait_for_heartbeat = r#"
+            attempts=0
+            while [ "$attempts" -lt 100 ]; do
+                if { read -r start && read -r beat; } < progress; then exit 0; fi
+                attempts=$((attempts + 1))
+                sleep 0.05
+            done
+            exit 1
+        "#;
         run_checked_cmd_with_progress(
             Path::new("/bin/sh"),
-            &["-c", "sleep 0.08"],
+            &["-c", wait_for_heartbeat],
             dir.path(),
             &[],
             Some("swift build (debug)"),
@@ -4355,7 +4367,7 @@ mod tests {
             &mut stderr,
         )
         .unwrap();
-        let out = String::from_utf8(stderr).unwrap();
+        let out = fs::read_to_string(progress).unwrap();
         assert!(out.contains("==> swift build (debug)..."), "{out}");
         assert!(out.contains("[swift build (debug)] still running"), "{out}");
         assert!(out.contains("[swift build (debug)] completed in"), "{out}");
