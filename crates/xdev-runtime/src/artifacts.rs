@@ -91,7 +91,7 @@ pub struct FetchedArtifactSet {
     pub react_core: (PathBuf, String),
     /// Extracted `ReactNativeDependencies.xcframework` directory and archive SHA-256.
     pub react_dependencies: (PathBuf, String),
-    /// Extracted `hermesvm.xcframework` directory and archive SHA-256.
+    /// Extracted `hermesvm.xcframework` or `hermes.xcframework` directory and archive SHA-256.
     pub hermes: (PathBuf, String),
 }
 
@@ -124,17 +124,18 @@ pub struct MavenArtifactSet {
     pub react_core: MavenArtifactSpec,
     /// `ReactNativeDependencies.xcframework`.
     pub react_dependencies: MavenArtifactSpec,
-    /// `hermesvm.xcframework`.
+    /// `hermesvm.xcframework` (Hermes V1) or `hermes.xcframework` (Hermes V0).
     pub hermes: MavenArtifactSpec,
 }
 
 /// Resolves the exact Hermes version shipped with the installed `react-native` package.
 ///
-/// Checks both RN 0.86+ `sdks/.hermesv1version` and `sdks/hermes-engine/version.properties`.
+/// Checks RN 0.86+ `sdks/.hermesv1version`, `sdks/hermes-engine/version.properties`, and
+/// RN <= 0.81 `sdks/.hermesversion` in that order.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if neither version file exists or contains a valid version string.
+/// Returns [`XdevError`] if none of the version files exist or contain a valid version string.
 pub fn resolve_hermes_version(rn_root: &Path) -> Result<String, XdevError> {
     let v1_path = rn_root.join("sdks").join(".hermesv1version");
     if v1_path.is_file() {
@@ -160,6 +161,15 @@ pub fn resolve_hermes_version(rn_root: &Path) -> Result<String, XdevError> {
         }
     }
 
+    let v0_path = rn_root.join("sdks").join(".hermesversion");
+    if v0_path.is_file() {
+        let raw = read_small_file(&v0_path)?;
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+
     Err(XdevError::new(
         ErrorCode::ProjectNotFound,
         format!(
@@ -167,6 +177,10 @@ pub fn resolve_hermes_version(rn_root: &Path) -> Result<String, XdevError> {
             rn_root.join("sdks").display()
         ),
     ))
+}
+
+fn is_legacy_hermes_v0_version(hermes_version: &str) -> bool {
+    hermes_version.starts_with("hermes-")
 }
 
 /// Resolves the Maven base URL, honoring a non-empty `override_url` if supplied.
@@ -204,6 +218,27 @@ pub fn maven_artifact_urls_with_base(
     let rn_base = format!(
         "{base}/com/facebook/react/react-native-artifacts/{rn_version}/react-native-artifacts-{rn_version}"
     );
+    let hermes = if is_legacy_hermes_v0_version(hermes_version) {
+        MavenArtifactSpec {
+            name: "hermes".to_owned(),
+            version: rn_version.to_owned(),
+            url: format!("{rn_base}-hermes-ios-{flavor}.tar.gz"),
+            framework_rel_path: PathBuf::from(
+                "destroot/Library/Frameworks/universal/hermes.xcframework",
+            ),
+        }
+    } else {
+        MavenArtifactSpec {
+            name: "hermes".to_owned(),
+            version: hermes_version.to_owned(),
+            url: format!(
+                "{base}/com/facebook/hermes/hermes-ios/{hermes_version}/hermes-ios-{hermes_version}-hermes-ios-{flavor}.tar.gz"
+            ),
+            framework_rel_path: PathBuf::from(
+                "destroot/Library/Frameworks/universal/hermesvm.xcframework",
+            ),
+        }
+    };
     MavenArtifactSet {
         react_core: MavenArtifactSpec {
             name: "react-native-core".to_owned(),
@@ -219,16 +254,7 @@ pub fn maven_artifact_urls_with_base(
                 "packages/react-native/third-party/ReactNativeDependencies.xcframework",
             ),
         },
-        hermes: MavenArtifactSpec {
-            name: "hermes".to_owned(),
-            version: hermes_version.to_owned(),
-            url: format!(
-                "{base}/com/facebook/hermes/hermes-ios/{hermes_version}/hermes-ios-{hermes_version}-hermes-ios-{flavor}.tar.gz"
-            ),
-            framework_rel_path: PathBuf::from(
-                "destroot/Library/Frameworks/universal/hermesvm.xcframework",
-            ),
-        },
+        hermes,
     }
 }
 
@@ -1848,7 +1874,7 @@ fn validate_symlink_target(
     Ok(())
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &b in bytes {
@@ -1936,9 +1962,19 @@ mod tests {
     }
 
     #[test]
-    fn resolves_hermes_version_from_v1_or_properties() {
+    fn resolves_hermes_version_from_v1_properties_or_v0() {
         let dir = TempDir::new().unwrap();
         fs::create_dir_all(dir.path().join("sdks/hermes-engine")).unwrap();
+        fs::write(
+            dir.path().join("sdks/.hermesversion"),
+            "hermes-2025-07-07-RNv0.81.0-abc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_hermes_version(dir.path()).unwrap(),
+            "hermes-2025-07-07-RNv0.81.0-abc"
+        );
+
         fs::write(
             dir.path().join("sdks/hermes-engine/version.properties"),
             "HERMES_VERSION_NAME=260318099.0.5\n",
@@ -1963,7 +1999,35 @@ mod tests {
                 .url
                 .ends_with("-reactnative-core-debug.tar.gz")
         );
+        assert!(
+            debug
+                .hermes
+                .url
+                .contains("/com/facebook/hermes/hermes-ios/260318099.0.5/")
+        );
         assert!(debug.hermes.url.ends_with("-hermes-ios-debug.tar.gz"));
+        assert_eq!(
+            debug.hermes.framework_rel_path,
+            PathBuf::from("destroot/Library/Frameworks/universal/hermesvm.xcframework")
+        );
+
+        let v0 = maven_artifact_urls(
+            "0.81.4",
+            "hermes-2025-07-07-RNv0.81.0-abc",
+            BuildConfiguration::Debug,
+        );
+        assert_eq!(v0.hermes.name, "hermes");
+        assert_eq!(v0.hermes.version, "0.81.4");
+        assert_eq!(
+            v0.hermes.url,
+            format!(
+                "{MAVEN_CENTRAL_BASE_URL}/com/facebook/react/react-native-artifacts/0.81.4/react-native-artifacts-0.81.4-hermes-ios-debug.tar.gz"
+            )
+        );
+        assert_eq!(
+            v0.hermes.framework_rel_path,
+            PathBuf::from("destroot/Library/Frameworks/universal/hermes.xcframework")
+        );
 
         let release = maven_artifact_urls("0.88.1", "260318099.0.5", BuildConfiguration::Release);
         assert!(

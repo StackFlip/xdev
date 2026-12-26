@@ -26,13 +26,15 @@ use xdev_core::simctl::{
 
 use crate::build_common::{
     UsbLaunchOutcome, emit_selected_simulator, emit_selected_usb, format_unmatched_device_error,
-    format_unmatched_device_simctl_failed_error, prepend_swift_path, probe_usb_devices_best_effort,
-    resolve_xtool_bundle_identifier, run_xtool_install, try_xtool_launch_quiet, validate_app_name,
+    format_unmatched_device_simctl_failed_error, install_with_retry, prepend_swift_path,
+    probe_usb_devices_best_effort, resolve_xtool_bundle_identifier, validate_app_name,
 };
 use crate::nitro_ui::{shell_single_quote, write_executable_shim};
 use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, find_executable_in_env, probe_toolchain};
+use crate::usb_launch::{UsbLaunchRequest, launch_usb_app_with_fallback};
 use crate::usbmux::{UsbDevice, retry_interrupted};
+use crate::xtool_install::XtoolInstallContext;
 
 /// Synthetic UDID prefix identifying a USB-attached device in shim `simctl list` output.
 pub const NITRO_USB_UDID_PREFIX: &str = "xdev-usb:";
@@ -174,6 +176,7 @@ fn resolve_shim_build_root(ctx: &NitroShimRunContext<'_>, clean_env: &EnvSnapsho
 enum PlutilFormat {
     Raw,
     Xml1,
+    Binary1,
     Json,
 }
 
@@ -181,6 +184,7 @@ impl PlutilFormat {
     fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "raw" => Ok(Self::Raw),
+            "binary1" => Ok(Self::Binary1),
             "xml1" => Ok(Self::Xml1),
             "json" => Ok(Self::Json),
             other => Err(format!("unsupported plutil format '{other}'")),
@@ -190,6 +194,7 @@ impl PlutilFormat {
 
 struct PlutilArgs {
     extract: Option<(String, PlutilFormat)>,
+    convert: Option<PlutilFormat>,
     output: Option<PathBuf>,
     lint: bool,
     plist_path: PathBuf,
@@ -197,13 +202,28 @@ struct PlutilArgs {
 
 fn parse_plutil_args(args: &[String]) -> Result<PlutilArgs, String> {
     let mut extract = None;
+    let mut convert = None;
     let mut output = None;
     let mut lint = false;
     let mut plist_path = None;
     let mut idx = 0usize;
 
     while let Some(tok) = args.get(idx) {
+        if matches!(tok.as_str(), "-extract" | "-lint" | "-convert")
+            && (lint || extract.is_some() || convert.is_some())
+        {
+            return Err("expected one plutil action".to_owned());
+        }
         match tok.as_str() {
+            "-convert" => {
+                let fmt =
+                    PlutilFormat::parse(args.get(idx + 1).ok_or("missing conversion format")?)?;
+                if fmt == PlutilFormat::Raw {
+                    return Err("raw requires -extract".to_owned());
+                }
+                convert = Some(fmt);
+                idx += 2;
+            }
             "-extract" => {
                 let key = args
                     .get(idx + 1)
@@ -215,6 +235,9 @@ fn parse_plutil_args(args: &[String]) -> Result<PlutilArgs, String> {
                 idx += 3;
             }
             "-o" => {
+                if output.is_some() {
+                    return Err("duplicate -o".to_owned());
+                }
                 let dst = args
                     .get(idx + 1)
                     .ok_or_else(|| "missing path for plutil -o".to_owned())?;
@@ -239,12 +262,31 @@ fn parse_plutil_args(args: &[String]) -> Result<PlutilArgs, String> {
     }
 
     let plist_path = plist_path.ok_or_else(|| "missing input plist path".to_owned())?;
+    if lint && output.is_some() {
+        return Err("unexpected -o with -lint".to_owned());
+    }
     Ok(PlutilArgs {
         extract,
+        convert,
         output,
         lint,
         plist_path,
     })
+}
+
+fn read_plutil_input(path: &Path) -> Result<plist::Value, String> {
+    const PLIST_BYTES_MAX: u64 = 16 * 1024 * 1024;
+    if !path.is_file() {
+        return Err("expected regular input file".to_owned());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(PLIST_BYTES_MAX + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > PLIST_BYTES_MAX {
+        return Err("plist exceeds size limit".to_owned());
+    }
+    plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())
 }
 
 fn run_plutil_shim(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
@@ -259,28 +301,32 @@ fn run_plutil_shim(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Wri
         drop(writeln!(stderr, "plutil: refusing symlink input plist"));
         return 1;
     }
-    let root = match plist::Value::from_file(&parsed.plist_path) {
+    let root = match read_plutil_input(&parsed.plist_path) {
         Ok(val) => val,
         Err(err) => {
             drop(writeln!(stderr, "plutil: failed reading plist: {err}"));
             return 1;
         }
     };
-    let Some((keypath, fmt)) = parsed.extract.as_ref() else {
-        if parsed.lint {
-            return 0;
-        }
-        drop(writeln!(stderr, "plutil: missing -extract or -lint action"));
-        return 1;
+    let mut output = parsed.output.as_deref();
+    let result = if let Some(fmt) = parsed.convert {
+        output = output.or(Some(&parsed.plist_path));
+        format_plist_value(&root, fmt)
+    } else if let Some((keypath, fmt)) = parsed.extract.as_ref() {
+        extract_plist_key(&root, keypath).and_then(|v| format_plist_value(v, *fmt))
+    } else if parsed.lint {
+        return 0;
+    } else {
+        Err("expected -extract, -convert or -lint".to_owned())
     };
-    let bytes = match extract_plist_key(&root, keypath).and_then(|v| format_plist_value(v, *fmt)) {
+    let bytes = match result {
         Ok(out) => out,
         Err(msg) => {
             drop(writeln!(stderr, "plutil: {msg}"));
             return 1;
         }
     };
-    write_plutil_output(parsed.output.as_deref(), &bytes, stdout, stderr)
+    write_plutil_output(output, &bytes, stdout, stderr)
 }
 
 fn extract_plist_key<'a>(
@@ -340,6 +386,13 @@ fn format_plist_value(value: &plist::Value, fmt: PlutilFormat) -> Result<Vec<u8>
             bytes.push(b'\n');
             Ok(bytes)
         }
+        PlutilFormat::Binary1 => {
+            let mut bytes = Vec::new();
+            value
+                .to_writer_binary(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            Ok(bytes)
+        }
         PlutilFormat::Xml1 => encode_xml_plist(value).map_err(|err| err.message().to_owned()),
     }
 }
@@ -356,7 +409,7 @@ fn write_plutil_output(
                 drop(writeln!(stderr, "plutil: refusing symlink output path"));
                 return 1;
             }
-            if let Err(err) = fs::write(path, bytes) {
+            if let Err(err) = xdev_core::overlay::StagedFile::write(path, bytes) {
                 drop(writeln!(stderr, "plutil: failed writing output: {err}"));
                 return 1;
             }
@@ -473,7 +526,7 @@ fn run_xcrun_simctl_shim(
     let rest = args.get(1..).unwrap_or_default();
     match subcmd.as_str() {
         "list" => run_simctl_list(args, ctx, clean_env, stdout, stderr),
-        "boot" => run_simctl_boot(rest, clean_env, stdout, stderr),
+        "boot" => run_simctl_boot(rest, ctx, clean_env, stdout, stderr),
         "bootstatus" => run_simctl_bootstatus(rest, clean_env, stdout, stderr),
         "install" => run_simctl_install(rest, ctx, clean_env, stdout, stderr),
         "get_app_container" => run_simctl_get_app_container(rest, ctx, clean_env, stdout, stderr),
@@ -804,6 +857,7 @@ fn has_available_iphone(stdout: &[u8]) -> bool {
 
 fn run_simctl_boot(
     rest: &[String],
+    ctx: &NitroShimRunContext<'_>,
     clean_env: &EnvSnapshot,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
@@ -814,13 +868,16 @@ fn run_simctl_boot(
     {
         return 0;
     }
-    let Ok(backend) = SimctlBackend::discover(HostPlatform::Linux, clean_env) else {
+    let Ok(mut backend) = SimctlBackend::discover(HostPlatform::Linux, clean_env) else {
         drop(writeln!(
             stderr,
             "xcrun simctl: no simulator driver available"
         ));
         return 1;
     };
+    if let Some(port) = ctx.shim_env.port {
+        backend.allow_host_port(port);
+    }
     let mut forwarded = Vec::with_capacity(rest.len() + 1);
     forwarded.push("boot".to_owned());
     forwarded.extend(rest.iter().cloned());
@@ -901,15 +958,15 @@ fn run_simctl_install(
             || clean_env.path.clone(),
             |swift| prepend_swift_path(swift, &clean_env.path),
         );
-        return match run_xtool_install(
-            xtool_bin,
-            Path::new(app_path),
-            &DeviceSelector::Named(real_udid.to_owned()),
-            &swift_path,
-        ) {
+        let build_root = resolve_shim_build_root(ctx, clean_env);
+        let install = XtoolInstallContext::new(xtool_bin, &swift_path, clean_env)
+            .with_build_root(&build_root)
+            .with_xtool_version(probe.xtool_version.as_deref());
+        let device = DeviceSelector::Named(real_udid.to_owned());
+        return match install_with_retry(&install, Path::new(app_path), &device) {
             Ok(()) => 0,
             Err(err) => {
-                drop(writeln!(stderr, "{}", err.message()));
+                drop(writeln!(stderr, "{err}"));
                 1
             }
         };
@@ -1287,19 +1344,25 @@ fn attempt_usb_xtool_launch(
     );
     let launch_bundle_id = resolve_xtool_bundle_identifier(xtool_bin, bundle_id, &swift_path);
     let arg_refs: Vec<&str> = launch_args.iter().map(String::as_str).collect();
-    match try_xtool_launch_quiet(
+    match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
         xtool_bin,
         &launch_bundle_id,
         &DeviceSelector::Named(real_udid.to_owned()),
         &swift_path,
         &arg_refs,
-    ) {
+        clean_env,
+    )) {
         UsbLaunchOutcome::Launched => {
             format!("[xdev] launched {launch_bundle_id} on USB device {real_udid}.\n")
         }
         UsbLaunchOutcome::UnavailableExpected => {
             format!(
                 "[xdev] note: automatic USB launch unavailable for {real_udid}; open the app on your device.\n"
+            )
+        }
+        UsbLaunchOutcome::UnavailableWithGuidance(guidance) => {
+            format!(
+                "[xdev] note: automatic USB launch unavailable for {real_udid}; open the app on your device.\n[xdev] hint: {guidance}\n"
             )
         }
         UsbLaunchOutcome::FailedUnexpected(detail) => {
@@ -1659,10 +1722,7 @@ mod tests {
     fn write_exec(path: &Path, body: &str) {
         fs::write(path, body).unwrap();
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        crate::test_support::make_executable(path).unwrap();
     }
 
     struct FailPipe;
@@ -1721,6 +1781,44 @@ mod tests {
             .to_file_binary(&bin_plist)
             .unwrap();
         (xml_plist, bin_plist)
+    }
+
+    #[test]
+    fn plutil_converts_and_rejects_invalid_actions_without_damaging_input() {
+        let dir = TempDir::new().unwrap();
+        let (input, output) = write_sample_plists(dir.path());
+        let original = fs::read(&input).unwrap();
+        let run = |args: &[&str]| {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+            args.push(input.display().to_string());
+            let code = run_plutil_shim(&args, &mut stdout, &mut stderr);
+            (code, stdout, stderr)
+        };
+        for bad in [
+            &["-convert", "invalid"][..],
+            &["-lint", "-convert", "json"],
+            &["-convert", "raw"],
+        ] {
+            assert_eq!(run(bad).0, 1);
+            assert_eq!(fs::read(&input).unwrap(), original);
+        }
+        assert_eq!(run(&["-lint"]).0, 0);
+        let (code, stdout, stderr) = run(&["-convert", "json", "-o", "-"]);
+        assert_eq!(code, 0, "{stderr:?}");
+        assert!(serde_json::from_slice::<serde_json::Value>(&stdout).is_ok());
+        assert_eq!(
+            run(&["-convert", "xml1", "-o", output.to_str().unwrap()]).0,
+            0
+        );
+        assert!(fs::read(output).unwrap().starts_with(b"<?xml"));
+        assert_eq!(run(&["-convert", "binary1"]).0, 0);
+        assert!(fs::read(&input).unwrap().starts_with(b"bplist"));
+        fs::write(&input, b"garbage").unwrap();
+        assert_eq!(run(&["-lint"]).0, 1);
+        assert_eq!(run(&["-convert", "xml1"]).0, 1);
+        assert_eq!(fs::read(input).unwrap(), b"garbage");
     }
 
     #[test]
@@ -2092,6 +2190,47 @@ mod tests {
             ..NitroShimEnv::default()
         };
         (build_root, calls, env, shim_env)
+    }
+
+    #[test]
+    fn simctl_usb_install_failure_reports_the_fix_and_log() {
+        let dir = TempDir::new().unwrap();
+        let (build_root, _, env, shim_env) = simctl_exec_fixture(dir.path());
+        write_exec(
+            &dir.path().join("bin/xtool"),
+            "#!/bin/sh\nif [ \"$1\" = install ]; then echo 'Error: Not logged in' >&2; exit 1; fi\necho 'xtool 1.26.0'\n",
+        );
+        let ctx = NitroShimRunContext {
+            cwd: dir.path(),
+            env: &env,
+            shim_env: &shim_env,
+            xdev_exe: None,
+        };
+        let mut err = Vec::new();
+        let inst = str_args(&["simctl", "install", "xdev-usb:USB-1", "/tmp/Fake.app"]);
+        assert_eq!(
+            run_nitro_shim("xcrun", &inst, &ctx, &mut Vec::new(), &mut err),
+            1
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("`xtoolbox xtool auth login`"), "{err}");
+        assert!(build_root.join("logs/xtool-install.log").is_file());
+    }
+
+    #[test]
+    fn usb_launch_restriction_note_explains_the_fix() {
+        let dir = TempDir::new().unwrap();
+        let (_, _, env, _) = simctl_exec_fixture(dir.path());
+        write_exec(
+            &dir.path().join("bin/xtool"),
+            "#!/bin/sh\necho 'xtool 1.26.0'\n",
+        );
+        let msg = attempt_usb_xtool_launch(&env, "USB-1", "dev.nitro.app", &[]);
+        assert!(msg.contains("open the app on your device"), "{msg}");
+        assert!(
+            msg.contains("[xdev] hint: could not connect to `usbmuxd`"),
+            "{msg}"
+        );
     }
 
     #[test]

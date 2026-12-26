@@ -15,6 +15,7 @@ use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
 
 use crate::ecosystem::probe_ecosystem_tools;
+use crate::xtool_advisory::find_xtool_advisory;
 
 /// Routes subprocess stdout onto parent `stderr` (like `cargo` does) so `xdev`'s `stdout` stays
 /// strictly reserved for final structured output (and valid JSON under `--json`).
@@ -32,6 +33,9 @@ pub(crate) fn child_stderr_stdio() -> Stdio {
 
 /// Minimum recommended `xtool` version (fixes Apple GSA 503 sign-in regressions).
 pub const MIN_XTOOL_VERSION: (u64, u64, u64) = (1, 24, 0);
+
+/// Exclusive upper major version bound (`xtool` 2.x changes CLI subcommands).
+pub const MAX_EXCLUSIVE_XTOOL_MAJOR: u64 = 2;
 
 /// Default Linux `usbmuxd` UNIX domain socket path.
 pub const DEFAULT_USBMUXD_SOCKET: &str = "/var/run/usbmuxd";
@@ -61,6 +65,8 @@ pub struct EnvSnapshot {
     pub xtoolbox_cache_dir: Option<PathBuf>,
     /// Optional explicit `XTOOLBOX_SIMCTL` binary path injected by `xtoolbox xdev`.
     pub xtoolbox_simctl: Option<PathBuf>,
+    /// Optional `XSIM_ALLOW_HOST_PORTS` list of host ports that simulators may reach.
+    pub xsim_allow_host_ports: Option<String>,
     /// Optional `XDG_DATA_HOME` override.
     pub xdg_data_home: Option<PathBuf>,
     /// Optional `XDG_CACHE_HOME` override.
@@ -746,7 +752,8 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
         env,
     )
     .or_else(|| find_in_dirs(&search_dirs, "xtool"));
-    let (xtool_version, xtool_meets_floor) = inspect_xtool(xtool_bin.as_deref(), host, &mut issues);
+    let (xtool_version, xtool_meets_floor) =
+        inspect_xtool(xtool_bin.as_deref(), host, env, &mut issues);
 
     let simctl_bin = resolve_managed_binary(
         env.xtoolbox_simctl.as_deref(),
@@ -852,7 +859,7 @@ fn managed_swift_driver(proxy: &Path) -> Option<PathBuf> {
     (driver.is_absolute() && executable(&driver)).then_some(driver)
 }
 
-/// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0` floor.
+/// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0, < 2.0` range.
 #[must_use]
 pub fn parse_and_check_xtool_version(raw: &str) -> (Option<String>, bool) {
     let token = raw
@@ -866,7 +873,8 @@ pub fn parse_and_check_xtool_version(raw: &str) -> (Option<String>, bool) {
         MIN_XTOOL_VERSION.1,
         MIN_XTOOL_VERSION.2,
     );
-    let ok = Version::parse(ver_str).is_ok_and(|ver| ver >= floor);
+    let ok = Version::parse(ver_str)
+        .is_ok_and(|ver| ver >= floor && ver.major < MAX_EXCLUSIVE_XTOOL_MAJOR);
     (Some(ver_str.to_owned()), ok)
 }
 
@@ -1090,6 +1098,7 @@ fn inspect_swift_toolchain(
 fn inspect_xtool(
     xtool_bin: Option<&Path>,
     host: HostPlatform,
+    env: &EnvSnapshot,
     issues: &mut Vec<String>,
 ) -> (Option<String>, bool) {
     let Some(bin) = xtool_bin else {
@@ -1103,11 +1112,28 @@ fn inspect_xtool(
         return (None, false);
     };
     let (ver, ok) = parse_and_check_xtool_version(&line);
+    if let Some(version) = ver.as_deref()
+        && let Some(advisory) = find_xtool_advisory(env, version)
+    {
+        issues.push(advisory.message(version));
+    }
     if !ok {
-        issues.push(format!(
-            "xtool version '{}' is below recommended floor 1.24.0 (needed for Apple GSA sign-in fixes)",
-            ver.as_deref().unwrap_or("unknown")
-        ));
+        let is_unsupported_major = ver
+            .as_deref()
+            .and_then(|s| Version::parse(s).ok())
+            .is_some_and(|v| v.major >= MAX_EXCLUSIVE_XTOOL_MAJOR);
+        if is_unsupported_major {
+            issues.push(format!(
+                "xtool 2.x ('{}') is not yet supported by xdev (CLI changed); \
+                 install xtool 1.x via 'xtoolbox install xtool --upstream' or 'xtoolbox rollback xtool'",
+                ver.as_deref().unwrap_or("unknown")
+            ));
+        } else {
+            issues.push(format!(
+                "xtool version '{}' is below recommended floor 1.24.0 (needed for Apple GSA sign-in fixes)",
+                ver.as_deref().unwrap_or("unknown")
+            ));
+        }
     }
     (ver, ok)
 }
@@ -1263,12 +1289,20 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
             (Some("1.24.0".to_owned()), true)
         );
         assert_eq!(
-            parse_and_check_xtool_version("xtool 1.25.2"),
-            (Some("1.25.2".to_owned()), true)
+            parse_and_check_xtool_version("xtool 1.26.0"),
+            (Some("1.26.0".to_owned()), true)
         );
         assert_eq!(
-            parse_and_check_xtool_version("xtool 1.21.0"),
-            (Some("1.21.0".to_owned()), false)
+            parse_and_check_xtool_version("xtool 1.23.9"),
+            (Some("1.23.9".to_owned()), false)
+        );
+        assert_eq!(
+            parse_and_check_xtool_version("xtool 2.0.0-beta.5"),
+            (Some("2.0.0-beta.5".to_owned()), false)
+        );
+        assert_eq!(
+            parse_and_check_xtool_version("xtool 2.0.0"),
+            (Some("2.0.0".to_owned()), false)
         );
         assert_eq!(parse_and_check_xtool_version("unknown"), (None, false));
     }
@@ -1513,6 +1547,34 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
     }
 
     #[cfg(unix)]
+    #[test]
+    fn probe_reports_published_advisory_for_the_installed_xtool() {
+        let dir = TempDir::new().unwrap();
+        let xtool = dir.path().join("xtool");
+        fs::write(&xtool, "#!/bin/sh\necho 'xtool 1.24.0'\n").unwrap();
+        crate::test_support::make_executable(&xtool).unwrap();
+        fs::write(
+            dir.path().join("manifest.json"),
+            r#"{"advisories":[{"component":"xtool","known_bad":"<1.26.0","min_known_good":"1.26.0","reason":"known Apple sign-in failure"}]}"#,
+        )
+        .unwrap();
+        let env = EnvSnapshot {
+            xtoolbox_xtool: Some(xtool),
+            xtoolbox_cache_dir: Some(dir.path().to_path_buf()),
+            ..EnvSnapshot::default()
+        };
+        let probe = probe_toolchain(HostPlatform::Linux, &env);
+        assert!(probe.xtool_meets_floor);
+        assert!(
+            probe
+                .issues
+                .iter()
+                .any(|issue| issue.contains("fixed in 1.26.0")),
+            "{:?}",
+            probe.issues
+        );
+    }
+
     #[test]
     fn probe_rejects_excess_output_and_non_executable_files() {
         use std::os::unix::fs::PermissionsExt as _;

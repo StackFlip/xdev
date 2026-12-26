@@ -1,0 +1,530 @@
+//! Automatic USB app launch: natively on iOS 17 and newer, through `xtool launch` before that.
+
+use std::path::Path;
+use std::time::Duration;
+
+use idevice::IdeviceError;
+use xdev_core::model::DeviceSelector;
+
+use crate::build_common::{UsbLaunchOutcome, try_xtool_launch_quiet};
+use crate::dvt_launch::{DvtLaunchError, DvtLauncher, DvtTarget, launch_over_dvt};
+use crate::toolchain::{EnvSnapshot, resolve_usbmuxd_socket};
+use crate::usbmux::list_usb_devices;
+use crate::xtool_install::redact_xtool_output;
+
+const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
+const SUMMARY_CHARS_MAX: usize = 200;
+
+const DEVICE_HINT: &str = "to launch automatically, connect exactly one device over USB or choose one with `--device <udid>`";
+const USBMUXD_HINT: &str =
+    "could not connect to `usbmuxd`; make sure its service is running, then try again";
+const CONNECTION_HINT: &str =
+    "the connection to the device was lost; reconnect it over USB, unlock it, then try again";
+const TIMEOUT_HINT: &str =
+    "the device did not respond in time; unlock it, reconnect it over USB, then try again";
+const LOCKED_HINT: &str = "unlock the device, then try again";
+const DEVELOPER_MODE_HINT: &str =
+    "turn on Developer Mode in Settings > Privacy & Security on the device, then try again";
+const PAIRING_HINT: &str =
+    "unlock the device and tap Trust to pair it with this computer, then try again";
+const TRUST_HINT: &str = "trust the developer in Settings > General > VPN & Device Management on the device, then try again";
+const DISK_IMAGE_HINT: &str = "the Developer Disk Image is not mounted on the device; unlock the device, mount the image (connecting the device to Xcode on a Mac does this), then try again";
+const TUNNEL_HINT: &str =
+    "launching automatically on iOS 17 needs iOS 17.4 or newer; update the device, then try again";
+
+/// App and device to launch, with the tools to do it with.
+pub(crate) struct UsbLaunchRequest<'a> {
+    xtool_bin: &'a Path,
+    bundle_identifier: &'a str,
+    device: &'a DeviceSelector,
+    swift_path: &'a str,
+    launch_args: &'a [&'a str],
+    env: &'a EnvSnapshot,
+    launcher: &'a DvtLauncher<'a>,
+    timeout: Duration,
+}
+
+impl<'a> UsbLaunchRequest<'a> {
+    pub(crate) const fn new(
+        xtool_bin: &'a Path,
+        bundle_identifier: &'a str,
+        device: &'a DeviceSelector,
+        swift_path: &'a str,
+        launch_args: &'a [&'a str],
+        env: &'a EnvSnapshot,
+    ) -> Self {
+        Self {
+            xtool_bin,
+            bundle_identifier,
+            device,
+            swift_path,
+            launch_args,
+            env,
+            launcher: &launch_over_dvt,
+            timeout: LAUNCH_TIMEOUT,
+        }
+    }
+}
+
+/// Launches an installed app natively, or with `xtool` on devices older than iOS 17.
+pub(crate) fn launch_usb_app_with_fallback(req: &UsbLaunchRequest<'_>) -> UsbLaunchOutcome {
+    if *req.device == DeviceSelector::GenericBuildOnly {
+        return UsbLaunchOutcome::Launched;
+    }
+    let Some(udid) = resolve_usb_launch_udid(req.device, req.env) else {
+        return UsbLaunchOutcome::UnavailableWithGuidance(DEVICE_HINT.to_owned());
+    };
+    let target = DvtTarget {
+        usbmuxd_socket: &resolve_usbmuxd_socket(req.env),
+        udid: &udid,
+        bundle_identifier: req.bundle_identifier,
+        launch_args: req.launch_args,
+        timeout: req.timeout,
+    };
+    match (req.launcher)(&target) {
+        Ok(()) => UsbLaunchOutcome::Launched,
+        Err(DvtLaunchError::LegacyDevice) => try_xtool_launch_quiet(
+            req.xtool_bin,
+            req.bundle_identifier,
+            req.device,
+            req.swift_path,
+            req.launch_args,
+        ),
+        Err(err) => explain_failure(&err, req.bundle_identifier),
+    }
+}
+
+/// Turns a failed native launch into the fix for it, or its redacted reason when none is known.
+fn explain_failure(err: &DvtLaunchError, bundle_identifier: &str) -> UsbLaunchOutcome {
+    use IdeviceError::{
+        DeveloperModeNotEnabled, DeviceLocked, DeviceNotFound, ImageNotMounted, InternalError,
+        InvalidHostID, ServiceNotFound, Socket, Timeout, UnexpectedResponse, UnknownErrorType,
+    };
+    let hint = match err {
+        DvtLaunchError::TunnelUnsupported => TUNNEL_HINT,
+        DvtLaunchError::UsbmuxdUnreachable => USBMUXD_HINT,
+        DvtLaunchError::Device(Timeout) => TIMEOUT_HINT,
+        DvtLaunchError::Device(DeviceLocked) => LOCKED_HINT,
+        DvtLaunchError::Device(DeveloperModeNotEnabled) => DEVELOPER_MODE_HINT,
+        DvtLaunchError::Device(InvalidHostID) => PAIRING_HINT,
+        DvtLaunchError::Device(ImageNotMounted | ServiceNotFound) => DISK_IMAGE_HINT,
+        DvtLaunchError::Device(DeviceNotFound | Socket(_)) => CONNECTION_HINT,
+        DvtLaunchError::Rejected(text)
+        | DvtLaunchError::Device(
+            UnknownErrorType(text) | InternalError(text) | UnexpectedResponse(text),
+        ) => return explain_device_text(text, bundle_identifier),
+        DvtLaunchError::Device(other) => {
+            return explain_device_text(&other.to_string(), bundle_identifier);
+        }
+        DvtLaunchError::LegacyDevice => return UsbLaunchOutcome::UnavailableExpected,
+    };
+    UsbLaunchOutcome::UnavailableWithGuidance(hint.to_owned())
+}
+
+fn explain_device_text(text: &str, bundle_identifier: &str) -> UsbLaunchOutcome {
+    const APP_MISSING: &[&str] = &["notinstalled", "unknowntofrontboard"];
+    const FIXES: &[(&[&str], &str)] = &[
+        (
+            &[
+                "passwordprotected",
+                "couldnotbeunlocked",
+                "devicelocked",
+                "deviceislocked",
+            ],
+            LOCKED_HINT,
+        ),
+        (&["developermode"], DEVELOPER_MODE_HINT),
+        (
+            &[
+                "pairingdialogresponsepending",
+                "userdeniedpairing",
+                "invalidhostid",
+                "notpaired",
+            ],
+            PAIRING_HINT,
+        ),
+        (&["explicitlytrusted"], TRUST_HINT),
+        (&["invalidservice", "notmounted"], DISK_IMAGE_HINT),
+    ];
+    // The app's own name must not pass for a cause.
+    let letters: String = text
+        .replace(bundle_identifier, " ")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let mentions = |markers: &[&str]| markers.iter().any(|marker| letters.contains(marker));
+    if mentions(APP_MISSING) {
+        return UsbLaunchOutcome::UnavailableExpected;
+    }
+    let guidance = FIXES
+        .iter()
+        .find(|(markers, _)| mentions(markers))
+        .map_or_else(
+            || format!("the device could not launch the app: {}", summarize(text)),
+            |(_, hint)| (*hint).to_owned(),
+        );
+    UsbLaunchOutcome::UnavailableWithGuidance(guidance)
+}
+
+/// Returns the first line of `text` without secrets or control characters.
+fn summarize(text: &str) -> String {
+    redact_xtool_output(text)
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("no reason given")
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(SUMMARY_CHARS_MAX)
+        .collect()
+}
+
+/// Returns the UDID to launch on: the named device, or the only device attached over USB.
+///
+/// Returns `None` when no device, or more than one, could be meant.
+#[must_use]
+pub fn resolve_usb_launch_udid(device: &DeviceSelector, env: &EnvSnapshot) -> Option<String> {
+    match device {
+        DeviceSelector::Named(udid) => Some(udid.clone()),
+        DeviceSelector::GenericBuildOnly => None,
+        DeviceSelector::Auto | DeviceSelector::Ask => {
+            let mut attached = list_usb_devices(&resolve_usbmuxd_socket(env))
+                .ok()?
+                .into_iter()
+                .filter(|found| found.connection_type.eq_ignore_ascii_case("USB"));
+            let only = attached.next()?;
+            attached.next().is_none().then_some(only.udid)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::mock_usbmuxd::{MockDevice, env_with_ios16_device, serve_usbmuxd};
+
+    fn write_exec(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+        crate::test_support::make_executable(path).unwrap();
+    }
+
+    fn attached(udid: &'static str, medium: &'static str) -> MockDevice {
+        MockDevice {
+            udid,
+            medium,
+            version: "18.5",
+        }
+    }
+
+    #[test]
+    fn resolves_named_device_or_the_only_usb_device() {
+        let dir = TempDir::new().unwrap();
+        let env_for = |socket: &Path| EnvSnapshot {
+            usbmuxd_socket_address: Some(socket.to_string_lossy().into_owned()),
+            ..EnvSnapshot::default()
+        };
+        let absent = env_for(&dir.path().join("absent.sock"));
+        let named = DeviceSelector::Named("UDID-1".to_owned());
+        assert_eq!(
+            resolve_usb_launch_udid(&named, &absent).as_deref(),
+            Some("UDID-1")
+        );
+        assert_eq!(
+            resolve_usb_launch_udid(&DeviceSelector::Auto, &absent),
+            None
+        );
+
+        let cases = [
+            (&[][..], None),
+            (
+                &[attached("USB-A", "USB"), attached("WIFI-B", "Network")],
+                Some("USB-A"),
+            ),
+            (&[attached("USB-A", "USB"), attached("USB-B", "USB")], None),
+        ];
+        for (index, (devices, expected)) in cases.into_iter().enumerate() {
+            let socket = dir.path().join(format!("{index}.sock"));
+            serve_usbmuxd(&socket, devices);
+            let found = resolve_usb_launch_udid(&DeviceSelector::Ask, &env_for(&socket));
+            assert_eq!(found.as_deref(), expected);
+        }
+    }
+
+    const URL_ARGS: &[&str] = &["--initialUrl", "http://192.168.1.2:8081"];
+
+    /// Mock `xtool` in a temporary directory; it logs one call per line.
+    struct Fixture {
+        env: EnvSnapshot,
+        dir: TempDir,
+        device: DeviceSelector,
+        bundle_identifier: String,
+        timeout: Duration,
+    }
+
+    impl Fixture {
+        fn new(xtool_body: &str) -> Self {
+            let dir = TempDir::new().unwrap();
+            write_exec(
+                &dir.path().join("xtool"),
+                &format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{xtool_body}\n",
+                    dir.path().join("xtool.log").display()
+                ),
+            );
+            Self {
+                env: EnvSnapshot {
+                    usbmuxd_socket_address: Some(
+                        dir.path().join("mux.sock").to_string_lossy().into_owned(),
+                    ),
+                    ..EnvSnapshot::default()
+                },
+                dir,
+                device: DeviceSelector::Named("00008132-000A".to_owned()),
+                bundle_identifier: "XTL-T.com.example.Demo".to_owned(),
+                timeout: LAUNCH_TIMEOUT,
+            }
+        }
+
+        fn launch_with(
+            &self,
+            launch_args: &[&str],
+            launcher: &DvtLauncher<'_>,
+        ) -> UsbLaunchOutcome {
+            let xtool = self.dir.path().join("xtool");
+            launch_usb_app_with_fallback(&UsbLaunchRequest {
+                launcher,
+                timeout: self.timeout,
+                ..UsbLaunchRequest::new(
+                    &xtool,
+                    &self.bundle_identifier,
+                    &self.device,
+                    "/usr/bin:/bin",
+                    launch_args,
+                    &self.env,
+                )
+            })
+        }
+
+        fn xtool_calls(&self) -> Vec<String> {
+            fs::read_to_string(self.dir.path().join("xtool.log"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn launches_over_dvt_without_running_xtool() {
+        let fixture = Fixture::new("exit 0");
+        let socket = fixture.dir.path().join("mux.sock");
+        let outcome = fixture.launch_with(URL_ARGS, &|target| {
+            assert_eq!(target.usbmuxd_socket, socket);
+            assert_eq!(target.udid, "00008132-000A");
+            assert_eq!(target.bundle_identifier, "XTL-T.com.example.Demo");
+            assert_eq!(target.launch_args, URL_ARGS);
+            Ok(())
+        });
+        assert_eq!(outcome, UsbLaunchOutcome::Launched);
+        assert_eq!(fixture.xtool_calls(), [""; 0]);
+    }
+
+    #[test]
+    fn build_only_needs_no_launch_and_an_ambiguous_target_asks_for_a_device() {
+        let mut fixture = Fixture::new("exit 0");
+        let unused = |_: &DvtTarget<'_>| panic!("nothing to launch");
+        fixture.device = DeviceSelector::GenericBuildOnly;
+        assert_eq!(
+            fixture.launch_with(&[], &unused),
+            UsbLaunchOutcome::Launched
+        );
+
+        fixture.device = DeviceSelector::Auto;
+        let socket = fixture.dir.path().join("mux.sock");
+        serve_usbmuxd(
+            &socket,
+            &[attached("USB-A", "USB"), attached("USB-B", "USB")],
+        );
+        let outcome = fixture.launch_with(&[], &unused);
+        let UsbLaunchOutcome::UnavailableWithGuidance(text) = outcome else {
+            panic!("expected guidance, got {outcome:?}");
+        };
+        assert!(text.contains("`--device <udid>`"), "{text}");
+        assert_eq!(fixture.xtool_calls(), [""; 0]);
+    }
+
+    #[test]
+    fn devices_older_than_ios_17_launch_through_xtool() {
+        let mut fixture = Fixture::new("exit 0");
+        fixture.env = env_with_ios16_device(fixture.dir.path(), "00008132-000A");
+        for device in [fixture.device.clone(), DeviceSelector::Auto] {
+            fixture.device = device;
+            let outcome = fixture.launch_with(URL_ARGS, &launch_over_dvt);
+            assert_eq!(outcome, UsbLaunchOutcome::Launched);
+        }
+        let launch = "XTL-T.com.example.Demo --initialUrl http://192.168.1.2:8081";
+        assert_eq!(
+            fixture.xtool_calls(),
+            [
+                format!("launch --udid 00008132-000A -- {launch}"),
+                format!("launch -- {launch}")
+            ]
+        );
+    }
+
+    fn guidance(outcome: UsbLaunchOutcome) -> String {
+        match outcome {
+            UsbLaunchOutcome::UnavailableWithGuidance(text) => {
+                let lower = text.to_ascii_lowercase();
+                assert!(!lower.contains("python"), "{text}");
+                assert!(!lower.contains("pymobiledevice"), "{text}");
+                assert_eq!(text.lines().count(), 1, "{text}");
+                text
+            }
+            other => panic!("expected guidance, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stops_waiting_for_a_device_that_never_answers() {
+        let mut fixture = Fixture::new("exit 0");
+        fixture.timeout = Duration::from_millis(100);
+        let socket = fixture.dir.path().join("mux.sock");
+        let _silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let started = std::time::Instant::now();
+        let text = guidance(fixture.launch_with(&[], &launch_over_dvt));
+        assert!(text.contains("did not respond in time"), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(fixture.xtool_calls(), [""; 0]);
+    }
+
+    #[test]
+    fn explains_how_to_reach_the_device() {
+        let fixture = Fixture::new("exit 0");
+        let absent = guidance(fixture.launch_with(&[], &launch_over_dvt));
+        assert!(absent.contains("`usbmuxd`"), "{absent}");
+
+        let socket = fixture.dir.path().join("mux.sock");
+        serve_usbmuxd(
+            &socket,
+            &[attached("OTHER", "USB"), attached("00008132000A", "USB")],
+        );
+        let unpaired = guidance(fixture.launch_with(&[], &launch_over_dvt));
+        assert!(unpaired.contains("tap Trust"), "{unpaired}");
+
+        let mut detached = fixture;
+        detached.device = DeviceSelector::Named("GONE".to_owned());
+        let text = guidance(detached.launch_with(&[], &launch_over_dvt));
+        assert!(text.contains("reconnect"), "{text}");
+        assert_eq!(detached.xtool_calls(), [""; 0]);
+    }
+
+    #[test]
+    fn explains_how_to_fix_each_launch_failure() {
+        use DvtLaunchError::{Device, Rejected, TunnelUnsupported};
+        let unknown = |kind: &str| Device(IdeviceError::UnknownErrorType(kind.to_owned()));
+        let refused = |text: &str| Rejected(text.to_owned());
+        let cases = [
+            (unknown("PasswordProtected"), "unlock the device"),
+            (Device(IdeviceError::DeviceLocked), "unlock the device"),
+            (
+                refused(
+                    "Unable to launch the app because the device was not, or could not be, unlocked.",
+                ),
+                "unlock the device",
+            ),
+            (
+                Device(IdeviceError::DeveloperModeNotEnabled),
+                "Settings > Privacy & Security",
+            ),
+            (Device(IdeviceError::InvalidHostID), "tap Trust"),
+            (unknown("PairingDialogResponsePending"), "tap Trust"),
+            (unknown("UserDeniedPairing"), "tap Trust"),
+            (unknown("InvalidService"), "Developer Disk Image"),
+            (
+                Device(IdeviceError::ServiceNotFound),
+                "Developer Disk Image",
+            ),
+            (
+                Device(IdeviceError::ImageNotMounted),
+                "Developer Disk Image",
+            ),
+            (
+                refused("its profile has not been explicitly trusted by the user"),
+                "VPN & Device Management",
+            ),
+            (TunnelUnsupported, "iOS 17.4"),
+            (Device(IdeviceError::Timeout), "did not respond in time"),
+            (
+                refused("The app needs a newer iOS version.\nsecond line"),
+                "The app needs a newer iOS version.",
+            ),
+        ];
+        let fixture = Fixture::new("exit 0");
+        for (err, expected) in cases {
+            let label = format!("{err:?}");
+            let err = std::cell::Cell::new(Some(err));
+            let text = guidance(fixture.launch_with(&[], &|_| Err(err.take().unwrap())));
+            assert!(text.contains(expected), "{label} -> {text}");
+        }
+        assert_eq!(fixture.xtool_calls(), [""; 0]);
+    }
+
+    #[test]
+    fn a_missing_app_needs_no_further_guidance() {
+        let fixture = Fixture::new("exit 0");
+        for text in [
+            "Application XTL-T.com.example.Demo is unknown to FrontBoard.",
+            "The app is not installed",
+        ] {
+            let outcome =
+                fixture.launch_with(&[], &|_| Err(DvtLaunchError::Rejected(text.to_owned())));
+            assert_eq!(outcome, UsbLaunchOutcome::UnavailableExpected, "{text}");
+        }
+    }
+
+    #[test]
+    fn unrecognized_failures_are_short_and_never_repeat_secrets() {
+        let fixture = Fixture::new("exit 0");
+        let key = "MIIEpAIBAAKCAQEAtMockKeyMaterialMockKeyMaterial0123456789";
+        for (text, secret) in [
+            ("token=hunter2".to_owned(), "hunter2"),
+            (format!("bad record HostPrivateKey {key}"), key),
+            (
+                format!("-----BEGIN RSA PRIVATE KEY-----\n{key}\nshortTail=="),
+                "shortTail",
+            ),
+            (format!("{}tail", "word \u{1b}[31m".repeat(80)), "tail"),
+        ] {
+            for err in [
+                DvtLaunchError::Rejected(text.clone()),
+                IdeviceError::InternalError(text.clone()).into(),
+                IdeviceError::UnexpectedResponse(text).into(),
+            ] {
+                let err = std::cell::Cell::new(Some(err));
+                let shown = guidance(fixture.launch_with(&[], &|_| Err(err.take().unwrap())));
+                assert!(!shown.contains(secret), "{shown}");
+                assert!(!shown.contains(key), "{shown}");
+                assert!(!shown.contains(char::is_control), "{shown}");
+                assert!(shown.chars().count() < 260, "{shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_app_name_is_not_mistaken_for_a_cause() {
+        let mut fixture = Fixture::new("exit 0");
+        fixture.bundle_identifier = "com.example.DeveloperMode".to_owned();
+        let text = guidance(fixture.launch_with(&[], &|target| {
+            let reason = format!("{} crashed", target.bundle_identifier);
+            Err(DvtLaunchError::Rejected(reason))
+        }));
+        assert!(!text.contains("Privacy & Security"), "{text}");
+    }
+}

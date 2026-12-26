@@ -93,8 +93,11 @@ pub enum BuildConfiguration {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum DeviceSelector {
-    /// Automatically pick a connected device (or prompt when interactive).
+    /// Pick a simulator, or else a connected device, without asking.
     Auto,
+    /// `--device` without a value: let the user choose, or act as [`Self::Auto`] when nobody can
+    /// answer.
+    Ask,
     /// Build without targeting a concrete device (`--device generic`).
     GenericBuildOnly,
     /// Target a named or UDID-identified device or simulator.
@@ -275,6 +278,9 @@ pub struct RunIosOptions {
     /// Optional target simulator CPU architecture (`--arch`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sim_arch: Option<crate::simctl::SimArch>,
+    /// Build without first checking Apple sign-in through `xtool` (`--skip-preflight`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_preflight: bool,
     /// Output format (`Human` or `Json`).
     pub output_format: OutputFormat,
 }

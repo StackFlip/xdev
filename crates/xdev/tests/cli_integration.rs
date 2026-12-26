@@ -1320,6 +1320,14 @@ fn darwin_tool_cli_adapt_sdk_swift_rejects_bad_args() {
     );
 }
 
+// macOS can expose the temporary directory through /var while the CLI
+// sees /private/var as its working directory. Resolve only the fixture
+// parent so intentional redirects inside each test remain visible.
+#[cfg(test)]
+fn native_cache_root(dir: &TempDir) -> std::path::PathBuf {
+    dir.path().canonicalize().unwrap()
+}
+
 #[cfg(test)]
 fn native_entry(build: &std::path::Path, digit: char, age: u64) -> std::path::PathBuf {
     use xdev_core::fingerprint::{CachedBuildEntry, NativeBuildCache, fingerprint_app_dir};
@@ -1367,7 +1375,7 @@ fn native_cache_json(project: &std::path::Path, args: &[&str]) -> serde_json::Va
 #[test]
 fn native_cache_status_and_prune_cover_local_and_xdg_without_touching_other_projects() {
     let dir = TempDir::new().unwrap();
-    let project = dir.path();
+    let project = &native_cache_root(&dir);
     let local = project.join(".xdev/build");
     let projects = project.join("user-home/.cache/xdev/projects");
     let xdg = projects
@@ -1413,7 +1421,7 @@ fn native_cache_preflights_all_redirects_and_refuses_locked_or_forged_entries() 
     use std::os::unix::fs::symlink;
     use xdev_core::fingerprint::NativeBuildCache;
     let dir = TempDir::new().unwrap();
-    let project = dir.path();
+    let project = &native_cache_root(&dir);
     let root = project.join(".xdev/build");
     let safe = native_entry(&root, 'a', 1);
     let app = native_entry(&root, 'b', 2);
@@ -1498,7 +1506,7 @@ fn native_cache_rejects_invalid_or_misplaced_prune_arguments() {
 #[test]
 fn native_cache_checks_xdg_before_pruning_any_local_app() {
     let dir = TempDir::new().unwrap();
-    let project = dir.path();
+    let project = &native_cache_root(&dir);
     let local = native_entry(&project.join(".xdev/build"), 'a', 1);
     let xdg = project.join("xdg");
     let root = xdg
@@ -1537,7 +1545,7 @@ fn native_cache_checks_xdg_before_pruning_any_local_app() {
 fn native_cache_allows_internal_relative_symlinks_and_rejects_escaping_links() {
     use std::os::unix::fs::symlink;
     let dir = TempDir::new().unwrap();
-    let project = dir.path().join("proj");
+    let project = native_cache_root(&dir).join("proj");
     let outside = dir.path().join("outside");
     fs::create_dir_all(&project).unwrap();
     fs::write(&outside, "keep").unwrap();
