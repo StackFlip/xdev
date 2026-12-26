@@ -255,7 +255,7 @@ pub(crate) fn try_install_prebuilt_to_simulator(
                 Err(err) => return Some(emit_error(&err, options.output_format, stdout, stderr)),
             }
         }
-        DeviceSelector::Auto => {
+        DeviceSelector::Auto | DeviceSelector::Ask => {
             resolve_prebuilt_auto_target(binary_path, options, host, env, stderr)?
         }
     };
@@ -1006,12 +1006,16 @@ mod tests {
         let simctl = dir.path().join("simctl");
         let inv_json = r#"{"runtimes":[{"identifier":"com.apple.CoreSimulator.SimRuntime.iOS-26-2","name":"iOS 26.2","version":"26.2","isAvailable":true,"supportedArchitectures":["x86_64","arm64"]}],"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-2":[{"udid":"SIM-PREBUILT-1","name":"iPhone 17e","state":"Booted","isAvailable":true}]}}"#;
         fs::write(&simctl, format!("#!/bin/sh\nprintf '%s\\n' '{inv_json}'\n")).unwrap();
-        let mut perms = fs::metadata(&simctl).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&simctl, perms).unwrap();
+        fs::set_permissions(&simctl, fs::Permissions::from_mode(0o755)).unwrap();
 
+        let missing_usbmux = dir
+            .path()
+            .join("missing-usbmuxd.sock")
+            .display()
+            .to_string();
         let env = EnvSnapshot {
             xtoolbox_simctl: Some(simctl),
+            usbmuxd_socket_address: Some(missing_usbmux.clone()),
             ..EnvSnapshot::default()
         };
         let mut opts = RunIosOptions {
@@ -1031,10 +1035,10 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         };
-        let mut out = Vec::new();
-        let mut err = Vec::new();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = try_install_prebuilt_to_simulator(
             &app,
             &opts,
@@ -1049,7 +1053,10 @@ mod tests {
         assert!(err_s.contains("SIM-PREBUILT-1"), "{err_s}");
 
         opts.device = DeviceSelector::Auto;
-        let broken_env = EnvSnapshot::default();
+        let broken_env = EnvSnapshot {
+            usbmuxd_socket_address: Some(missing_usbmux),
+            ..EnvSnapshot::default()
+        };
         let mut warn_err = Vec::new();
         let res = try_install_prebuilt_to_simulator(
             &app,

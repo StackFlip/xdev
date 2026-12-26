@@ -39,7 +39,7 @@ mod tests {
 
     impl HermeticEnv {
         fn new() -> Self {
-            let root = TempDir::new().unwrap();
+            let root = TempDir::new_in(tempfile::env::temp_dir().canonicalize().unwrap()).unwrap();
             let bin_dir = root.path().join("bin");
             let sdk_bundle = root.path().join("darwin.artifactbundle");
             let macho_fixture = root.path().join("minimal-arm64.macho");
@@ -414,6 +414,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Json,
         }
     }
@@ -942,6 +943,172 @@ PLIST
         assert_eq!(changed["bundle_identifier"], "dev.example.new");
     }
 
+    /// Serves one attached USB device to every `usbmuxd` client until the test process exits.
+    #[cfg(target_os = "linux")]
+    fn spawn_usb_device(sock_path: &Path, udid: &str) {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::os::unix::net::UnixListener::bind(sock_path).unwrap();
+        let xml = format!(
+            "<plist version=\"1.0\"><dict><key>DeviceList</key><array><dict>\
+             <key>DeviceID</key><integer>1</integer><key>Properties</key><dict>\
+             <key>ConnectionType</key><string>USB</string>\
+             <key>SerialNumber</key><string>{udid}</string>\
+             </dict></dict></array></dict></plist>"
+        );
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf).unwrap();
+                let mut request = vec![0u8; u32::from_le_bytes(len_buf) as usize - 4];
+                stream.read_exact(&mut request).unwrap();
+                let frame_len = u32::try_from(16 + xml.len()).unwrap();
+                let mut frame = Vec::new();
+                for word in [frame_len, 1, 8, 1] {
+                    frame.extend_from_slice(&word.to_le_bytes());
+                }
+                frame.extend_from_slice(xml.as_bytes());
+                stream.write_all(&frame).unwrap();
+            }
+        });
+    }
+
+    /// Sets the version and extra `case` arms of the `xtool` written by [`swift_package_fixture`].
+    /// Every arm must exit, or it falls through to the mock build.
+    #[cfg(target_os = "linux")]
+    fn set_xtool_behavior(env: &HermeticEnv, version: &str, extra_cases: &str) {
+        let xtool = env.bin_dir.join("xtool");
+        let script = fs::read_to_string(&xtool).unwrap();
+        let build = script.split("  \"dev build \"*)").nth(1).unwrap();
+        env.write_tool(
+            "xtool",
+            &format!(
+                "#!/bin/sh\nset -eu\necho \"$*\" >> '{}'\ncase \"$*\" in\n  --version) echo 'xtool {version}'; exit 0 ;;\n{extra_cases}\n  \"dev build \"*){build}",
+                env.root.path().join("xtool-calls.log").display()
+            ),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_device_install_keeps_the_verified_build_for_the_next_run() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let sock = env.root.path().join("usbmuxd.sock");
+        spawn_usb_device(&sock, "USB-1");
+        let run = || {
+            env.cmd_with_env(
+                &["run:ios", dir.to_str().unwrap(), "-d", "USB-1", "--json"],
+                &[("USBMUXD_SOCKET_ADDRESS", sock.to_str().unwrap())],
+            )
+        };
+        set_xtool_behavior(
+            &env,
+            "1.26.0",
+            "  \"install \"*) echo 'Error: the device is locked' >&2; exit 1 ;;",
+        );
+        let failed = run();
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("unlock the device"), "{hint}");
+        assert!(
+            hint.contains("Re-running `xdev run:ios -d` will skip the build."),
+            "{hint}"
+        );
+
+        set_xtool_behavior(&env, "1.26.0", "  \"install \"*) exit 0 ;;");
+        let retried = run();
+        assert!(
+            retried.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retried.stdout)
+        );
+        let report: Value = serde_json::from_slice(&retried.stdout).unwrap();
+        assert_eq!(report["cache_hit"], true);
+        assert_eq!(report["installed"], true);
+        let short_fp = report["fingerprint"].as_str().unwrap().get(..8).unwrap();
+        assert!(
+            hint.contains(&format!("Build is cached (fingerprint {short_fp}).")),
+            "{hint}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("builds.log")).unwrap(),
+            "dev build --configuration debug\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn updating_xtool_after_a_failed_install_still_skips_the_build() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let sock = env.root.path().join("usbmuxd.sock");
+        spawn_usb_device(&sock, "USB-1");
+        let run = || {
+            env.cmd_with_env(
+                &["run:ios", dir.to_str().unwrap(), "-d", "USB-1", "--json"],
+                &[("USBMUXD_SOCKET_ADDRESS", sock.to_str().unwrap())],
+            )
+        };
+        set_xtool_behavior(
+            &env,
+            "1.24.0",
+            "  \"install \"*) echo 'missing X-Apple-I-MD-RINFO' >&2; exit 1 ;;",
+        );
+        assert!(!run().status.success());
+
+        set_xtool_behavior(&env, "1.26.0", "  \"install \"*) exit 0 ;;");
+        let updated: Value = serde_json::from_slice(&run().stdout).unwrap();
+        assert_eq!(updated["cache_hit"], true);
+        assert_eq!(updated["installed"], true);
+
+        let source = dir.join("Sources/New.swift");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(source, "let added = 1\n").unwrap();
+        let changed: Value = serde_json::from_slice(&run().stdout).unwrap();
+        assert_eq!(changed["cache_hit"], false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn broken_apple_sign_in_stops_a_device_run_before_building() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let sock = env.root.path().join("usbmuxd.sock");
+        spawn_usb_device(&sock, "USB-1");
+        set_xtool_behavior(
+            &env,
+            "1.24.0",
+            "  \"auth status\") echo 'Logged in.'; echo '- Team ID: ABCDE12345'; exit 0 ;;\n  \"ds anisette\") echo 'missing X-Apple-I-MD-RINFO' >&2; exit 1 ;;\n  \"install \"*) exit 0 ;;",
+        );
+        let run = |extra: &[&str]| {
+            let mut args = vec!["run:ios", dir.to_str().unwrap(), "-d", "USB-1", "--json"];
+            args.extend(extra);
+            env.cmd_with_env(&args, &[("USBMUXD_SOCKET_ADDRESS", sock.to_str().unwrap())])
+        };
+        let stopped = run(&[]);
+        assert!(
+            !stopped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        let error: Value = serde_json::from_slice(&stopped.stdout).unwrap();
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("`xtoolbox update xtool`"), "{error}");
+        assert!(hint.contains("--skip-preflight"), "{error}");
+        assert!(!dir.join("builds.log").exists());
+
+        let skipped = run(&["--skip-preflight"]);
+        assert!(
+            skipped.status.success(),
+            "{}",
+            String::from_utf8_lossy(&skipped.stdout)
+        );
+        assert!(dir.join("builds.log").exists());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn simulator_link_failure_preserves_child_diagnostics_and_json() {
@@ -1055,6 +1222,12 @@ PLIST
         let app = Path::new(report["app_bundle_path"].as_str().unwrap());
         assert!(!app.join("embedded.mobileprovision").exists());
         assert!(!dir.join("xtool/Tide.app/embedded.mobileprovision").exists());
+        // The placeholder executable has no UUID, so its symbols stay and the report says why.
+        let symbols = &report["debug_symbols"];
+        assert_eq!(symbols["bundles"], serde_json::json!([]));
+        assert_eq!(symbols["unstripped"][0]["binary"], "Tide");
+        assert!(symbols["unstripped"][0]["reason"].is_string());
+        assert!(!ipa.with_extension("dSYMs").exists());
     }
 
     #[cfg(target_os = "linux")]

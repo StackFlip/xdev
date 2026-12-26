@@ -3,7 +3,7 @@
 //! Enforces strict canonical containment inside `.xdev/build/` so generated files and header
 //! symlinks can never follow a symlink into `node_modules/` or user source files.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -520,7 +520,9 @@ impl SafeOutputRoot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReactHeaderLayout {
-    /// React Native <= 0.86 (`React-VFS-template.yaml`).
+    /// React Native <= 0.81 (flat `React.xcframework/Headers/` layout without VFS template).
+    SynthesizedVfs,
+    /// React Native 0.82–0.86 (`React-VFS-template.yaml`).
     LegacyVfsTemplate,
     /// React Native >= 0.88 (`ReactNativeHeaders.xcframework/ios-arm64/Headers/module.modulemap`).
     ReactNativeHeadersXcframework,
@@ -541,15 +543,29 @@ pub struct ReactHeaderBridge {
     pub react_forwarding_dir: PathBuf,
 }
 
-/// Generates RN 0.86 (VFS template) or RN 0.88+ (`ReactNativeHeaders.xcframework` `extern module`)
-/// header bridges plus bare-name `<React/...>` forwarding headers inside `output_root`.
+/// Generates RN header bridges (`React-VFS-template.yaml`, `ReactNativeHeaders.xcframework`, or
+/// flat RN <= 0.81 fallback) plus bare-name `<React/...>` forwarding headers inside `output_root`.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] when neither RN 0.86 nor RN 0.88+ header layout exists or writes fail.
+/// Returns [`XdevError`] when no supported RN header layout exists or writes fail.
 pub fn prepare_react_header_bridge(
     output_root: &SafeOutputRoot,
     react_xcframework: &Path,
+) -> Result<ReactHeaderBridge, XdevError> {
+    prepare_react_header_bridge_with_rn_root(output_root, react_xcframework, None)
+}
+
+/// Generates RN header bridges with an optional `react-native` npm package root for RN <= 0.81
+/// synthesized Clang VFS overlays plus bare-name `<React/...>` forwarding headers.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when no supported RN header layout exists or writes fail.
+pub fn prepare_react_header_bridge_with_rn_root(
+    output_root: &SafeOutputRoot,
+    react_xcframework: &Path,
+    rn_root: Option<&Path>,
 ) -> Result<ReactHeaderBridge, XdevError> {
     let vfs_template = react_xcframework.join("React-VFS-template.yaml");
     let vfs_dest = output_root.path().join("React-VFS.yaml");
@@ -563,8 +579,28 @@ pub fn prepare_react_header_bridge(
             &vfs_dest,
             &modulemap_dest,
         )?
+    } else if let Some(rn_headers) = locate_rn_headers_dir(react_xcframework) {
+        prepare_rn_headers_bridge(output_root, &rn_headers, &vfs_dest, &modulemap_dest)?
+    } else if react_xcframework
+        .join("Headers")
+        .join("React_Core")
+        .is_dir()
+    {
+        prepare_synthesized_vfs_bridge(
+            output_root,
+            react_xcframework,
+            rn_root,
+            &vfs_dest,
+            &modulemap_dest,
+        )?
     } else {
-        prepare_rn_headers_bridge(output_root, react_xcframework, &vfs_dest, &modulemap_dest)?
+        return Err(XdevError::new(
+            ErrorCode::ProjectNotFound,
+            format!(
+                "neither React-VFS-template.yaml, ReactNativeHeaders.xcframework, nor React.xcframework/Headers/React_Core found near {}",
+                react_xcframework.display()
+            ),
+        ));
     };
 
     let react_forwarding_dir = output_root.path().join("Headers").join("ReactForwarding");
@@ -590,17 +626,11 @@ pub fn prepare_react_header_bridge(
     })
 }
 
-fn prepare_legacy_vfs_bridge(
+fn write_app_delegate_modulemap(
     output_root: &SafeOutputRoot,
     react_xcframework: &Path,
-    vfs_template: &Path,
-    vfs_dest: &Path,
     modulemap_dest: &Path,
-) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
-    let raw = fs::read_to_string(vfs_template).map_err(|err| XdevError::io(vfs_template, &err))?;
-    let expanded = raw.replace("${ROOT_PATH}", &react_xcframework.to_string_lossy());
-    output_root.write_if_changed(vfs_dest, expanded.as_bytes())?;
-
+) -> Result<(), XdevError> {
     let umbrella = react_xcframework
         .join("Headers")
         .join("React_RCTAppDelegate")
@@ -611,51 +641,441 @@ fn prepare_legacy_vfs_bridge(
         "module React_RCTAppDelegate {{\n  umbrella header {quoted_umbrella}\n  export *\n}}\n"
     );
     output_root.write_if_changed(modulemap_dest, map_text.as_bytes())?;
+    Ok(())
+}
+
+fn prepare_legacy_vfs_bridge(
+    output_root: &SafeOutputRoot,
+    react_xcframework: &Path,
+    vfs_template: &Path,
+    vfs_dest: &Path,
+    modulemap_dest: &Path,
+) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
+    let raw = fs::read_to_string(vfs_template).map_err(|err| XdevError::io(vfs_template, &err))?;
+    let expanded = raw.replace("${ROOT_PATH}", &react_xcframework.to_string_lossy());
+    output_root.write_if_changed(vfs_dest, expanded.as_bytes())?;
+    write_app_delegate_modulemap(output_root, react_xcframework, modulemap_dest)?;
     Ok((
         ReactHeaderLayout::LegacyVfsTemplate,
         react_xcframework.join("Headers"),
     ))
 }
 
-fn prepare_rn_headers_bridge(
-    output_root: &SafeOutputRoot,
-    react_xcframework: &Path,
-    vfs_dest: &Path,
-    modulemap_dest: &Path,
-) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
-    let Some(parent) = react_xcframework.parent() else {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            "React.xcframework has no parent directory",
-        ));
-    };
+fn locate_rn_headers_dir(react_xcframework: &Path) -> Option<PathBuf> {
+    let parent = react_xcframework.parent()?;
     let rn_headers = locate_xcframework_subpath(
         &parent.join("ReactNativeHeaders.xcframework"),
         "Headers/module.modulemap",
     )
-    .and_then(|map_path| map_path.parent().map(Path::to_path_buf))
-    .unwrap_or_else(|| {
-        parent
-            .join("ReactNativeHeaders.xcframework")
-            .join("ios-arm64")
-            .join("Headers")
-    });
+    .and_then(|map_path| map_path.parent().map(Path::to_path_buf))?;
+    rn_headers
+        .join("module.modulemap")
+        .is_file()
+        .then_some(rn_headers)
+}
+
+fn prepare_rn_headers_bridge(
+    output_root: &SafeOutputRoot,
+    rn_headers: &Path,
+    vfs_dest: &Path,
+    modulemap_dest: &Path,
+) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
     let rn_map = rn_headers.join("module.modulemap");
-    if !rn_map.is_file() {
-        return Err(XdevError::new(
-            ErrorCode::ProjectNotFound,
-            format!(
-                "neither React-VFS-template.yaml nor ReactNativeHeaders.xcframework found near {}",
-                react_xcframework.display()
-            ),
-        ));
-    }
     output_root.write_if_changed(vfs_dest, b"{ 'version': 0, 'roots': [] }\n")?;
     let quoted_map = serde_json::to_string(&rn_map.to_string_lossy())
         .unwrap_or_else(|_| format!("\"{}\"", rn_map.display()));
     let bridge_map = format!("extern module React_RCTAppDelegate {quoted_map}\n");
     output_root.write_if_changed(modulemap_dest, bridge_map.as_bytes())?;
-    Ok((ReactHeaderLayout::ReactNativeHeadersXcframework, rn_headers))
+    Ok((
+        ReactHeaderLayout::ReactNativeHeadersXcframework,
+        rn_headers.to_path_buf(),
+    ))
+}
+
+/// Upper bound on virtual header entries emitted into a synthesized Clang VFS overlay.
+const VFS_HEADERS_MAX: usize = 8_192;
+
+/// Upper bound on directory recursion depth when scanning RN headers for a synthesized VFS.
+const VFS_WALK_DEPTH_MAX: usize = 16;
+
+const SKIP_TEST_DIRS: &[&str] = &["tests", "Tests", "__tests__", "android"];
+const SKIP_REACT_ROOT_DIRS: &[&str] = &[
+    "tests",
+    "Tests",
+    "__tests__",
+    "android",
+    "FBReactNativeSpec",
+];
+const SKIP_TREE_DIRS: &[&str] = &[
+    "tests",
+    "Tests",
+    "__tests__",
+    "iostests",
+    "android",
+    "cmake",
+    "windows",
+];
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn is_header_file_name(name: &OsStr) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h") || ext.eq_ignore_ascii_case("hpp"))
+}
+
+#[derive(Default)]
+struct VfsCollector {
+    entries: BTreeMap<String, PathBuf>,
+}
+
+impl VfsCollector {
+    fn insert_header(&mut self, virtual_path: String, real_path: PathBuf) -> Result<(), XdevError> {
+        if self.entries.contains_key(&virtual_path) {
+            return Ok(());
+        }
+        if self.entries.len() >= VFS_HEADERS_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                format!("synthesized React VFS exceeds {VFS_HEADERS_MAX} headers"),
+            ));
+        }
+        self.entries.insert(virtual_path, real_path);
+        Ok(())
+    }
+
+    fn add_flat_dir(&mut self, prefix: &str, dir: &Path) -> Result<(), XdevError> {
+        if !is_real_dir(dir) {
+            return Ok(());
+        }
+        let entries = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| XdevError::io(dir, &err))?;
+            let ft = entry.file_type().map_err(|err| XdevError::io(dir, &err))?;
+            let name = entry.file_name();
+            if !ft.is_symlink() && ft.is_file() && is_header_file_name(&name) {
+                let vpath = format!("{prefix}/{}", name.to_string_lossy());
+                self.insert_header(vpath, entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_flat_recursive(
+        &mut self,
+        prefix: &str,
+        dir: &Path,
+        skip_dirs: &[&str],
+        depth: usize,
+    ) -> Result<(), XdevError> {
+        if !is_real_dir(dir) || depth > VFS_WALK_DEPTH_MAX {
+            return Ok(());
+        }
+        let entries = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| XdevError::io(dir, &err))?;
+            self.visit_flat_entry(&entry, prefix, skip_dirs, depth)?;
+        }
+        Ok(())
+    }
+
+    fn visit_flat_entry(
+        &mut self,
+        entry: &fs::DirEntry,
+        prefix: &str,
+        skip_dirs: &[&str],
+        depth: usize,
+    ) -> Result<(), XdevError> {
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|err| XdevError::io(&path, &err))?;
+        if ft.is_symlink() {
+            return Ok(());
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() && !skip_dirs.contains(&name_str.as_ref()) {
+            return self.add_flat_recursive(prefix, &path, skip_dirs, depth.saturating_add(1));
+        }
+        if ft.is_file() && is_header_file_name(&name) {
+            self.insert_header(format!("{prefix}/{name_str}"), path)?;
+        }
+        Ok(())
+    }
+
+    fn add_tree(
+        &mut self,
+        prefix: &str,
+        dir: &Path,
+        handle_platform: bool,
+        depth: usize,
+    ) -> Result<(), XdevError> {
+        if !is_real_dir(dir) || depth > VFS_WALK_DEPTH_MAX {
+            return Ok(());
+        }
+        let entries = fs::read_dir(dir).map_err(|err| XdevError::io(dir, &err))?;
+        for entry in entries {
+            let entry = entry.map_err(|err| XdevError::io(dir, &err))?;
+            self.visit_tree_entry(&entry, prefix, handle_platform, depth)?;
+        }
+        Ok(())
+    }
+
+    fn visit_tree_entry(
+        &mut self,
+        entry: &fs::DirEntry,
+        prefix: &str,
+        handle_platform: bool,
+        depth: usize,
+    ) -> Result<(), XdevError> {
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|err| XdevError::io(&path, &err))?;
+        if ft.is_symlink() {
+            return Ok(());
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if SKIP_TREE_DIRS.contains(&name_str.as_ref()) {
+                return Ok(());
+            }
+            if handle_platform && name_str == "platform" {
+                let ios_dir = path.join("ios");
+                let cxx_dir = path.join("cxx");
+                let chosen = if is_real_dir(&ios_dir) {
+                    ios_dir
+                } else if is_real_dir(&cxx_dir) {
+                    cxx_dir
+                } else {
+                    return Ok(());
+                };
+                return self.add_tree("", &chosen, false, depth.saturating_add(1));
+            }
+            let sub = if prefix.is_empty() {
+                name_str.into_owned()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            return self.add_tree(&sub, &path, handle_platform, depth.saturating_add(1));
+        }
+        if ft.is_file() && is_header_file_name(&name) {
+            let vpath = if prefix.is_empty() {
+                name_str.into_owned()
+            } else {
+                format!("{prefix}/{name_str}")
+            };
+            self.insert_header(vpath, path)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct VfsDirNode {
+    dirs: BTreeMap<String, Self>,
+    files: BTreeMap<String, PathBuf>,
+}
+
+impl VfsDirNode {
+    fn insert(&mut self, virtual_path: &str, real_path: PathBuf) {
+        let mut node = self;
+        let mut parts = virtual_path.split('/').peekable();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                node.files.insert(part.to_owned(), real_path);
+                return;
+            }
+            node = node.dirs.entry(part.to_owned()).or_default();
+        }
+    }
+
+    fn to_json_contents(&self) -> Vec<serde_json::Value> {
+        let mut contents = Vec::with_capacity(self.dirs.len().saturating_add(self.files.len()));
+        for (name, child) in &self.dirs {
+            contents.push(serde_json::json!({
+                "name": name,
+                "type": "directory",
+                "contents": child.to_json_contents(),
+            }));
+        }
+        for (name, external) in &self.files {
+            contents.push(serde_json::json!({
+                "name": name,
+                "type": "file",
+                "external-contents": external.to_string_lossy(),
+            }));
+        }
+        contents
+    }
+}
+
+const REACT_POD_HEADER_DIRS: &[&str] = &[
+    "React_Core",
+    "React_RCTFabric",
+    "React_RCTRuntime",
+    "React_CoreModules",
+    "React_RCTAnimation",
+    "React_RCTBlob",
+    "React_RCTImage",
+    "React_RCTSettings",
+    "React_RCTText",
+    "React_RCTVibration",
+];
+
+fn populate_xc_pod_vfs_entries(
+    collector: &mut VfsCollector,
+    xc_headers: &Path,
+) -> Result<(), XdevError> {
+    const POD_NAMESPACES: &[(&str, &str)] = &[
+        ("CoreModules", "React_CoreModules"),
+        ("FBLazyVector", "FBLazyVector"),
+        ("FBReactNativeSpec", "FBReactNativeSpec"),
+        ("RCTAnimation", "React_RCTAnimation"),
+        ("RCTBlob", "React_RCTBlob"),
+        ("RCTDeprecation", "RCTDeprecation"),
+        ("RCTImage", "React_RCTImage"),
+        ("RCTRequired", "RCTRequired"),
+        ("RCTSettings", "React_RCTSettings"),
+        ("RCTText", "React_RCTText"),
+        ("RCTTypeSafety", "RCTTypeSafety"),
+        ("RCTVibration", "React_RCTVibration"),
+        ("React_RCTAppDelegate", "React_RCTAppDelegate"),
+        (
+            "react/renderer/components/FBReactNativeSpec",
+            "FBReactNativeSpec",
+        ),
+        ("react/renderer/components/rncore", "FBReactNativeSpec"),
+    ];
+    for (ns, pod) in POD_NAMESPACES {
+        collector.add_flat_dir(ns, &xc_headers.join(pod))?;
+    }
+    for pod in REACT_POD_HEADER_DIRS {
+        collector.add_flat_dir("React", &xc_headers.join(pod))?;
+    }
+    Ok(())
+}
+
+fn populate_rn_source_vfs_entries(
+    collector: &mut VfsCollector,
+    rn_root: &Path,
+) -> Result<(), XdevError> {
+    const LIBRARIES: &[&str] = &[
+        "ActionSheetIOS",
+        "Blob",
+        "Image",
+        "LinkingIOS",
+        "NativeAnimation",
+        "Network",
+        "PushNotificationIOS",
+        "Settings",
+        "Text",
+        "Vibration",
+        "WebSocket",
+    ];
+    collector.add_flat_recursive("React", &rn_root.join("React"), SKIP_REACT_ROOT_DIRS, 0)?;
+    for lib in LIBRARIES {
+        collector.add_flat_recursive(
+            "React",
+            &rn_root.join("Libraries").join(lib),
+            SKIP_TEST_DIRS,
+            0,
+        )?;
+    }
+    let rc = rn_root.join("ReactCommon");
+    collector.add_tree("react", &rc.join("react"), true, 0)?;
+    let tree_mappings: &[(&str, &str)] = &[
+        ("react", "jsitooling/react"),
+        ("ReactCommon", "callinvoker/ReactCommon"),
+        ("ReactCommon", "runtimeexecutor/platform/ios/ReactCommon"),
+        ("ReactCommon", "runtimeexecutor/ReactCommon"),
+        ("ReactCommon", "react/nativemodule/core/ReactCommon"),
+        ("jsi", "jsi/jsi"),
+        ("jsireact", "jsiexecutor/jsireact"),
+        ("cxxreact", "cxxreact"),
+        ("jserrorhandler", "jserrorhandler"),
+        ("jsinspector-modern", "jsinspector-modern"),
+        ("logger", "logger"),
+        ("oscompat", "oscompat"),
+        ("reactperflogger", "reactperflogger/reactperflogger"),
+        ("reactperflogger", "reactperflogger/fusebox"),
+        ("hermes/inspector-modern", "hermes/inspector-modern"),
+        ("yoga", "yoga/yoga"),
+    ];
+    for (prefix, rel) in tree_mappings {
+        collector.add_tree(prefix, &rc.join(rel), false, 0)?;
+    }
+    collector.add_flat_recursive("reacthermes", &rc.join("hermes"), SKIP_TEST_DIRS, 0)
+}
+
+fn populate_xc_fallback_vfs_entries(
+    collector: &mut VfsCollector,
+    xc_headers: &Path,
+) -> Result<(), XdevError> {
+    const FALLBACKS: &[(&str, &str)] = &[
+        ("ReactCommon", "ReactCommon"),
+        ("jsi", "React_jsi"),
+        ("cxxreact", "React_cxxreact"),
+        ("yoga", "Yoga"),
+        ("jserrorhandler", "React_jserrorhandler"),
+        ("jsireact", "React_jsiexecutor"),
+        ("logger", "React_logger"),
+        ("oscompat", "React_oscompat"),
+        ("reacthermes", "React_hermes"),
+        ("reactperflogger", "React_perflogger"),
+    ];
+    for (ns, pod) in FALLBACKS {
+        collector.add_flat_dir(ns, &xc_headers.join(pod))?;
+    }
+    Ok(())
+}
+
+fn prepare_synthesized_vfs_bridge(
+    output_root: &SafeOutputRoot,
+    react_xcframework: &Path,
+    rn_root: Option<&Path>,
+    vfs_dest: &Path,
+    modulemap_dest: &Path,
+) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
+    let vfs_root = output_root.open_subdir(Path::new("ReactHeadersVfs"))?;
+    let xc_headers = react_xcframework.join("Headers");
+    let mut collector = VfsCollector::default();
+    populate_xc_pod_vfs_entries(&mut collector, &xc_headers)?;
+    if let Some(rn) = rn_root {
+        populate_rn_source_vfs_entries(&mut collector, rn)?;
+    } else {
+        populate_xc_fallback_vfs_entries(&mut collector, &xc_headers)?;
+    }
+
+    let mut tree = VfsDirNode::default();
+    for (vpath, rpath) in collector.entries {
+        tree.insert(&vpath, rpath);
+    }
+    let root_obj = serde_json::json!({
+        "version": 0,
+        "case-sensitive": false,
+        "roots": [{
+            "name": vfs_root.path().to_string_lossy(),
+            "type": "directory",
+            "contents": tree.to_json_contents(),
+        }],
+    });
+    let vfs_bytes = serde_json::to_vec_pretty(&root_obj).map_err(|err| {
+        XdevError::new(
+            ErrorCode::IoError,
+            format!("failed to serialize synthesized React VFS overlay: {err}"),
+        )
+    })?;
+    output_root.write_if_changed(vfs_dest, &vfs_bytes)?;
+    write_app_delegate_modulemap(output_root, react_xcframework, modulemap_dest)?;
+    Ok((
+        ReactHeaderLayout::SynthesizedVfs,
+        vfs_root.path().to_path_buf(),
+    ))
 }
 
 fn locate_xcframework_subpath(xcframework: &Path, suffix: &str) -> Option<PathBuf> {
@@ -670,23 +1090,70 @@ fn locate_xcframework_subpath(xcframework: &Path, suffix: &str) -> Option<PathBu
     .find(|candidate| candidate.exists())
 }
 
+fn is_forwardable_react_pod_header(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
+        && (name.starts_with("RCT") || name.starts_with("UIView+") || name.starts_with("NS"))
+        && name != "RCTComponentViewHelpers.h"
+        && !name.ends_with("-umbrella.h")
+}
+
+fn write_forwarding_headers_from_dir(
+    output_root: &SafeOutputRoot,
+    source_dir: &Path,
+    forwarding_dir: &Path,
+    seen: &mut BTreeSet<String>,
+    filter: fn(&str) -> bool,
+) -> Result<(), XdevError> {
+    let entries = fs::read_dir(source_dir).map_err(|err| XdevError::io(source_dir, &err))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| XdevError::io(source_dir, &err))?;
+        let ft = entry
+            .file_type()
+            .map_err(|err| XdevError::io(&entry.path(), &err))?;
+        if !ft.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if filter(name.as_ref()) && seen.insert(name.clone().into_owned()) {
+            let content = format!("#import <React/{name}>\n");
+            output_root.write_if_changed(&forwarding_dir.join(&file_name), content.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn is_header_filename(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
+}
+
 fn write_react_forwarding_headers(
     output_root: &SafeOutputRoot,
     framework_headers: &Path,
     forwarding_dir: &Path,
 ) -> Result<(), XdevError> {
-    let entries =
-        fs::read_dir(framework_headers).map_err(|err| XdevError::io(framework_headers, &err))?;
-    for entry in entries {
-        let entry = entry.map_err(|err| XdevError::io(framework_headers, &err))?;
-        let file_name = entry.file_name();
-        let name = file_name.to_string_lossy();
-        if Path::new(name.as_ref())
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("h"))
-        {
-            let content = format!("#import <React/{name}>\n");
-            output_root.write_if_changed(&forwarding_dir.join(&file_name), content.as_bytes())?;
+    let mut seen = BTreeSet::new();
+    write_forwarding_headers_from_dir(
+        output_root,
+        framework_headers,
+        forwarding_dir,
+        &mut seen,
+        is_header_filename,
+    )?;
+    for pod in REACT_POD_HEADER_DIRS {
+        let pod_dir = framework_headers.join(pod);
+        if is_real_dir(&pod_dir) {
+            write_forwarding_headers_from_dir(
+                output_root,
+                &pod_dir,
+                forwarding_dir,
+                &mut seen,
+                is_forwardable_react_pod_header,
+            )?;
         }
     }
     Ok(())
@@ -782,7 +1249,15 @@ pub fn is_swift_importable_objc_header(contents: &str) -> bool {
     let Some(stripped) = strip_cplusplus_guarded_blocks(contents) else {
         return false;
     };
-    !CXX_MARKERS.iter().any(|marker| stripped.contains(marker))
+    let filtered: String = stripped
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !(trimmed.starts_with('#') && trimmed.contains("__has_include("))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    !CXX_MARKERS.iter().any(|marker| filtered.contains(marker))
 }
 
 /// Writes `SwiftInterop/<alias>` headers pointing to a Swift target's generated `-Swift.h`.
@@ -919,7 +1394,10 @@ pub fn render_app_package_swift(
     )
 }
 
-fn format_swiftpm_dependency_list(deps: &[String]) -> String {
+/// Formats SwiftPM target dependency entries, keeping raw `.product(...)`, `.target(...)`, and
+/// `.byName(...)` expressions unquoted.
+#[must_use]
+pub fn format_swiftpm_dependency_list(deps: &[String]) -> String {
     let entries: Vec<String> = deps
         .iter()
         .map(|dep| {
@@ -953,6 +1431,43 @@ pub fn render_app_package_swift_with_linker_flags(
     app_swift_flags: &[String],
     app_linker_flags: &[String],
 ) -> String {
+    render_app_package_swift_with_extensions(
+        app_name,
+        deployment_target,
+        remote_packages,
+        binary_targets,
+        extra_targets,
+        app_dependencies,
+        app_swift_flags,
+        app_linker_flags,
+        &[],
+    )
+}
+
+/// Renders a deterministic SwiftPM `Package.swift` manifest that also exposes one library product
+/// per name in `extra_products`, each backed by the target of the same name in `extra_targets`.
+///
+/// `xtool` links every App Extension from its own library product, next to the app's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct template rendering across SwiftPM manifest fields"
+)]
+#[must_use]
+pub fn render_app_package_swift_with_extensions(
+    app_name: &str,
+    deployment_target: &str,
+    remote_packages: &[String],
+    binary_targets: &BTreeMap<String, String>,
+    extra_targets: &[String],
+    app_dependencies: &[String],
+    app_swift_flags: &[String],
+    app_linker_flags: &[String],
+    extra_products: &[String],
+) -> String {
+    let products: Vec<String> = std::iter::once(app_name)
+        .chain(extra_products.iter().map(String::as_str))
+        .map(|name| format!(".library(name: {name:?}, targets: [{name:?}])"))
+        .collect();
     let mut lines = vec![
         "// swift-tools-version: 6.0".to_owned(),
         "import PackageDescription".to_owned(),
@@ -960,7 +1475,7 @@ pub fn render_app_package_swift_with_linker_flags(
         "let package = Package(".to_owned(),
         format!("    name: {app_name:?},"),
         format!("    platforms: [.iOS({deployment_target:?})],"),
-        format!("    products: [.library(name: {app_name:?}, targets: [{app_name:?}])],"),
+        format!("    products: [{}],", products.join(", ")),
         format!("    dependencies: [{}],", remote_packages.join(", ")),
         "    targets: [".to_owned(),
     ];
@@ -1000,6 +1515,40 @@ pub fn render_app_package_swift_with_linker_flags(
     lines.join("\n")
 }
 
+/// One `extensions:` item of an `xtool.yml` packaging manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XtoolExtensionManifest {
+    /// SwiftPM library product holding the extension, also the `.appex` and executable name.
+    pub product: String,
+    /// Extension bundle identifier; `xtool` derives one from the app's when absent.
+    pub bundle_id: Option<String>,
+    /// Extension `Info.plist` path relative to the package root.
+    pub info_path: String,
+    /// Files and directories copied into the root of the `.appex`.
+    pub resources: Vec<String>,
+    /// Extension entitlements path relative to the package root.
+    pub entitlements_path: Option<String>,
+}
+
+/// Fields of an `xtool.yml` packaging manifest (schema version 1).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XtoolYmlManifest<'a> {
+    /// App bundle identifier.
+    pub bundle_id: &'a str,
+    /// App library product; required by `xtool` once `Package.swift` exposes several libraries.
+    pub product: Option<&'a str>,
+    /// App `Info.plist` path relative to the package root.
+    pub info_path: Option<&'a str>,
+    /// App entitlements path relative to the package root.
+    pub entitlements_path: Option<&'a str>,
+    /// App icon path.
+    pub icon_path: Option<&'a str>,
+    /// Files and directories copied into the root of the `.app`.
+    pub resources: &'a [String],
+    /// App Extensions embedded into `<App>.app/PlugIns/`.
+    pub extensions: &'a [XtoolExtensionManifest],
+}
+
 /// Renders an `xtool.yml` packaging manifest for `xtool dev build` / `xtool dev run`.
 #[must_use]
 pub fn render_xtool_yml(
@@ -1008,25 +1557,67 @@ pub fn render_xtool_yml(
     icon_path: Option<&str>,
     resources: &[String],
 ) -> String {
+    render_xtool_yml_manifest(&XtoolYmlManifest {
+        bundle_id,
+        info_path,
+        icon_path,
+        resources,
+        ..XtoolYmlManifest::default()
+    })
+}
+
+/// Renders every field of an `xtool.yml` packaging manifest, omitting the absent ones.
+#[must_use]
+pub fn render_xtool_yml_manifest(manifest: &XtoolYmlManifest<'_>) -> String {
     let mut lines = vec![
         "version: 1".to_owned(),
-        format!("bundleID: {bundle_id:?}"),
-        "skipLSP: true".to_owned(),
+        format!("bundleID: {:?}", manifest.bundle_id),
     ];
-    if let Some(info) = info_path {
-        lines.push(format!("infoPath: {info:?}"));
+    push_yml_scalar(&mut lines, "", "product", manifest.product);
+    lines.push("skipLSP: true".to_owned());
+    push_yml_scalar(&mut lines, "", "infoPath", manifest.info_path);
+    push_yml_scalar(
+        &mut lines,
+        "",
+        "entitlementsPath",
+        manifest.entitlements_path,
+    );
+    push_yml_scalar(&mut lines, "", "iconPath", manifest.icon_path);
+    push_yml_list(&mut lines, "", "resources", manifest.resources);
+    if !manifest.extensions.is_empty() {
+        lines.push("extensions:".to_owned());
     }
-    if let Some(icon) = icon_path {
-        lines.push(format!("iconPath: {icon:?}"));
-    }
-    if !resources.is_empty() {
-        lines.push("resources:".to_owned());
-        for item in resources {
-            lines.push(format!("  - {item:?}"));
-        }
+    for ext in manifest.extensions {
+        const INDENT: &str = "    ";
+        lines.push(format!("  - product: {:?}", ext.product));
+        push_yml_scalar(&mut lines, INDENT, "bundleID", ext.bundle_id.as_deref());
+        push_yml_scalar(&mut lines, INDENT, "infoPath", Some(&ext.info_path));
+        push_yml_scalar(
+            &mut lines,
+            INDENT,
+            "entitlementsPath",
+            ext.entitlements_path.as_deref(),
+        );
+        push_yml_list(&mut lines, INDENT, "resources", &ext.resources);
     }
     lines.push(String::new());
     lines.join("\n")
+}
+
+fn push_yml_scalar(lines: &mut Vec<String>, indent: &str, key: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        lines.push(format!("{indent}{key}: {value:?}"));
+    }
+}
+
+fn push_yml_list(lines: &mut Vec<String>, indent: &str, key: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    lines.push(format!("{indent}{key}:"));
+    for item in items {
+        lines.push(format!("{indent}  - {item:?}"));
+    }
 }
 
 #[cfg(test)]
@@ -1092,6 +1683,98 @@ mod tests {
         assert_eq!(fwd, "#import <React/RCTConvert.h>\n");
     }
 
+    fn lookup_vfs_entry(vfs: &serde_json::Value, vpath: &str) -> Option<PathBuf> {
+        let mut cur = &vfs["roots"][0];
+        for part in vpath.split('/') {
+            cur = cur["contents"]
+                .as_array()?
+                .iter()
+                .find(|n| n["name"].as_str() == Some(part))?;
+        }
+        cur["external-contents"].as_str().map(PathBuf::from)
+    }
+
+    fn write_stub_header(root: &Path, rel: &str) -> PathBuf {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, format!("// {rel}\n")).unwrap();
+        p
+    }
+
+    fn seed_rn81_vfs_fixture(react_xc: &Path, rn: &Path) -> Vec<(&'static str, Option<PathBuf>)> {
+        let xc_bridge = write_stub_header(react_xc, "Headers/React_Core/RCTBridge.h");
+        write_stub_header(
+            react_xc,
+            "Headers/React_RCTAppDelegate/React_RCTAppDelegate-umbrella.h",
+        );
+        for rel in [
+            "ReactCommon/react/renderer/graphics/platform/cxx/react/renderer/graphics/Float.h",
+            "ReactCommon/react/renderer/graphics/platform/android/react/renderer/graphics/AndroidOnly.h",
+        ] {
+            write_stub_header(rn, rel);
+        }
+        let rn_hdr = |rel: &str| Some(write_stub_header(rn, rel));
+        vec![
+            ("React/RCTBridge.h", Some(xc_bridge)),
+            (
+                "React/RCTNetworking.h",
+                rn_hdr("Libraries/Network/RCTNetworking.h"),
+            ),
+            (
+                "react/renderer/graphics/Float.h",
+                rn_hdr(
+                    "ReactCommon/react/renderer/graphics/platform/ios/react/renderer/graphics/Float.h",
+                ),
+            ),
+            ("react/renderer/graphics/AndroidOnly.h", None),
+            (
+                "react/renderer/components/view/HostPlatformViewProps.h",
+                rn_hdr(
+                    "ReactCommon/react/renderer/components/view/platform/cxx/react/renderer/components/view/HostPlatformViewProps.h",
+                ),
+            ),
+            (
+                "ReactCommon/TurboModule.h",
+                rn_hdr("ReactCommon/react/nativemodule/core/ReactCommon/TurboModule.h"),
+            ),
+            ("jsi/jsi.h", rn_hdr("ReactCommon/jsi/jsi/jsi.h")),
+            ("yoga/YGNode.h", rn_hdr("ReactCommon/yoga/yoga/YGNode.h")),
+            (
+                "hermes/inspector-modern/chrome/Registration.h",
+                rn_hdr("ReactCommon/hermes/inspector-modern/chrome/Registration.h"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn prepares_rn81_synthesized_vfs_header_bridge() {
+        let dir = TempDir::new().unwrap();
+        let react_xc = dir.path().join("React.xcframework");
+        let rn = dir.path().join("node_modules/react-native");
+        let expected = seed_rn81_vfs_fixture(&react_xc, &rn);
+
+        let out_root = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let bridge =
+            prepare_react_header_bridge_with_rn_root(&out_root, &react_xc, Some(&rn)).unwrap();
+        assert_eq!(bridge.layout, ReactHeaderLayout::SynthesizedVfs);
+        assert_eq!(
+            bridge.react_headers_dir,
+            out_root.path().join("ReactHeadersVfs")
+        );
+        assert_eq!(fs::read_dir(&bridge.react_headers_dir).unwrap().count(), 0);
+        let vfs: serde_json::Value =
+            serde_json::from_slice(&fs::read(&bridge.vfs_yaml_path).unwrap()).unwrap();
+        assert_eq!(
+            vfs["roots"][0]["name"].as_str().unwrap(),
+            bridge.react_headers_dir.to_string_lossy()
+        );
+        for (vpath, want) in expected {
+            assert_eq!(lookup_vfs_entry(&vfs, vpath), want, "{vpath}");
+        }
+        let map = fs::read_to_string(&bridge.app_delegate_modulemap_path).unwrap();
+        assert!(map.contains("React_RCTAppDelegate-umbrella.h"), "{map}");
+    }
+
     #[test]
     fn filters_cxx_headers_and_cleans_swiftinterface() {
         assert!(is_swift_importable_objc_header(
@@ -1114,6 +1797,12 @@ mod tests {
         ));
         assert!(!is_swift_importable_objc_header(
             "#import <RCTRequired/RCTRequired.h>\n"
+        ));
+        assert!(is_swift_importable_objc_header(
+            "#if __has_include(<ReactCommon/RCTRuntimeExecutor.h>)\n@class RCTRuntimeExecutor;\n#endif\n@interface EXJavaScriptRuntimeManager : NSObject\n@end\n"
+        ));
+        assert!(!is_swift_importable_objc_header(
+            "#if __has_include(<ReactCommon/Foo.h>)\n#import <ReactCommon/Foo.h>\n#endif\n"
         ));
 
         let cleaned = clean_swiftinterface(concat!(
@@ -1496,5 +2185,142 @@ mod tests {
         assert!(proj_tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55"));
         assert!(!cache_base.join(".gitignore").exists());
         assert!(!proj_cache.join(".gitignore").exists());
+    }
+
+    #[test]
+    fn react_forwarding_headers_supports_per_pod_react_xcframework_layout() {
+        let dir = TempDir::new().unwrap();
+        let fw_headers = dir
+            .path()
+            .join("React.xcframework/ios-arm64/React.framework/Headers");
+        let core = fw_headers.join("React_Core");
+        let fabric = fw_headers.join("React_RCTFabric");
+        fs::create_dir_all(&core).unwrap();
+        fs::create_dir_all(&fabric).unwrap();
+        for (dir_path, name) in [
+            (&core, "RCTBridge.h"),
+            (&core, "UIView+React.h"),
+            (&core, "NSDataBigString.h"),
+            (&core, "Props.h"),
+            (&core, "States.h"),
+            (&core, "RCTComponentViewHelpers.h"),
+            (&core, "React_Core-umbrella.h"),
+            (&fabric, "RCTFabricComponentsPlugins.h"),
+        ] {
+            fs::write(dir_path.join(name), "// header\n").unwrap();
+        }
+        let output_root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let forwarding = output_root.path().join("Headers/ReactForwarding");
+        write_react_forwarding_headers(&output_root, &fw_headers, &forwarding).unwrap();
+
+        for expected in [
+            "RCTBridge.h",
+            "RCTFabricComponentsPlugins.h",
+            "UIView+React.h",
+            "NSDataBigString.h",
+        ] {
+            assert_eq!(
+                fs::read_to_string(forwarding.join(expected)).unwrap(),
+                format!("#import <React/{expected}>\n"),
+                "{expected}"
+            );
+        }
+        for excluded in [
+            "Props.h",
+            "States.h",
+            "RCTComponentViewHelpers.h",
+            "React_Core-umbrella.h",
+        ] {
+            assert!(!forwarding.join(excluded).exists(), "unexpected {excluded}");
+        }
+    }
+
+    #[test]
+    fn render_app_package_swift_exposes_one_library_per_extension() {
+        let render = |extra_products: &[String]| {
+            render_app_package_swift_with_extensions(
+                "Demo",
+                "16.4",
+                &[],
+                &BTreeMap::new(),
+                &[".target(name: \"Widgets\", dependencies: [])".to_owned()],
+                &[],
+                &[],
+                &[],
+                extra_products,
+            )
+        };
+        assert!(render(&["Widgets".to_owned(), "Share".to_owned()]).contains(
+            "    products: [.library(name: \"Demo\", targets: [\"Demo\"]), .library(name: \"Widgets\", targets: [\"Widgets\"]), .library(name: \"Share\", targets: [\"Share\"])],\n"
+        ));
+        assert!(
+            render(&[])
+                .contains("    products: [.library(name: \"Demo\", targets: [\"Demo\"])],\n")
+        );
+    }
+
+    #[test]
+    fn render_xtool_yml_keeps_the_minimal_layout_without_extensions() {
+        assert_eq!(
+            render_xtool_yml(
+                "dev.demo.app",
+                Some("Info.plist"),
+                Some("/icon.png"),
+                &["Resources/main.jsbundle".to_owned()],
+            ),
+            r#"version: 1
+bundleID: "dev.demo.app"
+skipLSP: true
+infoPath: "Info.plist"
+iconPath: "/icon.png"
+resources:
+  - "Resources/main.jsbundle"
+"#
+        );
+    }
+
+    #[test]
+    fn render_xtool_yml_manifest_lists_extensions_and_entitlements() {
+        let extensions = [
+            XtoolExtensionManifest {
+                product: "Widgets".to_owned(),
+                bundle_id: Some("dev.demo.app.widgets".to_owned()),
+                info_path: "Extensions/Widgets/Info.plist".to_owned(),
+                resources: vec!["Resources/ExpoWidgets.bundle".to_owned()],
+                entitlements_path: Some("Extensions/Widgets/Entitlements.plist".to_owned()),
+            },
+            XtoolExtensionManifest {
+                product: "Share".to_owned(),
+                info_path: "Extensions/Share/Info.plist".to_owned(),
+                ..XtoolExtensionManifest::default()
+            },
+        ];
+        let yml = render_xtool_yml_manifest(&XtoolYmlManifest {
+            bundle_id: "dev.demo.app",
+            product: Some("Demo"),
+            info_path: Some("Info.plist"),
+            entitlements_path: Some("App.entitlements"),
+            extensions: &extensions,
+            ..XtoolYmlManifest::default()
+        });
+        assert_eq!(
+            yml,
+            r#"version: 1
+bundleID: "dev.demo.app"
+product: "Demo"
+skipLSP: true
+infoPath: "Info.plist"
+entitlementsPath: "App.entitlements"
+extensions:
+  - product: "Widgets"
+    bundleID: "dev.demo.app.widgets"
+    infoPath: "Extensions/Widgets/Info.plist"
+    entitlementsPath: "Extensions/Widgets/Entitlements.plist"
+    resources:
+      - "Resources/ExpoWidgets.bundle"
+  - product: "Share"
+    infoPath: "Extensions/Share/Info.plist"
+"#
+        );
     }
 }

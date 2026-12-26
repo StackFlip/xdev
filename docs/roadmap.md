@@ -232,8 +232,18 @@ live App Store Connect uploads, macOS passthrough, and hosted CI runs.
 ## Long-Term Goals (Post-v1.0)
 
 - **Production App Store `.ipa` Parity with EAS Cloud Build on Linux:**
-  - Ahead-of-time Hermes `.hbc` bytecode compilation (`hermesc -emit-binary -O`) in `Release` builds instead of raw minified JavaScript text.
   - End-to-end App Store distribution signing (`xtoolbox sign`) plus automated Apple certificate and `.mobileprovision` provisioning profile management (removing manual `--profile <file.mobileprovision>` flags).
   - Full Linux asset-catalog (`Assets.car`, AppIcon, and light/dark splash variants) and LaunchScreen compilation parity.
-  - Release binary symbol stripping, separate `.dSYM` bundle generation, and App Store binary metadata parity.
+  - App Store binary metadata parity. (Symbol stripping and `.dSYM` bundles for `Release` builds are done.)
   - Native `xtoolbox upload` (Stage 2.3) App Store Connect and TestFlight submission directly over Apple's REST Build Uploads API (without Java `iTMSTransporter` or `AppStoreInfo.plist`), plus optional remote/local build-number increment and `expo-updates` channel wiring.
+
+## Tracked Decisions & Upcoming Polish
+
+- **Locked in — Free + Paid Apple Developer Accounts:** Keep both free Apple IDs (`xtool`) and paid Apple Developer accounts (`xtool` today; native App Store Connect API-key provisioning + Rust dev signing long-term) first-class.
+- **Future — Multi-Profile Apple Auth & Unified Config ([ADR-0004](adr/0004-unified-stackflip-config-and-auth-profiles.md)):** COSMIC-style shared `~/.config/stackflip/` (`auth/v1/`, `xtoolbox/v1/`, `xdev/v1/`, `xsim/v1/`) + `0700` `~/.local/share/stackflip/auth/<profile-uuid>/` across `xtoolbox`, `xdev`, and `xsim` (clean pre-RC developer-preview break, no permanent legacy `xtoolbox/` fallback), supporting multiple free + paid profiles with auto-select for a single profile, interactive prompt when multiple exist, and optional per-project pinning via `xdev.json` (local equivalent of Expo's `eas.json` credential profiles).
+- **Upcoming — Replace `xtool dev build` before `xtool 2.0`:** Invoke Apple's `swift build --build-system swiftbuild --swift-sdk darwin` CLI directly + Rust `.app` packing (no `libSwiftPM` embedding required), isolating `xtool` to free-account signing/install and one-time SDK extraction.
+- **Pre-Release Polish Backlog:**
+  - Full interactive TUI overhaul across `xtoolbox setup` and `xdev` device selection.
+  - Follow-up check on `C03` (`expo-audio` / `expo-video` HLS timeout test behavior).
+  - Explore explicit/guided USB developer trust & Developer Mode flows via `idevice`'s `amfi` service (`AmfiClient::trust_app_signer` when an untrusted free-team profile blocks launch, plus `reveal_developer_mode_option_in_ui` / `enable_developer_mode` on fresh devices — test on real iOS/iPadOS 26.5 hardware before shipping).
+  - Show a brief native loading indicator in `XdevDevLauncherAutoConnectSubscriber` while retrying Metro connection after the iOS Local Network permission prompt (so the launcher screen doesn't briefly flash "No development servers found" before loading the app).

@@ -47,6 +47,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Check CHANGELOG.md and the release notes script
+        run: |
+          python3 -B scripts/release_notes.py
+          python3 -B scripts/test_release_notes.py
+
       - name: Check shell scripts and validate the corpus manifest
         run: |
           sh -n scripts/build-release.sh

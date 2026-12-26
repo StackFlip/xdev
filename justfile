@@ -13,8 +13,10 @@ rust-check:
 hygiene-check:
     ! grep -rn '#\[allow(' crates/
 
-# Verify release and helper POSIX shell scripts and corpus manifest schema
+# Verify the changelog, release and helper scripts and corpus manifest schema
 scripts-check:
+    python3 -B scripts/release_notes.py
+    python3 -B scripts/test_release_notes.py
     sh -n scripts/build-release.sh
     sh -n scripts/corpus-gate0.sh
     scripts/corpus-gate0.sh --validate-only
@@ -25,6 +27,10 @@ scripts-check:
 corpus-rehearsal *args:
     cargo build --offline --bin xdev
     scripts/corpus-gates-2-3.sh --xdev-bin ./target/debug/xdev {{args}}
+
+# Print the GitHub release notes that a version would get
+release-notes version:
+    python3 -B scripts/release_notes.py {{version}}
 
 # Run full offline verification suite
 check: rust-check hygiene-check scripts-check

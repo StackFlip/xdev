@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,7 +14,6 @@ const PBX_RESOURCE_FILE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 const PBX_RESOURCES_STAGED_MAX: usize = 512;
 const FONT_SEARCH_FILES_MAX: usize = 4_096;
 
-use xdev_core::actool::run_actool;
 use xdev_core::autolinking::RnAutolinkingManifest;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::overlay::SafeOutputRoot;
@@ -23,7 +23,11 @@ use xdev_core::plist_util::{
 };
 use xdev_core::storyboard::compile_launch_storyboard_to_dir;
 
-use crate::toolchain::child_stderr_stdio;
+use crate::darwin_tools::run_actool_with_rasterizers;
+use crate::expo_dev_launcher_autoconnect::{
+    AUTOCONNECT_DIGEST_PLIST_KEY, AUTOCONNECT_PLIST_KEY, autoconnect_source_digest,
+};
+use crate::toolchain::{EnvSnapshot, child_stderr_stdio};
 
 /// Staged app resources plus resolved `xtool.yml` icon path.
 #[derive(Debug, Clone, Default)]
@@ -69,8 +73,12 @@ pub struct ResourceStageRequest<'a> {
     /// simulator builds backed by a live Metro server so `RCTBundleURLProvider` never falls back to
     /// an embedded `__DEV__` file bundle).
     pub embed_js_bundle: bool,
+    /// Whether the staged sources include the generated dev-launcher auto-connect subscriber.
+    pub dev_launcher_autoconnect: bool,
     /// Optional Darwin SDK version (for example `"27.0"`) stamped into `Info.plist`.
     pub sdk_version: Option<&'a str>,
+    /// Environment searched for the tools that convert SVG and PDF images.
+    pub env: &'a EnvSnapshot,
 }
 
 /// Stages `Info.plist` and all runtime bundles/assets inside `app_root/Resources/`.
@@ -124,13 +132,9 @@ pub fn stage_expo_app_resources(
         req.is_simulator,
         &device_family,
         &mut prepared_plist,
+        req.env,
     )?;
-    if !req.embed_js_bundle
-        && let Some(host) = req.packager_host.map(str::trim).filter(|h| !h.is_empty())
-    {
-        let url = crate::build_common::format_dev_server_http_url(host, req.metro_port);
-        inject_default_launcher_url_if_absent(&mut prepared_plist, &url)?;
-    }
+    stamp_dev_client_keys(&mut prepared_plist, req)?;
     if let Some(sdk_ver) = req.sdk_version {
         prepared_plist = stamp_ios_sdk_info_plist(&prepared_plist, sdk_ver, req.is_simulator)?;
     }
@@ -290,6 +294,7 @@ pub(crate) fn stage_asset_catalogs(
     is_simulator: bool,
     device_family: &[i64],
     prepared_plist: &mut Vec<u8>,
+    env: &EnvSnapshot,
 ) -> Result<bool, XdevError> {
     let catalogs = discover_expo_xcassets(app_ios_src)?;
     if catalogs.is_empty() {
@@ -298,40 +303,45 @@ pub(crate) fn stage_asset_catalogs(
     crate::build_common::reset_generated(app_root, ".actool-stage")?;
     let stage = app_root.open_subdir(Path::new(".actool-stage"))?;
     let stage_dir = stage.path().to_path_buf();
+    let app_icon = detect_catalog_app_icon(&catalogs);
+    let args = actool_compile_args(
+        &stage_dir,
+        &catalogs,
+        app_icon.as_deref(),
+        is_simulator,
+        device_family,
+    );
     let res = compile_and_copy_catalogs(
         app_root,
         res_dir,
         &stage_dir,
-        &catalogs,
-        is_simulator,
-        device_family,
+        app_icon.as_deref(),
+        &args,
         prepared_plist,
+        env,
     );
     drop(fs::remove_dir_all(&stage_dir));
     res
 }
 
-fn compile_and_copy_catalogs(
-    app_root: &SafeOutputRoot,
-    res_dir: &Path,
+fn actool_compile_args(
     stage_dir: &Path,
     catalogs: &[PathBuf],
+    app_icon: Option<&str>,
     is_simulator: bool,
     device_family: &[i64],
-    prepared_plist: &mut Vec<u8>,
-) -> Result<bool, XdevError> {
-    let compile_dir = stage_dir.join("compiled");
-    let partial_path = stage_dir.join("partial.plist");
-    let app_icon = detect_catalog_app_icon(catalogs);
+) -> Vec<String> {
     let has_accent = catalogs
         .iter()
         .any(|c| c.join("AccentColor.colorset").is_dir());
-
     let mut args = vec![
         "--compile".to_owned(),
-        compile_dir.to_string_lossy().into_owned(),
+        stage_dir.join("compiled").to_string_lossy().into_owned(),
         "--output-partial-info-plist".to_owned(),
-        partial_path.to_string_lossy().into_owned(),
+        stage_dir
+            .join("partial.plist")
+            .to_string_lossy()
+            .into_owned(),
         "--platform".to_owned(),
         if is_simulator {
             "iphonesimulator"
@@ -348,9 +358,9 @@ fn compile_and_copy_catalogs(
         args.push("--target-device".to_owned());
         args.push("ipad".to_owned());
     }
-    if let Some(icon) = &app_icon {
+    if let Some(icon) = app_icon {
         args.push("--app-icon".to_owned());
-        args.push(icon.clone());
+        args.push(icon.to_owned());
     }
     if has_accent {
         args.push("--accent-color".to_owned());
@@ -359,10 +369,22 @@ fn compile_and_copy_catalogs(
     for cat in catalogs {
         args.push(cat.to_string_lossy().into_owned());
     }
+    args
+}
 
+fn compile_and_copy_catalogs(
+    app_root: &SafeOutputRoot,
+    res_dir: &Path,
+    stage_dir: &Path,
+    app_icon: Option<&str>,
+    args: &[String],
+    prepared_plist: &mut Vec<u8>,
+    env: &EnvSnapshot,
+) -> Result<bool, XdevError> {
+    let compile_dir = stage_dir.join("compiled");
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let rc = run_actool(&args, None, &mut out, &mut err);
+    let rc = run_actool_with_rasterizers(args, env, &mut out, &mut err);
     if rc != 0 {
         let msg = String::from_utf8_lossy(&err).trim().to_owned();
         return Err(XdevError::new(
@@ -370,13 +392,15 @@ fn compile_and_copy_catalogs(
             format!("actool failed compiling Expo asset catalogs: {msg}"),
         ));
     }
+    // A successful run writes only warnings.
+    drop(std::io::stderr().write_all(&err));
 
     let car_src = compile_dir.join("Assets.car");
     if car_src.is_file() {
         let bytes = fs::read(&car_src).map_err(|e| XdevError::io(&car_src, &e))?;
         app_root.write_if_changed(&res_dir.join("Assets.car"), &bytes)?;
     }
-    if let Some(icon) = &app_icon {
+    if let Some(icon) = app_icon {
         for suffix in ["60x60@2x.png", "76x76@2x~ipad.png"] {
             let file_name = format!("{icon}{suffix}");
             let loose_src = compile_dir.join(&file_name);
@@ -386,7 +410,7 @@ fn compile_and_copy_catalogs(
             }
         }
     }
-    merge_partial_info_plist(&partial_path, prepared_plist)
+    merge_partial_info_plist(&stage_dir.join("partial.plist"), prepared_plist)
 }
 
 fn merge_partial_plist_dict(
@@ -450,9 +474,10 @@ fn merge_partial_info_plist(
     Ok(has_bundle_icons)
 }
 
-fn inject_default_launcher_url_if_absent(
+fn insert_info_plist_value_if_absent(
     prepared_plist: &mut Vec<u8>,
-    url: &str,
+    key: &str,
+    value: plist::Value,
 ) -> Result<(), XdevError> {
     let Ok(mut val) = plist::from_bytes::<plist::Value>(prepared_plist) else {
         return Ok(());
@@ -460,22 +485,48 @@ fn inject_default_launcher_url_if_absent(
     let Some(dict) = val.as_dictionary_mut() else {
         return Ok(());
     };
-    if dict.contains_key("DEV_CLIENT_DEFAULT_LAUNCHER_URL") {
+    if dict.contains_key(key) {
         return Ok(());
     }
-    dict.insert(
-        "DEV_CLIENT_DEFAULT_LAUNCHER_URL".to_owned(),
-        plist::Value::String(url.to_owned()),
-    );
+    dict.insert(key.to_owned(), value);
     let mut encoded = Vec::new();
     val.to_writer_xml(&mut encoded).map_err(|err| {
         XdevError::new(
             ErrorCode::IoError,
-            format!("failed serializing Info.plist with dev launcher URL: {err}"),
+            format!("failed serializing Info.plist with {key}: {err}"),
         )
     })?;
     encoded.push(b'\n');
     *prepared_plist = encoded;
+    Ok(())
+}
+
+fn stamp_dev_client_keys(
+    prepared_plist: &mut Vec<u8>,
+    req: &ResourceStageRequest<'_>,
+) -> Result<(), XdevError> {
+    if !req.embed_js_bundle
+        && let Some(host) = req.packager_host.map(str::trim).filter(|h| !h.is_empty())
+    {
+        let url = crate::build_common::format_dev_server_http_url(host, req.metro_port);
+        insert_info_plist_value_if_absent(
+            prepared_plist,
+            "DEV_CLIENT_DEFAULT_LAUNCHER_URL",
+            plist::Value::String(url),
+        )?;
+    }
+    if req.dev_launcher_autoconnect {
+        insert_info_plist_value_if_absent(
+            prepared_plist,
+            AUTOCONNECT_PLIST_KEY,
+            plist::Value::Boolean(true),
+        )?;
+        insert_info_plist_value_if_absent(
+            prepared_plist,
+            AUTOCONNECT_DIGEST_PLIST_KEY,
+            plist::Value::String(autoconnect_source_digest()),
+        )?;
+    }
     Ok(())
 }
 
@@ -557,7 +608,7 @@ fn should_skip_pbxproj_resource(rel: &str) -> bool {
     )
 }
 
-fn stage_one_pbxproj_resource(
+pub(crate) fn stage_one_pbxproj_resource(
     app_root: &SafeOutputRoot,
     res_dir: &Path,
     app_ios_src: &Path,
@@ -950,6 +1001,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::test_support::{mock_rasterizer_env, write_vector_imageset};
 
     fn create_resource_fixture(dir: &Path) -> (PathBuf, PathBuf, RnAutolinkingManifest, PathBuf) {
         let proj = dir.join("app-proj");
@@ -1023,26 +1075,20 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
+            env: &EnvSnapshot::default(),
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
-        assert!(
-            staged
-                .entries
-                .contains(&"Resources/main.jsbundle".to_owned())
-        );
-        assert!(staged.entries.contains(&"Resources/Inter.ttf".to_owned()));
-        assert!(
-            staged
-                .entries
-                .contains(&"Resources/EXConstants.bundle".to_owned())
-        );
-        assert!(
-            staged
-                .entries
-                .contains(&"Resources/RNSVGFilters.bundle".to_owned())
-        );
-        assert!(staged.entries.contains(&"Resources/ip.txt".to_owned()));
+        for entry in [
+            "Resources/main.jsbundle",
+            "Resources/Inter.ttf",
+            "Resources/EXConstants.bundle",
+            "Resources/RNSVGFilters.bundle",
+            "Resources/ip.txt",
+        ] {
+            assert!(staged.entries.contains(&entry.to_owned()), "{entry}");
+        }
         assert!(staged.icon_path.is_some());
         let embedded_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(!embedded_plist.contains("DEV_CLIENT_DEFAULT_LAUNCHER_URL"));
@@ -1094,9 +1140,28 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: false,
+            dev_launcher_autoconnect: false,
             sdk_version: Some("27.0"),
+            env: &EnvSnapshot::default(),
         };
+        let marker = || {
+            let value =
+                plist::from_file::<_, plist::Value>(out_root.path().join("Info.plist")).unwrap();
+            let dict = value.as_dictionary();
+            (
+                dict.and_then(|d| d.get("XDEV_DEV_LAUNCHER_AUTOCONNECT"))
+                    .and_then(plist::Value::as_boolean),
+                dict.and_then(|d| d.get("XDEV_DEV_LAUNCHER_AUTOCONNECT_SHA"))
+                    .and_then(plist::Value::as_string)
+                    .map(str::to_owned),
+            )
+        };
+        let mut autoconnect_req = usb_req.clone();
+        autoconnect_req.dev_launcher_autoconnect = true;
+        stage_expo_app_resources(&out_root, &autoconnect_req).unwrap();
+        assert_eq!(marker(), (Some(true), Some(autoconnect_source_digest())));
         stage_expo_app_resources(&out_root, &usb_req).unwrap();
+        assert_eq!(marker(), (None, None));
         let usb_live_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(usb_live_plist.contains("<key>DEV_CLIENT_DEFAULT_LAUNCHER_URL</key>"));
         assert!(usb_live_plist.contains("<string>http://192.168.1.5:8081</string>"));
@@ -1136,7 +1201,9 @@ mod tests {
             packager_host: Some("192.168.1.5"),
             is_simulator: false,
             embed_js_bundle: false,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
+            env: &EnvSnapshot::default(),
         };
         stage_expo_app_resources(&out_root, &req).unwrap();
         let plist_val =
@@ -1186,7 +1253,9 @@ mod tests {
             packager_host: None,
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
+            env: &EnvSnapshot::default(),
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(
@@ -1268,7 +1337,9 @@ mod tests {
             packager_host: None,
             is_simulator: true,
             embed_js_bundle: false,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
+            env: &EnvSnapshot::default(),
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(staged.entries.contains(&"Resources/Assets.car".to_owned()));
@@ -1302,6 +1373,59 @@ mod tests {
         let staged_plist = fs::read_to_string(out_root.path().join("Info.plist")).unwrap();
         assert!(staged_plist.contains("<key>CFBundleIcons</key>"));
         assert!(staged_plist.contains("<key>NSAccentColorName</key>"));
+    }
+
+    /// Stages an app whose catalog holds only an SVG and a PDF image.
+    fn stage_app_with_vector_images(dir: &Path, env: &EnvSnapshot) -> StagedResources {
+        let (proj, app_ios, rn_manifest, js_bundle) = create_resource_fixture(dir);
+        let catalog = app_ios.join("Images.xcassets");
+        write_vector_imageset(&catalog, "Logo", "svg").unwrap();
+        write_vector_imageset(&catalog, "Badge", "pdf").unwrap();
+        let out_root = SafeOutputRoot::open_or_create(&dir.join("out")).unwrap();
+        let req = ResourceStageRequest {
+            project_dir: &proj,
+            app_ios_src: &app_ios,
+            app_name: "DemoApp",
+            bundle_id: "dev.stackflip.demo",
+            js_bundle_path: &js_bundle,
+            bundle_assets_dir: &dir.join("bundle-assets"),
+            js_entry_path: None,
+            expo_updates_root: None,
+            expo_public_config: None,
+            rn_manifest: &rn_manifest,
+            node_bin: Path::new("node"),
+            metro_port: 8081,
+            packager_host: None,
+            is_simulator: false,
+            embed_js_bundle: false,
+            dev_launcher_autoconnect: false,
+            sdk_version: None,
+            env,
+        };
+        let staged = stage_expo_app_resources(&out_root, &req).unwrap();
+        assert!(!out_root.path().join(".actool-stage").exists());
+        staged
+    }
+
+    #[test]
+    fn compiles_svg_and_pdf_images_into_the_app_assets_car() {
+        let dir = TempDir::new().unwrap();
+        let env = mock_rasterizer_env(dir.path(), &["rsvg-convert", "pdftoppm"]).unwrap();
+        let staged = stage_app_with_vector_images(dir.path(), &env);
+        assert!(staged.entries.contains(&"Resources/Assets.car".to_owned()));
+        let car = fs::read(dir.path().join("out/Resources/Assets.car")).unwrap();
+        let summary = xdev_core::car::validate_car_bytes(&car).unwrap();
+        // Two images at three scales each.
+        assert_eq!((summary.facets, summary.renditions), (2, 6));
+    }
+
+    #[test]
+    fn stages_the_app_without_vector_images_when_no_converter_is_installed() {
+        let dir = TempDir::new().unwrap();
+        let env = mock_rasterizer_env(dir.path(), &[]).unwrap();
+        let staged = stage_app_with_vector_images(dir.path(), &env);
+        assert!(!staged.entries.contains(&"Resources/Assets.car".to_owned()));
+        assert!(staged.entries.contains(&"Resources/Inter.ttf".to_owned()));
     }
 
     const SAMPLE_RESOURCES_PBXPROJ: &str = r#"// !$*UTF8*$!
@@ -1386,7 +1510,9 @@ mod tests {
             packager_host: None,
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
+            env: &EnvSnapshot::default(),
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(
@@ -1451,7 +1577,9 @@ mod tests {
             packager_host: None,
             is_simulator: false,
             embed_js_bundle: true,
+            dev_launcher_autoconnect: false,
             sdk_version: None,
+            env: &EnvSnapshot::default(),
         };
         let staged = stage_expo_app_resources(&out_root, &req).unwrap();
         assert!(staged.entries.contains(&"Resources/Inter.ttf".to_owned()));

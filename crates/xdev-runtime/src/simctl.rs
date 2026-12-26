@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use plist::Value;
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::model::HostPlatform;
+use xdev_core::model::{DEFAULT_METRO_PORT, HostPlatform};
 use xdev_core::overlay::{SafeOutputRoot, StagedFile, artifact_destination};
 use xdev_core::simctl::{
     DEFAULT_LOG_STREAM_TIMEOUT_SECS, LOG_STREAM_TIMEOUT_SECS_MAX, ResolvedSimDevice,
@@ -101,6 +101,9 @@ const BUNDLE_SCAN_ENTRIES_MAX: usize = 65_536;
 /// Maximum `llvm-cov` LCOV output size accepted in memory (`16 MiB`).
 const LCOV_BYTES_MAX: usize = 16 * 1024 * 1024;
 
+/// Host loopback ports that an isolated Linux simulator may reach, read when it boots.
+const ENV_ALLOW_HOST_PORTS: &str = "XSIM_ALLOW_HOST_PORTS";
+
 /// Resolved `simctl` backend executable and invocation context.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SimctlBackend {
@@ -110,7 +113,7 @@ pub struct SimctlBackend {
     pub base_args: Vec<String>,
     /// Driver flavor selected during discovery.
     pub driver: SimctlDriverFlavor,
-    /// Explicit `XTOOLBOX_*` environment forwarding for `xtoolbox simctl`.
+    /// Explicit `XTOOLBOX_*` and allowed host port environment for `xtoolbox simctl`.
     pub env_overrides: BTreeMap<String, String>,
 }
 
@@ -313,6 +316,21 @@ impl SimctlBackend {
             "no `simctl` driver found (checked XTOOLBOX_SIMCTL, xtoolbox, simctl on PATH, and /usr/bin/xcrun)",
         )
         .with_hint("install `xtoolbox` with `xsim` on Linux, set `XTOOLBOX_SIMCTL`, or run on macOS with Xcode"))
+    }
+
+    /// Lets simulators booted through this backend reach the host's loopback TCP `port`.
+    ///
+    /// Linux simulators are isolated from the host, so a dev server port must be named at boot.
+    /// macOS simulators share the host's network and need nothing.
+    pub fn allow_host_port(&mut self, port: u16) {
+        if self.driver == SimctlDriverFlavor::Xcrun {
+            return;
+        }
+        let ports = self
+            .env_overrides
+            .entry(ENV_ALLOW_HOST_PORTS.to_owned())
+            .or_default();
+        *ports = with_host_port(ports, port);
     }
 
     /// Constructs a backend targeting `xcrun simctl` on `macOS`.
@@ -2000,8 +2018,30 @@ fn find_executable_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Adds `port` to a comma- or space-separated port list unless it is already there.
+///
+/// Other entries stay as written, so that the simulator reports an invalid one.
+fn with_host_port(ports: &str, port: u16) -> String {
+    let ports = ports.trim();
+    let listed = ports
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .any(|entry| entry.parse() == Ok(port));
+    if listed {
+        ports.to_owned()
+    } else if ports.is_empty() {
+        port.to_string()
+    } else {
+        format!("{ports},{port}")
+    }
+}
+
 fn collect_xtoolbox_env(env: &EnvSnapshot) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
+    let user_ports = env.xsim_allow_host_ports.as_deref().unwrap_or_default();
+    map.insert(
+        ENV_ALLOW_HOST_PORTS.to_owned(),
+        with_host_port(user_ports, DEFAULT_METRO_PORT),
+    );
     if let Some(home) = &env.xtoolbox_home {
         map.insert(
             "XTOOLBOX_HOME".to_owned(),
@@ -2299,6 +2339,52 @@ mod tests {
         assert_eq!(b3.program, path_xtoolbox);
         assert_eq!(b3.driver, SimctlDriverFlavor::Xtoolbox);
         assert_eq!(b3.base_args, vec!["simctl"]);
+    }
+
+    #[test]
+    fn host_port_list_keeps_user_entries_and_adds_each_port_once() {
+        for (ports, port, expected) in [
+            ("", 8081, "8081"),
+            ("  ", 8081, "8081"),
+            ("8081", 8081, "8081"),
+            ("3000 8081", 8081, "3000 8081"),
+            ("3000", 8081, "3000,8081"),
+            ("18081", 8081, "18081,8081"),
+            ("nope,0", 8081, "nope,0,8081"),
+        ] {
+            assert_eq!(with_host_port(ports, port), expected, "{ports:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn boot_passes_metro_and_user_ports_to_linux_simulators_only() {
+        let dir = TempDir::new().unwrap();
+        let simctl = dir.path().join("simctl");
+        fs::write(
+            &simctl,
+            "#!/bin/sh\nprintf '%s' \"$XSIM_ALLOW_HOST_PORTS\" > \"$0.$1\"\n",
+        )
+        .unwrap();
+        crate::test_support::make_executable(&simctl).unwrap();
+        let env = EnvSnapshot {
+            xtoolbox_simctl: Some(simctl),
+            xsim_allow_host_ports: Some("3000".to_owned()),
+            ..EnvSnapshot::default()
+        };
+        let mut backend = SimctlBackend::discover(HostPlatform::Linux, &env).unwrap();
+        backend.allow_host_port(8090);
+        backend.boot_if_needed("SIM-1").unwrap();
+        for command in ["boot", "bootstatus"] {
+            assert_eq!(
+                fs::read_to_string(dir.path().join(format!("simctl.{command}"))).unwrap(),
+                "3000,8081,8090"
+            );
+        }
+
+        let mut xcrun = SimctlBackend::for_macos_xcrun(PathBuf::from("/usr/bin/xcrun"));
+        xcrun.allow_host_port(8090);
+        assert!(xcrun.env_overrides.is_empty());
     }
 
     #[cfg(unix)]

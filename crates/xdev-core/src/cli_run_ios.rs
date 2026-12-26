@@ -48,6 +48,7 @@ pub(crate) fn parse_run_ios_args(
         simulator: false,
         sim_os: None,
         sim_arch: None,
+        skip_preflight: false,
         output_format: OutputFormat::Human,
     };
 
@@ -88,6 +89,10 @@ fn apply_run_ios_flag(
         }
         "--no-install" => {
             options.install = InstallPolicy::SkipInstall;
+            Ok(1)
+        }
+        "--skip-preflight" => {
+            options.skip_preflight = true;
             Ok(1)
         }
         "--no-bundler" => {
@@ -135,7 +140,7 @@ fn apply_run_ios_value_flag(
                 };
                 Ok(2)
             } else {
-                options.device = DeviceSelector::Auto;
+                options.device = DeviceSelector::Ask;
                 Ok(1)
             }
         }

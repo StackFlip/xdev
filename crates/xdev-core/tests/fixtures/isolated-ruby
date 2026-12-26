@@ -1,0 +1,7 @@
+#!/bin/sh
+# Runs ruby for tests without letting RubyGems read the developer's home or gem directories.
+# Checked in rather than generated, so no test can hold it open for writing while another runs it.
+unset GEM_HOME GEM_PATH XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME
+HOME=/nonexistent
+export HOME
+exec ruby "$@"

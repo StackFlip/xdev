@@ -3,6 +3,9 @@
 #![forbid(unsafe_code)]
 
 pub mod actool;
+pub mod app_extension;
+mod app_intent_values;
+pub mod app_intents;
 pub mod autolinking;
 pub mod automation;
 pub mod car;
@@ -32,4 +35,5 @@ pub mod release;
 pub mod simctl;
 pub mod spm_config;
 pub mod storyboard;
+pub mod swift_const_values;
 pub mod xcstrings;
