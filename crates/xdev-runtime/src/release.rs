@@ -35,6 +35,7 @@ use crate::debug_symbols::{
 };
 use crate::expo_build::run_linux_expo_build;
 use crate::hermes::{is_bytecode, matching_source_map};
+use crate::lazy_toolchain::LazyToolchain;
 use crate::nitro_ui::run_linux_nitro_ui_build;
 use crate::nitro_ui::shell_single_quote;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio};
@@ -148,18 +149,18 @@ impl JavaScriptFormat {
 /// `xtoolbox upload` fails.
 pub fn run_release_build(
     options: &ReleaseBuildOptions,
-    probe: &ToolchainProbe,
+    toolchain: &LazyToolchain,
     env: &EnvSnapshot,
     remote_env: &RemoteCacheEnv,
 ) -> Result<ReleaseBuildReport, XdevError> {
     let build_root = resolve_build_root(&options.project_dir, env);
     if options.dry_run {
-        return plan_dry_run_release_build(options, probe.host, &build_root);
+        return plan_dry_run_release_build(options, toolchain.host(), &build_root);
     }
 
     let total_started = Instant::now();
     let t_build = Instant::now();
-    let (app_name, bundle_id, built_app) = resolve_or_build_app_bundle(options, probe, env)?;
+    let (app_name, bundle_id, built_app) = resolve_or_build_app_bundle(options, toolchain, env)?;
     let build_dur = t_build.elapsed();
 
     let t_archive = Instant::now();
@@ -184,11 +185,9 @@ pub fn run_release_build(
     } else {
         None
     };
-    let debug_symbols = if slim {
-        Some(slim_release_bundle(&bundle_to_pack, &ipa_path, probe, env)?)
-    } else {
-        None
-    };
+    let debug_symbols = slim
+        .then(|| slim_release_bundle(&bundle_to_pack, &ipa_path, toolchain, env))
+        .transpose()?;
     let (pkg, validation) = package_release(&bundle_to_pack, &ipa_path, options)?;
     let archive_dur = t_archive.elapsed();
 
@@ -267,13 +266,13 @@ fn keep_source_map(
 fn slim_release_bundle(
     app: &Path,
     ipa: &Path,
-    probe: &ToolchainProbe,
+    toolchain: &LazyToolchain,
     env: &EnvSnapshot,
 ) -> Result<DebugSymbolsReport, XdevError> {
     strip_embedded_framework_dev_files(app)?;
     let executable = app_executable_name(app)?;
     let directory = ipa.with_extension("dSYMs");
-    let reason = match SymbolTools::find(probe, env) {
+    let reason = match SymbolTools::find(toolchain.probe(), env) {
         Ok(tools) => match separate_debug_symbols(app, &executable, &directory, &tools) {
             Ok(report) => return Ok(report),
             Err(err) => err.message().to_owned(),
@@ -377,7 +376,7 @@ fn plan_dry_run_release_build(
 
 fn resolve_or_build_app_bundle(
     options: &ReleaseBuildOptions,
-    probe: &ToolchainProbe,
+    toolchain: &LazyToolchain,
     env: &EnvSnapshot,
 ) -> Result<(String, Option<String>, PathBuf), XdevError> {
     if let Some(bundle) = &options.app_bundle {
@@ -393,8 +392,8 @@ fn resolve_or_build_app_bundle(
         return Ok((stem, None, bundle.clone()));
     }
 
-    let summary = detect_project(&options.project_dir, probe.host)?;
-    if probe.host != HostPlatform::Linux {
+    let summary = detect_project(&options.project_dir, toolchain.host())?;
+    if toolchain.host() != HostPlatform::Linux {
         return Err(XdevError::new(
             ErrorCode::InvalidArgument,
             "on non-Linux hosts pass --app-bundle <path.app> produced by Xcode",
@@ -420,7 +419,7 @@ fn resolve_or_build_app_bundle(
         skip_preflight: false,
         output_format: options.output_format,
     };
-    dispatch_linux_release_build(summary.kind, &run_opts, probe, env)
+    dispatch_linux_release_build(summary.kind, &run_opts, toolchain.probe(), env)
 }
 
 fn dispatch_linux_release_build(
