@@ -2593,6 +2593,67 @@ fn read_expo_public_config(
     serde_json::from_slice(&out).ok()
 }
 
+// A cold Expo 57 export used about 250 MiB per additional worker. More than four would
+// still be faster, but took twice the memory of two. Budget 1 GiB each for larger
+// transforms, leave 2 GiB for other work and share the CPUs. Little free memory never
+// means fewer than two workers, which need less than 1 GiB in total.
+fn bundle_workers(cpus: usize, available_bytes: Option<u64>) -> usize {
+    const WORKERS_MAX: usize = 4;
+    let cpu_limit = (cpus / 2).clamp(2, WORKERS_MAX).min(cpus.max(1));
+    let Some(bytes) = available_bytes else {
+        return cpu_limit.min(2);
+    };
+    let gib = bytes / (1024 * 1024 * 1024);
+    let memory_limit = gib.saturating_sub(2).max(2);
+    cpu_limit.min(usize::try_from(memory_limit).unwrap_or(WORKERS_MAX))
+}
+
+fn bundle_memory_available(proc_root: &Path, cgroup_root: &Path) -> Option<u64> {
+    const METADATA_BYTES_MAX: u64 = 16 * 1024;
+    let read = |path: &Path| {
+        let bytes = crate::build_common::read_bounded_bytes(path, METADATA_BYTES_MAX).ok()?;
+        String::from_utf8(bytes).ok()
+    };
+    let meminfo = read(&proc_root.join("meminfo"))?;
+    let field = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kib = field
+        .trim()
+        .strip_suffix(" kB")?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    let mut available = kib.checked_mul(1024)?;
+
+    // A parent cgroup can constrain the entire build even when our scope says "max".
+    let membership = read(&proc_root.join("self/cgroup"))?;
+    let relative = Path::new(
+        membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))?,
+    );
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    for ancestor in relative.ancestors() {
+        let dir = cgroup_root.join(ancestor);
+        let limit = dir.join("memory.max");
+        if dir == cgroup_root && !limit.try_exists().ok()? {
+            break;
+        }
+        let max = read(&limit)?;
+        if max.trim() != "max" {
+            let used = read(&dir.join("memory.current"))?.trim().parse().ok()?;
+            available = available.min(max.trim().parse::<u64>().ok()?.saturating_sub(used));
+        }
+    }
+    Some(available)
+}
+
 fn export_js_bundle(
     node_bin: &Path,
     expo_root: &Path,
@@ -2611,6 +2672,9 @@ fn export_js_bundle(
     let bundle_str = output.bundle.to_string_lossy().into_owned();
     let assets_str = output.assets_dir.to_string_lossy().into_owned();
     let entry_str = js_entry.map(|p| p.to_string_lossy().into_owned());
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let memory = bundle_memory_available(Path::new("/proc"), Path::new("/sys/fs/cgroup"));
+    let workers = bundle_workers(cpus, memory).to_string();
     let mut sub_args = vec![
         "export:embed",
         "--platform",
@@ -2622,7 +2686,7 @@ fn export_js_bundle(
         "--assets-dest",
         assets_str.as_str(),
         "--max-workers",
-        "2",
+        workers.as_str(),
     ];
     let bytecode_args = output.bytecode_args();
     sub_args.extend(bytecode_args.iter().map(String::as_str));
@@ -2764,6 +2828,50 @@ mod tests {
     use crate::build_common::resolve_linux_build_target as resolve_expo_build_target;
     #[cfg(unix)]
     use crate::usbmux::encode_usbmux_plist_packet;
+
+    #[test]
+    fn bundle_workers_share_cpus_and_bound_memory() {
+        const GIB: u64 = 1 << 30;
+        for (cpus, gib, expected) in [
+            (1, 16, 1),
+            (2, 16, 2),
+            (4, 16, 2),
+            (8, 16, 4),
+            (12, 8, 4),
+            (128, 128, 4),
+            (12, 6, 4),
+            (12, 5, 3),
+            (12, 4, 2),
+            (12, 2, 2),
+            (12, 0, 2),
+            (1, 0, 1),
+        ] {
+            assert_eq!(bundle_workers(cpus, Some(gib * GIB)), expected);
+        }
+        assert_eq!(bundle_workers(12, None), 2);
+        assert_eq!(bundle_workers(1, None), 1);
+    }
+
+    #[test]
+    fn bundle_memory_respects_host_and_parent_cgroup() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let groups = root.join("groups");
+        fs::create_dir(root.join("self"))?;
+        fs::create_dir_all(groups.join("parent/leaf"))?;
+        fs::write(root.join("meminfo"), "MemAvailable:  4096 kB\n")?;
+        fs::write(root.join("self/cgroup"), "0::/parent/leaf\n")?;
+        fs::write(groups.join("parent/leaf/memory.max"), "max\n")?;
+        fs::write(groups.join("parent/memory.max"), "max\n")?;
+        assert_eq!(bundle_memory_available(root, &groups), Some(4096 * 1024));
+        fs::write(groups.join("parent/memory.max"), "3000\n")?;
+        assert_eq!(bundle_memory_available(root, &groups), None);
+        fs::write(groups.join("parent/memory.current"), "1200\n")?;
+        assert_eq!(bundle_memory_available(root, &groups), Some(1800));
+        fs::write(root.join("meminfo"), "MemAvailable: unknown\n")?;
+        assert_eq!(bundle_memory_available(root, &groups), None);
+        Ok(())
+    }
 
     #[cfg(unix)]
     const SAMPLE_SIM_INVENTORY: &str = r#"{
