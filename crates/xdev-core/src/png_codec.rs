@@ -778,20 +778,22 @@ fn append_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
 }
 
 fn crc32_two_parts(first: &[u8], second: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in first.iter().chain(second.iter()) {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    let mut crc = flate2::Crc::new();
+    crc.update(first);
+    crc.update(second);
+    crc.sum()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunk_crc_covers_type_and_data() {
+        assert_eq!(crc32_two_parts(b"1234", b"56789"), 0xcbf4_3926);
+        assert_eq!(crc32_two_parts(b"IEND", b""), 0xae42_6082);
+        assert!(verify_chunk_crc(b"IEND", b"x", &0xae42_6082_u32.to_be_bytes()).is_err());
+    }
 
     fn raw_chunk(kind: [u8; 4], data: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

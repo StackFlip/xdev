@@ -7,9 +7,9 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
-use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
+use flate2::{Compression, Crc};
 use plist::Value;
 use sha2::{Digest, Sha256};
 
@@ -161,30 +161,6 @@ pub struct ReleaseValidationReport {
     pub rpath_audit: RpathAuditReport,
     /// Lowercase SHA-256 hex digest of the validated `.ipa`.
     pub ipa_sha256: String,
-}
-
-const fn crc32_nibble(nibble: u32) -> u32 {
-    let mut c = nibble;
-    let mut bit: u32 = 0;
-    while bit < 4 {
-        c = if (c & 1) != 0 {
-            (c >> 1) ^ 0xedb8_8320
-        } else {
-            c >> 1
-        };
-        bit += 1;
-    }
-    c
-}
-
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
-    crc = !crc;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        crc = (crc >> 4) ^ crc32_nibble(crc & 0x0f);
-        crc = (crc >> 4) ^ crc32_nibble(crc & 0x0f);
-    }
-    !crc
 }
 
 #[derive(Debug, Clone)]
@@ -617,7 +593,9 @@ fn write_symlink_zip_entry(
     dest_path: &Path,
 ) -> Result<(ZipRecord, u64), XdevError> {
     let bytes = target.as_bytes();
-    let crc = crc32_update(0, bytes);
+    let mut checksum = Crc::new();
+    checksum.update(bytes);
+    let crc = checksum.sum();
     let len_u32 = u32::try_from(bytes.len())
         .map_err(|_| XdevError::new(ErrorCode::ManifestTooLarge, "symlink target too large"))?;
     write_local_header(
@@ -722,7 +700,7 @@ fn stream_deflate_file(
     };
     let mut enc = DeflateEncoder::new(counter, Compression::default());
     let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
-    let mut crc = 0u32;
+    let mut crc = Crc::new();
     let mut uncomp: u64 = 0;
 
     loop {
@@ -734,7 +712,7 @@ fn stream_deflate_file(
         let Some(chunk) = buf.get(..read) else {
             break;
         };
-        crc = crc32_update(crc, chunk);
+        crc.update(chunk);
         uncomp = uncomp.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
         if uncomp > IPA_BYTES_MAX {
             return Err(XdevError::new(
@@ -750,7 +728,7 @@ fn stream_deflate_file(
     }
 
     let counter = enc.finish().map_err(|err| XdevError::io(dest_path, &err))?;
-    Ok((crc, counter.written, uncomp))
+    Ok((crc.sum(), counter.written, uncomp))
 }
 
 #[expect(
@@ -1325,7 +1303,7 @@ fn stream_zip_entry(
         }
     };
     let mut buf = vec![0; STREAM_BUFFER_BYTES];
-    let mut crc = 0;
+    let mut crc = Crc::new();
     let mut total = 0_u64;
     loop {
         let n =
@@ -1340,13 +1318,13 @@ fn stream_zip_entry(
         let chunk = buf
             .get(..n)
             .ok_or_else(|| invalid_zip("invalid ZIP read length"))?;
-        crc = crc32_update(crc, chunk);
+        crc.update(chunk);
         writer
             .write_all(chunk)
             .map_err(|err| XdevError::io(path, &err))?;
     }
     if total != entry.uncompressed_size
-        || crc != entry.crc32
+        || crc.sum() != entry.crc32
         || decoder.is_some_and(|d| d.total_in() != entry.compressed_size)
     {
         return Err(invalid_zip("ZIP entry CRC32/size mismatch"));
@@ -2758,6 +2736,31 @@ mod tests {
     }
 
     #[test]
+    fn ipa_crc_spans_multiple_buffers_and_rejects_mismatch() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        fs::create_dir(&app).unwrap();
+        let bytes = vec![42; 65_537];
+        fs::write(app.join("asset"), &bytes).unwrap();
+        let ipa = dir.path().join("Demo.ipa");
+        package_app_to_ipa(&app, &ipa).unwrap();
+        let (mut file, entries) = open_ipa(&ipa).unwrap();
+        let mut entry = entries
+            .into_iter()
+            .find(|entry| entry.name == "Payload/Demo.app/asset")
+            .unwrap();
+        // Independent reference from zlib.crc32(bytes([42]) * 65537).
+        assert_eq!(entry.crc32, 0xf93a_956a);
+        let mut output = Vec::new();
+        stream_zip_entry(&mut file, &entry, &ipa, &mut output).unwrap();
+        assert_eq!(output, bytes);
+
+        entry.crc32 ^= 1;
+        let err = stream_zip_entry(&mut file, &entry, &ipa, &mut std::io::sink()).unwrap_err();
+        assert!(err.message().contains("CRC32"));
+    }
+
+    #[test]
     fn packages_and_validates_signed_app_store_ipa_and_rejects_bad_entitlements() {
         let dir = TempDir::new().unwrap();
         let app = dir.path().join("Demo.app");
@@ -2868,6 +2871,5 @@ mod tests {
         assert!(yml.contains("ubuntu-latest"));
         assert!(yml.contains("ubuntu-24.04-arm"));
         assert!(yml.contains("macos-15"));
-        assert_eq!(crc32_update(0, b"123456789"), 0xcbf4_3926);
     }
 }
