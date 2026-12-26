@@ -34,8 +34,17 @@ const DIGEST_RESPONSE_BYTES_MAX: u64 = 4096;
 /// Fixed streaming copy buffer size (64 KiB).
 const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 
-/// Bounded retry attempts for resumable HTTPS artifact fetches.
-const DOWNLOAD_RETRIES_MAX: u32 = 5;
+/// Maximum failed download attempts in a row. The count restarts when the partial file grows.
+const DOWNLOAD_FAILURES_MAX: u32 = 6;
+
+/// Maximum download attempts for one archive, including attempts that made progress.
+const DOWNLOAD_ATTEMPTS_MAX: u32 = 160;
+
+/// Maximum requests for one checksum sidecar.
+const DIGEST_ATTEMPTS_MAX: u32 = 5;
+
+/// Longest silence accepted from an HTTP server, before or within a response.
+pub(crate) const HTTP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default Maven Central base URL for official React Native and Hermes artifacts.
 pub const MAVEN_CENTRAL_BASE_URL: &str = "https://repo1.maven.org/maven2";
@@ -837,8 +846,8 @@ fn verify_cached_or_upstream_archive(
             ),
         ));
     }
-    let agent = build_http_agent();
-    let expected = fetch_expected_digest(&agent, &spec.url)?;
+    let http = ArtifactHttp::new(HttpTimings::DEFAULT);
+    let expected = fetch_expected_digest(&http, &spec.url)?;
     verify_digest_or_cleanup(archive_path, &expected)?;
     write_digest(sha_sidecar, &sha256_hex)?;
     Ok(sha256_hex)
@@ -1018,6 +1027,13 @@ enum ExpectedDigest {
     Sha1(String),
 }
 
+enum DigestOutcome {
+    Body(Vec<u8>),
+    Missing,
+    Retryable(XdevError),
+    Fatal(XdevError),
+}
+
 enum DownloadOutcome {
     Complete(Option<StreamDigests>),
     ResetPartial,
@@ -1081,13 +1097,64 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn build_http_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_body(Some(Duration::from_mins(30)))
-        .build();
-    config.into()
+/// Waiting times of the artifact HTTP client. Tests shorten them.
+#[derive(Debug, Clone, Copy)]
+struct HttpTimings {
+    /// Longest wait for a TCP and TLS connection.
+    connect: Duration,
+    /// Longest wait for response headers once the request is sent.
+    response: Duration,
+    /// Longest silence within a response body. A slow body may take any total time.
+    body_idle: Duration,
+    /// Pause after the first failed attempt. Each further failure triples it.
+    retry_delay: Duration,
+    /// Checksum retries stop after this time, so a dead host is reported soon.
+    digest_window: Duration,
+}
+
+impl HttpTimings {
+    const DEFAULT: Self = Self {
+        connect: Duration::from_secs(30),
+        response: HTTP_IDLE_TIMEOUT,
+        body_idle: HTTP_IDLE_TIMEOUT,
+        retry_delay: Duration::from_millis(200),
+        digest_window: Duration::from_secs(45),
+    };
+}
+
+/// HTTP agent and retry pacing shared by the requests of one artifact.
+struct ArtifactHttp {
+    agent: ureq::Agent,
+    timings: HttpTimings,
+}
+
+impl ArtifactHttp {
+    fn new(timings: HttpTimings) -> Self {
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(timings.connect))
+            // For a request without a body, ureq also applies this limit to the wait for
+            // response headers. `timeout_recv_response` would do that too, but ureq keeps
+            // enforcing it while the body arrives, which cuts off slow downloads.
+            .timeout_send_request(Some(timings.response))
+            // ureq restarts this limit on every read.
+            .timeout_recv_body(Some(timings.body_idle))
+            .build();
+        Self {
+            agent: config.into(),
+            timings,
+        }
+    }
+
+    /// Waits before the next attempt: 0.2, 0.6, 1.8, 5.4, then 16.2 seconds by default.
+    fn pause_before_retry(&self, failures: u32) {
+        let factor = 3u32.saturating_pow(failures.saturating_sub(1).min(4));
+        std::thread::sleep(self.timings.retry_delay.saturating_mul(factor));
+    }
+}
+
+fn is_transient_status(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
 }
 
 fn download_and_verify(
@@ -1096,12 +1163,22 @@ fn download_and_verify(
     label: &str,
     progress: &mut Option<&mut dyn Write>,
 ) -> Result<String, XdevError> {
-    let agent = build_http_agent();
-    let expected = fetch_expected_digest(&agent, url)?;
+    let http = ArtifactHttp::new(HttpTimings::DEFAULT);
+    download_and_verify_with(&http, url, final_path, label, progress)
+}
+
+fn download_and_verify_with(
+    http: &ArtifactHttp,
+    url: &str,
+    final_path: &Path,
+    label: &str,
+    progress: &mut Option<&mut dyn Write>,
+) -> Result<String, XdevError> {
+    let expected = fetch_expected_digest(http, url)?;
     let needs_sha1 = matches!(expected, ExpectedDigest::Sha1(_));
     let part_path = append_suffix(final_path, ".part");
     let streamed_digests = download_with_resume_loop(
-        &agent,
+        http,
         url,
         final_path,
         &part_path,
@@ -1127,11 +1204,11 @@ fn download_and_verify(
     Ok(sha256_hex)
 }
 
-fn fetch_expected_digest(agent: &ureq::Agent, url: &str) -> Result<ExpectedDigest, XdevError> {
-    if let Some(hex) = try_fetch_digest_sidecar(agent, &format!("{url}.sha256"), 64)? {
+fn fetch_expected_digest(http: &ArtifactHttp, url: &str) -> Result<ExpectedDigest, XdevError> {
+    if let Some(hex) = try_fetch_digest_sidecar(http, &format!("{url}.sha256"), 64)? {
         return Ok(ExpectedDigest::Sha256(hex));
     }
-    if let Some(hex) = try_fetch_digest_sidecar(agent, &format!("{url}.sha1"), 40)? {
+    if let Some(hex) = try_fetch_digest_sidecar(http, &format!("{url}.sha1"), 40)? {
         return Ok(ExpectedDigest::Sha1(hex));
     }
     Err(XdevError::new(
@@ -1140,48 +1217,87 @@ fn fetch_expected_digest(agent: &ureq::Agent, url: &str) -> Result<ExpectedDiges
     ))
 }
 
+/// Fetches one checksum sidecar, retrying transient failures. `None` means HTTP 404.
 fn try_fetch_digest_sidecar(
-    agent: &ureq::Agent,
+    http: &ArtifactHttp,
     digest_url: &str,
     expected_hex_len: usize,
 ) -> Result<Option<String>, XdevError> {
-    let response = agent
-        .get(digest_url)
-        .call()
-        .map_err(|_| XdevError::new(ErrorCode::IoError, "artifact checksum fetch failed"))?;
+    let started = Instant::now();
+    let mut last_error = XdevError::new(ErrorCode::IoError, "artifact checksum fetch failed");
+    for attempt in 1..=DIGEST_ATTEMPTS_MAX {
+        match fetch_digest_once(&http.agent, digest_url) {
+            DigestOutcome::Body(raw) => return parse_digest_body(&raw, expected_hex_len).map(Some),
+            DigestOutcome::Missing => return Ok(None),
+            DigestOutcome::Fatal(err) => return Err(err),
+            DigestOutcome::Retryable(err) => last_error = err,
+        }
+        if started.elapsed() >= http.timings.digest_window {
+            break;
+        }
+        if attempt < DIGEST_ATTEMPTS_MAX {
+            http.pause_before_retry(attempt);
+        }
+    }
+    Err(last_error)
+}
+
+fn fetch_digest_once(agent: &ureq::Agent, digest_url: &str) -> DigestOutcome {
+    let response = match agent.get(digest_url).call() {
+        Ok(response) => response,
+        Err(err) => {
+            let failure = XdevError::new(ErrorCode::IoError, "artifact checksum fetch failed");
+            return match err {
+                ureq::Error::Io(_)
+                | ureq::Error::Timeout(_)
+                | ureq::Error::HostNotFound
+                | ureq::Error::ConnectionFailed => DigestOutcome::Retryable(failure),
+                _ => DigestOutcome::Fatal(failure),
+            };
+        }
+    };
     let status = response.status().as_u16();
     if status == 404 {
-        return Ok(None);
+        return DigestOutcome::Missing;
     }
     if status != 200 {
-        return Err(XdevError::new(
-            ErrorCode::IoError,
-            format!("checksum fetch HTTP {status}"),
-        ));
+        let failure = XdevError::new(ErrorCode::IoError, format!("checksum fetch HTTP {status}"));
+        return if is_transient_status(status) {
+            DigestOutcome::Retryable(failure)
+        } else {
+            DigestOutcome::Fatal(failure)
+        };
     }
     let mut raw = Vec::new();
-    response
+    let read = response
         .into_body()
         .into_reader()
         .take(DIGEST_RESPONSE_BYTES_MAX.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|err| {
-            XdevError::new(ErrorCode::IoError, format!("checksum read failed: {err}"))
-        })?;
+        .read_to_end(&mut raw);
+    match read {
+        Ok(_) => DigestOutcome::Body(raw),
+        Err(err) => DigestOutcome::Retryable(XdevError::new(
+            ErrorCode::IoError,
+            format!("checksum read failed: {err}"),
+        )),
+    }
+}
+
+fn parse_digest_body(raw: &[u8], expected_hex_len: usize) -> Result<String, XdevError> {
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > DIGEST_RESPONSE_BYTES_MAX {
         return Err(XdevError::new(
             ErrorCode::ManifestTooLarge,
             "oversized checksum response",
         ));
     }
-    let text = String::from_utf8_lossy(&raw);
+    let text = String::from_utf8_lossy(raw);
     let token = text
         .split_whitespace()
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
     if token.len() == expected_hex_len && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(Some(token));
+        return Ok(token);
     }
     Err(XdevError::new(
         ErrorCode::InvalidManifest,
@@ -1243,7 +1359,7 @@ fn verify_digest_or_cleanup(part_path: &Path, expected: &ExpectedDigest) -> Resu
     reason = "orchestrates HTTP resume loop with single-pass digest configuration and progress sink"
 )]
 fn download_with_resume_loop(
-    agent: &ureq::Agent,
+    http: &ArtifactHttp,
     url: &str,
     final_path: &Path,
     part_path: &Path,
@@ -1254,9 +1370,13 @@ fn download_with_resume_loop(
 ) -> Result<Option<StreamDigests>, XdevError> {
     let mut last_error = String::new();
     let mut reset_used = false;
+    let mut failures: u32 = 0;
     let display_name = archive_display_name(final_path);
-    for attempt in 0..DOWNLOAD_RETRIES_MAX {
-        let existing_bytes = fs::metadata(part_path).map_or(0, |m| m.len());
+    // The largest partial file so far. A server that ignores Range restarts from zero, and
+    // fetching the same bytes again is not progress.
+    let mut bytes_max = partial_file_bytes(part_path);
+    for _ in 0..DOWNLOAD_ATTEMPTS_MAX {
+        let existing_bytes = partial_file_bytes(part_path);
         if existing_bytes > ARTIFACT_ARCHIVE_BYTES_MAX {
             drop(fs::remove_file(part_path));
             return Err(XdevError::new(
@@ -1266,7 +1386,7 @@ fn download_with_resume_loop(
         }
 
         match download_once(
-            agent,
+            &http.agent,
             url,
             part_path,
             existing_bytes,
@@ -1279,6 +1399,7 @@ fn download_with_resume_loop(
             DownloadOutcome::Complete(digests) => return Ok(digests),
             DownloadOutcome::ResetPartial if !reset_used => {
                 reset_used = true;
+                bytes_max = 0;
                 let _ = fs::remove_file(part_path).ok();
             }
             DownloadOutcome::ResetPartial => {
@@ -1291,18 +1412,28 @@ fn download_with_resume_loop(
             DownloadOutcome::Fatal(err) => return Err(err),
             DownloadOutcome::Retryable(err) => {
                 err.message().clone_into(&mut last_error);
-                if attempt + 1 < DOWNLOAD_RETRIES_MAX {
-                    let backoff_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
-                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                let bytes = partial_file_bytes(part_path);
+                if bytes > bytes_max {
+                    bytes_max = bytes;
+                    failures = 0;
                 }
+                failures = failures.saturating_add(1);
+                if failures >= DOWNLOAD_FAILURES_MAX {
+                    break;
+                }
+                http.pause_before_retry(failures);
             }
         }
     }
 
     Err(XdevError::new(
         ErrorCode::IoError,
-        format!("download failed after {DOWNLOAD_RETRIES_MAX} attempts: {last_error}"),
+        format!("download failed after repeated attempts: {last_error}"),
     ))
+}
+
+fn partial_file_bytes(part_path: &Path) -> u64 {
+    fs::metadata(part_path).map_or(0, |meta| meta.len())
 }
 
 #[expect(
@@ -1340,7 +1471,7 @@ fn download_once(
             format!("HTTP {status}"),
         ));
     }
-    if status == 429 || (500..=599).contains(&status) {
+    if is_transient_status(status) {
         return DownloadOutcome::Retryable(XdevError::new(
             ErrorCode::IoError,
             format!("transient HTTP {status}"),
@@ -1955,7 +2086,8 @@ mod tests {
         let mut spec = maven_artifact_urls("0.88.1", "1", BuildConfiguration::Debug).react_core;
         spec.url.clone_from(&url);
         assert!(!serde_json::to_string(&spec).unwrap().contains("hidden"));
-        let err = try_fetch_digest_sidecar(&build_http_agent(), &url, 64).unwrap_err();
+        let err = try_fetch_digest_sidecar(&ArtifactHttp::new(HttpTimings::DEFAULT), &url, 64)
+            .unwrap_err();
         assert!(err.message().contains("403"));
         assert!(!err.message().contains("hidden"));
         server.join().unwrap();
@@ -2658,5 +2790,339 @@ mod tests {
         assert_eq!(err.code(), ErrorCode::InvalidManifest);
         assert!(!bad_dest.exists());
         assert!(!append_suffix(&bad_dest, ".part").exists());
+    }
+
+    /// Short waits, long enough that a busy machine still answers a healthy request in time.
+    const TEST_TIMINGS: HttpTimings = HttpTimings {
+        connect: Duration::from_secs(5),
+        response: Duration::from_millis(400),
+        body_idle: Duration::from_millis(400),
+        retry_delay: Duration::from_millis(1),
+        digest_window: Duration::from_mins(1),
+    };
+
+    /// What a faulty server does with one request.
+    enum Reply {
+        /// Declare `declared` body bytes, send `body`, then close the connection.
+        Send {
+            head: String,
+            declared: usize,
+            body: Vec<u8>,
+        },
+        /// The same, but keep the connection open and silent until the client gives up.
+        Stall {
+            head: String,
+            declared: usize,
+            body: Vec<u8>,
+        },
+        /// Never answer.
+        Silent,
+        /// Send the body in pieces with a pause before each one.
+        Paced(Vec<u8>, usize, Duration),
+    }
+
+    fn send(body: &[u8]) -> Reply {
+        Reply::Send {
+            head: "200 OK".to_owned(),
+            declared: body.len(),
+            body: body.to_vec(),
+        }
+    }
+
+    fn status(line: &str) -> Reply {
+        Reply::Send {
+            head: line.to_owned(),
+            declared: 0,
+            body: Vec::new(),
+        }
+    }
+
+    fn range_start(request: &str) -> Option<usize> {
+        let lower = request.to_ascii_lowercase();
+        let (_, rest) = lower.split_once("range: bytes=")?;
+        rest.split_once('-')?.0.parse().ok()
+    }
+
+    /// Answers with `bytes_sent_max` bytes from the requested offset, as a resumable server would.
+    fn partial(archive: &[u8], request: &str, bytes_sent_max: usize) -> (String, usize, Vec<u8>) {
+        let start = range_start(request).unwrap_or(0);
+        let rest = archive.get(start..).unwrap();
+        let head = if start == 0 {
+            "200 OK".to_owned()
+        } else {
+            format!(
+                "206 Partial Content\r\nContent-Range: bytes {start}-{}/{}",
+                archive.len() - 1,
+                archive.len()
+            )
+        };
+        let body = rest.get(..bytes_sent_max.min(rest.len())).unwrap();
+        (head, rest.len(), body.to_vec())
+    }
+
+    fn drop_after(archive: &[u8], request: &str, bytes_sent_max: usize) -> Reply {
+        let (head, declared, body) = partial(archive, request, bytes_sent_max);
+        Reply::Send {
+            head,
+            declared,
+            body,
+        }
+    }
+
+    fn stall_after(archive: &[u8], request: &str, bytes_sent_max: usize) -> Reply {
+        let (head, declared, body) = partial(archive, request, bytes_sent_max);
+        Reply::Stall {
+            head,
+            declared,
+            body,
+        }
+    }
+
+    fn serve_faulty_conn(mut stream: std::net::TcpStream, reply: Reply) {
+        let head = |line: &str, len: usize| {
+            format!("HTTP/1.1 {line}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n")
+        };
+        let hold = match reply {
+            Reply::Silent => true,
+            Reply::Send {
+                head: line,
+                declared,
+                body,
+            } => {
+                drop(stream.write_all(head(&line, declared).as_bytes()));
+                drop(stream.write_all(&body));
+                false
+            }
+            Reply::Stall {
+                head: line,
+                declared,
+                body,
+            } => {
+                drop(stream.write_all(head(&line, declared).as_bytes()));
+                drop(stream.write_all(&body));
+                true
+            }
+            Reply::Paced(body, chunk_bytes, pause) => {
+                drop(stream.write_all(head("200 OK", body.len()).as_bytes()));
+                for chunk in body.chunks(chunk_bytes) {
+                    std::thread::sleep(pause);
+                    drop(stream.write_all(chunk));
+                }
+                false
+            }
+        };
+        if hold {
+            // Returns once the client closes its side.
+            drop(stream.read(&mut [0u8; 1]));
+        }
+    }
+
+    /// Serves `handler(request, earlier requests for the same kind of file)` and logs requests.
+    fn spawn_faulty_server(
+        handler: impl Fn(&str, usize) -> Reply + Send + 'static,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.tar.gz", listener.local_addr().unwrap());
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let requests = std::sync::Arc::clone(&log);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut raw = Vec::new();
+                while !raw.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0u8; 1];
+                    stream.read_exact(&mut byte).unwrap();
+                    raw.extend_from_slice(&byte);
+                }
+                let request = String::from_utf8(raw).unwrap();
+                let earlier = {
+                    let mut seen = requests.lock().unwrap();
+                    let path = request_path(&request);
+                    let earlier = seen.iter().filter(|r| request_path(r) == path).count();
+                    seen.push(request.clone());
+                    earlier
+                };
+                let reply = handler(&request, earlier);
+                std::thread::spawn(move || serve_faulty_conn(stream, reply));
+            }
+        });
+        (url, log)
+    }
+
+    fn request_path(request: &str) -> String {
+        request.split_whitespace().nth(1).unwrap().to_owned()
+    }
+
+    fn count_path(log: &std::sync::Mutex<Vec<String>>, path: &str) -> usize {
+        let seen = log.lock().unwrap();
+        seen.iter().filter(|r| request_path(r) == path).count()
+    }
+
+    fn archive_range_starts(log: &std::sync::Mutex<Vec<String>>) -> Vec<Option<usize>> {
+        let seen = log.lock().unwrap();
+        seen.iter()
+            .filter(|r| request_path(r) == "/a.tar.gz")
+            .map(|r| range_start(r))
+            .collect()
+    }
+
+    fn test_archive(len: usize) -> (Vec<u8>, String) {
+        let bytes: Vec<u8> = (0..=250u8).cycle().take(len).collect();
+        let sha256 = hex_lower(&Sha256::digest(&bytes));
+        (bytes, sha256)
+    }
+
+    /// Downloads a test archive while `faults` answers every archive request.
+    fn download_through(
+        archive_bytes: usize,
+        faults: impl Fn(&[u8], &str, usize) -> Reply + Send + 'static,
+    ) -> (Result<(), XdevError>, Vec<Option<usize>>) {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("a.tar.gz");
+        let (archive, sha256) = test_archive(archive_bytes);
+        let served = archive.clone();
+        let (url, log) = spawn_faulty_server(move |request, earlier| {
+            if request_path(request) == "/a.tar.gz.sha256" {
+                return send(sha256.as_bytes());
+            }
+            faults(&served, request, earlier)
+        });
+        let http = ArtifactHttp::new(TEST_TIMINGS);
+        let result = download_and_verify_with(&http, &url, &dest, "demo", &mut None);
+        if result.is_ok() {
+            assert_eq!(fs::read(&dest).unwrap(), archive);
+        }
+        (result.map(drop), archive_range_starts(&log))
+    }
+
+    #[test]
+    fn slow_steady_body_outlives_the_response_and_idle_limits() {
+        // Five pauses of 150 ms add up to almost twice either limit. This pins two ureq details:
+        // the body limit restarts on every read, and the response limit ends with the headers.
+        let (result, starts) = download_through(500, |archive, _, _| {
+            Reply::Paced(archive.to_vec(), 100, Duration::from_millis(150))
+        });
+        result.unwrap();
+        assert_eq!(starts, [None], "a steady body must not be interrupted");
+    }
+
+    #[test]
+    fn stalled_body_resumes_from_the_received_bytes() {
+        let (result, starts) = download_through(1000, |archive, request, earlier| {
+            if earlier == 0 {
+                stall_after(archive, request, 600)
+            } else {
+                drop_after(archive, request, usize::MAX)
+            }
+        });
+        result.unwrap();
+        assert_eq!(starts, [None, Some(600)]);
+    }
+
+    #[test]
+    fn missing_response_headers_are_retried() {
+        let (result, starts) = download_through(1000, |archive, _, earlier| {
+            if earlier == 0 {
+                Reply::Silent
+            } else {
+                send(archive)
+            }
+        });
+        result.unwrap();
+        assert_eq!(starts, [None, None]);
+    }
+
+    #[test]
+    fn drops_do_not_use_up_attempts_while_the_download_advances() {
+        let (result, starts) = download_through(2000, |archive, request, _| {
+            drop_after(archive, request, 100)
+        });
+        result.unwrap();
+        let want: Vec<Option<usize>> = (0..20).map(|i| (i > 0).then_some(i * 100)).collect();
+        assert_eq!(starts, want);
+    }
+
+    #[test]
+    fn attempts_without_new_bytes_are_bounded() {
+        let failures_max = usize::try_from(DOWNLOAD_FAILURES_MAX).unwrap();
+        let (result, starts) = download_through(1000, |archive, request, _| {
+            let sent = if range_start(request).is_none() {
+                300
+            } else {
+                0
+            };
+            drop_after(archive, request, sent)
+        });
+        assert_eq!(result.unwrap_err().code(), ErrorCode::IoError);
+        assert_eq!(starts.len(), failures_max);
+
+        // A server that ignores Range sends the same first bytes again. That is not progress.
+        let (result, starts) = download_through(1000, |archive, _, _| drop_after(archive, "", 300));
+        assert_eq!(result.unwrap_err().code(), ErrorCode::IoError);
+        assert_eq!(starts.len(), failures_max);
+    }
+
+    #[test]
+    fn total_attempts_are_bounded_when_a_server_trickles_bytes() {
+        let (result, starts) =
+            download_through(1000, |archive, request, _| drop_after(archive, request, 1));
+        assert_eq!(result.unwrap_err().code(), ErrorCode::IoError);
+        assert_eq!(
+            starts.len(),
+            usize::try_from(DOWNLOAD_ATTEMPTS_MAX).unwrap()
+        );
+    }
+
+    #[test]
+    fn checksum_requests_retry_transient_failures_but_not_404() {
+        let http = ArtifactHttp::new(TEST_TIMINGS);
+        let (_, sha256) = test_archive(10);
+        let want = ExpectedDigest::Sha256(sha256.clone());
+        let (url, log) = spawn_faulty_server(move |_, earlier| match earlier {
+            0 => status("503 Service Unavailable"),
+            1 => Reply::Silent,
+            2 => Reply::Stall {
+                head: "200 OK".to_owned(),
+                declared: 64,
+                body: b"abc".to_vec(),
+            },
+            _ => send(sha256.as_bytes()),
+        });
+        assert_eq!(fetch_expected_digest(&http, &url).unwrap(), want);
+        assert_eq!(count_path(&log, "/a.tar.gz.sha256"), 4);
+        assert_eq!(count_path(&log, "/a.tar.gz.sha1"), 0);
+
+        let sha1 = "a".repeat(40);
+        let want = ExpectedDigest::Sha1(sha1.clone());
+        let (url, log) = spawn_faulty_server(move |request, _| {
+            if request_path(request) == "/a.tar.gz.sha1" {
+                send(sha1.as_bytes())
+            } else {
+                status("404 Not Found")
+            }
+        });
+        assert_eq!(fetch_expected_digest(&http, &url).unwrap(), want);
+        assert_eq!(count_path(&log, "/a.tar.gz.sha256"), 1);
+    }
+
+    #[test]
+    fn checksum_retries_are_bounded_by_count_and_by_time() {
+        let requests_until_error = |timings: HttpTimings, line: &'static str| {
+            let (url, log) = spawn_faulty_server(move |_, _| status(line));
+            let http = ArtifactHttp::new(timings);
+            assert!(fetch_expected_digest(&http, &url).is_err());
+            count_path(&log, "/a.tar.gz.sha256")
+        };
+        let unavailable = "503 Service Unavailable";
+        assert_eq!(
+            requests_until_error(TEST_TIMINGS, unavailable),
+            usize::try_from(DIGEST_ATTEMPTS_MAX).unwrap()
+        );
+        assert_eq!(requests_until_error(TEST_TIMINGS, "403 Forbidden"), 1);
+        let no_window = HttpTimings {
+            digest_window: Duration::ZERO,
+            ..TEST_TIMINGS
+        };
+        assert_eq!(requests_until_error(no_window, unavailable), 1);
     }
 }

@@ -26,6 +26,7 @@ use xdev_core::release::{
     parse_lcov, plan_test_shards, sha256_file_streaming, summarize_lcov, validate_release_ipa,
 };
 
+use crate::artifacts::HTTP_IDLE_TIMEOUT;
 use crate::bare_rn::run_linux_bare_rn_build;
 use crate::build_common::{
     copy_app_bundle_to, format_duration_compact, resolve_build_root, resolve_shared_cache_dir,
@@ -979,6 +980,7 @@ pub struct RemoteBinaryCacheClient {
     config: RemoteCacheConfig,
     local_cache_dir: PathBuf,
     agent: ureq::Agent,
+    response_timeout: Duration,
 }
 
 impl RemoteBinaryCacheClient {
@@ -993,13 +995,31 @@ impl RemoteBinaryCacheClient {
             .http_status_as_error(false)
             .max_redirects(0)
             .timeout_connect(Some(Duration::from_secs(15)))
-            .timeout_recv_body(Some(Duration::from_mins(10)))
+            // ureq restarts this limit on every read, so a slow body may take any total time.
+            .timeout_recv_body(Some(HTTP_IDLE_TIMEOUT))
             .build();
         Ok(Self {
             config,
             local_cache_dir,
             agent: ureq_cfg.into(),
+            response_timeout: HTTP_IDLE_TIMEOUT,
         })
+    }
+
+    /// Builds an authorized GET that fails when the server sends no response headers in time.
+    fn get(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        // For a request without a body, ureq applies this limit to the wait for response
+        // headers too. On the shared agent it would also limit the total time of uploads.
+        let mut req = self
+            .agent
+            .get(url)
+            .config()
+            .timeout_send_request(Some(self.response_timeout))
+            .build();
+        if let Some(tok) = &self.config.token {
+            req = req.header("Authorization", &format!("Bearer {}", tok.expose_secret()));
+        }
+        req
     }
 
     /// Constructs a client from [`EnvSnapshot`] and [`RemoteCacheEnv`], applying CLI overrides.
@@ -1281,11 +1301,7 @@ impl RemoteBinaryCacheClient {
         manifest_url: &str,
         key: &RemoteCacheKey,
     ) -> Result<Option<RemoteCacheManifest>, XdevError> {
-        let mut req = self.agent.get(manifest_url);
-        if let Some(tok) = &self.config.token {
-            req = req.header("Authorization", &format!("Bearer {}", tok.expose_secret()));
-        }
-        let resp = req.call().map_err(|err| {
+        let resp = self.get(manifest_url).call().map_err(|err| {
             XdevError::new(
                 ErrorCode::IoError,
                 format!("remote cache manifest request failed for {manifest_url}: {err}"),
@@ -1334,11 +1350,7 @@ impl RemoteBinaryCacheClient {
         manifest: &RemoteCacheManifest,
         local_obj: &Path,
     ) -> Result<StagedFile, XdevError> {
-        let mut req = self.agent.get(object_url);
-        if let Some(tok) = &self.config.token {
-            req = req.header("Authorization", &format!("Bearer {}", tok.expose_secret()));
-        }
-        let resp = req.call().map_err(|err| {
+        let resp = self.get(object_url).call().map_err(|err| {
             XdevError::new(
                 ErrorCode::IoError,
                 format!("remote cache archive GET failed for {object_url}: {err}"),
@@ -1725,5 +1737,45 @@ mod tests {
                 .hint()
                 .is_some_and(|h| h.contains("xtoolbox upload /tmp/release/Demo.ipa"))
         );
+    }
+
+    #[test]
+    fn remote_cache_get_gives_up_on_silence_but_not_on_a_slow_body() {
+        let limit = Duration::from_millis(400);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let dir = TempDir::new().unwrap();
+        let config = RemoteCacheConfig {
+            base_url: Some(base.clone()),
+            token: None,
+            offline: false,
+            max_entry_bytes: REMOTE_CACHE_BYTES_MAX,
+        };
+        let mut client = RemoteBinaryCacheClient::new(config, dir.path().to_path_buf()).unwrap();
+        client.response_timeout = limit;
+        client.agent = ureq::Agent::config_builder()
+            .timeout_recv_body(Some(limit))
+            .build()
+            .into();
+
+        let server = std::thread::spawn(move || {
+            // First request: no answer until the client closes the connection.
+            let (mut silent, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            silent.read_to_end(&mut request).unwrap();
+            assert!(request.starts_with(b"GET /silent "));
+            // Second request: a steady body that takes almost twice the limit in total.
+            let (mut slow, _) = listener.accept().unwrap();
+            slow.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .unwrap();
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(150));
+                slow.write_all(b"x").unwrap();
+            }
+        });
+        assert!(client.get(&format!("{base}/silent")).call().is_err());
+        let response = client.get(&format!("{base}/slow")).call().unwrap();
+        assert_eq!(response.into_body().read_to_string().unwrap(), "xxxxx");
+        server.join().unwrap();
     }
 }
