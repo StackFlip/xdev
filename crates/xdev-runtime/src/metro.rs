@@ -22,6 +22,7 @@ use crate::build_common::{
     discover_ios_app_target, find_file_in_ancestor_node_modules, resolve_build_root,
 };
 use crate::dev_client::{DevClientIpaInfo, inspect_dev_client};
+use crate::early_metro::GatedServer;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
 use crate::xtool_install::{XtoolInstallContext, run_captured};
@@ -618,99 +619,200 @@ pub fn ensure_metro_before_build(
     Ok(())
 }
 
-/// Ensures a Metro/NitroUI dev server is listening and serving `/status` before app launch.
+/// Inputs for the Metro/NitroUI dev server that `xdev run:ios` starts for the app it installs.
+#[derive(Debug, Clone, Copy)]
+pub struct RunIosDevServer<'a> {
+    /// Detected project kind.
+    pub kind: ProjectKind,
+    /// `run:ios` options, including the port.
+    pub options: &'a RunIosOptions,
+    /// Whether the project depends on `expo-dev-client`.
+    pub has_expo_dev_client: bool,
+    /// Probed toolchain.
+    pub probe: &'a ToolchainProbe,
+    /// Captured environment.
+    pub env: &'a EnvSnapshot,
+    /// Running `xdev` executable, used by terminal shims.
+    pub xdev_exe: Option<&'a Path>,
+}
+
+/// Metro started before the install; [`RunIosDevServer::ensure_ready`] gives it the terminal.
 ///
-/// Returns `Ok(None)` when a compatible Metro dev server (or `NitroUi` listener) is already
-/// listening on `options.port`, or `Ok(Some(server))` when a new background dev server was
-/// started and verified ready.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if planning, spawning, readiness polling fails, or `options.port` is held
-/// by an incompatible listener.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "coordinates dev server probe, spawn, readiness poll, and Bonjour advertisement"
-)]
-pub fn ensure_dev_server_ready_before_launch(
-    kind: ProjectKind,
-    options: &RunIosOptions,
-    has_expo_dev_client: bool,
-    bundle_id_override: Option<&str>,
-    probe: &ToolchainProbe,
-    env: &EnvSnapshot,
-    xdev_exe: Option<&Path>,
-    stderr: &mut dyn Write,
-) -> Result<Option<ManagedDevServer>, XdevError> {
-    match probe_metro_status(options.port, Duration::from_millis(150)) {
-        MetroStatusProbe::Ready => {
-            if kind == ProjectKind::Expo {
-                drop(writeln!(
-                    stderr,
-                    "warning: reusing existing Metro on :{}; if the app cannot discover this server, stop the existing Metro process and re-run xdev",
-                    options.port
-                ));
-            }
-            return Ok(None);
+/// Dropping it stops Metro.
+#[derive(Debug)]
+pub struct EarlyDevServer {
+    server: GatedServer,
+    plan: DevServerPlan,
+    expo_config: Option<ExpoConfigRead>,
+}
+
+impl RunIosDevServer<'_> {
+    /// Starts Metro so that it loads while the app installs, without touching the terminal.
+    ///
+    /// Returns `None` when there is nothing to gain or the start fails. Then
+    /// [`Self::ensure_ready`] starts the server, or reports the problem, before launch.
+    pub fn start_before_install(&self, stderr: &mut dyn Write) -> Option<EarlyDevServer> {
+        if !matches!(self.kind, ProjectKind::Expo | ProjectKind::BareReactNative)
+            || self.probe.host != HostPlatform::Linux
+            || probe_metro_status(self.options.port, Duration::from_millis(150))
+                != MetroStatusProbe::NotListening
+        {
+            return None;
         }
-        MetroStatusProbe::ListeningOther(_) if kind == ProjectKind::NitroUi => return Ok(None),
-        MetroStatusProbe::ListeningOther(status) => {
-            return Err(incompatible_metro_port_error(options.port, &status));
-        }
-        MetroStatusProbe::NotListening => {}
+        let plan = self.plan(stderr).ok()?;
+        let build_root = self
+            .options
+            .build_dir
+            .clone()
+            .unwrap_or_else(|| resolve_build_root(&plan.cwd, self.env));
+        let server = GatedServer::spawn(&plan, &build_root).ok()?;
+        drop(writeln!(
+            stderr,
+            "starting Metro on :{} ({}) while the app installs...",
+            plan.port, plan.advertise_host
+        ));
+        Some(EarlyDevServer {
+            server,
+            plan,
+            expo_config: self.read_expo_config(),
+        })
     }
 
-    let start_opts = start_options_from_run_ios(options, has_expo_dev_client);
-    let mut plan = build_linux_start_plan(kind, &start_opts, probe, env, stderr)?;
-    let device_hint = dev_shim_device_hint_from_run_ios(options);
-    attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
-    attach_expo_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
-    attach_metro_watch_filter(
-        &mut plan,
-        kind,
-        options.build_dir.as_deref(),
-        probe,
-        env,
-        stderr,
-    );
-    disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
-    bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
-    drop(writeln!(
-        stderr,
-        "starting Metro on :{} ({}) before launch...",
-        plan.port, plan.advertise_host
-    ));
-    let mut server =
-        ManagedDevServer::spawn_background(&plan, options.output_format == OutputFormat::Json)?;
-    server.wait_until_ready(
-        kind,
-        DEFAULT_METRO_READY_TIMEOUT,
-        DEFAULT_METRO_POLL_INTERVAL,
-    )?;
-    let (bonjour, effective_bundle_id) = spawn_bonjour_advertiser(
-        kind,
-        &options.project_dir,
-        plan.port,
-        probe.node_bin.as_deref(),
-        &plan.advertise_host,
-        bundle_id_override,
-        env,
-    );
-    report_bonjour_ready(
-        kind,
-        plan.port,
-        &plan.advertise_host,
-        effective_bundle_id.as_deref(),
-        !bonjour.is_empty(),
-        stderr,
-    );
-    server.attach_bonjour(bonjour);
-    drop(writeln!(
-        stderr,
-        "Metro ready at http://127.0.0.1:{}/status",
-        plan.port
-    ));
-    Ok(Some(server))
+    /// Ensures a dev server is listening and serving `/status` before app launch.
+    ///
+    /// Returns `Ok(None)` when a compatible Metro dev server (or `NitroUi` listener) is already
+    /// listening on the port, or `Ok(Some(server))` when `early` or a new dev server was verified
+    /// ready.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] if planning, spawning, readiness polling fails, or the port is held
+    /// by an incompatible listener.
+    pub fn ensure_ready(
+        &self,
+        early: Option<EarlyDevServer>,
+        bundle_id: Option<&str>,
+        stderr: &mut dyn Write,
+    ) -> Result<Option<ManagedDevServer>, XdevError> {
+        if let Some(early) = early {
+            if let Some(server) = early.server.release(stderr) {
+                return self
+                    .finish_start(server, &early.plan, early.expo_config, bundle_id, stderr)
+                    .map(Some);
+            }
+            drop(writeln!(
+                stderr,
+                "note: Metro stopped while the app was installing"
+            ));
+        }
+        match probe_metro_status(self.options.port, Duration::from_millis(150)) {
+            MetroStatusProbe::Ready => {
+                if self.kind == ProjectKind::Expo {
+                    drop(writeln!(
+                        stderr,
+                        "warning: reusing existing Metro on :{}; if the app cannot discover this server, stop the existing Metro process and re-run xdev",
+                        self.options.port
+                    ));
+                }
+                return Ok(None);
+            }
+            MetroStatusProbe::ListeningOther(_) if self.kind == ProjectKind::NitroUi => {
+                return Ok(None);
+            }
+            MetroStatusProbe::ListeningOther(status) => {
+                return Err(incompatible_metro_port_error(self.options.port, &status));
+            }
+            MetroStatusProbe::NotListening => {}
+        }
+
+        let plan = self.plan(stderr)?;
+        drop(writeln!(
+            stderr,
+            "starting Metro on :{} ({}) before launch...",
+            plan.port, plan.advertise_host
+        ));
+        let json_mode = self.options.output_format == OutputFormat::Json;
+        let server = ManagedDevServer::spawn_background(&plan, json_mode)?;
+        let expo_config = self.read_expo_config();
+        self.finish_start(server, &plan, expo_config, bundle_id, stderr)
+            .map(Some)
+    }
+
+    fn read_expo_config(&self) -> Option<ExpoConfigRead> {
+        read_bonjour_expo_config(
+            self.kind,
+            &self.options.project_dir,
+            self.probe.node_bin.as_deref(),
+            self.env,
+        )
+    }
+
+    fn plan(&self, stderr: &mut dyn Write) -> Result<DevServerPlan, XdevError> {
+        let Self {
+            kind,
+            options,
+            probe,
+            env,
+            xdev_exe,
+            ..
+        } = *self;
+        let start_opts = start_options_from_run_ios(options, self.has_expo_dev_client);
+        let mut plan = build_linux_start_plan(kind, &start_opts, probe, env, stderr)?;
+        let device_hint = dev_shim_device_hint_from_run_ios(options);
+        attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
+        attach_expo_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
+        attach_metro_watch_filter(
+            &mut plan,
+            kind,
+            options.build_dir.as_deref(),
+            probe,
+            env,
+            stderr,
+        );
+        disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
+        bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
+        Ok(plan)
+    }
+
+    /// Waits for `/status`, then advertises the server under the final `bundle_id`.
+    fn finish_start(
+        &self,
+        mut server: ManagedDevServer,
+        plan: &DevServerPlan,
+        expo_config: Option<ExpoConfigRead>,
+        bundle_id: Option<&str>,
+        stderr: &mut dyn Write,
+    ) -> Result<ManagedDevServer, XdevError> {
+        server.wait_until_ready(
+            self.kind,
+            DEFAULT_METRO_READY_TIMEOUT,
+            DEFAULT_METRO_POLL_INTERVAL,
+        )?;
+        let (bonjour, effective_bundle_id) = spawn_bonjour_advertiser(
+            self.kind,
+            &self.options.project_dir,
+            plan.port,
+            expo_config,
+            &plan.advertise_host,
+            bundle_id,
+            self.env,
+        );
+        report_bonjour_ready(
+            self.kind,
+            plan.port,
+            &plan.advertise_host,
+            effective_bundle_id.as_deref(),
+            !bonjour.is_empty(),
+            stderr,
+        );
+        server.attach_bonjour(bonjour);
+        drop(writeln!(
+            stderr,
+            "Metro ready at http://127.0.0.1:{}/status",
+            plan.port
+        ));
+        Ok(server)
+    }
 }
 
 fn report_bonjour_ready(
@@ -758,16 +860,22 @@ pub fn run_linux_start(
     attach_metro_watch_filter(&mut plan, kind, None, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
     bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
-    let (_bonjour, _) = spawn_bonjour_advertiser(
+    let json_mode = options.output_format == OutputFormat::Json;
+    let expo_config =
+        read_bonjour_expo_config(kind, &options.project_dir, probe.node_bin.as_deref(), env);
+    // Metro starts loading before the advert is ready. It owns the terminal from here on.
+    let mut server = ManagedDevServer::spawn_with_tty(&plan, json_mode, true)?;
+    let (bonjour, _) = spawn_bonjour_advertiser(
         kind,
         &options.project_dir,
         plan.port,
-        probe.node_bin.as_deref(),
+        expo_config,
         &plan.advertise_host,
         None,
         env,
     );
-    spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
+    server.attach_bonjour(bonjour);
+    server.wait_until_exit()
 }
 
 fn dev_shim_device_hint_from_run_ios(options: &RunIosOptions) -> String {
@@ -1024,28 +1132,6 @@ fn build_dev_server_command(plan: &DevServerPlan, json_mode: bool) -> Command {
     cmd
 }
 
-fn spawn_dev_server(plan: &DevServerPlan, json_mode: bool) -> Result<u8, XdevError> {
-    if json_mode {
-        return ManagedDevServer::spawn_background(plan, true)?.wait_until_exit();
-    }
-    let status = build_dev_server_command(plan, json_mode)
-        .status()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!(
-                    "failed starting dev server `{}`: {err}",
-                    plan.program.display()
-                ),
-            )
-        })?;
-    let code = status
-        .code()
-        .and_then(|c| u8::try_from(c).ok())
-        .unwrap_or(1);
-    Ok(code)
-}
-
 fn resolve_node_cli_script(project_dir: &Path, rel_path: &str) -> PathBuf {
     find_file_in_ancestor_node_modules(project_dir, rel_path)
         .unwrap_or_else(|| project_dir.join("node_modules").join(rel_path))
@@ -1241,28 +1327,59 @@ fn apply_expo_config_json(meta: &mut ExpoBonjourMetadata, doc: &serde_json::Valu
     }
 }
 
-fn read_expo_public_config_json(
+/// `expo config` running in the background. Dropping it stops the process.
+#[derive(Debug)]
+struct ExpoConfigRead {
+    process: ManagedChild,
+    stdout: thread::JoinHandle<Vec<u8>>,
+}
+
+impl ExpoConfigRead {
+    fn start(project_dir: &Path, node_bin: Option<&Path>) -> Option<Self> {
+        let node = node_bin?;
+        let cli_script = resolve_node_cli_script(project_dir, "expo/bin/cli");
+        if !cli_script.is_file() {
+            return None;
+        }
+        let mut cmd = Command::new(node);
+        cmd.arg(&cli_script)
+            .args(["config", "--type", "public", "--json"])
+            .current_dir(project_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process = ManagedChild::spawn(&mut cmd).ok()?;
+        let pipe = process.child.stdout.take()?;
+        let stdout = thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let limit = MAX_EXPO_BONJOUR_CONFIG_BYTES.saturating_add(1);
+            drop(pipe.take(limit).read_to_end(&mut bytes));
+            bytes
+        });
+        Some(Self { process, stdout })
+    }
+
+    fn finish(mut self) -> Option<serde_json::Value> {
+        let bytes = self.stdout.join().ok()?;
+        let status = retry_interrupted(|| self.process.child.wait()).ok()?;
+        if !status.success() || bytes.len() > usize::try_from(MAX_EXPO_BONJOUR_CONFIG_BYTES).ok()? {
+            return None;
+        }
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+/// Starts reading the Expo config that [`spawn_bonjour_advertiser`] needs, when it will advertise.
+fn read_bonjour_expo_config(
+    kind: ProjectKind,
     project_dir: &Path,
     node_bin: Option<&Path>,
-) -> Option<serde_json::Value> {
-    let node = node_bin?;
-    let cli_script = resolve_node_cli_script(project_dir, "expo/bin/cli");
-    if !cli_script.is_file() {
+    env: &EnvSnapshot,
+) -> Option<ExpoConfigRead> {
+    if kind != ProjectKind::Expo || !cfg!(target_os = "linux") {
         return None;
     }
-    let out = Command::new(node)
-        .arg(&cli_script)
-        .args(["config", "--type", "public", "--json"])
-        .current_dir(project_dir)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success()
-        || out.stdout.len() > usize::try_from(MAX_EXPO_BONJOUR_CONFIG_BYTES).ok()?
-    {
-        return None;
-    }
-    serde_json::from_slice(&out.stdout).ok()
+    find_executable_in_env(env, "avahi-publish-service")?;
+    ExpoConfigRead::start(project_dir, node_bin)
 }
 
 fn read_expo_app_json_config(project_dir: &Path) -> Option<serde_json::Value> {
@@ -1281,14 +1398,14 @@ fn read_expo_app_json_config(project_dir: &Path) -> Option<serde_json::Value> {
 
 fn resolve_expo_bonjour_metadata(
     project_dir: &Path,
-    node_bin: Option<&Path>,
+    config: Option<ExpoConfigRead>,
     bundle_id_override: Option<&str>,
 ) -> ExpoBonjourMetadata {
     let mut meta = ExpoBonjourMetadata {
         ios_bundle_identifier: bundle_id_override.and_then(sanitize_bonjour_txt_value),
         ..ExpoBonjourMetadata::default()
     };
-    if let Some(cfg) = read_expo_public_config_json(project_dir, node_bin) {
+    if let Some(cfg) = config.and_then(ExpoConfigRead::finish) {
         apply_expo_config_json(&mut meta, &cfg);
     }
     if (meta.name.is_none()
@@ -1336,7 +1453,7 @@ fn build_bonjour_publish_args(
     kind: ProjectKind,
     project_dir: &Path,
     port: u16,
-    node_bin: Option<&Path>,
+    expo_config: Option<ExpoConfigRead>,
     mdns_host: Option<&str>,
     bundle_id_override: Option<&str>,
 ) -> Option<(Vec<String>, Option<String>)> {
@@ -1351,7 +1468,7 @@ fn build_bonjour_publish_args(
             None,
         )),
         ProjectKind::Expo => {
-            let meta = resolve_expo_bonjour_metadata(project_dir, node_bin, bundle_id_override);
+            let meta = resolve_expo_bonjour_metadata(project_dir, expo_config, bundle_id_override);
             let effective_bundle_id = meta.ios_bundle_identifier.clone();
             let mut args = vec!["-f".to_owned()];
             if let Some(host) = mdns_host {
@@ -1486,7 +1603,7 @@ fn spawn_bonjour_advertiser(
     kind: ProjectKind,
     project_dir: &Path,
     port: u16,
-    node_bin: Option<&Path>,
+    expo_config: Option<ExpoConfigRead>,
     advertise_host: &str,
     bundle_id_override: Option<&str>,
     env: &EnvSnapshot,
@@ -1518,7 +1635,7 @@ fn spawn_bonjour_advertiser(
         kind,
         project_dir,
         port,
-        node_bin,
+        expo_config,
         mdns_host_owned.as_deref(),
         bundle_id_override,
     ) else {
@@ -2060,6 +2177,68 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn start_launches_metro_while_the_expo_config_is_read() {
+        use crate::test_support::make_executable;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let bin_dir = dir.path().join("bin");
+        let calls_dir = dir.path().join("calls");
+        std::fs::create_dir_all(proj.join("node_modules/expo/bin")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(proj.join("node_modules/expo/bin/cli"), "// cli\n").unwrap();
+        write_recording_avahi(&bin_dir, &calls_dir);
+        // The config is answered only once Metro runs, and Metro exits once it is advertised.
+        let node = bin_dir.join("node");
+        std::fs::write(
+            &node,
+            r#"#!/bin/sh
+PATH=/usr/bin:/bin
+wait_for() { n=0; while ! ls $1 >/dev/null 2>&1; do n=$((n+1)); [ $n -lt 200 ] || exit 9; sleep 0.05; done; }
+if [ "$2" = config ]; then
+  wait_for metro-started
+  echo '{"name":"Read During Start"}'
+  exit 0
+fi
+: > metro-started
+wait_for '../calls/*.args'
+exit 7
+"#,
+        )
+        .unwrap();
+        make_executable(&node).unwrap();
+        let env = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
+            packager_hostname: Some("127.0.0.1".to_owned()),
+            xdev_build_dir: Some(dir.path().join("build")),
+            ..EnvSnapshot::default()
+        };
+        let probe = ToolchainProbe {
+            node_bin: Some(node),
+            ..test_probe_with_socket(dir.path().join("sock"))
+        };
+        let args = args(&["start", "--port", "18099", "--json"]);
+        let Ok(Command::Start(options)) = parse_command(&args, &proj) else {
+            panic!("expected start options");
+        };
+
+        let code = run_linux_start(
+            ProjectKind::Expo,
+            &options,
+            &probe,
+            &env,
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(code, 7, "Metro's exit code is passed on");
+        let calls = collect_recorded_avahi_calls(&calls_dir);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][1], "Read During Start");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn spawns_bonjour_advertiser_for_expo_loopback_omits_mdns_host() {
         let dir = tempfile::TempDir::new().unwrap();
         let expo_proj = dir.path().join("expo-demo");
@@ -2256,7 +2435,8 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let meta = resolve_expo_bonjour_metadata(&proj, Some(&fake_node), None);
+        let read_config = || ExpoConfigRead::start(&proj, Some(&fake_node));
+        let meta = resolve_expo_bonjour_metadata(&proj, read_config(), None);
         assert_eq!(meta.service_name, "Config Name");
         assert_eq!(meta.name.as_deref(), Some("Config Name"));
         assert_eq!(meta.slug.as_deref(), Some("cfg-slug"));
@@ -2264,7 +2444,7 @@ mod tests {
         assert_eq!(meta.android_package.as_deref(), Some("dev.fallback"));
 
         let overridden =
-            resolve_expo_bonjour_metadata(&proj, Some(&fake_node), Some("XTL-TEAM.com.cfg.app"));
+            resolve_expo_bonjour_metadata(&proj, read_config(), Some("XTL-TEAM.com.cfg.app"));
         assert_eq!(
             overridden.ios_bundle_identifier.as_deref(),
             Some("XTL-TEAM.com.cfg.app")
@@ -2681,7 +2861,11 @@ assert.strictEqual(re.test(path.join(root, '.xdev')), true);
         .unwrap();
         std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let meta = resolve_expo_bonjour_metadata(&app_dir, Some(&fake_node), None);
+        let meta = resolve_expo_bonjour_metadata(
+            &app_dir,
+            ExpoConfigRead::start(&app_dir, Some(&fake_node)),
+            None,
+        );
         assert_eq!(meta.name.as_deref(), Some("MonorepoApp"));
         assert_eq!(meta.slug.as_deref(), Some("mono"));
 
@@ -2765,17 +2949,17 @@ assert.strictEqual(re.test(path.join(root, '.xdev')), true);
 
         let mut human_opts = opts.clone();
         human_opts.output_format = OutputFormat::Human;
-        let launch_err = ensure_dev_server_ready_before_launch(
-            ProjectKind::BareReactNative,
-            &human_opts,
-            false,
-            None,
-            &probe,
-            &env,
-            None,
-            &mut Vec::new(),
-        )
-        .unwrap_err();
+        let dev_server = |kind| RunIosDevServer {
+            kind,
+            options: &human_opts,
+            has_expo_dev_client: false,
+            probe: &probe,
+            env: &env,
+            xdev_exe: None,
+        };
+        let launch_err = dev_server(ProjectKind::BareReactNative)
+            .ensure_ready(None, None, &mut Vec::new())
+            .unwrap_err();
         assert!(
             launch_err
                 .hint()
@@ -2783,18 +2967,10 @@ assert.strictEqual(re.test(path.join(root, '.xdev')), true);
         );
 
         assert!(
-            ensure_dev_server_ready_before_launch(
-                ProjectKind::NitroUi,
-                &human_opts,
-                false,
-                None,
-                &probe,
-                &env,
-                None,
-                &mut Vec::new(),
-            )
-            .unwrap()
-            .is_none()
+            dev_server(ProjectKind::NitroUi)
+                .ensure_ready(None, None, &mut Vec::new())
+                .unwrap()
+                .is_none()
         );
 
         opts.bundler = BundlerPolicy::Skip;

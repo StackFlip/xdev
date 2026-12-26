@@ -27,7 +27,7 @@ use xdev_core::podspec::podspec_needs_ruby;
 use xdev_core::release::RedactedCacheToken;
 use xdev_runtime::bare_rn::run_linux_bare_rn_build_with_hook;
 use xdev_runtime::build_common::{
-    BeforeLaunchHook, default_fingerprint_context, ensure_build_nofile_limit,
+    BeforeLaunchHook, LaunchStage, default_fingerprint_context, ensure_build_nofile_limit,
     install_prebuilt_binary, resolve_build_root,
 };
 use xdev_runtime::darwin_tools::run_darwin_tool_with_stdin;
@@ -36,8 +36,8 @@ use xdev_runtime::device_picker::choose_device;
 use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
 use xdev_runtime::expo_shim::{ExpoShimEnv, ExpoShimRunContext, run_expo_shim};
 use xdev_runtime::metro::{
-    ManagedDevServer, ensure_dev_server_ready_before_launch, ensure_metro_before_build,
-    requires_verified_metro, run_dev_client_fast_path, run_linux_start, verify_live_metro_ready,
+    ManagedDevServer, RunIosDevServer, ensure_metro_before_build, requires_verified_metro,
+    run_dev_client_fast_path, run_linux_start, verify_live_metro_ready,
 };
 use xdev_runtime::nitro_shim::{NitroShimEnv, NitroShimRunContext, run_nitro_shim};
 use xdev_runtime::nitro_ui::run_linux_nitro_ui_build_with_hook;
@@ -890,6 +890,22 @@ fn linux_metro_toolchain_ready(kind: ProjectKind, probe: &ToolchainProbe) -> boo
         && resolve_js_runtime(kind, probe).is_ok()
 }
 
+fn run_ios_dev_server<'a>(
+    summary: &ProjectSummary,
+    options: &'a RunIosOptions,
+    probe: &'a ToolchainProbe,
+    eco_ctx: &cmd_ecosystem::ExecContext<'a>,
+) -> RunIosDevServer<'a> {
+    RunIosDevServer {
+        kind: summary.kind,
+        options,
+        has_expo_dev_client: summary.capabilities.has_expo_dev_client,
+        probe,
+        env: eco_ctx.env,
+        xdev_exe: eco_ctx.xdev_exe,
+    }
+}
+
 fn run_linux_ios_build_and_metro(
     summary: &ProjectSummary,
     options: &RunIosOptions,
@@ -906,23 +922,25 @@ fn run_linux_ios_build_and_metro(
     let auto_metro = should_auto_start_metro(summary.kind, options);
     let require_metro = requires_verified_metro(summary.kind, options);
     let mut managed_metro: Option<ManagedDevServer> = None;
+    let dev_server = run_ios_dev_server(summary, options, probe, eco_ctx);
     let build_exit = match summary.kind {
         ProjectKind::Expo | ProjectKind::NitroUi | ProjectKind::BareReactNative => {
             let build_res = {
-                let mut launch_hook = |bundle_id_override: Option<&str>| -> Result<(), XdevError> {
-                    if auto_metro && managed_metro.is_none() {
-                        managed_metro = ensure_dev_server_ready_before_launch(
-                            summary.kind,
-                            options,
-                            summary.capabilities.has_expo_dev_client,
-                            bundle_id_override,
-                            probe,
-                            eco_ctx.env,
-                            eco_ctx.xdev_exe,
-                            stderr,
-                        )?;
-                    } else if require_metro {
-                        verify_live_metro_ready(options.port)?;
+                let mut early_metro = None;
+                let mut launch_hook = |stage: LaunchStage<'_>| -> Result<(), XdevError> {
+                    match stage {
+                        LaunchStage::Installing if auto_metro => {
+                            early_metro = dev_server.start_before_install(stderr);
+                        }
+                        LaunchStage::Launching { bundle_id } if auto_metro => {
+                            let early = early_metro.take();
+                            managed_metro =
+                                dev_server.ensure_ready(early, Some(bundle_id), stderr)?;
+                        }
+                        LaunchStage::Launching { .. } if require_metro => {
+                            verify_live_metro_ready(options.port)?;
+                        }
+                        LaunchStage::Installing | LaunchStage::Launching { .. } => {}
                     }
                     Ok(())
                 };

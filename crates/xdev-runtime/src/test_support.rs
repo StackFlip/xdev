@@ -40,6 +40,28 @@ pub(crate) fn make_executable(path: &Path) -> io::Result<()> {
     }
 }
 
+/// A local port that nothing listens on.
+///
+/// As with scripts above, a child forked by a concurrent test can keep the listener that found the
+/// port open until it executes its program.
+#[cfg(target_os = "linux")]
+pub(crate) fn free_port() -> io::Result<u16> {
+    use std::net::TcpListener;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    use crate::metro::{MetroStatusProbe, probe_metro_status};
+
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    for _ in 0..1000 {
+        if probe_metro_status(port, Duration::from_millis(100)) == MetroStatusProbe::NotListening {
+            return Ok(port);
+        }
+        sleep(Duration::from_millis(10));
+    }
+    Err(io::Error::other(format!("port {port} stays in use")))
+}
+
 /// An environment whose `PATH`, home, and cache lie in `root`, holding only the mock converters
 /// `tools`.
 ///

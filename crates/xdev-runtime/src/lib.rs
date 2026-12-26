@@ -17,6 +17,7 @@ pub mod debug_symbols;
 pub mod dev_client;
 pub mod device_picker;
 mod dvt_launch;
+mod early_metro;
 pub mod ecosystem;
 pub mod expo_build;
 pub mod expo_dev_launcher_autoconnect;
