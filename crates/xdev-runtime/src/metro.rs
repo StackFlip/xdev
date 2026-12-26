@@ -647,6 +647,44 @@ pub struct EarlyDevServer {
 }
 
 impl RunIosDevServer<'_> {
+    /// Only USB installs can overlap Metro here. Simulator installation also launches the app.
+    fn install_dev_client(
+        &self,
+        ipa_path: &Path,
+        stderr: &mut dyn Write,
+    ) -> Result<Option<EarlyDevServer>, XdevError> {
+        let Self {
+            kind,
+            options,
+            probe,
+            env,
+            ..
+        } = *self;
+        let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
+            XdevError::new(
+                ErrorCode::ProjectNotFound,
+                "xtool required for --dev-client USB install",
+            )
+            .with_hint("install xtool >= 1.24.0")
+        })?;
+        let mut install = XtoolInstallContext::new(xtool_bin, "", env)
+            .with_xtool_version(probe.xtool_version.as_deref());
+        let overlap = kind == ProjectKind::Expo
+            && options.bundler == BundlerPolicy::Start
+            && probe.host == HostPlatform::Linux;
+        if overlap {
+            install = install.with_managed_install();
+        }
+        // The terminal gate replays held output to stdout, which JSON reserves.
+        let early = if overlap && options.output_format == OutputFormat::Human {
+            self.start_before_install(stderr)
+        } else {
+            None
+        };
+        crate::build_common::install_with_retry(&install, ipa_path, &options.device)?;
+        Ok(early)
+    }
+
     /// Starts Metro so that it loads while the app installs, without touching the terminal.
     ///
     /// Returns `None` when there is nothing to gain or the start fails. Then
@@ -864,10 +902,20 @@ pub fn run_linux_start(
     let expo_config =
         read_bonjour_expo_config(kind, &options.project_dir, probe.node_bin.as_deref(), env);
     // Metro starts loading before the advert is ready. It owns the terminal from here on.
-    let mut server = ManagedDevServer::spawn_with_tty(&plan, json_mode, true)?;
+    let server = ManagedDevServer::spawn_with_tty(&plan, json_mode, true)?;
+    serve_until_exit(kind, server, &plan, expo_config, env)
+}
+
+fn serve_until_exit(
+    kind: ProjectKind,
+    mut server: ManagedDevServer,
+    plan: &DevServerPlan,
+    expo_config: Option<ExpoConfigRead>,
+    env: &EnvSnapshot,
+) -> Result<u8, XdevError> {
     let (bonjour, _) = spawn_bonjour_advertiser(
         kind,
-        &options.project_dir,
+        &plan.cwd,
         plan.port,
         expo_config,
         &plan.advertise_host,
@@ -1085,19 +1133,22 @@ pub fn run_dev_client_fast_path(
             None,
         )?;
     } else {
-        let xtool_bin = probe.xtool_bin.as_deref().ok_or_else(|| {
-            XdevError::new(
-                ErrorCode::ProjectNotFound,
-                "xtool required for --dev-client USB install",
-            )
-            .with_hint("install xtool >= 1.24.0")
-        })?;
-        crate::build_common::install_with_retry(
-            &XtoolInstallContext::new(xtool_bin, "", env)
-                .with_xtool_version(probe.xtool_version.as_deref()),
-            &info.ipa_path,
-            &options.device,
-        )?;
+        let dev_server = RunIosDevServer {
+            kind,
+            options,
+            has_expo_dev_client: true,
+            probe,
+            env,
+            xdev_exe,
+        };
+        let early = dev_server.install_dev_client(&info.ipa_path, stderr)?;
+        // As in xdev start, Expo owns the terminal and its exit code is the command's.
+        if let Some(early) = early
+            && let Some(server) = early.server.release(stderr)
+        {
+            let code = serve_until_exit(kind, server, &early.plan, early.expo_config, env)?;
+            return Ok((info, code));
+        }
     }
     if options.bundler != BundlerPolicy::Start {
         return Ok((info, 0));
@@ -2173,6 +2224,77 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn expo_dev_client_holds_metro_during_usb_install_and_drops_it_on_failure() {
+        use crate::test_support::make_executable;
+        use std::fs;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let app = root.join("Client.app");
+        fs::create_dir(&app).unwrap();
+        fs::write(
+            app.join("Info.plist"),
+            r#"<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>dev.example.client</string>
+<key>CFBundleExecutable</key><string>Client</string></dict></plist>"#,
+        )
+        .unwrap();
+        let port = crate::test_support::free_port().unwrap();
+        let Command::RunIos(mut options) =
+            parse_command(&args(&["run:ios", "--port", &port.to_string()]), root).unwrap()
+        else {
+            panic!("expected run:ios options");
+        };
+        let gate = format!("build/shims/metro-gate/held-{port}.log");
+        let xtool = root.join("xtool");
+        let script = format!(
+            "#!/bin/sh
+if test -f {gate}; then echo held; else echo absent; fi > observed
+echo 'Error: invalid Info.plist' >&2
+exit 1
+"
+        );
+        fs::write(&xtool, script).unwrap();
+        make_executable(&xtool).unwrap();
+        let probe = ToolchainProbe {
+            xtool_bin: Some(xtool),
+            node_bin: Some(PathBuf::from("/bin/false")),
+            ..test_probe_with_socket(root.join("sock"))
+        };
+        let env = EnvSnapshot {
+            xdg_cache_home: Some(root.join("cache")),
+            packager_hostname: Some("127.0.0.1".to_owned()),
+            xdev_build_dir: Some(root.join("build")),
+            ..EnvSnapshot::default()
+        };
+        for (format, bundler, observed) in [
+            (OutputFormat::Human, BundlerPolicy::Start, "held"),
+            (OutputFormat::Json, BundlerPolicy::Start, "absent"),
+            (OutputFormat::Human, BundlerPolicy::Skip, "absent"),
+        ] {
+            options.output_format = format;
+            options.bundler = bundler;
+            let err = run_dev_client_fast_path(
+                ProjectKind::Expo,
+                &app,
+                &options,
+                &probe,
+                &env,
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_err();
+            assert!(err.message().contains("xtool install failed"), "{err}");
+            assert_eq!(
+                fs::read_to_string(root.join("observed")).unwrap().trim(),
+                observed
+            );
+            assert!(!root.join(&gate).exists());
+        }
     }
 
     #[cfg(target_os = "linux")]
