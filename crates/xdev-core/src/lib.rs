@@ -36,4 +36,5 @@ pub mod simctl;
 pub mod spm_config;
 pub mod storyboard;
 pub mod swift_const_values;
+pub mod vector_pool;
 pub mod xcstrings;

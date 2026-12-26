@@ -17,6 +17,7 @@ use crate::car::{
     CarCompileOptions, CarIdiom, compile_car,
 };
 use crate::png_codec::{RgbaImage, decode_png, downsample_rgba, encode_png};
+use crate::vector_pool::{convert_ordered, vector_workers};
 
 /// Emulated `actool` bundle version reported via `--version`.
 pub const ACTOOL_BUNDLE_VERSION: &str = "25098";
@@ -26,7 +27,9 @@ pub const ACTOOL_SHORT_VERSION: &str = "27.0";
 
 /// Optional callback invoked by `actool --compile` to rasterize `.svg` / `.pdf` vector assets
 /// into PNGs at scale `1`, `2`, or `3`.
-pub type VectorRasterizer<'a> = &'a dyn Fn(&Path, &Path, u8) -> bool;
+///
+/// Several threads call it at once, always with a different output path.
+pub type VectorRasterizer<'a> = &'a (dyn Fn(&Path, &Path, u8) -> bool + Sync);
 
 const ACTOOL_DEPTH_MAX: usize = 16;
 const ACTOOL_ENTRIES_MAX: usize = 16_384;
@@ -940,18 +943,44 @@ struct ImageStageCtx<'a> {
     asset: &'a CatalogAsset,
     is_template: bool,
     output_dir: &'a Path,
-    rasterize: Option<VectorRasterizer<'a>>,
+    has_rasterizer: bool,
     staged: &'a mut BTreeSet<String>,
     outputs: &'a mut Vec<PathBuf>,
     car_renditions: &'a mut Vec<CarBitmapRendition>,
+    vector_jobs: &'a mut Vec<VectorJob>,
+    asset_index: usize,
 }
 
+/// One vector image to convert at one scale after all other assets are staged.
+struct VectorJob {
+    src: PathBuf,
+    dst: PathBuf,
+    scale: u8,
+    /// Whether `dst` is a build output, and not only a step on the way to `Assets.car`.
+    keeps_file: bool,
+    /// Where `dst` belongs in the outputs, counting only outputs that are not vector images.
+    output_index: usize,
+    /// The image in the list of car assets that this rendition belongs to.
+    asset_index: usize,
+    /// Where the rendition belongs in that image, counting only its bitmaps.
+    rendition_index: usize,
+    rendition_name: String,
+    appearance: CarAppearance,
+    idiom: CarIdiom,
+    is_template: bool,
+}
+
+/// Stages the bitmaps of one imageset and queues its vector images in `vector_jobs`.
+///
+/// The returned image has no renditions yet if all of them are still queued.
 fn collect_imageset_and_stage(
     asset: &CatalogAsset,
     output_dir: &Path,
-    rasterize: Option<VectorRasterizer<'_>>,
+    has_rasterizer: bool,
+    asset_index: usize,
     staged: &mut BTreeSet<String>,
     outputs: &mut Vec<PathBuf>,
+    vector_jobs: &mut Vec<VectorJob>,
 ) -> Result<Option<CarAsset>, String> {
     let Some(contents) = read_json_bounded(&asset.dir.join("Contents.json")) else {
         return Ok(None);
@@ -965,19 +994,23 @@ fn collect_imageset_and_stage(
         .and_then(JsonValue::as_str)
         == Some("template");
     let mut car_renditions = Vec::new();
+    let queued_before = vector_jobs.len();
     let mut ctx = ImageStageCtx {
         asset,
         is_template,
         output_dir,
-        rasterize,
+        has_rasterizer,
         staged,
         outputs,
         car_renditions: &mut car_renditions,
+        vector_jobs,
+        asset_index,
     };
     for item in images {
         stage_imageset_entry(&mut ctx, item)?;
     }
-    Ok((!car_renditions.is_empty()).then(|| CarAsset::Image {
+    let is_used = !car_renditions.is_empty() || vector_jobs.len() > queued_before;
+    Ok(is_used.then(|| CarAsset::Image {
         name: asset.name.clone(),
         renditions: car_renditions,
     }))
@@ -1046,45 +1079,47 @@ fn stage_vector_entry(
     src_path: &Path,
     rel_base: &Path,
 ) -> Result<(), String> {
-    let Some(raster) = ctx.rasterize else {
+    if !ctx.has_rasterizer {
         return Ok(());
-    };
+    }
     let appearance = parse_car_appearance(item);
     let idiom = parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str));
     let scales: Vec<u8> = parse_scale(item).map_or_else(|| vec![1, 2, 3], |s| vec![s]);
     for scale in scales {
         let suffix = scale_suffix(scale);
         let rel_png = format!("{}{suffix}.png", rel_base.display());
-        if let Some(image) = rasterize_vector_scale(ctx, raster, src_path, rel_png, scale)? {
-            ctx.car_renditions.push(CarBitmapRendition {
-                rendition_name: format!("{}{suffix}.png", ctx.asset.name),
-                appearance,
-                idiom,
-                scale: u16::from(scale),
-                is_template: ctx.is_template,
-                image,
-            });
-        }
+        let (dst, keeps_file) = reserve_vector_output(ctx, rel_png)?;
+        ctx.vector_jobs.push(VectorJob {
+            src: src_path.to_path_buf(),
+            dst,
+            scale,
+            keeps_file,
+            output_index: ctx.outputs.len(),
+            asset_index: ctx.asset_index,
+            rendition_index: ctx.car_renditions.len(),
+            rendition_name: format!("{}{suffix}.png", ctx.asset.name),
+            appearance,
+            idiom,
+            is_template: ctx.is_template,
+        });
     }
     Ok(())
 }
 
-/// Rasterizes one imageset entry at one scale and decodes the result.
+/// Returns the path one conversion writes, and whether that file is kept.
 ///
 /// Loose PNG files cannot express variants, so only the first entry keeps its file. Later entries
-/// (such as a dark variant) are needed only inside `Assets.car`.
-fn rasterize_vector_scale(
+/// (such as a dark variant) are needed only inside `Assets.car`. Every path is different, because
+/// conversions run at the same time.
+fn reserve_vector_output(
     ctx: &mut ImageStageCtx<'_>,
-    raster: VectorRasterizer<'_>,
-    src_path: &Path,
     rel_png: String,
-    scale: u8,
-) -> Result<Option<RgbaImage>, String> {
+) -> Result<(PathBuf, bool), String> {
     let keeps_file = ctx.staged.insert(rel_png.clone());
     let dst = ctx.output_dir.join(if keeps_file {
         rel_png
     } else {
-        format!("{rel_png}.variant.png")
+        format!("{rel_png}.variant{}.png", ctx.vector_jobs.len())
     });
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
@@ -1093,21 +1128,58 @@ fn rasterize_vector_scale(
     if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(format!("refusing symlink output path {}", dst.display()));
     }
-    let is_written = raster(src_path, &dst, scale)
-        && fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file() && m.len() > 0);
+    Ok((dst, keeps_file))
+}
+
+/// Converts one queued image. Returns whether its file was written, and the decoded pixels.
+fn convert_vector(job: &VectorJob, raster: VectorRasterizer<'_>) -> (bool, Option<RgbaImage>) {
+    let is_written = raster(&job.src, &job.dst, job.scale)
+        && fs::symlink_metadata(&job.dst).is_ok_and(|m| m.is_file() && m.len() > 0);
     let image = if is_written {
-        read_bounded_asset_bytes(&dst)
+        read_bounded_asset_bytes(&job.dst)
             .and_then(|bytes| decode_png(&bytes))
             .ok()
     } else {
         None
     };
-    if !keeps_file {
-        drop(fs::remove_file(&dst));
-    } else if is_written {
-        ctx.outputs.push(dst);
+    if !job.keeps_file {
+        drop(fs::remove_file(&job.dst));
     }
-    Ok(image)
+    (is_written, image)
+}
+
+/// Converts all queued vector images and puts the results where the catalog order wants them.
+fn convert_vectors(
+    jobs: Vec<VectorJob>,
+    raster: VectorRasterizer<'_>,
+    car_assets: &mut Vec<CarAsset>,
+    outputs: &mut Vec<PathBuf>,
+) {
+    let converted = convert_ordered(&jobs, vector_workers(), |job| convert_vector(job, raster));
+    // Going backwards, an insertion never moves a position that is still to be used.
+    for (job, (is_written, image)) in jobs.into_iter().zip(converted).rev() {
+        if is_written && job.keeps_file {
+            outputs.insert(job.output_index, job.dst);
+        }
+        if let Some(image) = image
+            && let Some(CarAsset::Image { renditions, .. }) = car_assets.get_mut(job.asset_index)
+        {
+            renditions.insert(
+                job.rendition_index,
+                CarBitmapRendition {
+                    rendition_name: job.rendition_name,
+                    appearance: job.appearance,
+                    idiom: job.idiom,
+                    scale: u16::from(job.scale),
+                    is_template: job.is_template,
+                    image,
+                },
+            );
+        }
+    }
+    car_assets.retain(
+        |asset| !matches!(asset, CarAsset::Image { renditions, .. } if renditions.is_empty()),
+    );
 }
 
 #[derive(Debug, Default)]
@@ -1405,6 +1477,7 @@ fn compile_catalogs(
     let mut outputs = Vec::new();
     let mut staged = BTreeSet::new();
     let mut car_assets = Vec::new();
+    let mut vector_jobs = Vec::new();
     let mut icon_state = AppIconState {
         target_devices: target_devices.clone(),
         ..AppIconState::default()
@@ -1421,9 +1494,11 @@ fn compile_catalogs(
                 if let Some(car_img) = collect_imageset_and_stage(
                     asset,
                     output_dir,
-                    rasterize,
+                    rasterize.is_some(),
+                    car_assets.len(),
                     &mut staged,
                     &mut outputs,
+                    &mut vector_jobs,
                 )? {
                     car_assets.push(car_img);
                 }
@@ -1441,6 +1516,10 @@ fn compile_catalogs(
                 }
             }
         }
+    }
+
+    if let Some(raster) = rasterize {
+        convert_vectors(vector_jobs, raster, &mut car_assets, &mut outputs);
     }
 
     let car_opts = CarCompileOptions {
@@ -1837,11 +1916,11 @@ mod tests {
         .unwrap();
         let light = make_png(4, 4, [255, 255, 255, 255]);
         let dark = make_png(4, 4, [0, 0, 0, 255]);
-        let calls = std::cell::RefCell::new(Vec::new());
+        let calls = std::sync::Mutex::new(Vec::new());
         let rasterizer = |src: &Path, dst: &Path, scale: u8| -> bool {
             let name = src.file_name().unwrap().to_str().unwrap().to_owned();
             let png = if name == "dark.svg" { &dark } else { &light };
-            calls.borrow_mut().push((name, scale));
+            calls.lock().unwrap().push((name, scale));
             fs::write(dst, png).is_ok()
         };
 
@@ -1857,11 +1936,13 @@ mod tests {
         let code = run_actool(&args, Some(&rasterizer), &mut stdout, &mut stderr);
         assert_eq!(code, 0);
 
-        let expected = ["light.svg", "dark.svg"]
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort();
+        let expected = ["dark.svg", "light.svg"]
             .into_iter()
             .flat_map(|name| [1, 2, 3].map(|scale| (name.to_owned(), scale)))
             .collect::<Vec<_>>();
-        assert_eq!(calls.into_inner(), expected);
+        assert_eq!(calls, expected);
         let car = fs::read(out_dir.join("Assets.car")).unwrap();
         assert_eq!(crate::car::validate_car_bytes(&car).unwrap().renditions, 6);
         // The loose files are the light variant, and nothing of the dark one stays behind.
@@ -1872,6 +1953,125 @@ mod tests {
         loose.sort();
         assert_eq!(loose, ["Assets.car", "Vec.png", "Vec@2x.png", "Vec@3x.png"]);
         assert_eq!(fs::read(out_dir.join("Vec.png")).unwrap(), light);
+    }
+
+    /// Writes `<catalog>/<name>.imageset` with one image per `(filename, scale)`.
+    fn write_mixed_imageset(catalog: &Path, name: &str, images: &[(&str, &str)]) {
+        let set = catalog.join(format!("{name}.imageset"));
+        fs::create_dir_all(&set).unwrap();
+        let mut entries = Vec::new();
+        for (filename, scale) in images {
+            fs::write(set.join(filename), make_png(1, 1, [9, 9, 9, 255])).unwrap();
+            entries.push(serde_json::json!({"filename": filename, "scale": scale}));
+        }
+        let contents = serde_json::json!({ "images": entries });
+        fs::write(set.join("Contents.json"), contents.to_string()).unwrap();
+    }
+
+    #[test]
+    fn converted_images_keep_their_place_among_bitmaps_and_failures() {
+        let dir = TempDir::new().unwrap();
+        let catalog = dir.path().join("Assets.xcassets");
+        let out_dir = dir.path().join("out");
+        write_mixed_imageset(
+            &catalog,
+            "A",
+            &[
+                ("a.svg", "1x"),
+                ("bad.svg", "2x"),
+                ("b.png", "3x"),
+                ("c.svg", "3x"),
+                ("d.svg", "2x"),
+                ("e.png", "1x"),
+            ],
+        );
+        write_mixed_imageset(&catalog, "B", &[("bad.svg", "1x")]);
+        write_mixed_imageset(&catalog, "C", &[("f.png", "1x"), ("g.pdf", "2x")]);
+        // The width tells which source a rendition came from.
+        let raster = |src: &Path, dst: &Path, _scale: u8| -> bool {
+            let width = match src.file_name().and_then(|name| name.to_str()) {
+                Some("a.svg") => 11,
+                Some("c.svg") => 13,
+                Some("d.svg") => 14,
+                Some("g.pdf") => 17,
+                _ => return false,
+            };
+            fs::write(dst, make_png(width, 1, [9, 9, 9, 255])).is_ok()
+        };
+
+        let (mut staged, mut outputs) = (BTreeSet::new(), Vec::new());
+        let (mut car_assets, mut jobs) = (Vec::new(), Vec::new());
+        for asset in collect_catalog_assets(&[catalog]).unwrap() {
+            let index = car_assets.len();
+            car_assets.extend(
+                collect_imageset_and_stage(
+                    &asset,
+                    &out_dir,
+                    true,
+                    index,
+                    &mut staged,
+                    &mut outputs,
+                    &mut jobs,
+                )
+                .unwrap(),
+            );
+        }
+        convert_vectors(jobs, &raster, &mut car_assets, &mut outputs);
+
+        let found: Vec<(&str, Vec<u32>)> = car_assets
+            .iter()
+            .map(|asset| match asset {
+                CarAsset::Image { name, renditions } => (
+                    name.as_str(),
+                    renditions.iter().map(|item| item.image.width).collect(),
+                ),
+                other => panic!("unexpected asset {other:?}"),
+            })
+            .collect();
+        assert_eq!(found, [("A", vec![11, 1, 13, 14, 1]), ("C", vec![1, 17])]);
+        // `d.svg` is a second image at 2x and `e.png` a second one at 1x, so neither keeps a file.
+        assert_eq!(
+            outputs,
+            ["A.png", "A@3x.png", "C.png", "C@2x.png"].map(|name| out_dir.join(name))
+        );
+        assert_eq!(fs::read_dir(&out_dir).unwrap().count(), outputs.len());
+    }
+
+    #[test]
+    fn compile_converts_vector_images_at_the_same_time() {
+        let dir = TempDir::new().unwrap();
+        let catalog = dir.path().join("Assets.xcassets");
+        for index in 0..8 {
+            write_mixed_imageset(&catalog, &format!("Icon{index}"), &[("i.svg", "1x")]);
+        }
+        let expected = vector_workers().min(8);
+        let started = std::sync::Mutex::new(Vec::new());
+        let changed = std::sync::Condvar::new();
+        // Every conversion waits until as many have started as may run at once.
+        let raster = |src: &Path, dst: &Path, _: u8| -> bool {
+            let mut sources = started.lock().unwrap();
+            sources.push(src.to_path_buf());
+            changed.notify_all();
+            let limit = std::time::Duration::from_secs(20);
+            let (_sources, waited) = changed
+                .wait_timeout_while(sources, limit, |sources| sources.len() < expected)
+                .unwrap();
+            !waited.timed_out() && fs::write(dst, make_png(1, 1, [1, 2, 3, 255])).is_ok()
+        };
+        let out_dir = dir.path().join("out");
+        let args = [
+            "--compile",
+            out_dir.to_str().unwrap(),
+            catalog.to_str().unwrap(),
+        ]
+        .map(str::to_owned);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run_actool(&args, Some(&raster), &mut stdout, &mut stderr),
+            0
+        );
+        let car = fs::read(out_dir.join("Assets.car")).unwrap();
+        assert_eq!(crate::car::validate_car_bytes(&car).unwrap().renditions, 8);
     }
 
     #[test]
