@@ -56,6 +56,12 @@ Run the unified offline verification suite before committing:
 just check
 ```
 
+For local CLI checks after Rust edits, use `just dev detect /path/to/app --json`
+or `just dev run:ios /path/to/app --device generic --no-install`. This reuses
+incremental builds and keeps the app configuration independent of Cargo's
+profile. Use `cargo build --release` for distribution, performance measurements,
+and checks of the optimized CLI.
+
 While iterating, run the affected tests first. For example, use
 `cargo test --offline -p xdev-core --lib overlay::` for Header Overlay changes.
 Avoid overlapping Cargo commands in the same worktree. When agents share a
