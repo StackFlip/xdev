@@ -4167,6 +4167,165 @@ pub fn parse_podfile(
     })
 }
 
+/// One `pod '<name>'` declaration inside a `Podfile` `target '...' do` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PodfilePodDep {
+    /// Declared pod name, possibly including a subspec (e.g. `OpenSSL-Universal`).
+    pub name: String,
+    /// Version constraint strings before any Ruby symbol options.
+    pub requirements: Vec<String>,
+}
+
+/// Parses `pod '<name>'` declarations scoped to each `target '...' do` block in a `Podfile`.
+///
+/// Tracks nested Ruby blocks (`def`, `if`, `unless`, `case`, `begin`, `class`, `module`, `while`,
+/// `until`, `for`, and trailing `do` blocks) so `post_install` or conditional blocks do not close
+/// an enclosing `target` block prematurely. Local `:path` / `path:` pods are omitted.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `Podfile` exceeds line bounds.
+pub fn parse_podfile_target_pods(
+    text: &str,
+) -> Result<BTreeMap<String, Vec<PodfilePodDep>>, XdevError> {
+    let mut result: BTreeMap<String, Vec<PodfilePodDep>> = BTreeMap::new();
+    let mut block_stack: Vec<Option<String>> = Vec::new();
+    for (idx, raw_line) in text.lines().enumerate() {
+        if idx >= MANIFEST_LINES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                format!("Podfile exceeds {MANIFEST_LINES_MAX} lines"),
+            ));
+        }
+        let stmt = strip_ruby_comment(raw_line).trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        if let Some(target_name) = parse_podfile_target_header(stmt) {
+            if !ends_with_ruby_end(stmt) {
+                block_stack.push(Some(target_name));
+            }
+        } else if is_ruby_end_line(stmt) {
+            block_stack.pop();
+        } else if opens_non_target_ruby_block(stmt) && !ends_with_ruby_end(stmt) {
+            block_stack.push(None);
+        } else if let Some(target_name) = block_stack.iter().rev().find_map(Option::as_deref)
+            && let Some(dep) = parse_podfile_pod_dep(stmt)
+        {
+            let target_deps = result.entry(target_name.to_owned()).or_default();
+            if !target_deps.iter().any(|existing| existing.name == dep.name) {
+                target_deps.push(dep);
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn strip_ruby_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == '#' => return line.get(..idx).unwrap_or(line),
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_podfile_target_header(stmt: &str) -> Option<String> {
+    if !(stmt.starts_with("target ") || stmt.starts_with("target(")) {
+        return None;
+    }
+    extract_quoted_tokens(stmt)
+        .into_iter()
+        .find(|tok| !tok.is_empty())
+}
+
+fn is_ruby_end_line(stmt: &str) -> bool {
+    stmt == "end"
+        || stmt
+            .strip_prefix("end")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace() || c == ';'))
+}
+
+fn ends_with_ruby_end(stmt: &str) -> bool {
+    stmt == "end" || stmt.ends_with(" end") || stmt.ends_with(";end") || stmt.ends_with("; end")
+}
+
+fn opens_non_target_ruby_block(stmt: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "def", "if", "unless", "case", "begin", "class", "module", "while", "until", "for",
+    ];
+    let starts_block = KEYWORDS.iter().any(|kw| {
+        stmt.strip_prefix(kw).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+        })
+    });
+    starts_block || ends_with_do_block(stmt)
+}
+
+fn ends_with_do_block(stmt: &str) -> bool {
+    if stmt == "do" {
+        return true;
+    }
+    let Some((_, tail)) = stmt.rsplit_once(" do") else {
+        return false;
+    };
+    let tail = tail.trim();
+    tail.is_empty() || (tail.starts_with('|') && tail.ends_with('|'))
+}
+
+fn parse_podfile_pod_dep(stmt: &str) -> Option<PodfilePodDep> {
+    if !(stmt.starts_with("pod ") || stmt.starts_with("pod(")) {
+        return None;
+    }
+    let split = first_unquoted_colon(stmt);
+    let prefix = split.map_or(stmt, |idx| stmt.get(..idx).unwrap_or(stmt));
+    if let Some(idx) = split {
+        let options = stmt.get(idx..).unwrap_or_default();
+        if options.contains(":path") || options.contains("path:") {
+            return None;
+        }
+    }
+    let mut tokens = extract_quoted_tokens(prefix).into_iter();
+    let name = tokens.next()?.trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let requirements = tokens
+        .map(|req| req.trim().to_owned())
+        .filter(|req| !req.is_empty())
+        .collect();
+    Some(PodfilePodDep { name, requirements })
+}
+
+fn first_unquoted_colon(stmt: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in stmt.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') if ch == '\\' => escaped = true,
+            Some(q) if ch == q => quote = None,
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch == ':' => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Plans `CocoaPods` execution from `project_dir` (`Podfile`, `ios/Podfile`, or `ios/App/Podfile`).
 ///
 /// # Errors
@@ -5681,6 +5840,78 @@ mod tests {
                 .cargo_args
                 .iter()
                 .any(|a| a.contains("tauri/custom-protocol"))
+        );
+    }
+
+    #[test]
+    fn parses_target_scoped_podfile_pods_with_nested_ruby_blocks() {
+        let podfile = r"
+def ccache_enabled?(props)
+  return true if props['ccache'] == 'true'
+  false
+end
+
+platform :ios, '16.4'
+
+target 'AlbyGo' do
+  use_frameworks! :linkage => props['linkage'].to_sym if props['linkage']
+  if ENV['USE_COMMUNITY'] == '1'
+    config = ['a']
+  else
+    config = ['b']
+  end
+  pod 'OpenSSL-Universal'
+  pod 'PinnedPod', '~> 3.6', :modular_headers => true
+  pod 'LocalPod', :path => '../local'
+  # pod 'CommentedOut'
+  pod 'RangePod', '>= 1.0', '< 2.0'
+  pod 'OpenSSL-Universal'
+
+  post_install do |installer|
+    react_native_post_install(installer)
+  end
+  pod 'AfterPostInstall', '1.2.3'
+end
+
+target 'NotificationServiceExtension' do
+  pod 'OpenSSL-Universal'
+  pod('QuotedPod', git: 'https://example.com/repo.git')
+end
+";
+        let parsed = parse_podfile_target_pods(podfile).unwrap();
+        assert_eq!(
+            parsed.get("AlbyGo"),
+            Some(&vec![
+                PodfilePodDep {
+                    name: "OpenSSL-Universal".to_owned(),
+                    requirements: vec![],
+                },
+                PodfilePodDep {
+                    name: "PinnedPod".to_owned(),
+                    requirements: vec!["~> 3.6".to_owned()],
+                },
+                PodfilePodDep {
+                    name: "RangePod".to_owned(),
+                    requirements: vec![">= 1.0".to_owned(), "< 2.0".to_owned()],
+                },
+                PodfilePodDep {
+                    name: "AfterPostInstall".to_owned(),
+                    requirements: vec!["1.2.3".to_owned()],
+                },
+            ])
+        );
+        assert_eq!(
+            parsed.get("NotificationServiceExtension"),
+            Some(&vec![
+                PodfilePodDep {
+                    name: "OpenSSL-Universal".to_owned(),
+                    requirements: vec![],
+                },
+                PodfilePodDep {
+                    name: "QuotedPod".to_owned(),
+                    requirements: vec![],
+                },
+            ])
         );
     }
 }

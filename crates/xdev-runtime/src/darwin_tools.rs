@@ -5,6 +5,8 @@
 //! (`XCODE_EXTRA_PLATFORM_FOLDERS`) without mutating the read-only Darwin SDK, and configures
 //! `swift` / `swift-build` wrappers when needed without touching `node_modules/`.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,6 +31,7 @@ const DARWIN_OVERLAY_SHIM_SUBDIR: &str = "darwin-overlay";
 const SWIFT_WRAPPER_SHIM_SUBDIR: &str = "swift";
 const DARWIN_BUILD_TOOLS: [&str; 3] = ["actool", "ibtool", "xcstringstool"];
 const MAX_PLATFORMS: usize = 32;
+const WARNED_IMAGES_MAX: usize = 5;
 const MAX_SDK_DIR_ENTRIES: usize = 256;
 const MAX_PLATFORM_PLIST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_LIBCXX_SHIM_BYTES: u64 = 256 * 1024;
@@ -844,18 +847,61 @@ pub fn build_swift_tool_path(
     )
 }
 
+/// Runs one rasterizer and moves the PNG it wrote to `dst_png`.
+///
+/// `add_args` receives the path the tool must write. That path, the tool's temporary files, and its
+/// profile stay in a scratch directory beside `dst_png`, which is removed afterwards. On failure no
+/// file is left at `dst_png`.
+pub(crate) fn run_rasterizer(
+    bin: &Path,
+    dst_png: &Path,
+    add_args: impl FnOnce(&mut Command, &Path),
+) -> bool {
+    let (Some(parent), Some(name)) = (dst_png.parent(), dst_png.file_name()) else {
+        return false;
+    };
+    let scratch = parent.join(format!(".{}.raster", name.to_string_lossy()));
+    drop(fs::remove_dir_all(&scratch));
+    if fs::create_dir(&scratch).is_err() {
+        return false;
+    }
+    let out = scratch.join("out.png");
+    let mut command = Command::new(bin);
+    add_args(&mut command, &out);
+    let status = command
+        .env("TMPDIR", &scratch)
+        .env("MAGICK_TMPDIR", &scratch)
+        .env("MAGICK_TEMPORARY_PATH", &scratch)
+        .env("INKSCAPE_PROFILE_DIR", &scratch)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let ok = status.is_ok_and(|s| s.success())
+        && fs::symlink_metadata(&out).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        && fs::rename(&out, dst_png).is_ok();
+    if !ok {
+        drop(fs::remove_file(dst_png));
+    }
+    drop(fs::remove_dir_all(&scratch));
+    ok
+}
+
 enum PdfRasterizer {
+    Pdftocairo(PathBuf),
     Pdftoppm(PathBuf),
     ImageMagick(PathBuf),
 }
 
+/// Finds a PDF converter, preferring `pdftocairo` because `pdftoppm` (from the same Poppler
+/// package) paints an opaque white page behind the image.
 fn find_pdf_rasterizer(env: &EnvSnapshot) -> Option<PdfRasterizer> {
-    if let Some(bin) = find_executable_in_env(env, "pdftoppm") {
-        return Some(PdfRasterizer::Pdftoppm(bin));
-    }
-    find_executable_in_env(env, "magick")
-        .or_else(|| find_executable_in_env(env, "convert"))
-        .map(PdfRasterizer::ImageMagick)
+    let find = |name| find_executable_in_env(env, name);
+    find("pdftocairo")
+        .map(PdfRasterizer::Pdftocairo)
+        .or_else(|| find("pdftoppm").map(PdfRasterizer::Pdftoppm))
+        .or_else(|| find("magick").map(PdfRasterizer::ImageMagick))
+        .or_else(|| find("convert").map(PdfRasterizer::ImageMagick))
 }
 
 fn rasterize_pdf_to_png(tool: &PdfRasterizer, pdf_path: &Path, dst_png: &Path, scale: u8) -> bool {
@@ -864,42 +910,29 @@ fn rasterize_pdf_to_png(tool: &PdfRasterizer, pdf_path: &Path, dst_png: &Path, s
         3 => "216",
         _ => "72",
     };
-    let status = match tool {
-        PdfRasterizer::Pdftoppm(bin) => {
-            let prefix = dst_png.with_extension("");
-            Command::new(bin)
-                .arg("-png")
-                .arg("-singlefile")
-                .arg("-r")
-                .arg(dpi)
+    // The Poppler tools append `.png` to the output path themselves.
+    match tool {
+        PdfRasterizer::Pdftocairo(bin) => run_rasterizer(bin, dst_png, |command, out| {
+            command
+                .args(["-png", "-transp", "-singlefile", "-r", dpi])
                 .arg(pdf_path)
-                .arg(&prefix)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-        }
-        PdfRasterizer::ImageMagick(bin) => {
-            let page0 = format!("{}[0]", pdf_path.display());
-            Command::new(bin)
-                .arg("-background")
-                .arg("none")
-                .arg("-density")
-                .arg(dpi)
-                .arg(page0)
-                .arg(dst_png)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-        }
-    };
-    let ok = status.is_ok_and(|s| s.success())
-        && fs::symlink_metadata(dst_png).is_ok_and(|meta| meta.is_file() && meta.len() > 0);
-    if !ok {
-        drop(fs::remove_file(dst_png));
+                .arg(out.with_extension(""));
+        }),
+        PdfRasterizer::Pdftoppm(bin) => run_rasterizer(bin, dst_png, |command, out| {
+            command
+                .args(["-png", "-singlefile", "-r", dpi])
+                .arg(pdf_path)
+                .arg(out.with_extension(""));
+        }),
+        PdfRasterizer::ImageMagick(bin) => run_rasterizer(bin, dst_png, |command, out| {
+            command
+                .args(["-background", "none", "-density", dpi])
+                .arg(format!("{}[0]", pdf_path.display()))
+                // Timestamps would make the PNG differ between builds.
+                .arg("-strip")
+                .arg(out);
+        }),
     }
-    ok
 }
 
 fn rasterize_vector_asset(
@@ -920,6 +953,92 @@ fn rasterize_vector_asset(
     }
 }
 
+/// Runs `actool`, converting SVG and PDF images with the tools found in `env`.
+///
+/// Images that could not be converted are reported on `stderr` and left out of `Assets.car`.
+pub(crate) fn run_actool_with_rasterizers(
+    args: &[String],
+    env: &EnvSnapshot,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let svg_tool = find_svg_rasterizer(env);
+    let pdf_tool = find_pdf_rasterizer(env);
+    let converted = RefCell::new(BTreeMap::<PathBuf, bool>::new());
+    let raster = |src: &Path, dst: &Path, scale: u8| -> bool {
+        let ok = rasterize_vector_asset(svg_tool.as_ref(), pdf_tool.as_ref(), src, dst, scale);
+        *converted.borrow_mut().entry(src.to_path_buf()).or_default() |= ok;
+        ok
+    };
+    // Warnings go first, so that they never end up inside or after the results a caller may parse.
+    let mut results = Vec::new();
+    let code = run_actool(args, Some(&raster), &mut results, stderr);
+    let missing: Vec<PathBuf> = converted
+        .into_inner()
+        .into_iter()
+        .filter_map(|(src, ok)| (!ok).then_some(src))
+        .collect();
+    warn_unconverted_images(&missing, "svg", svg_tool.is_some(), stderr);
+    warn_unconverted_images(&missing, "pdf", pdf_tool.is_some(), stderr);
+    if stdout.write_all(&results).is_err() {
+        return 1;
+    }
+    code
+}
+
+/// Warns once about all images in `missing` with the given lowercase `extension`.
+fn warn_unconverted_images(
+    missing: &[PathBuf],
+    extension: &str,
+    has_tool: bool,
+    stderr: &mut dyn Write,
+) {
+    let names: Vec<String> = missing
+        .iter()
+        .filter(|src| {
+            src.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+        })
+        .map(|src| {
+            let set = src.parent().and_then(Path::file_name).unwrap_or_default();
+            let file = src.file_name().unwrap_or_default();
+            Path::new(set).join(file).display().to_string()
+        })
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let mut listed = names
+        .iter()
+        .take(WARNED_IMAGES_MAX)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(more) = names
+        .len()
+        .checked_sub(WARNED_IMAGES_MAX)
+        .filter(|n| *n > 0)
+    {
+        listed = format!("{listed}, and {more} more");
+    }
+    let kind = extension.to_ascii_uppercase();
+    let reason = if has_tool {
+        format!("the installed {kind} converter failed")
+    } else {
+        format!("no {kind} converter is installed")
+    };
+    let tools = if extension == "pdf" {
+        "`pdftocairo` or `pdftoppm` (poppler-utils) or `magick` (ImageMagick)"
+    } else {
+        "`rsvg-convert` (librsvg), `resvg`, `magick` (ImageMagick), or `inkscape`"
+    };
+    drop(writeln!(
+        stderr,
+        "[xdev] warning: {kind} images are missing from Assets.car because {reason}: {listed}; \
+         install {tools}, then rebuild with `xdev run:ios --no-build-cache`"
+    ));
+}
+
 /// Dispatches `xdev __darwin-tool <tool> [args...]` with explicit `stdin`/`stdout`/`stderr`.
 pub fn run_darwin_tool_with_stdin(
     tool: &str,
@@ -932,14 +1051,7 @@ pub fn run_darwin_tool_with_stdin(
     match tool {
         "xcstringstool" => run_xcstringstool(args, stdout, stderr),
         "ibtool" => run_ibtool(args, stdout, stderr),
-        "actool" => {
-            let svg_tool = find_svg_rasterizer(env);
-            let pdf_tool = find_pdf_rasterizer(env);
-            let raster = |src: &Path, dst: &Path, scale: u8| -> bool {
-                rasterize_vector_asset(svg_tool.as_ref(), pdf_tool.as_ref(), src, dst, scale)
-            };
-            run_actool(args, Some(&raster), stdout, stderr)
-        }
+        "actool" => run_actool_with_rasterizers(args, env, stdout, stderr),
         "swift-plugin-server" => {
             crate::plugin_proxy::run_swift_plugin_server_proxy(args, stdin, stdout, stderr)
         }
@@ -968,6 +1080,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::test_support::{make_executable, mock_rasterizer_env, write_vector_imageset};
 
     #[test]
     fn prepares_darwin_tool_shims_and_appends_to_swift_path() {
@@ -1069,6 +1182,136 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Compiles `catalog` into `<root>/out` and returns the exit code, `stdout`, and `stderr`.
+    fn compile_catalog(root: &Path, catalog: &Path, env: &EnvSnapshot) -> (u8, String, String) {
+        let args = [
+            "--compile".to_owned(),
+            root.join("out").display().to_string(),
+            catalog.display().to_string(),
+        ];
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = run_darwin_tool("actool", &args, env, &mut stdout, &mut stderr);
+        (
+            code,
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    }
+
+    #[test]
+    fn converts_vector_images_with_every_supported_tool() {
+        for (tool, extension, expected_args) in [
+            ("rsvg-convert", "svg", "-z 2 {src} -o {out}.png"),
+            ("resvg", "svg", "--zoom 2 {src} {out}.png"),
+            (
+                "magick",
+                "svg",
+                "-background none -density 192 {src} -strip {out}.png",
+            ),
+            (
+                "convert",
+                "svg",
+                "-background none -density 192 {src} -strip {out}.png",
+            ),
+            (
+                "inkscape",
+                "svg",
+                "{src} --export-type=png --export-dpi=192 --export-filename={out}.png",
+            ),
+            (
+                "pdftocairo",
+                "pdf",
+                "-png -transp -singlefile -r 144 {src} {out}",
+            ),
+            ("pdftoppm", "pdf", "-png -singlefile -r 144 {src} {out}"),
+            (
+                "magick",
+                "pdf",
+                "-background none -density 144 {src}[0] -strip {out}.png",
+            ),
+        ] {
+            let dir = crate::test_support::canonical_tempdir().unwrap();
+            let catalog = dir.path().join("Images.xcassets");
+            write_vector_imageset(&catalog, "Logo", extension).unwrap();
+            let env = mock_rasterizer_env(dir.path(), &[tool]).unwrap();
+            let (code, _, stderr) = compile_catalog(dir.path(), &catalog, &env);
+            assert_eq!((code, stderr.as_str()), (0, ""), "{tool}");
+
+            let src = catalog.join(format!("Logo.imageset/Logo.{extension}"));
+            let out = dir.path().join("out/.Logo@2x.png.raster/out");
+            let expected = expected_args
+                .replace("{src}", src.to_str().unwrap())
+                .replace("{out}", out.to_str().unwrap());
+            let calls = fs::read_to_string(dir.path().join(format!("{tool}.args"))).unwrap();
+            assert_eq!(calls.lines().count(), 3, "{tool}");
+            assert_eq!(calls.lines().nth(1), Some(expected.as_str()), "{tool}");
+
+            // Only results are left: no scratch directories and none of the tool's own files.
+            let mut outputs: Vec<_> = fs::read_dir(dir.path().join("out"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            outputs.sort();
+            assert_eq!(
+                outputs,
+                ["Assets.car", "Logo.png", "Logo@2x.png", "Logo@3x.png"],
+                "{tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_converters_that_render_faithfully() {
+        let dir = TempDir::new().unwrap();
+        let catalog = dir.path().join("Images.xcassets");
+        write_vector_imageset(&catalog, "Icon", "svg").unwrap();
+        write_vector_imageset(&catalog, "Page", "pdf").unwrap();
+        let env = mock_rasterizer_env(
+            dir.path(),
+            &["convert", "rsvg-convert", "pdftoppm", "pdftocairo"],
+        )
+        .unwrap();
+        assert_eq!(compile_catalog(dir.path(), &catalog, &env).0, 0);
+        for (tool, is_used) in [
+            ("rsvg-convert", true),
+            ("pdftocairo", true),
+            ("convert", false),
+            ("pdftoppm", false),
+        ] {
+            let log = dir.path().join(format!("{tool}.args"));
+            assert_eq!(log.is_file(), is_used, "{tool}");
+        }
+    }
+
+    #[test]
+    fn warns_about_vector_images_that_could_not_be_converted() {
+        let dir = TempDir::new().unwrap();
+        let catalog = dir.path().join("Images.xcassets");
+        for index in 1..=7 {
+            write_vector_imageset(&catalog, &format!("Icon{index}"), "svg").unwrap();
+        }
+        write_vector_imageset(&catalog, "Page", "pdf").unwrap();
+        let env = mock_rasterizer_env(dir.path(), &[]).unwrap();
+        let (code, stdout, stderr) = compile_catalog(dir.path(), &catalog, &env);
+        assert_eq!(code, 0);
+        assert!(!stdout.contains("warning"));
+        assert!(!dir.path().join("out/Assets.car").exists());
+        let [svg, pdf] = stderr.lines().collect::<Vec<_>>()[..] else {
+            panic!("expected one warning per format: {stderr}");
+        };
+        assert!(svg.contains("no SVG converter is installed: Icon1.imageset/Icon1.svg, "));
+        assert!(svg.contains("Icon5.imageset/Icon5.svg, and 2 more; install `rsvg-convert`"));
+        assert!(pdf.contains("no PDF converter is installed: Page.imageset/Page.pdf; install"));
+        assert!(pdf.contains("`pdftoppm`"));
+
+        let broken = dir.path().join("bin/rsvg-convert");
+        fs::write(&broken, "#!/bin/sh\nexit 1\n").unwrap();
+        make_executable(&broken).unwrap();
+        let (code, _, stderr) = compile_catalog(dir.path(), &catalog, &env);
+        assert_eq!(code, 0);
+        assert!(stderr.contains("because the installed SVG converter failed: Icon1"));
+    }
+
     fn create_mock_swift_logger(dir: &Path) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
 

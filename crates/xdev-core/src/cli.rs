@@ -174,7 +174,17 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
     };
 
     let rest = args.get(1..).unwrap_or(&[]);
-    match first.as_str() {
+    let mut command = parse_subcommand(first, rest, default_dir)?;
+    resolve_paths(&mut command, default_dir);
+    Ok(command)
+}
+
+fn parse_subcommand(
+    first: &str,
+    rest: &[String],
+    default_dir: &Path,
+) -> Result<Command, XdevError> {
+    match first {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "detect" => parse_detect_args(rest, default_dir),
@@ -216,6 +226,80 @@ pub fn parse_command(args: &[String], default_dir: &Path) -> Result<Command, Xde
         .with_hint(
             "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
         )),
+    }
+}
+
+/// Makes the paths that reach child processes absolute.
+///
+/// Build tools run inside the project, where a path relative to the user's directory names
+/// something else.
+fn resolve_paths(command: &mut Command, cwd: &Path) {
+    let mut paths: Vec<&mut PathBuf> = Vec::new();
+    match command {
+        Command::Detect { project_dir, .. }
+        | Command::Fingerprint { project_dir, .. }
+        | Command::Plan { project_dir, .. }
+        | Command::Fastlane { project_dir, .. }
+        | Command::Carthage { project_dir, .. }
+        | Command::Pods { project_dir, .. } => paths.push(project_dir),
+        Command::Doctor { project_dir, .. } => paths.extend(project_dir),
+        Command::RunIos(options) => {
+            paths.push(&mut options.project_dir);
+            paths.extend(&mut options.binary);
+            paths.extend(&mut options.output);
+            paths.extend(&mut options.build_dir);
+            paths.extend(&mut options.dev_client_ipa);
+        }
+        Command::Start(options) => paths.push(&mut options.project_dir),
+        Command::Test(options) => {
+            paths.push(&mut options.project_dir);
+            paths.extend(&mut options.xctest_bundle);
+            paths.extend(&mut options.xctestrun);
+            paths.extend(&mut options.result_bundle);
+            paths.extend(&mut options.profdata_out);
+            paths.extend(&mut options.lcov_out);
+            paths.extend(&mut options.junit_out);
+        }
+        Command::Debug(DebugCommand::Lldb(options)) => {
+            paths.push(&mut options.project_dir);
+            paths.extend(&mut options.build_dir);
+        }
+        Command::Debug(DebugCommand::Profile(options)) => {
+            paths.push(&mut options.project_dir);
+            paths.extend(&mut options.build_dir);
+        }
+        Command::Debug(DebugCommand::Network(options)) => {
+            paths.push(&mut options.project_dir);
+            paths.extend(&mut options.build_dir);
+        }
+        Command::Debug(DebugCommand::NoXcode(options)) => {
+            paths.push(&mut options.project_dir);
+            paths.extend(&mut options.build_dir);
+        }
+        Command::Build(options) => {
+            paths.push(&mut options.project_dir);
+            paths.extend(&mut options.app_bundle);
+            paths.extend(&mut options.output);
+            paths.extend(&mut options.provisioning_profile);
+        }
+        Command::Ci(options) => paths.push(&mut options.project_dir),
+        Command::Rpc(options) => paths.push(&mut options.project_dir),
+        Command::Mcp(options) => paths.push(&mut options.project_dir),
+        Command::Help
+        | Command::Version
+        | Command::Devices { .. }
+        | Command::VerifyBundle { .. }
+        | Command::Sim(_)
+        | Command::Xcodebuild { .. }
+        | Command::Debug(
+            DebugCommand::Tailnet(_) | DebugCommand::Symbolicate(_) | DebugCommand::Inspector(_),
+        )
+        | Command::Cache(_)
+        | Command::Schema(_) => {}
+    }
+    for path in paths {
+        // `components` drops `.`, so `xdev build .` and `xdev build` share one build directory.
+        *path = cwd.join(&*path).components().collect();
     }
 }
 
@@ -956,7 +1040,8 @@ DEBUG SUBCOMMANDS (Stage 5.2):\n\
   xdev debug no-xcode     Experimental sdk-free TBD v4 link-stub workspace inside .xdev/build\n\
 \n\
 RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path; defaults to booted/available simulator, or USB device with `-d <udid>`):\n\
-  -d, --device [name|generic]   Target simulator name/UDID, USB device UDID, or generic build\n\
+  -d, --device [name|generic]   Target simulator name/UDID, USB device UDID, or generic build;\n\
+                                without a value, choose from a list (first entry: a simulator)\n\
       --simulator               Force Apple simulator mode via `simctl` (default when a simulator is available)\n\
       --os <os>                 Simulator OS (ios|ipados|tvos|watchos|visionos)\n\
       --arch <arch>             Simulator CPU slice (x86_64|arm64|universal)\n\
@@ -969,6 +1054,7 @@ RUN:IOS OPTIONS (matches `expo run:ios` + ADR-003 fast-path; defaults to booted/
       --build-dir <dir>         Override the Linux build directory for this run\n\
       --no-build-cache          Bypass cached native build artifacts\n\
       --no-install              Build without installing to a device\n\
+      --skip-preflight          Build for a USB device without first checking Apple sign-in\n\
       --no-bundler              Skip starting the Metro bundler\n\
       --unstable-rebundle       Re-embed JS without rebuilding native targets\n\
       --json                    Emit machine-readable JSON on stdout\n\
@@ -1018,6 +1104,7 @@ mod tests {
                 "dev.ipa",
                 "--no-build-cache",
                 "--no-install",
+                "--skip-preflight",
                 "--no-bundler",
                 "--json",
             ]),
@@ -1028,16 +1115,59 @@ mod tests {
         let Command::RunIos(opts) = parsed else {
             panic!("expected RunIos command");
         };
-        assert_eq!(opts.project_dir, PathBuf::from("apps/mobile"));
+        assert_eq!(opts.project_dir, PathBuf::from("/workspace/apps/mobile"));
         assert_eq!(opts.configuration, BuildConfiguration::Release);
         assert_eq!(opts.device, DeviceSelector::Named("My iPad".to_owned()));
         assert_eq!(opts.port, 8082);
         assert_eq!(opts.scheme.as_deref(), Some("MedMate"));
-        assert_eq!(opts.dev_client_ipa, Some(PathBuf::from("dev.ipa")));
+        assert!(opts.skip_preflight);
+        assert_eq!(
+            opts.dev_client_ipa,
+            Some(PathBuf::from("/workspace/dev.ipa"))
+        );
         assert_eq!(opts.build_cache, BuildCachePolicy::Bypass);
         assert_eq!(opts.install, InstallPolicy::SkipInstall);
         assert_eq!(opts.bundler, BundlerPolicy::Skip);
         assert_eq!(opts.output_format, OutputFormat::Json);
+    }
+
+    #[test]
+    fn makes_paths_absolute_because_build_tools_run_inside_the_project() {
+        let cwd = Path::new("/workspace");
+        for (arg, expected) in [
+            ("app", "/workspace/app"),
+            ("./app/", "/workspace/app"),
+            (".", "/workspace"),
+            ("../app", "/workspace/../app"),
+            ("/elsewhere/app", "/elsewhere/app"),
+        ] {
+            let parsed = parse_command(
+                &args(&[
+                    "build",
+                    arg,
+                    "--output",
+                    "out/app.ipa",
+                    "--app-bundle",
+                    "Demo.app",
+                ]),
+                cwd,
+            )
+            .unwrap();
+            let Command::Build(opts) = parsed else {
+                panic!("expected Build command");
+            };
+            assert_eq!(opts.project_dir.as_os_str(), expected, "{arg}");
+            assert_eq!(opts.output, Some(PathBuf::from("/workspace/out/app.ipa")));
+            assert_eq!(opts.app_bundle, Some(PathBuf::from("/workspace/Demo.app")));
+            assert_eq!(opts.provisioning_profile, None);
+        }
+        for subcommand in ["detect", "plan", "fingerprint", "start", "test", "run:ios"] {
+            let parsed = parse_command(&args(&[subcommand, "app"]), cwd).unwrap();
+            assert!(
+                format!("{parsed:?}").contains("project_dir: \"/workspace/app\""),
+                "{subcommand}: {parsed:?}"
+            );
+        }
     }
 
     #[test]
