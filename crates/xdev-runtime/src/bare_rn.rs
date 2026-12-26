@@ -38,7 +38,7 @@ use crate::build_cache::{BuildCacheSlot, lookup_build, wants_install};
 use crate::build_common::{
     BeforeLaunchHook, BuildPhaseTimings, DiscoveredIosTarget, LinuxBuildTarget, SimInstallTarget,
     SimLaunchOutcome, artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy,
-    cache_matches_target, can_reuse_native_build_cache, capture_checked_cmd, configured_subdir,
+    cache_matches_target, can_reuse_codegen, capture_checked_cmd, configured_subdir,
     copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
     finalize_app_bundle_info_plist, install_and_launch_app_in_context,
     install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
@@ -50,7 +50,7 @@ use crate::build_common::{
 };
 use crate::codegen_cache::{
     CodegenCacheRecord, CodegenStampInput, CodegenTargetKind, compute_codegen_input_stamp,
-    store_codegen_cache, try_load_valid_codegen_cache,
+    reset_codegen, store_codegen_cache, try_load_valid_codegen_cache,
 };
 use crate::darwin_tools::{SwiftToolPathOptions, build_swift_tool_path_with_options};
 use crate::expo_resources::{
@@ -389,7 +389,7 @@ fn prepare_bare_rn_codegen(
         expo_root: None,
         excludes: &[],
     });
-    if can_reuse_native_build_cache(options)
+    if can_reuse_codegen(options)
         && let Some(hit) = try_load_valid_codegen_cache(
             build_root,
             &codegen_dir,
@@ -409,7 +409,7 @@ fn prepare_bare_rn_codegen(
         "[1/4] Preparing React Native codegen and autolinking...",
     );
     let (rn_manifest, rn_raw) = run_rn_cli_config(node_bin, &options.project_dir)?;
-    reset_generated(build_root, "codegen")?;
+    reset_codegen(build_root)?;
     run_bare_rn_codegen(
         node_bin,
         &options.project_dir,
@@ -1653,6 +1653,51 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_bare_rn_reuses_codegen_until_a_spec_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use xdev_core::cli::{Command, parse_command};
+
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("project");
+        let rn = project.join("node_modules/react-native");
+        fs::create_dir_all(&rn).unwrap();
+        fs::write(rn.join("package.json"), "{}").unwrap();
+        fs::create_dir_all(project.join("specs")).unwrap();
+        let build = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let node = dir.path().join("node");
+        fs::write(
+            &node,
+            r#"#!/bin/sh
+case "$2" in
+    config) echo '{"dependencies":{}}' ;;
+    --path) mkdir -p "$7/build/generated/ios" ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+        let args = ["run:ios".to_owned(), "--no-bundler".to_owned()];
+        let Command::RunIos(opts) = parse_command(&args, &project).unwrap() else {
+            panic!("expected run:ios");
+        };
+
+        let cold = prepare_bare_rn_codegen(&opts, &build, &node, &rn).unwrap();
+        fs::remove_file(&node).unwrap();
+        assert_eq!(
+            prepare_bare_rn_codegen(&opts, &build, &node, &rn).unwrap(),
+            cold
+        );
+        fs::write(
+            project.join("specs/NativeDemo.ts"),
+            "export interface Spec {}",
+        )
+        .unwrap();
+        assert!(prepare_bare_rn_codegen(&opts, &build, &node, &rn).is_err());
+    }
 
     #[test]
     fn generates_objc_guarded_nitro_swift_interop_header_and_classifies_registration_files() {

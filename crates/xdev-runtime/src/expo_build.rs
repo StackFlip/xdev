@@ -46,14 +46,13 @@ pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
     BeforeLaunchHook, BuildPhaseTimings, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
     artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
-    can_reuse_native_build_cache, capture_checked_cmd, compute_xcbuilddata_stamp,
-    configured_subdir, copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target,
-    emit_build_phase, ensure_build_nofile_limit, finalize_app_bundle_info_plist,
-    has_binary_info_plist, has_xcbuilddata_dir, install_and_launch_app_in_context,
-    install_and_launch_on_simulator, invalidate_stale_xcbuilddata, live_metro_default_url,
-    lock_build, prepare_simulator_app_bundle, prepend_swift_path, record_xcbuilddata_stamp,
-    reset_generated, resolve_build_root, resolve_cache_base,
-    resolve_default_packager_host_for_target, resolve_excluded_expo_modules,
+    can_reuse_codegen, capture_checked_cmd, compute_xcbuilddata_stamp, configured_subdir,
+    copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
+    ensure_build_nofile_limit, finalize_app_bundle_info_plist, has_binary_info_plist,
+    has_xcbuilddata_dir, install_and_launch_app_in_context, install_and_launch_on_simulator,
+    invalidate_stale_xcbuilddata, live_metro_default_url, lock_build, prepare_simulator_app_bundle,
+    prepend_swift_path, record_xcbuilddata_stamp, reset_generated, resolve_build_root,
+    resolve_cache_base, resolve_default_packager_host_for_target, resolve_excluded_expo_modules,
     resolve_node_package_root, resolve_shared_cache_dir, resolve_shared_frameworks_dir,
     run_checked_cmd, run_checked_cmd_with_progress, run_xtool_build_for_triple_with_output,
     verify_rpath_for_target, write_app_package_swift_and_invalidate_resolved,
@@ -61,7 +60,7 @@ use crate::build_common::{
 };
 use crate::codegen_cache::{
     CodegenCacheRecord, CodegenStampInput, CodegenTargetKind, compute_codegen_input_stamp,
-    store_codegen_cache, try_load_valid_codegen_cache,
+    reset_codegen, store_codegen_cache, try_load_valid_codegen_cache,
 };
 use crate::darwin_tools::{
     build_swift_tool_path_cached, prepare_darwin_platform_overlay_for_build,
@@ -616,7 +615,7 @@ fn run_fresh_expo_codegen(
         Ok::<_, XdevError>((expo_res, rn_res))
     })?;
 
-    reset_generated(build_root, "codegen")?;
+    reset_codegen(build_root)?;
     run_rn_codegen(
         node_bin,
         project_dir,
@@ -656,7 +655,7 @@ fn prepare_js_and_codegen(
         excludes: &excludes,
     };
     let stamp = compute_codegen_input_stamp(&stamp_input);
-    let (expo_manifest, rn_manifest, js_entry_path) = if can_reuse_native_build_cache(options)
+    let (expo_manifest, rn_manifest, js_entry_path) = if can_reuse_codegen(options)
         && let Some(hit) =
             try_load_valid_codegen_cache(build_root, &codegen_dir, CodegenTargetKind::Expo, &stamp)
         && let Some(expo_manifest) = hit.expo_manifest
@@ -665,7 +664,12 @@ fn prepare_js_and_codegen(
             options.output_format,
             "[1/4] Reusing cached Expo JS codegen and autolinking...",
         );
-        (expo_manifest, hit.rn_manifest, hit.js_entry_path)
+        let entry = if embed_js_bundle {
+            resolve_js_entry_file(node_bin, &options.project_dir)
+        } else {
+            hit.js_entry_path
+        };
+        (expo_manifest, hit.rn_manifest, entry)
     } else {
         emit_build_phase(
             options.output_format,
@@ -3342,6 +3346,7 @@ exports.findModulesAsync = async ({ appRoot }) => ({
             "  exit 0",
             "fi",
             "case \"$*\" in",
+            r#"  *' export:embed '*) cp screen.js "$8" ;;"#,
             "  *' resolve '*) printf '%s\\n' '{\"modules\":[]}' ;;",
             "  *' react-native-config '*) printf '%s\\n' '{\"dependencies\":{}}' ;;",
             "  *'generate-codegen-artifacts.js'*) mkdir -p -- \"$7/build/generated/ios\" ;;",
@@ -3376,6 +3381,54 @@ exports.findModulesAsync = async ({ appRoot }) => ({
             skip_preflight: false,
             output_format: OutputFormat::Json,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn standalone_debug_reuses_codegen_but_exports_javascript_again() {
+        let dir = TempDir::new().unwrap();
+        let (proj, expo, rn, node, log) = setup_mock_expo_codegen_fixture(dir.path());
+        let root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let screen = proj.join("screen.js");
+        let mut opts = codegen_test_opts(proj);
+        opts.bundler = BundlerPolicy::Skip;
+        let prepare = |options: &RunIosOptions| {
+            prepare_js_and_codegen(
+                &node,
+                &root,
+                &expo,
+                &rn,
+                options,
+                true,
+                &EnvSnapshot::default(),
+            )
+            .unwrap()
+        };
+        fs::write(&screen, "first").unwrap();
+        let cold = prepare(&opts);
+        assert_eq!(fs::read_to_string(cold.js_bundle_path).unwrap(), "first");
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("generate-codegen-artifacts.js")
+        );
+
+        fs::write(&log, "").unwrap();
+        fs::write(&screen, "second").unwrap();
+        let warm = prepare(&opts);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("export:embed"));
+        assert!(!calls.contains("generate-codegen-artifacts.js"));
+        assert!(!calls.contains("react-native-config"));
+        assert_eq!(fs::read_to_string(warm.js_bundle_path).unwrap(), "second");
+
+        opts.build_cache = BuildCachePolicy::Bypass;
+        prepare(&opts);
+        assert!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .contains("generate-codegen-artifacts.js")
+        );
     }
 
     #[cfg(unix)]

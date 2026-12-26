@@ -2686,9 +2686,13 @@ fn read_prebuilt_bundle_metadata(binary_path: &Path) -> Result<(String, String),
 /// fingerprint shortcut without re-embedding and re-signing an updated JavaScript bundle.
 #[must_use]
 pub fn can_reuse_native_build_cache(options: &RunIosOptions) -> bool {
+    can_reuse_codegen(options) && options.bundler == BundlerPolicy::Start
+}
+
+/// Standalone debug builds need fresh JavaScript but can reuse stamped native inputs.
+pub(crate) fn can_reuse_codegen(options: &RunIosOptions) -> bool {
     options.build_cache == BuildCachePolicy::Reuse
         && options.configuration == BuildConfiguration::Debug
-        && options.bundler == BundlerPolicy::Start
         && options.rebundle == RebundlePolicy::Default
 }
 
@@ -3219,18 +3223,23 @@ mod tests {
             output_format: OutputFormat::Human,
         };
         assert!(can_reuse_native_build_cache(&opts));
+        assert!(can_reuse_codegen(&opts));
 
         opts.configuration = BuildConfiguration::Release;
         assert!(!can_reuse_native_build_cache(&opts));
+        assert!(!can_reuse_codegen(&opts));
         opts.configuration = BuildConfiguration::Debug;
         opts.bundler = BundlerPolicy::Skip;
         assert!(!can_reuse_native_build_cache(&opts));
+        assert!(can_reuse_codegen(&opts));
         opts.bundler = BundlerPolicy::Start;
         opts.rebundle = RebundlePolicy::UnstableRebundle;
         assert!(!can_reuse_native_build_cache(&opts));
+        assert!(!can_reuse_codegen(&opts));
         opts.rebundle = RebundlePolicy::Default;
         opts.build_cache = BuildCachePolicy::Bypass;
         assert!(!can_reuse_native_build_cache(&opts));
+        assert!(!can_reuse_codegen(&opts));
 
         assert!(resolve_install_artifact_path(Path::new("Cargo.toml"), None).is_absolute());
         let joined =
