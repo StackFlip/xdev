@@ -2243,10 +2243,7 @@ mod tests {
 <key>CFBundleExecutable</key><string>Client</string></dict></plist>"#,
         )
         .unwrap();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .unwrap()
-            .port();
+        let port = crate::test_support::free_port().unwrap();
         let Command::RunIos(mut options) =
             parse_command(&args(&["run:ios", "--port", &port.to_string()]), root).unwrap()
         else {
