@@ -427,6 +427,8 @@ mod tests {
 
     #[test]
     fn reuses_only_intact_pairs_for_identical_inputs() {
+        use std::os::unix::fs::MetadataExt as _;
+
         let dir = TempDir::new().unwrap();
         let root = dir.path();
         let compiler = HermesCompiler {
@@ -464,7 +466,7 @@ mod tests {
             );
         };
         run("js", "map", 1);
-        assert_eq!(slot.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o600);
         run("js", "map", 1);
         run("JS", "map", 2);
         run("JS", "MAP", 3);
