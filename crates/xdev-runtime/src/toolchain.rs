@@ -1032,7 +1032,7 @@ fn build_search_dirs(env: &EnvSnapshot) -> Vec<PathBuf> {
     dirs
 }
 
-fn find_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+pub(crate) fn find_in_dirs(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
     for dir in dirs {
         let candidate = dir.join(name);
         if executable(&candidate) {

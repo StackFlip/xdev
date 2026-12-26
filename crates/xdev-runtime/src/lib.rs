@@ -42,6 +42,7 @@ pub mod rn_spm;
 pub mod simctl;
 mod swift_scan;
 pub mod swift_sdk_compat;
+mod swift_stamp;
 #[cfg(all(test, unix))]
 mod test_support;
 pub mod toolchain;
