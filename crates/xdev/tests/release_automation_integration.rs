@@ -433,11 +433,13 @@ fn route_cache_http(
 
 fn run_cache_cli(args: &[&str], url: &str, token: &str) -> io::Result<std::process::Output> {
     let project = TempDir::new()?;
+    // Cache status also checks the native build root under HOME.
+    let root = project.path().canonicalize()?;
     Command::new(xdev_bin())
         .args(args)
         .env_clear()
-        .current_dir(project.path())
-        .env("HOME", project.path())
+        .current_dir(&root)
+        .env("HOME", &root)
         .env("XDEV_REMOTE_CACHE_URL", url)
         .env("XDEV_REMOTE_CACHE_TOKEN", token)
         .output()
