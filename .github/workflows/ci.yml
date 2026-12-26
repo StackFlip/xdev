@@ -36,10 +36,9 @@ jobs:
           toolchain: "1.100.1"
           components: rustfmt, clippy
 
-      - name: Workspace fmt, check, clippy, test, and rustdoc
+      - name: Workspace fmt, clippy, test, and rustdoc
         run: |
           cargo fmt --check
-          cargo check --workspace --all-targets --locked
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
           RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
