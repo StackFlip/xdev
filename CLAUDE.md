@@ -56,6 +56,14 @@ Run the unified offline verification suite before committing:
 just check
 ```
 
+While iterating, run the affected tests first. For example, use
+`cargo test --offline -p xdev-core --lib overlay::` for Header Overlay changes.
+Avoid overlapping Cargo commands in the same worktree. When agents share a
+machine, divide the available CPUs among active builds and limit test threads
+if the host is busy. For example, with three builds on a 12-CPU host, run
+`CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=2 just check` in each worktree. This runs
+the full suite. Reuse its result for the same unchanged tree.
+
 Keep tests offline, deterministic, and isolated in `tempfile::TempDir` fixtures; never
 read or modify the developer's home directory, real projects, or attached devices in
 automated tests.
