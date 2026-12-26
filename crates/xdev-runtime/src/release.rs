@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, flock};
+use sha2::{Digest, Sha256};
 use xdev_core::cli::XDEV_VERSION;
 use xdev_core::codesign::strip_embedded_framework_dev_files;
 use xdev_core::detect::detect_project;
@@ -26,7 +27,10 @@ use xdev_core::release::{
     parse_lcov, plan_test_shards, sha256_file_streaming, summarize_lcov, validate_release_ipa,
 };
 
-use crate::artifacts::HTTP_IDLE_TIMEOUT;
+use crate::artifacts::{
+    DownloadError, HTTP_IDLE_TIMEOUT, RETRY_DELAY, hex_lower, is_transient_status, request_archive,
+    retry_download,
+};
 use crate::bare_rn::run_linux_bare_rn_build;
 use crate::build_common::{
     copy_app_bundle_to, format_duration_compact, resolve_build_root, resolve_shared_cache_dir,
@@ -1271,19 +1275,15 @@ impl RemoteBinaryCacheClient {
             fs::create_dir_all(parent).map_err(|err| XdevError::io(parent, &err))?;
         }
         let object_url = format!("{base}/{}", key.object_path());
-        let stage = self.download_verified_archive(&object_url, &manifest, &local_obj)?;
+        let (stage, output) =
+            self.download_verified_archive(&object_url, &manifest, &local_obj, dest_archive)?;
         stage.publish(&local_obj)?;
         let sidecar = append_ext(&local_obj, ".sha256");
         write_atomic_bytes(
             &sidecar,
             format!("{}\n", manifest.archive_sha256).as_bytes(),
         )?;
-        copy_file_atomic(
-            &local_obj,
-            dest_archive,
-            &manifest.archive_sha256,
-            manifest.archive_bytes,
-        )?;
+        output.publish(dest_archive)?;
 
         Ok(RemoteCachePullReport {
             key: key.clone(),
@@ -1301,33 +1301,10 @@ impl RemoteBinaryCacheClient {
         manifest_url: &str,
         key: &RemoteCacheKey,
     ) -> Result<Option<RemoteCacheManifest>, XdevError> {
-        let resp = self.get(manifest_url).call().map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("remote cache manifest request failed for {manifest_url}: {err}"),
-            )
-        })?;
-        let status = resp.status().as_u16();
-        if status == 404 {
+        let Some(raw) = retry_download(0, RETRY_DELAY, |_| self.read_manifest(manifest_url))?
+        else {
             return Ok(None);
-        }
-        if status != 200 {
-            return Err(XdevError::new(
-                ErrorCode::IoError,
-                format!("remote cache manifest HTTP {status} for {manifest_url}"),
-            ));
-        }
-        let mut raw = Vec::new();
-        resp.into_body()
-            .into_reader()
-            .take(MANIFEST_JSON_BYTES_MAX.saturating_add(1))
-            .read_to_end(&mut raw)
-            .map_err(|err| {
-                XdevError::new(
-                    ErrorCode::IoError,
-                    format!("failed reading remote cache manifest body: {err}"),
-                )
-            })?;
+        };
         if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MANIFEST_JSON_BYTES_MAX {
             return Err(XdevError::new(
                 ErrorCode::ManifestTooLarge,
@@ -1344,64 +1321,82 @@ impl RemoteBinaryCacheClient {
         Ok(Some(manifest))
     }
 
+    fn read_manifest(&self, url: &str) -> Result<Option<Vec<u8>>, DownloadError> {
+        let resp = self.get(url).call().map_err(|_| {
+            DownloadError::Retryable(XdevError::new(
+                ErrorCode::IoError,
+                "remote cache manifest request failed",
+            ))
+        })?;
+        let status = resp.status().as_u16();
+        if status == 404 {
+            return Ok(None);
+        }
+        if status != 200 {
+            let err = XdevError::new(
+                ErrorCode::IoError,
+                format!("remote cache manifest HTTP {status}"),
+            );
+            return Err(if is_transient_status(status) {
+                DownloadError::Retryable(err)
+            } else {
+                DownloadError::Fatal(err)
+            });
+        }
+        let mut raw = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .take(MANIFEST_JSON_BYTES_MAX.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|_| {
+                DownloadError::Retryable(XdevError::new(
+                    ErrorCode::IoError,
+                    "failed reading remote cache manifest body",
+                ))
+            })?;
+        Ok(Some(raw))
+    }
+
     fn download_verified_archive(
         &self,
         object_url: &str,
         manifest: &RemoteCacheManifest,
         local_obj: &Path,
-    ) -> Result<StagedFile, XdevError> {
-        let resp = self.get(object_url).call().map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!("remote cache archive GET failed for {object_url}: {err}"),
-            )
-        })?;
-        let status = resp.status().as_u16();
-        if status != 200 {
+        dest: &Path,
+    ) -> Result<(StagedFile, StagedFile), XdevError> {
+        if dest.is_symlink() {
             return Err(XdevError::new(
-                ErrorCode::IoError,
-                format!("remote cache archive HTTP {status} for {object_url}"),
+                ErrorCode::InvalidArgument,
+                "refusing symlink at cache destination",
             ));
         }
-
-        let (stage, mut file) = StagedFile::create(local_obj)?;
-        let part_path = stage.path();
-        let mut reader = resp
-            .into_body()
-            .into_reader()
-            .take(self.config.max_entry_bytes.saturating_add(1));
-        let mut buf = vec![0u8; STREAM_BUF_BYTES].into_boxed_slice();
-        let mut total: u64 = 0;
-        loop {
-            let read = retry_interrupted(|| reader.read(&mut buf)).map_err(|err| {
-                XdevError::new(
+        let mut download = CacheDownload::new(local_obj, dest)?;
+        let total = retry_download(0, RETRY_DELAY, |bytes| {
+            let (response, expected_len) = request_archive(self.get(object_url), *bytes)?;
+            // A 200 after Range or a fresh GET after 416 replaces the whole prefix.
+            if *bytes == 0 || response.status().as_u16() == 200 {
+                if download.started {
+                    download = CacheDownload::new(local_obj, dest).map_err(DownloadError::Fatal)?;
+                }
+                *bytes = 0;
+            }
+            let start = *bytes;
+            let cap = self.config.max_entry_bytes;
+            let remaining = cap.saturating_sub(start).saturating_add(1);
+            download.receive(
+                response.into_body().into_reader().take(remaining),
+                bytes,
+                cap,
+            )?;
+            if expected_len.is_some_and(|len| bytes.saturating_sub(start) != len) {
+                return Err(DownloadError::Retryable(XdevError::new(
                     ErrorCode::IoError,
-                    format!("cache archive read error: {err}"),
-                )
-            })?;
-            if read == 0 {
-                break;
+                    "truncated remote cache archive",
+                )));
             }
-            total = total.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-            if total > self.config.max_entry_bytes {
-                return Err(XdevError::new(
-                    ErrorCode::ManifestTooLarge,
-                    format!(
-                        "remote cache archive exceeded {} byte cap",
-                        self.config.max_entry_bytes
-                    ),
-                ));
-            }
-            if let Some(chunk) = buf.get(..read) {
-                file.write_all(chunk)
-                    .map_err(|err| XdevError::io(part_path, &err))?;
-            }
-        }
-        file.sync_all()
-            .map_err(|err| XdevError::io(part_path, &err))?;
-        drop(file);
-
-        let actual_sha = sha256_file_streaming(part_path)?;
+            Ok(*bytes)
+        })?;
+        let actual_sha = hex_lower(&download.hasher.finalize());
         if total != manifest.archive_bytes || actual_sha != manifest.archive_sha256 {
             return Err(XdevError::new(
                 ErrorCode::InvalidManifest,
@@ -1411,7 +1406,11 @@ impl RemoteBinaryCacheClient {
                 ),
             ));
         }
-        Ok(stage)
+        for (stage, file) in [&download.cache, &download.output] {
+            file.sync_all()
+                .map_err(|err| XdevError::io(stage.path(), &err))?;
+        }
+        Ok((download.cache.0, download.output.0))
     }
 
     fn push_to_remote(
@@ -1478,6 +1477,61 @@ impl RemoteBinaryCacheClient {
             )
         })?;
         check_put_status(man_resp.status().as_u16(), &manifest_url)
+    }
+}
+
+/// Both private files receive exactly the bytes hashed against the original manifest.
+/// Neither path is published until the entire response has verified.
+struct CacheDownload {
+    cache: (StagedFile, File),
+    output: (StagedFile, File),
+    hasher: Sha256,
+    started: bool,
+}
+
+impl CacheDownload {
+    fn new(cache: &Path, output: &Path) -> Result<Self, XdevError> {
+        Ok(Self {
+            cache: StagedFile::create(cache)?,
+            output: StagedFile::create(output)?,
+            hasher: Sha256::new(),
+            started: false,
+        })
+    }
+
+    fn receive(
+        &mut self,
+        mut reader: impl Read,
+        bytes: &mut u64,
+        cap: u64,
+    ) -> Result<(), DownloadError> {
+        let mut buf = vec![0u8; STREAM_BUF_BYTES].into_boxed_slice();
+        loop {
+            let read = retry_interrupted(|| reader.read(&mut buf)).map_err(|_| {
+                DownloadError::Retryable(XdevError::new(
+                    ErrorCode::IoError,
+                    "cache archive read error",
+                ))
+            })?;
+            if read == 0 {
+                return Ok(());
+            }
+            *bytes = bytes.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
+            if *bytes > cap {
+                return Err(DownloadError::Fatal(XdevError::new(
+                    ErrorCode::ManifestTooLarge,
+                    format!("remote cache archive exceeded {cap} byte cap"),
+                )));
+            }
+            if let Some(chunk) = buf.get(..read) {
+                for (stage, file) in [&mut self.cache, &mut self.output] {
+                    file.write_all(chunk)
+                        .map_err(|err| DownloadError::Fatal(XdevError::io(stage.path(), &err)))?;
+                }
+                self.hasher.update(chunk);
+                self.started = true;
+            }
+        }
     }
 }
 
@@ -1737,6 +1791,176 @@ mod tests {
                 .hint()
                 .is_some_and(|h| h.contains("xtoolbox upload /tmp/release/Demo.ipa"))
         );
+    }
+
+    fn cache_reply(status: u16, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status} Test\r\nConnection: close\r\n{headers}\r\n{body}")
+    }
+
+    fn cache_fixture(
+        dir: &Path,
+        replies: Vec<String>,
+    ) -> (Result<RemoteCachePullReport, XdevError>, Vec<String>) {
+        use std::io::{BufRead, BufReader};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let config = RemoteCacheConfig {
+            base_url: Some(format!("http://{addr}")),
+            token: Some(RedactedCacheToken::new("private-marker").unwrap()),
+            max_entry_bytes: 8,
+            ..RemoteCacheConfig::default()
+        };
+        let key = RemoteCacheKey {
+            triple: "ios".into(),
+            swift_version: "6".into(),
+            fingerprint: "demo".into(),
+        };
+        let manifest = serde_json::to_string(&RemoteCacheManifest {
+            schema_version: 1,
+            key: key.clone(),
+            archive_bytes: 6,
+            archive_sha256: hex_lower(&Sha256::digest(b"abcdef")),
+            artifact_name: "demo".into(),
+            xdev_version: "1".into(),
+        })
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            let mut replies = replies.into_iter();
+            for stream in listener.incoming().take(16) {
+                let mut stream = stream.unwrap();
+                let request = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if request.is_empty() {
+                    break;
+                }
+                let reply = replies.next().unwrap_or_else(|| cache_reply(403, "", ""));
+                let reply = reply
+                    .replace("MANIFEST", &manifest)
+                    .replace("PORT", &addr.port().to_string());
+                stream.write_all(reply.as_bytes()).unwrap();
+                requests.push(request.to_ascii_lowercase());
+            }
+            requests
+        });
+        let client = RemoteBinaryCacheClient::new(config, dir.join("cache")).unwrap();
+        let result = client.pull(&key, &dir.join("output"));
+        drop(TcpStream::connect(addr).unwrap());
+        let requests = server.join().unwrap();
+        assert!(!format!("{result:?}").contains("private-marker"));
+        (result, requests)
+    }
+
+    #[test]
+    fn cache_pull_retries_manifest_and_resumes_or_restarts_both_files() {
+        for last in [
+            cache_reply(206, "Content-Range: bytes 3-5/6\r\n", "def"),
+            cache_reply(200, "", "abcdef"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let (result, requests) = cache_fixture(
+                dir.path(),
+                vec![
+                    cache_reply(503, "", ""),
+                    cache_reply(200, "", "MANIFEST"),
+                    cache_reply(200, "Content-Length: 6\r\n", "abc"),
+                    last,
+                ],
+            );
+            assert_eq!(result.unwrap().bytes, 6);
+            assert_eq!(requests.len(), 4);
+            assert!(
+                requests
+                    .iter()
+                    .all(|req| req.contains("authorization: bearer private-marker"))
+            );
+            assert!(requests.last().unwrap().contains("range: bytes=3-"));
+            for path in ["output", "cache/v1/ios/6/demo.tar.gz"] {
+                assert_eq!(fs::read(dir.path().join(path)).unwrap(), b"abcdef");
+            }
+        }
+    }
+
+    #[test]
+    fn cache_pull_clears_the_prefix_after_a_rejected_range() {
+        let dir = TempDir::new().unwrap();
+        let (result, requests) = cache_fixture(
+            dir.path(),
+            vec![
+                cache_reply(200, "", "MANIFEST"),
+                cache_reply(200, "Content-Length: 6\r\n", "xyz"),
+                cache_reply(416, "", ""),
+                cache_reply(200, "", "abcdef"),
+            ],
+        );
+        assert_eq!(result.unwrap().bytes, 6);
+        assert_eq!(requests.len(), 4);
+        assert!(!requests.last().unwrap().contains("range:"));
+        assert_eq!(fs::read(dir.path().join("output")).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn cache_pull_rejects_changed_or_invalid_ranges_without_publishing() {
+        for (reply, code) in [
+            (
+                cache_reply(206, "Content-Range: bytes 3-5/6\r\n", "xyz"),
+                ErrorCode::InvalidManifest,
+            ),
+            (
+                cache_reply(206, "Content-Range: bytes 2-4/5\r\n", "def"),
+                ErrorCode::InvalidManifest,
+            ),
+            (
+                cache_reply(200, "", "123456789"),
+                ErrorCode::ManifestTooLarge,
+            ),
+        ] {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("output"), b"old").unwrap();
+            let (result, requests) = cache_fixture(
+                dir.path(),
+                vec![
+                    cache_reply(200, "", "MANIFEST"),
+                    cache_reply(200, "Content-Length: 6\r\n", "abc"),
+                    reply,
+                ],
+            );
+            assert_eq!(result.unwrap_err().code(), code);
+            assert_eq!(requests.len(), 3);
+            assert_eq!(fs::read(dir.path().join("output")).unwrap(), b"old");
+            assert!(!dir.path().join("cache/v1/ios/6/demo.tar.gz").exists());
+        }
+    }
+
+    #[test]
+    fn cache_pull_never_retries_denials_or_forwards_credentials_to_redirects() {
+        for status in [401, 403, 404, 302] {
+            for archive in [false, true] {
+                let dir = TempDir::new().unwrap();
+                let mut replies = Vec::new();
+                if archive {
+                    replies.push(cache_reply(200, "", "MANIFEST"));
+                }
+                replies.push(cache_reply(
+                    status,
+                    "Location: http://localhost:PORT/other\r\n",
+                    "",
+                ));
+                let (result, requests) = cache_fixture(dir.path(), replies);
+                assert_eq!(requests.len(), 1 + usize::from(archive));
+                if status == 404 && !archive {
+                    assert!(!result.unwrap().hit);
+                } else {
+                    assert_eq!(result.unwrap_err().code(), ErrorCode::IoError);
+                }
+            }
+        }
     }
 
     #[test]
