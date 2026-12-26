@@ -517,6 +517,11 @@ fn ensure_artifact_locked(
         );
     }
 
+    if let Some(reused) =
+        reuse_verified_extraction(spec, archive_path, sha_sidecar, frameworks_dir, flavor)?
+    {
+        return Ok(reused);
+    }
     let sha256_hex = verify_cached_or_upstream_archive(spec, archive_path, sha_sidecar, policy)?;
     finish_artifact_extract(
         spec,
@@ -528,6 +533,65 @@ fn ensure_artifact_locked(
     )
 }
 
+/// Returns the folder extracted earlier from this archive without hashing the archive again.
+///
+/// The folder is only created after its archive passed SHA-256 verification, and its name carries
+/// the digest. `None` means that link is missing or in doubt, so the caller must hash the archive:
+/// no usable recorded digest, no complete folder for it, or an archive changed since extraction.
+/// This function never extracts.
+fn reuse_verified_extraction(
+    spec: &MavenArtifactSpec,
+    archive_path: &Path,
+    sha_sidecar: &Path,
+    frameworks_dir: &Path,
+    flavor: &str,
+) -> Result<Option<(PathBuf, String)>, XdevError> {
+    let Some(recorded) = read_recorded_digest(sha_sidecar)? else {
+        return Ok(None);
+    };
+    if recorded.len() != 64 || !recorded.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let extract_root = artifact_extract_root(spec, frameworks_dir, flavor, &recorded);
+    let info = extract_root
+        .join(&spec.framework_rel_path)
+        .join("Info.plist");
+    if extract_root.is_symlink() || !info.is_file() {
+        return Ok(None);
+    }
+    if !unchanged_since_extraction(archive_path, &info)? {
+        return Ok(None);
+    }
+    let bundle_path = resolve_extracted_bundle(spec, &extract_root)?;
+    Ok(Some((bundle_path, recorded)))
+}
+
+/// Reports whether the archive was last written, replaced, or renamed before `extracted` appeared.
+///
+/// Compares change times (`ctime`), because extraction sets modification times from the archive
+/// and a copy can preserve them. When unsure this returns `false`, which only costs one hash.
+fn unchanged_since_extraction(archive_path: &Path, extracted: &Path) -> Result<bool, XdevError> {
+    let changed_at = |path: &Path| {
+        fs::metadata(path)
+            .map(|meta| (meta.ctime(), meta.ctime_nsec()))
+            .map_err(|err| XdevError::io(path, &err))
+    };
+    Ok(changed_at(archive_path)? <= changed_at(extracted)?)
+}
+
+fn artifact_extract_root(
+    spec: &MavenArtifactSpec,
+    frameworks_dir: &Path,
+    flavor: &str,
+    sha256_hex: &str,
+) -> PathBuf {
+    let short_sha = sha256_hex.get(..16).unwrap_or(sha256_hex);
+    frameworks_dir.join(format!(
+        "{}-{}-{flavor}-{short_sha}",
+        spec.name, spec.version
+    ))
+}
+
 fn finish_artifact_extract(
     spec: &MavenArtifactSpec,
     archive_path: &Path,
@@ -536,11 +600,7 @@ fn finish_artifact_extract(
     sha256_hex: String,
     progress: &mut Option<&mut dyn Write>,
 ) -> Result<(PathBuf, String), XdevError> {
-    let short_sha = sha256_hex.get(..16).unwrap_or(&sha256_hex);
-    let extract_root = frameworks_dir.join(format!(
-        "{}-{}-{flavor}-{short_sha}",
-        spec.name, spec.version
-    ));
+    let extract_root = artifact_extract_root(spec, frameworks_dir, flavor, &sha256_hex);
     if extract_root.is_symlink() {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
@@ -551,6 +611,15 @@ fn finish_artifact_extract(
     if !bundle_path.join("Info.plist").is_file() {
         extract_tar_gz_into_root(archive_path, &extract_root, &spec.name, progress)?;
     }
+    let bundle_path = resolve_extracted_bundle(spec, &extract_root)?;
+    Ok((bundle_path, sha256_hex))
+}
+
+fn resolve_extracted_bundle(
+    spec: &MavenArtifactSpec,
+    extract_root: &Path,
+) -> Result<PathBuf, XdevError> {
+    let bundle_path = extract_root.join(&spec.framework_rel_path);
     if !bundle_path.join("Info.plist").is_file() {
         return Err(XdevError::new(
             ErrorCode::InvalidManifest,
@@ -562,9 +631,9 @@ fn finish_artifact_extract(
     }
     let info = bundle_path.join("Info.plist");
     let real = fs::canonicalize(&info).map_err(|err| XdevError::io(&info, &err))?;
-    let root = fs::canonicalize(&extract_root).map_err(|err| XdevError::io(&extract_root, &err))?;
+    let root = fs::canonicalize(extract_root).map_err(|err| XdevError::io(extract_root, &err))?;
     ensure_within_staging(&root, &real, &spec.framework_rel_path)?;
-    Ok((bundle_path, sha256_hex))
+    Ok(bundle_path)
 }
 
 /// Safely extracts a `.tar.gz` archive into an atomic staging directory before renaming into
@@ -796,6 +865,21 @@ fn cache_archive_stem(
     }
 }
 
+fn read_recorded_digest(sha_sidecar: &Path) -> Result<Option<String>, XdevError> {
+    if !sha_sidecar.is_file() {
+        return Ok(None);
+    }
+    if sha_sidecar.is_symlink() {
+        return Err(XdevError::new(
+            ErrorCode::InvalidManifest,
+            "symlinked artifact digest",
+        ));
+    }
+    let raw = read_small_file(sha_sidecar)?;
+    let trimmed = raw.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
 fn verify_cached_or_upstream_archive(
     spec: &MavenArtifactSpec,
     archive_path: &Path,
@@ -803,21 +887,7 @@ fn verify_cached_or_upstream_archive(
     policy: &ArtifactFetchPolicy,
 ) -> Result<String, XdevError> {
     let sha256_hex = hash_file_streaming(archive_path)?;
-    let sidecar_val = if sha_sidecar.is_file() {
-        if sha_sidecar.is_symlink() {
-            return Err(XdevError::new(
-                ErrorCode::InvalidManifest,
-                "symlinked artifact digest",
-            ));
-        }
-        let raw = read_small_file(sha_sidecar)?;
-        let trimmed = raw.trim().to_owned();
-        (!trimmed.is_empty()).then_some(trimmed)
-    } else {
-        None
-    };
-
-    if let Some(recorded) = sidecar_val {
+    if let Some(recorded) = read_recorded_digest(sha_sidecar)? {
         if recorded != sha256_hex {
             let path_display = archive_path.display();
             return Err(XdevError::new(
@@ -2461,6 +2531,194 @@ mod tests {
         .unwrap_err();
         srv_404.join().unwrap();
         assert_eq!(err_404.code(), ErrorCode::IoError);
+    }
+
+    struct CachedArchive {
+        _dir: TempDir,
+        spec: MavenArtifactSpec,
+        cache: PathBuf,
+        frameworks: PathBuf,
+        archive: PathBuf,
+        extract_root: PathBuf,
+    }
+
+    impl CachedArchive {
+        /// Caches `archive_bytes` with a sidecar recording `digest`, without extracting anything.
+        fn new(archive_bytes: &[u8], digest: &str) -> Self {
+            let dir = TempDir::new().unwrap();
+            let cache = dir.path().join("cache");
+            let frameworks = dir.path().join("frameworks");
+            fs::create_dir_all(&cache).unwrap();
+            let archive = cache.join("react-native-core-0.88.1-debug.tar.gz");
+            fs::write(&archive, archive_bytes).unwrap();
+            write_digest(&append_suffix(&archive, ".sha256"), digest).unwrap();
+            let extract_root = frameworks.join(format!(
+                "react-native-core-0.88.1-debug-{}",
+                digest.get(..16).unwrap()
+            ));
+            Self {
+                _dir: dir,
+                spec: maven_artifact_urls("0.88.1", "1.0.0", BuildConfiguration::Debug).react_core,
+                cache,
+                frameworks,
+                archive,
+                extract_root,
+            }
+        }
+
+        fn info_plist(&self) -> PathBuf {
+            self.extract_root.join("React.xcframework/Info.plist")
+        }
+
+        fn write_extracted_folder(&self) {
+            fs::create_dir_all(self.info_plist().parent().unwrap()).unwrap();
+            fs::write(self.info_plist(), b"<extracted/>").unwrap();
+        }
+
+        /// Rewrites the archive until the clock shows a change time after the extraction.
+        fn replace_archive(&self, bytes: &[u8]) {
+            for _ in 0..1000 {
+                fs::write(&self.archive, bytes).unwrap();
+                if !unchanged_since_extraction(&self.archive, &self.info_plist()).unwrap() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("change time never advanced");
+        }
+
+        fn ensure(&self) -> Result<(PathBuf, String), XdevError> {
+            ensure_artifact_extracted_with_progress(
+                &self.spec,
+                &self.cache,
+                &self.frameworks,
+                BuildConfiguration::Debug,
+                &ArtifactFetchPolicy {
+                    maven_base_url: None,
+                    offline: true,
+                },
+                false,
+            )
+        }
+    }
+
+    fn tar_gz_bytes_and_digest(plist: &[u8]) -> (Vec<u8>, String) {
+        let dir = TempDir::new().unwrap();
+        let tar = dir.path().join("src.tar.gz");
+        build_tar_gz(&tar, &[("React.xcframework/Info.plist", plist)]);
+        (fs::read(&tar).unwrap(), hash_file_streaming(&tar).unwrap())
+    }
+
+    #[test]
+    fn reuses_extracted_folder_without_reading_the_archive() {
+        // The bytes do not match the digest, so any attempt to hash them would fail.
+        let digest = "ab".repeat(32);
+        let cached = CachedArchive::new(b"never read", &digest);
+        cached.write_extracted_folder();
+
+        let (bundle, got) = cached.ensure().unwrap();
+        assert_eq!(got, digest);
+        assert_eq!(bundle, cached.extract_root.join("React.xcframework"));
+        assert_eq!(
+            fs::read(cached.info_plist()).unwrap(),
+            b"<extracted/>",
+            "the extracted folder must be left alone"
+        );
+    }
+
+    #[test]
+    fn hashes_archive_before_extracting_a_missing_or_incomplete_folder() {
+        let bad = CachedArchive::new(b"truncated", &"ab".repeat(32));
+        assert_eq!(bad.ensure().unwrap_err().code(), ErrorCode::InvalidManifest);
+        assert!(!bad.extract_root.exists());
+
+        // An interrupted extraction leaves only its staging folder; older ones may lack the plist.
+        fs::create_dir_all(bad.frameworks.join("leftover.staging.1.0")).unwrap();
+        fs::create_dir_all(bad.extract_root.join("React.xcframework")).unwrap();
+        assert_eq!(bad.ensure().unwrap_err().code(), ErrorCode::InvalidManifest);
+        assert!(!bad.info_plist().exists());
+
+        let (bytes, digest) = tar_gz_bytes_and_digest(b"<plist/>");
+        let good = CachedArchive::new(&bytes, &digest);
+        fs::create_dir_all(good.extract_root.join("React.xcframework")).unwrap();
+        good.ensure().unwrap();
+        assert_eq!(fs::read(good.info_plist()).unwrap(), b"<plist/>");
+    }
+
+    #[test]
+    fn hashes_archive_replaced_after_extraction() {
+        let (bytes, digest) = tar_gz_bytes_and_digest(b"<old/>");
+        let cached = CachedArchive::new(&bytes, &digest);
+        cached.ensure().unwrap();
+
+        cached.replace_archive(b"truncated");
+        assert_eq!(
+            cached.ensure().unwrap_err().code(),
+            ErrorCode::InvalidManifest
+        );
+
+        // Same version, different content, matching sidecar: the new content is what gets used.
+        let (new_bytes, new_digest) = tar_gz_bytes_and_digest(b"<new/>");
+        cached.replace_archive(&new_bytes);
+        write_digest(&append_suffix(&cached.archive, ".sha256"), &new_digest).unwrap();
+        let (bundle, got) = cached.ensure().unwrap();
+        assert_eq!(got, new_digest);
+        assert_eq!(fs::read(bundle.join("Info.plist")).unwrap(), b"<new/>");
+    }
+
+    #[test]
+    fn missing_edited_or_malformed_sidecar_never_reuses_the_folder() {
+        let digest = "ab".repeat(32);
+        for edited in [
+            String::new(),
+            "ab".repeat(8),
+            "zz".repeat(32),
+            "cd".repeat(32),
+        ] {
+            let cached = CachedArchive::new(b"never read", &digest);
+            cached.write_extracted_folder();
+            write_digest(&append_suffix(&cached.archive, ".sha256"), &edited).unwrap();
+            assert_eq!(
+                cached.ensure().unwrap_err().code(),
+                ErrorCode::InvalidManifest,
+                "sidecar {edited:?}"
+            );
+        }
+        let cached = CachedArchive::new(b"never read", &digest);
+        cached.write_extracted_folder();
+        fs::remove_file(append_suffix(&cached.archive, ".sha256")).unwrap();
+        assert_eq!(
+            cached.ensure().unwrap_err().code(),
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn symlinked_extracted_folder_is_still_rejected() {
+        use std::os::unix::fs::symlink;
+        let (bytes, digest) = tar_gz_bytes_and_digest(b"<plist/>");
+        let cached = CachedArchive::new(&bytes, &digest);
+        cached.write_extracted_folder();
+        let elsewhere = cached.frameworks.join("elsewhere");
+        fs::rename(&cached.extract_root, &elsewhere).unwrap();
+        symlink(&elsewhere, &cached.extract_root).unwrap();
+        assert_eq!(
+            cached.ensure().unwrap_err().code(),
+            ErrorCode::InvalidManifest
+        );
+    }
+
+    #[test]
+    fn concurrent_calls_extract_once_and_agree() {
+        let (bytes, digest) = tar_gz_bytes_and_digest(b"<plist/>");
+        let cached = CachedArchive::new(&bytes, &digest);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4).map(|_| scope.spawn(|| cached.ensure())).collect();
+            for worker in workers {
+                assert_eq!(worker.join().unwrap().unwrap().1, digest);
+            }
+        });
+        assert_eq!(fs::read_dir(&cached.frameworks).unwrap().count(), 1);
     }
 
     #[test]
