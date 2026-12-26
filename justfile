@@ -34,9 +34,9 @@ corpus-rehearsal *args:
     cargo build --offline --bin xdev
     scripts/corpus-gates-2-3.sh --xdev-bin ./target/debug/xdev {{args}}
 
-# Print the GitHub release notes that a version would get
+# Preview release notes offline from Git history
 release-notes version:
-    python3 -B scripts/release_notes.py {{version}}
+    python3 -B scripts/release_notes.py {{quote(version)}}
 
 # Run full offline verification suite
 check: rust-check hygiene-check scripts-check

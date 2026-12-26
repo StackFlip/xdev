@@ -1,6 +1,6 @@
 # Changelog
 
-User-facing changes for `xdev`. Each version section is published as its GitHub release notes.
+See [GitHub Releases](https://github.com/StackFlip/xdev/releases) for the generated changelog. This file holds optional [upgrade instructions and highlights](docs/releasing.md#branches-and-release-notes).
 
 ## 0.1.0-preview.4
 

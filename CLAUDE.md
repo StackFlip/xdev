@@ -76,13 +76,13 @@ automated tests.
 
 ## Commits
 
-- Commit cleanly on `main` with one logical change per commit. Never push.
-- Write standalone commit messages explaining *what* changed and *why*.
-- A commit that changes something for users adds a line to the top section of
-  [CHANGELOG.md](CHANGELOG.md), which becomes the GitHub release notes. Say what the
-  user notices, not how it was done, on one line without wrapping or em dashes.
-  Under `Breaking changes`, also say what to do. If that version already has a tag, start
-  a section for the next version.
+- Develop on `develop` and target it with feature PRs. Reserve `main` for releases.
+  Merge `develop` into `main` without squashing before tagging a release.
+  Never push unless the owner explicitly asks.
+- Keep one logical change per commit. Explain the user-visible outcome in the
+  subject and any migration steps in the PR description. Release notes come
+  from Git history and PRs. Routine changes need no `CHANGELOG.md` edit.
+  See [the release guide](docs/releasing.md#branches-and-release-notes).
 - AI attribution is mandatory on every AI-created commit. End the message with one
   `Co-Authored-By: <Provider> <Exact Model> <attribution-email>` trailer for the model
   making the commit and each contributing subagent model, e.g.:

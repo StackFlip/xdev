@@ -20,6 +20,7 @@ env:
 
 jobs:
   prepare:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     name: Validate Release Metadata
     runs-on: blacksmith-2vcpu-ubuntu-2404
     outputs:
@@ -30,7 +31,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 0 # The release notes list the commits since the previous tag.
+          fetch-depth: 0
+
+      - name: Require a release commit on main
+        run: |
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main || {
+            echo "::error::Merge develop into main before tagging the release."
+            exit 1
+          }
 
       - name: Validate release tag and Cargo.toml version
         id: meta
@@ -81,22 +89,6 @@ jobs:
               fh.write(f"version={version}\n")
               fh.write(f"enforce_version={enforce_version}\n")
           PY
-
-      - name: Write release notes from CHANGELOG.md
-        if: github.event_name == 'push'
-        env:
-          VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          python3 scripts/release_notes.py "${VERSION}" --output release-notes.md
-          cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
-
-      - name: Upload release notes
-        if: github.event_name == 'push'
-        uses: actions/upload-artifact@v4
-        with:
-          name: github-release-notes
-          path: release-notes.md
-          if-no-files-found: error
 
   build:
     name: Build (${{ matrix.target }})
@@ -238,11 +230,20 @@ jobs:
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
+      pull-requests: read
     steps:
-      - name: Download release notes
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
         with:
-          name: github-release-notes
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Generate release notes from commits and pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python3 scripts/release_notes.py "${VERSION}" --github --output release-notes.md
+          cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Download combined release artifacts
         uses: actions/download-artifact@v4

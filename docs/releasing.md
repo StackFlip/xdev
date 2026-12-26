@@ -3,6 +3,29 @@
 `xdev` ships as a single-binary executable (`bin/xdev`) packaged into deterministic
 `.tar.gz` archives consumed by `xtoolbox` (`ComponentId::Xdev`).
 
+## Branches and release notes
+
+Start branches from `develop` and send normal pull requests there. When ready
+to ship, merge `develop` into `main` with the commit history intact. Wait for
+CI on `main`, then tag the tested commit there. Select `main` for manual release
+runs. The release workflow rejects tags outside the history of `main`.
+Merge any release-only fixes back into `develop`.
+
+Preview the notes offline with `just release-notes <version>`. The
+[GitHub releases](https://github.com/StackFlip/xdev/releases) show the
+version, change and contributor counts, up to seven highlights and a folded
+changelog. Write commit subjects and PR descriptions that explain what users
+can do and how to migrate. The comparison starts at the previous release tag,
+preferring a previous stable tag for stable releases.
+
+The release job adds GitHub's generated notes. If the Actions secret
+`OPENAI_API_KEY` is set, it sends commit subjects and short PR excerpts to
+OpenAI for highlights. Without a key or if a service fails, Git history
+still supplies the notes. Use `feat:` for highlights, `fix:` and `perf:` for
+counts, and `feat!:` or `fix!:` for breaking changes. A matching section in
+[CHANGELOG.md](../CHANGELOG.md) is optional. Its introduction and breaking
+changes stay visible above the full list.
+
 ## Supported Release Targets
 
 | Target Triple | `xtoolbox` Asset Key | Linkage Requirement |
@@ -38,6 +61,6 @@ For offline local dry runs on a glibc host when no musl toolchain target is inst
 ## CI Matrix & `xtoolbox` Manifest Pinning
 
 1. Pushing a tag `v<version>` matching `[workspace.package].version` in `Cargo.toml` (or triggering `workflow_dispatch`) runs [.github/workflows/release.yml](../.github/workflows/release.yml) across all 4 targets and assembles `xdev-release-assets.json`.
-2. The same workflow drafts the GitHub release with the tarballs and `SHA256SUMS`. Its notes start with the section of the version in [CHANGELOG.md](../CHANGELOG.md) and list all commits since the previous tag below it. Without that section the workflow stops before the builds. Preview them with `just release-notes <version>`. Check the draft and publish it on GitHub, or with `gh release edit v<version> --draft=false`.
+2. On a tag push, the workflow drafts the GitHub release with [generated notes](#branches-and-release-notes), the tarballs and `SHA256SUMS`. Check the draft and publish it on GitHub, or with `gh release edit v<version> --draft=false`.
 3. Copy the verified `components.xdev` block (`url`, `sha256`, `bytes`) into `xtoolbox/release/components.template.json`.
 4. Verify offline with `tools/xtoolbox-release` (`build-manifest` + `verify-release`) and an isolated `XTOOLBOX_HOME` `xtoolbox install xdev && xtoolbox xdev --version` check before signing and cutting a release.

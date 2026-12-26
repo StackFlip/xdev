@@ -136,6 +136,10 @@ Run `just check` (formatting, Clippy, docs, and unit/integration tests) and `jus
 
 ## Documentation & Community
 
+Open pull requests against `develop`. Releases are tagged on `main`.
+See the [release guide](docs/releasing.md#branches-and-release-notes) and
+[release notes](https://github.com/StackFlip/xdev/releases).
+
 - [Architecture](docs/architecture.md) and [ADRs](docs/adr/README.md): design boundaries and macOS passthrough specification.
 - [Roadmap](docs/roadmap.md) and [Corpus Qualification Report](docs/inventory/corpus-qualification-report.md): live vs. offline verification tracking.
 - [xtoolbox.dev](https://xtoolbox.dev): installation guides, CLI reference, and toolchain documentation.
