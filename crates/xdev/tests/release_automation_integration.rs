@@ -234,14 +234,18 @@ fn packaging_a_finished_app_starts_no_toolchain_program() {
         format!("xtoolbox upload {}\n", ipa.display())
     );
 
-    // Building the app itself still asks for the toolchain.
+    // Building the app itself still asks for the toolchain. Other hosts refuse before they need one.
     let built = isolated(root)
         .args(["build", "--release", "--json"])
         .output()
         .unwrap();
     assert!(!built.status.success());
     let recorded = fs::read_to_string(&calls).unwrap();
-    assert!(recorded.contains("swift --version\n"), "{recorded}");
+    assert_eq!(
+        recorded.contains("swift --version\n"),
+        cfg!(target_os = "linux"),
+        "{recorded}"
+    );
 }
 
 #[test]
