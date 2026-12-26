@@ -2,20 +2,21 @@
 # Run offline/Linux Gate 1 qualification across corpus/corpus.toml checkouts or local overrides.
 set -eu
 
-exec python3 - "$@" <<'PY'
+PYTHONPATH="$(dirname "$0")" exec python3 -B -P - "$@" <<'PY'
 import argparse
 from collections import Counter
 import json
 import os
 from pathlib import Path
 import plistlib
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+
+from corpus_checkout import ensure_swept_checkout, run_git
 
 VALID_PROJECT_KINDS = {
     "expo",
@@ -47,7 +48,6 @@ BUCKET_RANGES = {
     "I": range(70, 73),
 }
 
-SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def bucket_for_id(app_id: str) -> str:
@@ -326,89 +326,6 @@ def toolchain_skip_reason(app: dict, probe: dict) -> str | None:
     if kind == "no_xcode_stub":
         return None
     return None
-
-
-def run_git(cmd: list[str], cwd: Path | None, timeout_secs: int) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    return run_subprocess(cmd, cwd, env, timeout_secs)
-
-
-def ensure_swept_checkout(
-    app: dict,
-    sweep_dir: Path,
-    clone_timeout: int,
-    pinned: bool = False,
-) -> tuple[Path, Path, str]:
-    app_id = app["id"]
-    repo_url = app["repository"]
-    subdir = app.get("subdir", "")
-    repo_dir = sweep_dir / "repos" / app_id
-    repo_dir.parent.mkdir(parents=True, exist_ok=True)
-
-    if not (repo_dir / ".git").exists():
-        if subdir:
-            proc = run_git(
-                [
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--single-branch",
-                    "--no-tags",
-                    "--filter=blob:none",
-                    "--no-checkout",
-                    repo_url,
-                    str(repo_dir),
-                ],
-                None,
-                clone_timeout,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"git clone failed ({proc.returncode}): {proc.stderr.strip()}")
-            sp1 = run_git(["git", "-C", str(repo_dir), "sparse-checkout", "init", "--cone"], None, 30)
-            sp2 = run_git(["git", "-C", str(repo_dir), "sparse-checkout", "set", subdir], None, 60)
-            co = run_git(["git", "-C", str(repo_dir), "checkout"], None, clone_timeout)
-            if sp1.returncode != 0 or sp2.returncode != 0 or co.returncode != 0:
-                co_full = run_git(["git", "-C", str(repo_dir), "sparse-checkout", "disable"], None, clone_timeout)
-                if co_full.returncode != 0:
-                    raise RuntimeError(f"checkout failed: {co_full.stderr.strip()}")
-        else:
-            proc = run_git(
-                [
-                    "git",
-                    "clone",
-                    "--depth",
-                    "1",
-                    "--single-branch",
-                    "--no-tags",
-                    repo_url,
-                    str(repo_dir),
-                ],
-                None,
-                clone_timeout,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"git clone failed ({proc.returncode}): {proc.stderr.strip()}")
-
-    desired_sha = app.get("commit", "")
-    if pinned and desired_sha:
-        head_proc = run_git(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], None, 15)
-        if head_proc.returncode == 0 and head_proc.stdout.strip() != desired_sha:
-            fetch = run_git(
-                ["git", "-C", str(repo_dir), "fetch", "--depth", "1", "origin", desired_sha],
-                None,
-                clone_timeout,
-            )
-            if fetch.returncode == 0:
-                run_git(["git", "-C", str(repo_dir), "checkout", desired_sha], None, clone_timeout)
-
-    head_proc = run_git(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], None, 15)
-    head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
-    project_dir = repo_dir / subdir if subdir else repo_dir
-    if subdir and not project_dir.is_dir():
-        run_git(["git", "-C", str(repo_dir), "sparse-checkout", "disable"], None, clone_timeout)
-    return repo_dir, project_dir, head_sha
 
 
 def read_executable_name_from_app(app_bundle: Path) -> str:
@@ -926,7 +843,7 @@ def main() -> int:
         elif sweep_dir is not None:
             existing_repo = sweep_dir / "repos" / aid
             subdir = app.get("subdir", "")
-            if (existing_repo / ".git").exists():
+            if (existing_repo / ".git").exists() and (skip_reason or not args.pinned):
                 hp = run_git(["git", "-C", str(existing_repo), "rev-parse", "HEAD"], None, 10)
                 if hp.returncode == 0:
                     head_sha = hp.stdout.strip()
