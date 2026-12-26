@@ -1905,6 +1905,10 @@ fn emit_spm_product_targets_with_options(
     Ok(true)
 }
 
+/// Writes `_XdevExports.swift` for each Swift target that needs it and removes a stale one.
+///
+/// [`stage_spm_swift_sources`] leaves the file in place for Expo modules, because rewriting it
+/// with identical bytes changes its modification time and makes `SwiftPM` recompile the module.
 fn write_expo_swift_objc_reexports(
     app_root: &SafeOutputRoot,
     active_targets: &[&SpmTarget],
@@ -1936,6 +1940,7 @@ fn write_expo_swift_objc_reexports(
             }
         }
         if reexports.is_empty() {
+            remove_stale_expo_reexports(app_root, &target.name)?;
             continue;
         }
         let mut body = String::new();
@@ -1952,6 +1957,22 @@ fn write_expo_swift_objc_reexports(
         app_root.write_if_changed(&dest, body.as_bytes())?;
     }
     Ok(())
+}
+
+fn remove_stale_expo_reexports(
+    app_root: &SafeOutputRoot,
+    target_name: &str,
+) -> Result<(), XdevError> {
+    let stale = app_root
+        .path()
+        .join("Sources")
+        .join(target_name)
+        .join("_XdevExports.swift");
+    if !fs::symlink_metadata(&stale).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    let contained = app_root.assert_contained(&stale)?;
+    fs::remove_file(&contained).map_err(|err| XdevError::io(&contained, &err))
 }
 
 fn sibling_patched_dep_overrides(
@@ -2548,7 +2569,7 @@ fn emit_swift_spm_target(
         detect_react_import_for_paths(bridge_inputs.files),
     );
 
-    stage_spm_swift_sources(ctx, &bridge_inputs, &source_target, &prefix)?;
+    stage_spm_swift_sources(ctx, &bridge_inputs, &source_target, &prefix, is_expo_module)?;
 
     let resources_clause =
         stage_spm_target_resources(ctx.app_root, pkg_root, &source_target, resources)?;
@@ -2581,8 +2602,13 @@ fn stage_spm_swift_sources(
     inputs: &SpmBridgeInputs<'_>,
     source_target: &Path,
     prefix: &str,
+    is_expo_module: bool,
 ) -> Result<(), XdevError> {
     let mut expected_files = BTreeSet::new();
+    if is_expo_module {
+        // `write_expo_swift_objc_reexports` decides later whether this file is still needed.
+        expected_files.insert(source_target.join("_XdevExports.swift"));
+    }
     for path in inputs.files {
         if !has_ext(path, "swift")
             || is_swift_manifest_file(path)
@@ -10425,6 +10451,62 @@ let package = Package(
         assert_eq!(reexports, "@_exported public import ExpoInsightsObjC\n");
     }
 
+    #[test]
+    fn restaging_keeps_an_unchanged_reexports_file_and_removes_a_stale_one() {
+        use std::os::unix::fs::MetadataExt as _;
+        let h = PodFallbackHarness::new(&[], &[]);
+        let (pkg_root, prod) = setup_insights_fixture(&h.project_dir);
+        let ctx = h.ctx();
+        let stage = |is_expo_module: bool| {
+            let mut out = GeneratedTargetSet::default();
+            emit_spm_product_targets_with_options(
+                &ctx,
+                &pkg_root,
+                "1.0.0",
+                &prod,
+                SpmEmitOptions {
+                    is_expo_module,
+                    swift_v6: false,
+                    use_sibling_package_swift: true,
+                },
+                &mut out,
+            )
+            .unwrap();
+        };
+        let sources = h.app_root.path().join("Sources/ExpoInsights");
+        let reexports = sources.join("_XdevExports.swift");
+        let identity = || {
+            let meta = fs::metadata(&reexports).unwrap();
+            (meta.ino(), meta.mtime(), meta.mtime_nsec())
+        };
+
+        stage(true);
+        // An old, exact time: any rewrite moves it, however coarse the clock is.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::open(&reexports)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let before = identity();
+        let leftover = sources.join("Removed.swift");
+        fs::write(&leftover, "struct Removed {}\n").unwrap();
+        stage(true);
+        assert_eq!(identity(), before);
+        assert!(!leftover.exists());
+
+        // Changed content is still replaced.
+        fs::write(&reexports, "@_exported public import Gone\n").unwrap();
+        stage(true);
+        assert_eq!(
+            fs::read_to_string(&reexports).unwrap(),
+            "@_exported public import ExpoInsightsObjC\n"
+        );
+
+        // A module that stops being an Expo module gets no re-exports.
+        stage(false);
+        assert!(!reexports.exists());
+    }
+
     fn setup_sdk59_expo_bootstrap_fixture(project_dir: &Path) -> PathBuf {
         let expo_pkg = project_dir.join("node_modules/expo");
         fs::create_dir_all(expo_pkg.join("ios/Expo")).unwrap();
@@ -10757,6 +10839,8 @@ let package = Package(
             vec!["CxxHelperObjC".to_owned(), "PlainHelper".to_owned()],
         );
 
+        let stale = app_root.path().join("Sources/DemoSwift/_XdevExports.swift");
+        app_root.write_if_changed(&stale, b"stale").unwrap();
         write_expo_swift_objc_reexports(&app_root, &active, &local_names, &out).unwrap();
         assert!(
             !app_root
@@ -11307,7 +11391,8 @@ let package = Package(
             target: &target,
             files: &files,
         };
-        stage_spm_swift_sources(&ctx, &inputs, &source_target, "import Foundation\n").unwrap();
+        stage_spm_swift_sources(&ctx, &inputs, &source_target, "import Foundation\n", false)
+            .unwrap();
         assert!(source_target.join("PagerView.swift").is_file());
         assert!(!source_target.join("Package.swift").exists());
         assert!(!source_target.join("Package@swift-6.0.swift").exists());
