@@ -123,6 +123,10 @@ and `LC_BUILD_VERSION` / `LC_RPATH` consistency.
   the binary (frameworks keep their exported names). A binary is only stripped once its `.dSYM` has
   the same `LC_UUID`. Signed binaries are left alone, and a missing tool or failure leaves the
   symbols in the app with a note instead of failing the release.
+  `dsymutil` is skipped when the `.dSYM` already there was made from the same executable, object
+  files, Swift module files, and `dsymutil`, as recorded in its `xdev-inputs.txt`, so a
+  JavaScript-only release to the same `.ipa` path does not repeat it. The `LC_UUID` is not enough for this: it stays the same
+  when an edit only moves source lines.
 - `xdev test` sharding partitions test suites disjointly across multiple devices and merges
   `LCOV` reports against `--min-coverage`.
 - `xdev cache` (`RemoteBinaryCacheClient`) transfers `.tar.gz` artifacts over `ureq` with

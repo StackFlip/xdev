@@ -34,6 +34,10 @@ const N_EXT: u8 = 0x01;
 const N_STAB: u8 = 0xe0;
 const N_TYPE: u8 = 0x0e;
 const N_UNDF: u8 = 0x00;
+/// Debugging entry that names the object file a part of the binary was linked from.
+const N_OSO: u8 = 0x66;
+/// Debugging entry that names a Swift module file, which `dsymutil` copies into the `.dSYM`.
+const N_AST: u8 = 0x32;
 
 /// Maximum load-commands table bytes read from a Mach-O header (8 MiB).
 const LOAD_COMMANDS_BYTES_MAX: usize = 8 * 1024 * 1024;
@@ -215,6 +219,39 @@ pub fn defined_swift_types(path: &Path, cputype: u32) -> Result<BTreeSet<String>
         )?;
     }
     Ok(types)
+}
+
+/// Lists the object files, static archives and Swift module files a thin Mach-O binary takes its
+/// debug info from.
+///
+/// The linker records only their paths, so a change to line numbers alone changes these files and
+/// neither the binary nor its `LC_UUID`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the file cannot be read, is a Universal/Fat binary, or violates
+/// header bounds.
+pub fn debug_object_files(path: &Path) -> Result<BTreeSet<PathBuf>, XdevError> {
+    let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+    let file_len = file
+        .metadata()
+        .map_err(|err| XdevError::io(path, &err))?
+        .len();
+    let (_, symtab) = parse_macho_slice(&mut file, 0, path)?;
+    let mut objects = BTreeSet::new();
+    if let Some(location) = symtab {
+        read_nlists(&mut file, 0, file_len, location, path, |n_type, name| {
+            if matches!(n_type, N_OSO | N_AST) && !name.is_empty() {
+                // An archive member is written as `libKit.a(member.o)`.
+                let archive = name
+                    .strip_suffix(')')
+                    .and_then(|name| name.rsplit_once('('))
+                    .map(|(archive, _)| archive);
+                objects.insert(PathBuf::from(archive.unwrap_or(&name)));
+            }
+        })?;
+    }
+    Ok(objects)
 }
 
 /// Verifies every `@rpath/...` required dylib across the main `.app` binary and all embedded
@@ -957,6 +994,33 @@ fn read_symtab(
     path: &Path,
     mut visit: impl FnMut(Symbol<'_>),
 ) -> Result<(), XdevError> {
+    read_nlists(
+        file,
+        slice_offset,
+        file_len,
+        location,
+        path,
+        |n_type, name| {
+            if (n_type & N_STAB) == 0 && !name.is_empty() {
+                visit(Symbol {
+                    name,
+                    external: (n_type & N_EXT) != 0,
+                    defined: (n_type & N_TYPE) != N_UNDF,
+                });
+            }
+        },
+    )
+}
+
+/// Passes the type and name of every `LC_SYMTAB` entry to `visit`, debugging entries included.
+fn read_nlists(
+    file: &mut File,
+    slice_offset: u64,
+    file_len: u64,
+    location: SymtabLocation,
+    path: &Path,
+    mut visit: impl FnMut(u8, Cow<'_, str>),
+) -> Result<(), XdevError> {
     let (symoff, nsyms_u32, stroff, strsize_u32) = location;
     let nsyms = usize::try_from(nsyms_u32).unwrap_or(0);
     let strsize = usize::try_from(strsize_u32).unwrap_or(0);
@@ -998,17 +1062,7 @@ fn read_symtab(
         let off = idx.saturating_mul(16);
         let n_strx = usize::try_from(read_le_u32(&sym_buf, off)?).unwrap_or(usize::MAX);
         let n_type = sym_buf.get(off + 4).copied().unwrap_or(0);
-        if (n_type & N_STAB) != 0 {
-            continue;
-        }
-        let name = c_string(&str_buf, n_strx).unwrap_or_default();
-        if !name.is_empty() {
-            visit(Symbol {
-                name,
-                external: (n_type & N_EXT) != 0,
-                defined: (n_type & N_TYPE) != N_UNDF,
-            });
-        }
+        visit(n_type, c_string(&str_buf, n_strx).unwrap_or_default());
     }
 
     Ok(())
@@ -1181,6 +1235,38 @@ mod tests {
         }
         let nsyms = u32::try_from(defined.len() + undefined.len()).unwrap();
         (nlists, strtab, nsyms)
+    }
+
+    #[test]
+    fn lists_debug_object_files_once_and_refuses_universal_binaries() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("App");
+        let names = [
+            "/b/libKit.a(one.o)",
+            "/b/libKit.a(two.o)",
+            "/b/main.o",
+            "/b/Kit.swiftmodule",
+            "_main",
+        ];
+        let mut bytes = build_synthetic_macho(&[], &names, &[]);
+        fs::write(&path, &bytes).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let (_, location) = parse_macho_slice(&mut file, 0, &path).unwrap();
+        let table = usize::try_from(location.unwrap().0).unwrap();
+        for (entry, n_type) in [N_OSO, N_OSO, N_OSO, N_AST].into_iter().enumerate() {
+            bytes[table + entry * 16 + 4] = n_type;
+        }
+        fs::write(&path, &bytes).unwrap();
+        let expected = ["/b/libKit.a", "/b/main.o", "/b/Kit.swiftmodule"].map(PathBuf::from);
+        assert_eq!(debug_object_files(&path).unwrap(), expected.into());
+        let symbols = inspect_macho_file(&path, true).unwrap();
+        assert_eq!(
+            symbols.defined_external_symbols,
+            ["_main".to_owned()].into()
+        );
+
+        fs::write(&path, [FAT_MAGIC_BE.to_be_bytes(), [0; 4]].concat()).unwrap();
+        assert!(debug_object_files(&path).is_err());
     }
 
     #[test]
