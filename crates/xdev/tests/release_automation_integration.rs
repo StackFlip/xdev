@@ -33,6 +33,16 @@ fn xdev_bin() -> &'static str {
     env!("CARGO_BIN_EXE_xdev")
 }
 
+/// Runs `xdev` with no inherited environment, keeping home, cache, and config paths inside `root`.
+fn isolated(root: &Path) -> Command {
+    let mut cmd = Command::new(xdev_bin());
+    cmd.env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("PATH", root.join("bin"));
+    cmd
+}
+
 fn build_synthetic_macho(platform: u32, dylibs: &[&str], rpath: Option<&str>) -> Vec<u8> {
     let mut load_cmds = Vec::new();
     let mut ncmds: u32 = 0;
@@ -120,6 +130,7 @@ fn create_valid_app_bundle(root: &Path, name: &str) -> io::Result<PathBuf> {
 fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload() {
     let dir = TempDir::new().unwrap();
     let app_dir = create_valid_app_bundle(dir.path(), "MedMate").unwrap();
+    fs::write(app_dir.join("main.jsbundle"), "let a = 1;").unwrap();
     let profile = dir.path().join("dist.mobileprovision");
     fs::write(
         &profile,
@@ -140,7 +151,7 @@ fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload(
     fs::set_permissions(&mock_xtoolbox, fs::Permissions::from_mode(0o755)).unwrap();
 
     let out_ipa = dir.path().join("dist/MedMate-Release.ipa");
-    let out = Command::new(xdev_bin())
+    let out = isolated(dir.path())
         .args([
             "build",
             dir.path().to_str().unwrap(),
@@ -167,6 +178,9 @@ fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload(
     assert_eq!(json["validated"], true);
     assert_eq!(json["uploaded"], true);
     assert_eq!(json["bundle_identifier"], "dev.stackflip.MedMate");
+    assert_eq!(json["javascript"], "source");
+    // A finished app is packaged as given, so there are no symbols to separate.
+    assert!(json.get("debug_symbols").is_none());
 
     let dev_client_info = inspect_dev_client_ipa(&out_ipa).unwrap();
     assert_eq!(dev_client_info.app_bundle_name, "MedMate.app");
@@ -182,7 +196,7 @@ fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload(
 fn release_ipa_validator_rejects_bad_plist_signing_rpath_and_symlink_escape() {
     let dir = TempDir::new().unwrap();
 
-    let conflict = Command::new(xdev_bin())
+    let conflict = isolated(dir.path())
         .args(["build", "--release", "--configuration", "Debug", "--json"])
         .output()
         .unwrap();
@@ -563,7 +577,7 @@ fn loopback_remote_cache_rejects_tampered_sha256_fail_closed() {
     let archive = dir.path().join("sdk.tar.gz");
     fs::write(&archive, b"original-archive-bytes").unwrap();
 
-    let push_out = Command::new(xdev_bin())
+    let push_out = isolated(dir.path())
         .args([
             "cache",
             "push",
@@ -585,7 +599,7 @@ fn loopback_remote_cache_rejects_tampered_sha256_fail_closed() {
     assert!(push_out.status.success());
 
     let dest = dir.path().join("tampered.tar.gz");
-    let pull_out = Command::new(xdev_bin())
+    let pull_out = isolated(dir.path())
         .args([
             "cache",
             "pull",
@@ -630,7 +644,7 @@ fn rpc_unix_socket_refuses_symlink_target() {
     let dir = TempDir::new().unwrap();
     let symlink_sock = dir.path().join("evil-link.sock");
     symlink("/tmp/nonexistent-rpc-target", &symlink_sock).unwrap();
-    let sym_out = Command::new(xdev_bin())
+    let sym_out = isolated(dir.path())
         .args([
             "rpc",
             "serve",
@@ -773,7 +787,7 @@ fn mcp_stdio_and_schema_commands_work_hermetically() {
     )
     .unwrap();
 
-    let mut mcp_child = Command::new(xdev_bin())
+    let mut mcp_child = isolated(dir.path())
         .args(["mcp", "--project", proj.to_str().unwrap()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -807,7 +821,7 @@ fn mcp_stdio_and_schema_commands_work_hermetically() {
         "nitro_ui"
     );
 
-    let schema_out = Command::new(xdev_bin())
+    let schema_out = isolated(dir.path())
         .args(["schema", "--format", "gpui", "--json"])
         .output()
         .unwrap();
@@ -823,7 +837,7 @@ fn mcp_stdio_and_schema_commands_work_hermetically() {
 fn ci_init_and_parked_setup_xsim_templates_match_targets() {
     let dir = TempDir::new().unwrap();
     let wf_path = dir.path().join(".github/workflows/ci-generated.yml");
-    let ci_out = Command::new(xdev_bin())
+    let ci_out = isolated(dir.path())
         .args([
             "ci",
             "init",

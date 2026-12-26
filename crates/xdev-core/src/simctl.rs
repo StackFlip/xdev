@@ -703,7 +703,9 @@ pub fn resolve_sim_device(
             ErrorCode::InvalidArgument,
             "cannot resolve a concrete simulator for `--device generic`",
         )),
-        DeviceSelector::Auto => resolve_auto_candidate(&candidates, os_filter, arch_filter),
+        DeviceSelector::Auto | DeviceSelector::Ask => {
+            resolve_auto_candidate(&candidates, os_filter, arch_filter)
+        }
         DeviceSelector::Named(raw) if raw.eq_ignore_ascii_case("booted") => {
             resolve_booted_candidate(&candidates, os_filter, arch_filter)
         }

@@ -134,6 +134,12 @@ pub fn list_usb_devices(socket_path: &Path) -> Result<Vec<UsbDevice>, XdevError>
     parse_device_list(&response)
 }
 
+/// Compares UDIDs without the dash that some `usbmuxd` versions leave out.
+pub(crate) fn same_udid(left: &str, right: &str) -> bool {
+    left.replace('-', "")
+        .eq_ignore_ascii_case(&right.replace('-', ""))
+}
+
 /// Opens a raw TCP tunnel stream to `device_port` on `device_id` through `usbmuxd`.
 ///
 /// Note that Apple's `usbmuxd` protocol requires `PortNumber` in **network byte order** (`to_be`).

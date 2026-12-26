@@ -11,7 +11,7 @@ mod cmd_ecosystem;
 mod cmd_release;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -32,6 +32,7 @@ use xdev_runtime::build_common::{
 };
 use xdev_runtime::darwin_tools::run_darwin_tool_with_stdin;
 use xdev_runtime::debug::DebugEnvConfig;
+use xdev_runtime::device_picker::choose_device;
 use xdev_runtime::expo_build::run_linux_expo_build_with_hook;
 use xdev_runtime::expo_shim::{ExpoShimEnv, ExpoShimRunContext, run_expo_shim};
 use xdev_runtime::metro::{
@@ -153,6 +154,7 @@ fn collect_env_snapshot() -> EnvSnapshot {
         xtoolbox_darwin_sdk: std::env::var_os("XTOOLBOX_DARWIN_SDK").map(PathBuf::from),
         xtoolbox_cache_dir: std::env::var_os("XTOOLBOX_CACHE_DIR").map(PathBuf::from),
         xtoolbox_simctl: std::env::var_os("XTOOLBOX_SIMCTL").map(PathBuf::from),
+        xsim_allow_host_ports: std::env::var("XSIM_ALLOW_HOST_PORTS").ok(),
         xdg_data_home: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
         xdg_cache_home: std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
         usbmuxd_socket_address: std::env::var("USBMUXD_SOCKET_ADDRESS").ok(),
@@ -239,7 +241,8 @@ fn main() -> ExitCode {
     };
     let host = HostPlatform::current();
     let mut stdout = io::stdout().lock();
-    let mut stderr = io::stderr().lock();
+    // Not locked: the threads that download frameworks report their progress there too.
+    let mut stderr = io::stderr();
     let eco_ctx = cmd_ecosystem::ExecContext {
         host,
         env: &inputs.env,
@@ -794,6 +797,22 @@ fn checked_build_dir(dir: &Path) -> Result<PathBuf, XdevError> {
     Ok(path)
 }
 
+/// Asks for a device when `--device` names none and a person is at the terminal.
+fn with_chosen_device(
+    options: &RunIosOptions,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) -> Result<RunIosOptions, XdevError> {
+    let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let mut stdin = io::stdin().lock();
+    let input = interactive.then_some(&mut stdin as &mut dyn io::BufRead);
+    let device = choose_device(options, env, input, stderr)?;
+    Ok(RunIosOptions {
+        device,
+        ..options.clone()
+    })
+}
+
 fn run_ios_command(
     options: &RunIosOptions,
     host: HostPlatform,
@@ -813,6 +832,10 @@ fn run_ios_command(
     if host != HostPlatform::MacOs
         && let Some(binary_path) = &options.binary
     {
+        let options = &match with_chosen_device(options, env, stderr) {
+            Ok(chosen) => chosen,
+            Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
+        };
         return cmd_sim::try_install_prebuilt_to_simulator(
             binary_path,
             options,
@@ -841,6 +864,10 @@ fn run_ios_command(
         };
     }
 
+    let options = &match with_chosen_device(options, env, stderr) {
+        Ok(chosen) => chosen,
+        Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
+    };
     let probe = probe_toolchain(host, env);
     let eco_ctx = cmd_ecosystem::ExecContext {
         host,

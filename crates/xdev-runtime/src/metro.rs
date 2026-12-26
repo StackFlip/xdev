@@ -16,20 +16,28 @@ use xdev_core::model::{
     InstallPolicy, MetroHostMode, MinifyPolicy, NetworkMode, OutputFormat, ProjectKind,
     RunIosOptions, StartOptions, StartPlatforms, StartRuntimeTarget, TransportScheme,
 };
+use xdev_core::overlay::SafeOutputRoot;
 
-use crate::build_common::{discover_ios_app_target, find_file_in_ancestor_node_modules};
-use crate::dev_client::{DevClientIpaInfo, inspect_dev_client, install_inspected_dev_client};
+use crate::build_common::{
+    discover_ios_app_target, find_file_in_ancestor_node_modules, resolve_build_root,
+};
+use crate::dev_client::{DevClientIpaInfo, inspect_dev_client};
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
 use crate::usbmux::{detect_lan_ipv4, retry_interrupted};
+use crate::xtool_install::{XtoolInstallContext, run_captured};
 
 /// Default maximum wait time for Metro `/status` readiness before failing launch.
-pub const DEFAULT_METRO_READY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_METRO_READY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Default polling interval while waiting for Metro `/status` readiness.
 pub const DEFAULT_METRO_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 const STATUS_RESPONSE_BYTES_MAX: usize = 4096;
 const READY_POLL_ITERATIONS_MAX: usize = 6_000;
+const WATCHMAN_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+const METRO_WATCH_SHIM_SUBDIR: &str = "metro-watch";
+const METRO_WATCH_SHIM_FILENAME: &str = "metro-watch-filter.cjs";
+const METRO_WATCH_FILTER_CJS: &str = include_str!("metro_watch_filter.cjs");
 
 /// Result of probing `http://127.0.0.1:<port>/status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -657,7 +665,16 @@ pub fn ensure_dev_server_ready_before_launch(
     let device_hint = dev_shim_device_hint_from_run_ios(options);
     attach_nitro_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
     attach_expo_dev_shims(&mut plan, kind, &device_hint, xdev_exe, probe, env, stderr);
+    attach_metro_watch_filter(
+        &mut plan,
+        kind,
+        options.build_dir.as_deref(),
+        probe,
+        env,
+        stderr,
+    );
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
+    bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
     drop(writeln!(
         stderr,
         "starting Metro on :{} ({}) before launch...",
@@ -738,7 +755,9 @@ pub fn run_linux_start(
     let mut plan = build_linux_start_plan(kind, options, probe, env, stderr)?;
     attach_nitro_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
     attach_expo_dev_shims(&mut plan, kind, "auto", xdev_exe, probe, env, stderr);
+    attach_metro_watch_filter(&mut plan, kind, None, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
+    bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
     let (_bonjour, _) = spawn_bonjour_advertiser(
         kind,
         &options.project_dir,
@@ -757,7 +776,60 @@ fn dev_shim_device_hint_from_run_ios(options: &RunIosOptions) -> String {
     }
     match &options.device {
         DeviceSelector::Named(name) => name.clone(),
-        DeviceSelector::Auto | DeviceSelector::GenericBuildOnly => "auto".to_owned(),
+        DeviceSelector::Auto | DeviceSelector::Ask | DeviceSelector::GenericBuildOnly => {
+            "auto".to_owned()
+        }
+    }
+}
+
+fn attach_metro_watch_filter(
+    plan: &mut DevServerPlan,
+    kind: ProjectKind,
+    build_dir_override: Option<&Path>,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) {
+    if !matches!(kind, ProjectKind::Expo | ProjectKind::BareReactNative)
+        || probe.host != HostPlatform::Linux
+    {
+        return;
+    }
+    let build_root =
+        build_dir_override.map_or_else(|| resolve_build_root(&plan.cwd, env), Path::to_path_buf);
+    let written = SafeOutputRoot::open_or_create(&build_root)
+        .and_then(|root| root.open_subdir(Path::new("shims")))
+        .and_then(|shims| shims.open_subdir(Path::new(METRO_WATCH_SHIM_SUBDIR)))
+        .and_then(|dir| {
+            let rel = Path::new(METRO_WATCH_SHIM_FILENAME);
+            dir.write_if_changed(rel, METRO_WATCH_FILTER_CJS.as_bytes())?;
+            dir.assert_contained(rel)
+        });
+    match written {
+        Ok(preload_script) => {
+            plan.args.splice(
+                0..0,
+                [
+                    "-r".to_owned(),
+                    preload_script.to_string_lossy().into_owned(),
+                ],
+            );
+            plan.env_overrides
+                .insert("XDEV_METRO_WATCH_FILTER".to_owned(), "1".to_owned());
+            plan.env_overrides.insert(
+                "XDEV_METRO_BUILD_DIR".to_owned(),
+                crate::nitro_shim::resolve_abs_path(&build_root)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        Err(err) => {
+            drop(writeln!(
+                stderr,
+                "warning: failed preparing Metro watch filter shim: {}",
+                err.message()
+            ));
+        }
     }
 }
 
@@ -912,7 +984,12 @@ pub fn run_dev_client_fast_path(
             )
             .with_hint("install xtool >= 1.24.0")
         })?;
-        install_inspected_dev_client(&info, xtool_bin, &options.device)?;
+        crate::build_common::install_with_retry(
+            &XtoolInstallContext::new(xtool_bin, "", env)
+                .with_xtool_version(probe.xtool_version.as_deref()),
+            &info.ipa_path,
+            &options.device,
+        )?;
     }
     if options.bundler != BundlerPolicy::Start {
         return Ok((info, 0));
@@ -1317,6 +1394,85 @@ fn disable_expo_js_bonjour_if_avahi_available(
     {
         plan.env_overrides
             .insert("EXPO_UNSTABLE_BONJOUR".to_owned(), "0".to_owned());
+    }
+}
+
+fn probe_watchman_health(watchman_bin: &Path, timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new(watchman_bin);
+    cmd.args(["--no-pretty", "watch-list"]);
+    let Ok(run) = run_captured(&mut cmd, timeout, &mut |_| {}) else {
+        return Some("host watchman is unavailable".to_owned());
+    };
+    let Some(status) = run.status else {
+        return Some("host watchman timed out".to_owned());
+    };
+    if !status.success() {
+        return Some("host watchman is unavailable".to_owned());
+    }
+    let out = String::from_utf8_lossy(&run.stdout).to_ascii_lowercase();
+    let err = String::from_utf8_lossy(&run.stderr).to_ascii_lowercase();
+    let unhealthy = ["\"error\"", "poison", "inotify", "unable to talk"]
+        .iter()
+        .any(|needle| out.contains(needle) || err.contains(needle));
+    unhealthy.then(|| "host watchman reported an inotify or daemon error".to_owned())
+}
+
+fn diagnose_watchman_bypass_reason(watchman_bin: &Path, timeout: Duration) -> Option<String> {
+    probe_watchman_health(watchman_bin, timeout)
+}
+
+fn prepend_path_override(plan: &mut DevServerPlan, dir: &Path, env: &EnvSnapshot) {
+    let existing = plan
+        .env_overrides
+        .get("PATH")
+        .map_or(env.path.as_str(), String::as_str);
+    let combined = if existing.is_empty() {
+        dir.to_string_lossy().into_owned()
+    } else {
+        format!("{}:{existing}", dir.display())
+    };
+    plan.env_overrides.insert("PATH".to_owned(), combined);
+}
+
+fn write_watchman_bypass_shim(project_dir: &Path, env: &EnvSnapshot) -> Result<PathBuf, XdevError> {
+    let build_root = SafeOutputRoot::open_or_create(&resolve_build_root(project_dir, env))?;
+    let shim_root = build_root.open_subdir(Path::new("shims/no-watchman"))?;
+    let shim_path = shim_root.path().join("watchman");
+    shim_root.write_if_changed(&shim_path, b"#!/bin/sh\nexit 1\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&shim_path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|err| XdevError::io(&shim_path, &err))?;
+    }
+    Ok(shim_root.path().to_path_buf())
+}
+
+fn bypass_unhealthy_watchman_if_needed(
+    plan: &mut DevServerPlan,
+    kind: ProjectKind,
+    probe: &ToolchainProbe,
+    env: &EnvSnapshot,
+    stderr: &mut dyn Write,
+) {
+    if !matches!(kind, ProjectKind::Expo | ProjectKind::BareReactNative)
+        || probe.host != HostPlatform::Linux
+    {
+        return;
+    }
+    let Some(watchman_bin) = find_executable_in_env(env, "watchman") else {
+        return;
+    };
+    let Some(reason) = diagnose_watchman_bypass_reason(&watchman_bin, WATCHMAN_PROBE_TIMEOUT)
+    else {
+        return;
+    };
+    if let Ok(shim_dir) = write_watchman_bypass_shim(&plan.cwd, env) {
+        prepend_path_override(plan, &shim_dir, env);
+        drop(writeln!(
+            stderr,
+            "note: bypassing host watchman ({reason}); using Metro's built-in file watcher"
+        ));
     }
 }
 
@@ -1997,6 +2153,88 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn diagnose_watchman_bypass_only_triggers_for_unhealthy_daemon() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let make_mock = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            crate::test_support::make_executable(&path).unwrap();
+            path
+        };
+
+        let healthy = make_mock(
+            "watchman-ok",
+            "printf '%s\\n' '{\"version\":\"1\",\"roots\":[]}'",
+        );
+        let error_json = make_mock(
+            "watchman-err",
+            "printf '%s\\n' '{\"error\":\"inotify poison-opendir\"}'",
+        );
+        let nonzero = make_mock("watchman-fail", "exit 1");
+        let slow = make_mock("watchman-slow", "sleep 2");
+        let timeout = Duration::from_millis(120);
+
+        assert!(diagnose_watchman_bypass_reason(&healthy, timeout).is_none());
+        let err_reason = diagnose_watchman_bypass_reason(&error_json, timeout).unwrap();
+        assert!(err_reason.contains("inotify"), "{err_reason}");
+        assert!(diagnose_watchman_bypass_reason(&nonzero, timeout).is_some());
+        let slow_reason = diagnose_watchman_bypass_reason(&slow, timeout).unwrap();
+        assert!(slow_reason.contains("timed out"), "{slow_reason}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_watchman_bypass_shim_and_prepend_path_preserves_existing_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = crate::test_support::canonical_tempdir().unwrap();
+        let proj = dir.path().join("app");
+        let build_dir = dir.path().join("build");
+        std::fs::create_dir_all(&proj).unwrap();
+        let env = EnvSnapshot {
+            path: "/usr/bin:/bin".to_owned(),
+            xdev_build_dir: Some(build_dir.clone()),
+            ..EnvSnapshot::default()
+        };
+        let shim_dir = write_watchman_bypass_shim(&proj, &env).unwrap();
+        assert!(shim_dir.starts_with(&build_dir));
+        let shim_bin = shim_dir.join("watchman");
+        assert!(shim_bin.is_file());
+        assert_ne!(
+            std::fs::metadata(&shim_bin).unwrap().permissions().mode() & 0o111,
+            0
+        );
+        let mut status = None;
+        for _ in 0..10 {
+            match std::process::Command::new(&shim_bin).status() {
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                result => {
+                    status = Some(result.unwrap());
+                    break;
+                }
+            }
+        }
+        assert_eq!(status.unwrap().code(), Some(1));
+
+        let mut plan = DevServerPlan {
+            program: PathBuf::from("/usr/bin/node"),
+            args: Vec::new(),
+            cwd: proj,
+            env_overrides: BTreeMap::from([("PATH".to_owned(), "/custom/bin:/usr/bin".to_owned())]),
+            advertise_host: "192.168.1.50".to_owned(),
+            port: 8081,
+        };
+        prepend_path_override(&mut plan, &shim_dir, &env);
+        assert_eq!(
+            plan.env_overrides.get("PATH").map(String::as_str),
+            Some(format!("{}:/custom/bin:/usr/bin", shim_dir.display()).as_str())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn resolve_expo_bonjour_metadata_prefers_expo_cli_and_falls_back_to_app_json() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -2068,7 +2306,7 @@ mod tests {
         drop(non_tty);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn test_probe_with_socket(sock: PathBuf) -> ToolchainProbe {
         ToolchainProbe {
             host: HostPlatform::Linux,
@@ -2092,7 +2330,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn attach_nitro_dev_shims_wires_env_for_nitro_ui_only() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let proj = dir.path().join("nitro-app");
         std::fs::create_dir_all(&proj).unwrap();
         let build_root = dir.path().join("build");
@@ -2153,7 +2391,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn attach_expo_dev_shims_prepends_require_and_env_for_expo_linux_only() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let proj = dir.path().join("expo-app");
         std::fs::create_dir_all(&proj).unwrap();
         let build_root = dir.path().join("build");
@@ -2225,6 +2463,150 @@ mod tests {
             assert_eq!(plan.args, base_plan.args, "{kind:?}");
             assert!(plan.env_overrides.is_empty(), "{kind:?}");
         }
+    }
+
+    #[cfg(unix)]
+    fn run_watch_filter_node_check(
+        preload: &Path,
+        watcher_mod: &Path,
+        proj: &Path,
+        build_root: &Path,
+        watch_node_modules: bool,
+        script: &str,
+    ) {
+        let mut cmd = std::process::Command::new("node");
+        cmd.args(["-r"])
+            .arg(preload)
+            .args(["-e", script])
+            .arg(watcher_mod)
+            .arg(proj)
+            .arg(build_root)
+            .env("XDEV_METRO_WATCH_FILTER", "1")
+            .env("XDEV_METRO_BUILD_DIR", build_root);
+        if watch_node_modules {
+            cmd.env("XDEV_WATCH_NODE_MODULES", "1");
+        } else {
+            cmd.env_remove("XDEV_WATCH_NODE_MODULES");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    fn verify_metro_watch_filter_script(proj: &Path, build_root: &Path) {
+        if !std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let watcher_mod = proj.join("node_modules/@expo/metro-file-map/build/Watcher.js");
+        std::fs::create_dir_all(watcher_mod.parent().unwrap()).unwrap();
+        std::fs::write(
+            &watcher_mod,
+            "exports.Watcher = class Watcher { constructor(opts) { this.opts = opts; } };\n",
+        )
+        .unwrap();
+        let preload = build_root.join("shims/metro-watch/metro-watch-filter.cjs");
+        let check_js = r"
+const assert = require('assert');
+const path = require('path');
+const { Watcher } = require(process.argv[1]);
+const [root, buildDir] = [process.argv[2], process.argv[3]];
+const w = new Watcher({ rootDir: root, roots: [root], ignorePatternForWatch: /foo-ignored/ });
+assert.strictEqual(w.opts.ignoreForCrawl(path.join(buildDir, 'foo.js')), true);
+assert.strictEqual(w.opts.ignoreForCrawl(path.join(root, '.xdev/bar.js')), true);
+assert.strictEqual(w.opts.ignoreForCrawl(path.join(root, 'node_modules/react/index.js')), false);
+assert.strictEqual(w.opts.ignoreForCrawl(path.join(root, 'app/index.tsx')), false);
+const re = w.opts.ignorePatternForWatch;
+for (const p of [buildDir, path.join(root, 'node_modules'), 'node_modules/foo', path.join(root, '.git'), '.git/HEAD', path.join(root, '.xdev'), 'foo-ignored']) assert.strictEqual(re.test(p), true, p);
+for (const p of [path.join(root, 'app/index.tsx'), 'app/index.tsx']) assert.strictEqual(re.test(p), false, p);
+";
+        let opt_in_js = r"
+const assert = require('assert');
+const path = require('path');
+const { Watcher } = require(process.argv[1]);
+const [root, buildDir] = [process.argv[2], process.argv[3]];
+const re = new Watcher({ rootDir: root, roots: [root] }).opts.ignorePatternForWatch;
+assert.strictEqual(re.test(path.join(root, 'node_modules')), false);
+assert.strictEqual(re.test(buildDir), true);
+assert.strictEqual(re.test(path.join(root, '.xdev')), true);
+";
+        run_watch_filter_node_check(&preload, &watcher_mod, proj, build_root, false, check_js);
+        run_watch_filter_node_check(&preload, &watcher_mod, proj, build_root, true, opt_in_js);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_metro_watch_filter_excludes_build_dir_and_skips_node_modules_watches() {
+        let dir = crate::test_support::canonical_tempdir().unwrap();
+        let proj = dir.path().join("expo-app");
+        let build_root = proj.join("build");
+        std::fs::create_dir_all(&proj).unwrap();
+        let env = EnvSnapshot {
+            path: "/usr/bin".to_owned(),
+            ..EnvSnapshot::default()
+        };
+        let linux_probe = test_probe_with_socket(dir.path().join("absent.sock"));
+        let base_plan = DevServerPlan {
+            program: PathBuf::from("/usr/bin/node"),
+            args: args(&["node_modules/expo/bin/cli", "start", "--port", "8081"]),
+            cwd: proj.clone(),
+            env_overrides: BTreeMap::new(),
+            advertise_host: "192.168.10.210".to_owned(),
+            port: 8081,
+        };
+
+        for kind in [ProjectKind::Expo, ProjectKind::BareReactNative] {
+            let mut plan = base_plan.clone();
+            attach_metro_watch_filter(
+                &mut plan,
+                kind,
+                Some(&build_root),
+                &linux_probe,
+                &env,
+                &mut Vec::new(),
+            );
+            let expected = build_root.join("shims/metro-watch/metro-watch-filter.cjs");
+            assert!(expected.is_file(), "{kind:?}");
+            assert_eq!(plan.args.first().map(String::as_str), Some("-r"));
+            assert_eq!(
+                plan.args.get(1).map(String::as_str),
+                expected.to_str(),
+                "{kind:?}"
+            );
+            assert_eq!(plan.env_overrides["XDEV_METRO_WATCH_FILTER"], "1");
+            assert_eq!(
+                plan.env_overrides["XDEV_METRO_BUILD_DIR"],
+                build_root.to_string_lossy()
+            );
+        }
+
+        let mut mac_probe = linux_probe.clone();
+        mac_probe.host = HostPlatform::MacOs;
+        for (kind, probe) in [
+            (ProjectKind::NitroUi, &linux_probe),
+            (ProjectKind::Expo, &mac_probe),
+        ] {
+            let mut plan = base_plan.clone();
+            attach_metro_watch_filter(
+                &mut plan,
+                kind,
+                Some(&build_root),
+                probe,
+                &env,
+                &mut Vec::new(),
+            );
+            assert_eq!(plan.args, base_plan.args, "{kind:?}");
+            assert!(plan.env_overrides.is_empty(), "{kind:?}");
+        }
+
+        verify_metro_watch_filter_script(&proj, &build_root);
     }
 
     #[cfg(unix)]
@@ -2351,6 +2733,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Json,
         };
         let err = ensure_metro_before_build(ProjectKind::Expo, &opts).unwrap_err();
