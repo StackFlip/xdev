@@ -181,10 +181,7 @@ require('fake-http')
                 fs::write(path, content).unwrap();
             }
             symlink(store.join("react-native"), modules.join("react-native")).unwrap();
-            let port = TcpListener::bind("127.0.0.1:0")
-                .and_then(|listener| listener.local_addr())
-                .unwrap()
-                .port();
+            let port = crate::test_support::free_port().unwrap();
             let args = ["run:ios", "--port", &port.to_string()].map(str::to_owned);
             let Cli::RunIos(options) = parse_command(&args, dir.path()).unwrap() else {
                 return None;
