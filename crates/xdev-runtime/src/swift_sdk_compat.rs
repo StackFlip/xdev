@@ -161,7 +161,7 @@ fn push_unique_candidate(out: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
-fn collect_sdk_root_candidates(darwin_sdk_root: &Path) -> Vec<PathBuf> {
+pub(crate) fn collect_sdk_root_candidates(darwin_sdk_root: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     let sdk_json = darwin_sdk_root.join("swift-sdk.json");
     if let Some(bytes) = read_bounded_regular_file(&sdk_json, MAX_SDK_METADATA_BYTES)

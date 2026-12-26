@@ -36,6 +36,7 @@ use crate::dev_client::inspect_dev_client_ipa;
 use crate::metro::resolve_advertise_host;
 use crate::nitro_ui::read_nitro_ui_app_config;
 use crate::simctl::SimctlBackend;
+use crate::swift_stamp::compute_xcbuilddata_stamp;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_usbmuxd_socket};
 use crate::usb_launch::{UsbLaunchRequest, launch_usb_app_with_fallback};
 use crate::usbmux::{UsbDevice, list_usb_devices};
@@ -1773,7 +1774,6 @@ pub fn resolve_node_package_root(
 }
 
 const XCBUILDDATA_STAMP_FILE: &str = ".xdev-platform-overlay-stamp";
-const MAX_SWIFT_WRAPPER_STAMP_BYTES: u64 = 16 * 1024;
 const MAX_XCBUILDDATA_STAMP_BYTES: u64 = 256;
 
 pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Vec<u8>, std::io::Error> {
@@ -1794,39 +1794,10 @@ fn non_symlink_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
 }
 
-fn is_regular_non_symlink_file(path: &Path, max_bytes: u64) -> bool {
+pub(crate) fn is_regular_non_symlink_file(path: &Path, max_bytes: u64) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| {
         meta.is_file() && !meta.file_type().is_symlink() && meta.len() <= max_bytes
     })
-}
-
-/// Computes a deterministic SHA-256 stamp capturing the effective `SwiftBuild` `PATH`, build
-/// configuration, target triple, and active `<wrapper_dir>/swift` wrapper contents.
-#[must_use]
-pub(crate) fn compute_xcbuilddata_stamp(
-    swift_path: &str,
-    cfg: &str,
-    triple: Option<&str>,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(b"xdev-xcbuilddata-v2\0");
-    hasher.update(swift_path.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(cfg.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(triple.unwrap_or("arm64-apple-ios").as_bytes());
-    hasher.update(b"\0");
-    if let Some(first_dir) = std::env::split_paths(swift_path).next() {
-        let wrapper = first_dir.join("swift");
-        if is_regular_non_symlink_file(&wrapper, MAX_SWIFT_WRAPPER_STAMP_BYTES)
-            && let Ok(bytes) = read_bounded_bytes(&wrapper, MAX_SWIFT_WRAPPER_STAMP_BYTES)
-        {
-            hasher.update(b"wrapper\0");
-            hasher.update(&bytes);
-        }
-    }
-    let digest = hasher.finalize();
-    format!("v2:{digest:x}\n")
 }
 
 /// Returns `true` when `<pkg_dir>/.build/out/Intermediates.noindex/XCBuildData` exists as a
@@ -1976,7 +1947,7 @@ fn run_xtool_checked_with_stamp_progress(
     progress_label: Option<&str>,
 ) -> Result<(), XdevError> {
     ensure_build_nofile_limit();
-    let stamp = compute_xcbuilddata_stamp(swift_path, cfg, triple);
+    let stamp = compute_xcbuilddata_stamp(swift_path, cfg, triple, None);
     invalidate_stale_xcbuilddata(pkg_dir, &stamp)?;
     let mut stderr = std::io::stderr();
     let is_tty = stderr.is_terminal();
@@ -3791,7 +3762,7 @@ mod tests {
         let swift_wrapper = shim_dir.join("swift");
         fs::write(&swift_wrapper, b"#!/bin/sh\necho v1\n").unwrap();
         let swift_path = format!("{}:/usr/bin", shim_dir.display());
-        let stamp_v1 = compute_xcbuilddata_stamp(&swift_path, "debug", None);
+        let stamp_v1 = compute_xcbuilddata_stamp(&swift_path, "debug", None, None);
 
         invalidate_stale_xcbuilddata(&pkg, &stamp_v1).unwrap();
         assert!(!intermediates.join("XCBuildData").exists());
@@ -3808,7 +3779,7 @@ mod tests {
         assert!(msgpack.is_file());
 
         fs::write(&swift_wrapper, b"#!/bin/sh\necho v2\n").unwrap();
-        let stamp_v2 = compute_xcbuilddata_stamp(&swift_path, "debug", None);
+        let stamp_v2 = compute_xcbuilddata_stamp(&swift_path, "debug", None, None);
         assert_ne!(stamp_v1, stamp_v2);
         invalidate_stale_xcbuilddata(&pkg, &stamp_v2).unwrap();
         assert!(!intermediates.join("XCBuildData").exists());

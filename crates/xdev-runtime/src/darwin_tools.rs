@@ -662,6 +662,10 @@ fn collect_swift_injected_flags(opts: &SwiftToolPathOptions<'_>) -> Option<Strin
     (!flag_parts.is_empty()).then(|| flag_parts.join(" "))
 }
 
+pub(crate) fn swift_shim_header(base_path: &str) -> String {
+    format!("#!/bin/sh\nexport PATH={}\n", shell_single_quote(base_path))
+}
+
 fn render_swift_shim_scripts(
     base_path: &str,
     opts: &SwiftToolPathOptions<'_>,
@@ -669,7 +673,7 @@ fn render_swift_shim_scripts(
     sdk_compat: Option<&SdkSwiftCompatInfo>,
 ) -> (String, String) {
     let quoted_swift = shell_single_quote(&opts.swift_bin.to_string_lossy());
-    let quoted_base_path = shell_single_quote(base_path);
+    let header = swift_shim_header(base_path);
     let overlay_block = overlay_platforms.map_or_else(String::new, |platforms_dir| {
         let quoted_overlay = shell_single_quote(&platforms_dir.to_string_lossy());
         format!(
@@ -699,11 +703,10 @@ fn render_swift_shim_scripts(
     } else {
         format!("exec {quoted_swift} \"$@\"\n")
     };
-    let swift_shim = format!(
-        "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}{adapt_def}{swift_exec}"
-    );
+    let swift_shim =
+        format!("{header}{overlay_block}{XTOOL_SYNC_RESOLVED_SH}{adapt_def}{swift_exec}");
     let swift_build_shim = format!(
-        "#!/bin/sh\nexport PATH={quoted_base_path}\n{overlay_block}{XTOOL_SYNC_RESOLVED_SH}{adapt_def}{adapt_call}exec {quoted_swift} {build_args} \"$@\"\n"
+        "{header}{overlay_block}{XTOOL_SYNC_RESOLVED_SH}{adapt_def}{adapt_call}exec {quoted_swift} {build_args} \"$@\"\n"
     );
     (swift_shim, swift_build_shim)
 }

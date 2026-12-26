@@ -46,8 +46,8 @@ pub use crate::build_common::should_embed_js_bundle;
 use crate::build_common::{
     BeforeLaunchHook, BuildPhaseTimings, LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome,
     artifact_fetch_policy, cache_app_path, cache_matches_live_metro_policy, cache_matches_target,
-    can_reuse_codegen, capture_checked_cmd, compute_xcbuilddata_stamp, configured_subdir,
-    copy_app_bundle_to, copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
+    can_reuse_codegen, capture_checked_cmd, configured_subdir, copy_app_bundle_to,
+    copy_root_swift_if_needed, discover_configured_target, emit_build_phase,
     ensure_build_nofile_limit, finalize_app_bundle_info_plist, has_binary_info_plist,
     has_xcbuilddata_dir, install_and_launch_app_in_context, install_and_launch_on_simulator,
     invalidate_stale_xcbuilddata, live_metro_default_url, lock_build, prepare_simulator_app_bundle,
@@ -81,6 +81,7 @@ use crate::expo_targets::{
 };
 use crate::hermes::{BundleOutput, export_and_compile};
 use crate::metro::{MetroReadinessInfo, inspect_metro_readiness};
+use crate::swift_stamp::compute_xcbuilddata_stamp;
 use crate::toolchain::{DarwinSdkInfo, EnvSnapshot, ToolchainProbe};
 use crate::xtool_install::XtoolInstallContext;
 use crate::xtool_preflight::resolve_checked_build_target;
@@ -1880,8 +1881,12 @@ fn run_expo_jsi_swiftbuild(
     ensure_build_nofile_limit();
     let extra_platforms_str = extra_platforms.to_string_lossy();
     let cfg = xtool_configuration_flag(config);
-    let stamp_input = format!("{combined_path}\0{extra_platforms_str}");
-    let stamp = compute_xcbuilddata_stamp(&stamp_input, cfg, Some(target.triple()));
+    let stamp = compute_xcbuilddata_stamp(
+        &combined_path,
+        cfg,
+        Some(target.triple()),
+        Some(&extra_platforms),
+    );
     invalidate_stale_xcbuilddata(pkg_dir.path(), &stamp)?;
     let label = (output_format == OutputFormat::Human)
         .then(|| format!("swift build ExpoModulesJSI ({cfg}, {})", target.triple()));
