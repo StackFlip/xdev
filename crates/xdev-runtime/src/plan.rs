@@ -7,14 +7,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use xdev_core::autolinking::{parse_expo_autolinking, parse_rn_autolinking};
+use xdev_core::autolinking::{
+    ExpoAutolinkingManifest, RnAutolinkingManifest, parse_expo_autolinking, parse_rn_autolinking,
+};
 use xdev_core::detect::detect_project;
 use xdev_core::ecosystem::{
     DotnetIosBuildPlan, FlutterBuildPlan, KmpBuildPlan, RustIosBuildPlan, SwiftBuildPlan,
     XcodebuildCommand, inspect_dotnet_ios_plan, plan_flutter_build, plan_kmp_build,
     plan_rust_ios_build, plan_swift_build,
 };
-use xdev_core::error::XdevError;
+use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{NativeBuildCache, NativeFingerprint, compute_native_fingerprint};
 use xdev_core::model::{BuildConfiguration, HostPlatform, ProjectKind, ProjectSummary};
 use xdev_core::pbxproj::read_pbxproj;
@@ -284,18 +286,7 @@ fn populate_expo_plan(
 
     let podfile_props = read_podfile_properties(Some(&project_dir.join("ios")));
     let mut remotes = BTreeSet::new();
-    let expo_stdout = capture_checked_cmd(
-        node_bin,
-        &[
-            &al_bin.to_string_lossy(),
-            "resolve",
-            "--platform",
-            "apple",
-            "--json",
-        ],
-        project_dir,
-    )?;
-    let expo_manifest = parse_expo_autolinking(&expo_stdout)?;
+    let (expo_manifest, rn_manifest) = resolve_plan_manifests(node_bin, &al_bin, project_dir)?;
     let expo_packages: BTreeSet<String> = expo_manifest
         .modules
         .iter()
@@ -309,18 +300,6 @@ fn populate_expo_plan(
         report.expo_modules.push(planned);
     }
 
-    let rn_stdout = capture_checked_cmd(
-        node_bin,
-        &[
-            &al_bin.to_string_lossy(),
-            "react-native-config",
-            "--platform",
-            "ios",
-            "--json",
-        ],
-        project_dir,
-    )?;
-    let rn_manifest = parse_rn_autolinking(&rn_stdout)?;
     classify_rn_manifest(
         &rn_manifest,
         Some(&al_root),
@@ -331,6 +310,33 @@ fn populate_expo_plan(
     );
     report.remote_packages = deduplicate_remote_package_clauses(&remotes);
     Ok(())
+}
+
+fn resolve_plan_manifests(
+    node_bin: &Path,
+    al_bin: &Path,
+    project_dir: &Path,
+) -> Result<(ExpoAutolinkingManifest, RnAutolinkingManifest), XdevError> {
+    let al_bin = al_bin.to_string_lossy();
+    let capture = |command: &str, platform: &str| {
+        capture_checked_cmd(
+            node_bin,
+            &[&al_bin, command, "--platform", platform, "--json"],
+            project_dir,
+        )
+    };
+    std::thread::scope(|scope| {
+        let rn = scope.spawn(|| capture("react-native-config", "ios"));
+        // Keep resolve errors (including malformed JSON) ahead of React Native errors.
+        let expo = parse_expo_autolinking(&capture("resolve", "apple")?)?;
+        let rn_stdout = rn.join().map_err(|_| {
+            XdevError::new(
+                ErrorCode::IoError,
+                "react-native autolinking thread panicked",
+            )
+        })??;
+        Ok((expo, parse_rn_autolinking(&rn_stdout)?))
+    })
 }
 
 fn populate_bare_rn_plan(
@@ -372,7 +378,7 @@ fn populate_bare_rn_plan(
 }
 
 fn classify_rn_manifest(
-    manifest: &xdev_core::autolinking::RnAutolinkingManifest,
+    manifest: &RnAutolinkingManifest,
     al_root: Option<&Path>,
     skip_packages: &BTreeSet<String>,
     podfile_props: &BTreeMap<String, String>,
@@ -401,6 +407,30 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_runs_both_commands_and_prefers_resolve_errors() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("autolink.sh");
+        fs::write(
+            &script,
+            r#"case "$1" in
+            resolve) cat resolve.json ;;
+            react-native-config) touch rn-started; echo rn-failed >&2; exit 1 ;;
+        esac"#,
+        )
+        .unwrap();
+        let run = || resolve_plan_manifests(Path::new("/bin/sh"), &script, dir.path()).unwrap_err();
+        assert!(run().message().contains("resolve.json"));
+        assert!(dir.path().join("rn-started").is_file());
+        fs::remove_file(dir.path().join("rn-started")).unwrap();
+        fs::write(dir.path().join("resolve.json"), "invalid").unwrap();
+        assert_eq!(run().code(), ErrorCode::InvalidManifest);
+        assert!(dir.path().join("rn-started").is_file());
+        fs::write(dir.path().join("resolve.json"), r#"{"modules":[]}"#).unwrap();
+        assert!(run().message().contains("rn-failed"));
+    }
 
     #[test]
     fn plans_hermetic_nitro_ui_project_read_only() {
@@ -547,11 +577,7 @@ mod tests {
         );
     }
 
-    fn make_rn_dep_map(
-        proj: &Path,
-        media_dir: &Path,
-        rn_dir: &Path,
-    ) -> xdev_core::autolinking::RnAutolinkingManifest {
+    fn make_rn_dep_map(proj: &Path, media_dir: &Path, rn_dir: &Path) -> RnAutolinkingManifest {
         fs::create_dir_all(media_dir.join("ios")).unwrap();
         fs::create_dir_all(rn_dir).unwrap();
         fs::write(
@@ -596,7 +622,7 @@ mod tests {
                 },
             );
         }
-        xdev_core::autolinking::RnAutolinkingManifest { dependencies: deps }
+        RnAutolinkingManifest { dependencies: deps }
     }
 
     #[test]
