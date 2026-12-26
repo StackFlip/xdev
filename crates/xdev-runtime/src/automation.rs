@@ -37,6 +37,9 @@ use crate::usbmux::{list_usb_devices, retry_interrupted};
 const RPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
 const RPC_CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const METRO_HTTP_TIMEOUT: Duration = Duration::from_millis(250);
+/// How often an idle `RPC` server checks whether its `Metro` child has exited.
+#[cfg(unix)]
+const METRO_REAP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Serialized status snapshot for [`MetroControlState`] exposed to `xtoolbox` `GPUI`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -910,7 +913,9 @@ fn accept_rpc_loop(
             Ok(peer) => peer,
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => continue,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50));
+                // Wake up now and then to reap a Metro that exits while no client connects.
+                wait_for_rpc_client(listener, METRO_REAP_INTERVAL)
+                    .map_err(|err| XdevError::io(socket_path, &err))?;
                 continue;
             }
             Err(err) => return Err(XdevError::io(socket_path, &err)),
@@ -933,6 +938,21 @@ fn accept_rpc_loop(
         requests_served,
         shutdown_requested,
     })
+}
+
+/// Waits until a client connects to `listener`, `timeout` passes, or a signal arrives.
+#[cfg(unix)]
+fn wait_for_rpc_client(
+    listener: &std::os::unix::net::UnixListener,
+    timeout: Duration,
+) -> std::io::Result<()> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    let timeout = Timespec::try_from(timeout)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    match poll(&mut [PollFd::new(listener, PollFlags::IN)], Some(&timeout)) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 // Each RPC uses a fresh connection. Bound the entire frame, including fragmented
@@ -1431,6 +1451,87 @@ mod tests {
             handle_rpc_client(&mut state, &mut server, &path).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn waiting_rpc_client_ends_the_wait_before_the_timeout() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rpc.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        wait_for_rpc_client(&listener, Duration::ZERO).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let _client = UnixStream::connect(&path).unwrap();
+        let timeout = Duration::from_secs(60);
+        let started = std::time::Instant::now();
+        wait_for_rpc_client(&listener, timeout).unwrap();
+        assert!(started.elapsed() < timeout);
+        listener.accept().unwrap();
+    }
+
+    #[test]
+    fn idle_rpc_server_reaps_a_dead_metro_and_reports_it_stopped() {
+        use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+        use std::os::unix::net::UnixListener;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("rpc.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let plan = crate::metro::DevServerPlan {
+            program: PathBuf::from("/bin/sleep"),
+            args: vec!["600".to_owned()],
+            cwd: dir.path().to_owned(),
+            env_overrides: std::collections::BTreeMap::new(),
+            advertise_host: "localhost".to_owned(),
+            port: DEFAULT_METRO_PORT,
+        };
+        let mut state = XdevRpcState::new(
+            dir.path().to_owned(),
+            HostPlatform::Linux,
+            EnvSnapshot::default(),
+            RemoteCacheEnv::default(),
+        );
+        state.metro.child = Some(ManagedDevServer::spawn_background(&plan, true).unwrap());
+        state.metro.running = true;
+        let raw_pid = state.metro.snapshot().pid.unwrap();
+        let pid = Pid::from_raw(i32::try_from(raw_pid).unwrap()).unwrap();
+
+        let socket = path.clone();
+        let server =
+            std::thread::spawn(move || accept_rpc_loop(&mut state, &listener, &socket, Some(2)));
+        let status = || {
+            let request = XdevRpcRequest {
+                id: serde_json::json!(1),
+                method: "metro.status".to_owned(),
+                params: serde_json::json!({}),
+                protocol: None,
+            };
+            send_xdev_rpc_request(&path, &request)
+                .unwrap()
+                .result
+                .unwrap()
+        };
+        assert_eq!(status()["pid"], raw_pid);
+
+        // A zombie still accepts signals, so this ends only once the idle server has reaped it.
+        kill_process(pid, Signal::KILL).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while test_kill_process(pid).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Metro is still a zombie"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let stopped = status();
+        assert_eq!(stopped["running"], false);
+        assert_eq!(stopped["pid"], serde_json::Value::Null);
+        assert_eq!(server.join().unwrap().unwrap().requests_served, 2);
     }
 
     #[test]
