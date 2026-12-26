@@ -4,6 +4,9 @@
 //! it was compiled for, and any other VM stops the app at launch with "Wrong bytecode version", so
 //! a compiler is used only when its version is known to equal that of the embedded VM.
 
+mod cache;
+
+use cache::Cache;
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -15,6 +18,15 @@ use xdev_core::release::sha256_file_streaming;
 
 use crate::artifacts::resolve_hermes_version;
 use crate::build_common::{emit_build_phase, require_bundle, resolve_node_package_root};
+
+const COMPILER_ARGS: [&str; 6] = [
+    "-emit-binary",
+    "-O",
+    "-w",
+    "-max-diagnostic-width=80",
+    "-output-source-map",
+    "-out",
+];
 
 /// First bytes of every Hermes bytecode file.
 const BYTECODE_MAGIC: [u8; 8] = 0x1F19_03C1_03BC_1FC6_u64.to_le_bytes();
@@ -86,11 +98,21 @@ impl HermesCompiler {
     /// Returns the reason when the bundle still holds the JavaScript, or when it was compiled but
     /// has no source map.
     pub fn compile_in_place(&self, bundle: &Path, source_map: &Path) -> Result<(), String> {
+        let cache = Cache::new(self, bundle, source_map);
+        if let Some(result) = cache.as_ref().and_then(Cache::restore) {
+            if result.is_err() {
+                drop(fs::remove_file(source_map));
+            }
+            return result;
+        }
         let compiled = bundle.with_extension("hbc-partial");
         let compiled_map = bundle.with_extension("hbc-partial.map");
         let result = self
             .compile(bundle, &compiled)
-            .and_then(|()| self.compose(&compiled_map, source_map));
+            .and_then(|()| self.compose(&compiled_map, source_map, cache.is_some()));
+        if let (Some(cache), Ok(trace)) = (cache, &result) {
+            let _stored = cache.store(trace);
+        }
         for leftover in [&compiled, &compiled_map] {
             drop(fs::remove_file(leftover));
         }
@@ -98,15 +120,12 @@ impl HermesCompiler {
             // Metro's map alone does not fit the bytecode.
             drop(fs::remove_file(source_map));
         }
-        result
+        result.map(|_| ())
     }
 
     fn compile(&self, bundle: &Path, output: &Path) -> Result<(), String> {
         let mut command = Command::new(&self.path);
-        command
-            .args(["-emit-binary", "-O", "-w", "-max-diagnostic-width=80"])
-            .args(["-output-source-map", "-out"])
-            .args([output, bundle]);
+        command.args(COMPILER_ARGS).args([output, bundle]);
         run_quietly(&mut command, "hermesc")?;
         if !is_bytecode(output) {
             return Err("hermesc wrote no bytecode".to_owned());
@@ -114,29 +133,40 @@ impl HermesCompiler {
         fs::rename(output, bundle).map_err(|err| err.to_string())
     }
 
-    fn compose(&self, compiled_map: &Path, source_map: &Path) -> Result<(), String> {
+    fn compose(
+        &self,
+        compiled_map: &Path,
+        source_map: &Path,
+        record: bool,
+    ) -> Result<Vec<u8>, String> {
         let composed = compiled_map.with_extension("map-partial");
         let mut command = Command::new(&self.node_bin);
+        if record {
+            Cache::record_modules(&mut command);
+        }
         command
             .args([self.compose_script.as_path(), source_map, compiled_map])
             .arg("-o")
             .arg(&composed);
-        let result = run_quietly(&mut command, "compose-source-maps")
-            .and_then(|()| fs::rename(&composed, source_map).map_err(|err| err.to_string()));
+        let result = run_quietly(&mut command, "compose-source-maps").and_then(|trace| {
+            fs::rename(&composed, source_map)
+                .map(|()| trace)
+                .map_err(|err| err.to_string())
+        });
         drop(fs::remove_file(&composed));
         result.map_err(|reason| format!("JavaScript errors cannot be read back: {reason}"))
     }
 }
 
 /// Runs a tool and repeats only its first message, when it fails.
-fn run_quietly(command: &mut Command, name: &str) -> Result<(), String> {
+fn run_quietly(command: &mut Command, name: &str) -> Result<Vec<u8>, String> {
     let output = command
         .env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .stdin(Stdio::null())
         .output()
         .map_err(|err| format!("{name} did not start: {err}"))?;
     if output.status.success() {
-        return Ok(());
+        return Ok(output.stdout);
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail: String = stderr
@@ -364,6 +394,207 @@ mod tests {
         run(COMPILES, COMPOSES).unwrap();
         assert!(is_bytecode(&bundle));
         assert_eq!(fs::read_to_string(&map).unwrap(), "metro\ncompiled\n");
+    }
+
+    // Leave size, mode and mtime unchanged so only ctime identifies an in-place edit.
+    fn edit_tool(path: &Path, replace: bool) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let old = path.metadata().unwrap();
+        let mut bytes = fs::read(path).unwrap();
+        let end = bytes.last_mut().unwrap();
+        *end = if *end == b'\n' { b' ' } else { b'\n' };
+        let dest = if replace {
+            path.with_extension("new")
+        } else {
+            path.to_owned()
+        };
+        fs::write(&dest, bytes).unwrap();
+        if replace {
+            fs::set_permissions(&dest, old.permissions()).unwrap();
+            fs::rename(dest, path).unwrap();
+        }
+        File::open(path)
+            .unwrap()
+            .set_modified(old.modified().unwrap())
+            .unwrap();
+        let new = path.metadata().unwrap();
+        assert_eq!(new.len(), old.len());
+        assert_eq!(new.mode(), old.mode());
+        assert_eq!(new.modified().unwrap(), old.modified().unwrap());
+        assert_eq!(new.ino() != old.ino(), replace);
+    }
+
+    #[test]
+    fn reuses_only_intact_pairs_for_identical_inputs() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let compiler = HermesCompiler {
+            path: root.join("hermesc"),
+            node_bin: root.join("node"),
+            compose_script: root.join("compose.js"),
+        };
+        let bundle = root.join(BUNDLE_NAME);
+        let map = root.join(SOURCE_MAP_NAME);
+        let slot = root.join("hermes.cache");
+        let compile = format!("echo c >> \"$0.calls\"\n{COMPILES}");
+        let compose = r#"
+            if [ "$1" = --input-type=module ]; then cat "$0.trace"; exit; fi
+            shift 2
+            echo m >> "$0.calls"
+            cat "$2" "$3" > "$5"
+            cat "$0.trace"
+        "#;
+        write_compiler(&compiler.path, &compile);
+        write_compiler(&compiler.node_bin, compose);
+        fs::write(&compiler.compose_script, "compose").unwrap();
+        fs::write(root.join("node.trace"), "dependencies").unwrap();
+        let run = |js: &str, metro: &str, calls: usize| {
+            fs::write(&bundle, js).unwrap();
+            fs::write(&map, metro).unwrap();
+            compiler.compile_in_place(&bundle, &map).unwrap();
+            for path in ["hermesc.calls", "node.calls"] {
+                let log = fs::read_to_string(root.join(path)).unwrap();
+                assert_eq!(log.lines().count(), calls, "{path}");
+            }
+            assert!(is_bytecode(&bundle));
+            assert_eq!(
+                fs::read_to_string(&map).unwrap(),
+                format!("{metro}compiled\n")
+            );
+        };
+        run("js", "map", 1);
+        assert_eq!(slot.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        run("js", "map", 1);
+        run("JS", "map", 2);
+        run("JS", "MAP", 3);
+        edit_tool(&compiler.path, false);
+        run("JS", "MAP", 4);
+        fs::write(root.join("node.trace"), "changed").unwrap();
+        run("JS", "MAP", 5);
+        fs::write(&compiler.compose_script, "changed").unwrap();
+        run("JS", "MAP", 6);
+        edit_tool(&compiler.node_bin, false);
+        run("JS", "MAP", 7);
+        let mut bytes = fs::read(&slot).unwrap();
+        let offset = bytes.len() - 33;
+        bytes[offset] ^= 1;
+        fs::write(&slot, &bytes).unwrap();
+        run("JS", "MAP", 8);
+        fs::write(&slot, &bytes[..40]).unwrap();
+        run("JS", "MAP", 9);
+        fs::remove_file(&slot).unwrap();
+        run("JS", "MAP", 10);
+        run("JS", "MAP", 10);
+        edit_tool(&compiler.path, true);
+        run("JS", "MAP", 11);
+        edit_tool(&compiler.node_bin, true);
+        run("JS", "MAP", 12);
+    }
+
+    #[test]
+    fn failed_composition_and_unsafe_cache_slots_leave_no_entry() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let compiler = HermesCompiler {
+            path: root.join("hermesc"),
+            node_bin: root.join("node"),
+            compose_script: root.join("compose.js"),
+        };
+        let bundle = root.join(BUNDLE_NAME);
+        let map = root.join(SOURCE_MAP_NAME);
+        let slot = root.join("hermes.cache");
+        let run = || {
+            fs::write(&bundle, "js").unwrap();
+            fs::write(&map, "metro").unwrap();
+            compiler.compile_in_place(&bundle, &map)
+        };
+        write_compiler(&compiler.path, COMPILES);
+        fs::write(&compiler.compose_script, "compose").unwrap();
+        write_compiler(&compiler.node_bin, "echo trace; echo failed >&2; exit 1");
+        assert!(
+            run()
+                .unwrap_err()
+                .contains("JavaScript errors cannot be read back")
+        );
+        assert!(is_bytecode(&bundle));
+        assert!(!map.exists());
+        assert!(!slot.exists());
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("untouched");
+        std::os::unix::fs::symlink(&target, &slot).unwrap();
+        write_compiler(&compiler.node_bin, COMPOSES);
+        run().unwrap();
+        assert!(slot.is_symlink());
+        assert!(!target.exists());
+        fs::remove_file(&slot).unwrap();
+        fs::create_dir(&slot).unwrap();
+        write_compiler(
+            &compiler.node_bin,
+            &format!("shift 2\n{COMPOSES}\necho trace"),
+        );
+        run().unwrap();
+        assert!(slot.is_dir());
+        assert_eq!(fs::read(&map).unwrap(), b"metrocompiled\n");
+    }
+
+    #[test]
+    fn node_rechecks_transitive_modules_and_retargeted_links() {
+        use std::os::unix::fs::symlink;
+
+        let available = Command::new("node")
+            .args([
+                "-e",
+                "process.exit(require('module').registerHooks ? 0 : 1)",
+            ])
+            .status();
+        if !available.is_ok_and(|status| status.success()) {
+            return;
+        }
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let compiler = HermesCompiler {
+            path: root.join("hermesc"),
+            node_bin: root.join("node"),
+            compose_script: root.join("compose.cjs"),
+        };
+        write_compiler(
+            &compiler.path,
+            &format!("echo c >> \"$0.calls\"\n{COMPILES}"),
+        );
+        write_compiler(&compiler.node_bin, "unset NODE_OPTIONS; exec node \"$@\"");
+        fs::write(
+            &compiler.compose_script,
+            "require('fs').writeFileSync(process.argv[5], require('./helper.cjs')())",
+        )
+        .unwrap();
+        fs::write(
+            root.join("helper.cjs"),
+            "module.exports = () => require('./link.cjs')",
+        )
+        .unwrap();
+        let link = root.join("link.cjs");
+        symlink("one.cjs", &link).unwrap();
+        let bundle = root.join(BUNDLE_NAME);
+        let map = root.join(SOURCE_MAP_NAME);
+        let run = |expected: &str, count: usize| {
+            fs::write(&bundle, "js").unwrap();
+            fs::write(&map, "metro").unwrap();
+            compiler.compile_in_place(&bundle, &map).unwrap();
+            assert_eq!(fs::read_to_string(&map).unwrap(), expected);
+            let calls = fs::read_to_string(root.join("hermesc.calls")).unwrap();
+            assert_eq!(calls.lines().count(), count);
+        };
+        fs::write(root.join("one.cjs"), "module.exports = 'one'").unwrap();
+        run("one", 1);
+        run("one", 1);
+        fs::write(root.join("one.cjs"), "module.exports = 'two'").unwrap();
+        run("two", 2);
+        fs::write(root.join("other.cjs"), "module.exports = 'three'").unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink("other.cjs", link).unwrap();
+        run("three", 3);
+        run("three", 3);
     }
 
     #[test]
