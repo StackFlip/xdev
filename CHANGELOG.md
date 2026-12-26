@@ -27,7 +27,7 @@ Upgrade everything together with `xtoolbox update`. Preview 4 of [xsim](https://
 
 - USB device builds now verify Apple sign-in before compiling instead of failing after the build finishes; pass `--skip-preflight` to skip the check.
 - When an install fails, `xdev` keeps the finished build in cache, prints a concise reason, and suggests how to fix it.
-- Metro now falls back to its built-in file watcher when Watchman is unhealthy or Linux allows too few file watches.
+- On Linux, Metro now excludes `xdev` build directories from crawling and watching and skips `node_modules` directory watches to avoid `ENOSPC` watcher limits, while only bypassing Watchman when Watchman itself is unhealthy.
 - Large React Native release apps built on Linux are roughly half their previous size after stripping debug symbols and removing build-only framework files.
 
 ### Fixed
