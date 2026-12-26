@@ -727,7 +727,10 @@ fn stage_imageset_svg(
     }
     if staged.is_empty() {
         let fallback_name = format!("{stem}.png");
-        res_root.write_if_changed(Path::new(&fallback_name), FALLBACK_TRANSPARENT_1X1_PNG)?;
+        res_root.write_regenerable_if_changed(
+            Path::new(&fallback_name),
+            FALLBACK_TRANSPARENT_1X1_PNG,
+        )?;
         staged.push(format!("Resources/{fallback_name}"));
     }
     Ok(staged)
@@ -748,7 +751,7 @@ fn stage_imageset_bitmaps(
         let png_src = imageset_dir.join(format!("image{suffix}.png"));
         if fs::symlink_metadata(&png_src).is_ok_and(|meta| meta.is_file()) {
             let bytes = fs::read(&png_src).map_err(|err| XdevError::io(&png_src, &err))?;
-            res_root.write_if_changed(Path::new(&dst_name), &bytes)?;
+            res_root.write_regenerable_if_changed(Path::new(&dst_name), &bytes)?;
             staged.push(format!("Resources/{dst_name}"));
             continue;
         }
@@ -1538,7 +1541,7 @@ fn copy_nitro_swift_sources(
         };
         let bytes = fs::read(&src).map_err(|err| XdevError::io(&src, &err))?;
         let dst = build_root.path().join("Sources").join(app_name).join(name);
-        build_root.write_if_changed(&dst, &bytes)?;
+        build_root.write_regenerable_if_changed(&dst, &bytes)?;
     }
     Ok(())
 }
@@ -1654,7 +1657,7 @@ fn stage_nitro_app_delegate(
         .join("Sources")
         .join(app_name)
         .join("AppDelegate.swift");
-    build_root.write_if_changed(&dst, bytes)?;
+    build_root.write_regenerable_if_changed(&dst, bytes)?;
     Ok(())
 }
 

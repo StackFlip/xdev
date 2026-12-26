@@ -398,7 +398,7 @@ fn compile_and_copy_catalogs(
     let car_src = compile_dir.join("Assets.car");
     if car_src.is_file() {
         let bytes = fs::read(&car_src).map_err(|e| XdevError::io(&car_src, &e))?;
-        app_root.write_if_changed(&res_dir.join("Assets.car"), &bytes)?;
+        app_root.write_regenerable_if_changed(&res_dir.join("Assets.car"), &bytes)?;
     }
     if let Some(icon) = app_icon {
         for suffix in ["60x60@2x.png", "76x76@2x~ipad.png"] {
@@ -406,7 +406,7 @@ fn compile_and_copy_catalogs(
             let loose_src = compile_dir.join(&file_name);
             if loose_src.is_file() {
                 let bytes = fs::read(&loose_src).map_err(|e| XdevError::io(&loose_src, &e))?;
-                app_root.write_if_changed(&res_dir.join(&file_name), &bytes)?;
+                app_root.write_regenerable_if_changed(&res_dir.join(&file_name), &bytes)?;
             }
         }
     }
@@ -541,7 +541,7 @@ fn stage_core_bundle_files(
         crate::build_common::require_bundle(req.js_bundle_path)?;
         let js_bytes =
             fs::read(req.js_bundle_path).map_err(|err| XdevError::io(req.js_bundle_path, &err))?;
-        app_root.write_if_changed(&bundle_dst, &js_bytes)?;
+        app_root.write_regenerable_if_changed(&bundle_dst, &js_bytes)?;
         let exported_assets = req.bundle_assets_dir.join("assets");
         if exported_assets.is_dir() {
             copy_tree_into_safe_root(app_root, &exported_assets, &assets_dst)?;
@@ -549,12 +549,12 @@ fn stage_core_bundle_files(
     }
     let ip_txt = res_dir.join("ip.txt");
     if let Some(host) = req.packager_host {
-        app_root.write_if_changed(&ip_txt, format!("{host}\n").as_bytes())?;
+        app_root.write_regenerable_if_changed(&ip_txt, format!("{host}\n").as_bytes())?;
     }
     let expo_plist = req.app_ios_src.join("Supporting/Expo.plist");
     if expo_plist.is_file() {
         let bytes = fs::read(&expo_plist).map_err(|err| XdevError::io(&expo_plist, &err))?;
-        app_root.write_if_changed(&res_dir.join("Expo.plist"), &bytes)?;
+        app_root.write_regenerable_if_changed(&res_dir.join("Expo.plist"), &bytes)?;
     }
     Ok(())
 }
@@ -644,7 +644,7 @@ pub(crate) fn stage_one_pbxproj_resource(
         return Ok(false);
     }
     let bytes = fs::read(&src_canon).map_err(|err| XdevError::io(&src_canon, &err))?;
-    app_root.write_if_changed(&res_dir.join(file_name), &bytes)?;
+    app_root.write_regenerable_if_changed(&res_dir.join(file_name), &bytes)?;
     Ok(true)
 }
 
@@ -793,7 +793,7 @@ fn stage_ui_app_fonts(
                 continue;
             }
             let bytes = fs::read(&candidate).map_err(|err| XdevError::io(&candidate, &err))?;
-            app_root.write_if_changed(&res_dir.join(file_name), &bytes)?;
+            app_root.write_regenerable_if_changed(&res_dir.join(file_name), &bytes)?;
         }
     }
     Ok(())
@@ -814,9 +814,9 @@ fn stage_ex_constants_bundle(
             format!("failed serializing expo public config: {err}"),
         )
     })?;
-    app_root.write_if_changed(&bundle_dir.join("app.config"), &json)?;
+    app_root.write_regenerable_if_changed(&bundle_dir.join("app.config"), &json)?;
     let info = build_bundle_info_plist("org.expo.EXConstants", "EXConstants", "BNDL", None, None)?;
-    app_root.write_if_changed(&bundle_dir.join("Info.plist"), &info)?;
+    app_root.write_regenerable_if_changed(&bundle_dir.join("Info.plist"), &info)?;
     Ok(())
 }
 
@@ -866,7 +866,7 @@ fn stage_ex_updates_bundle(
         ));
     }
     let info = build_bundle_info_plist("org.expo.EXUpdates", "EXUpdates", "BNDL", None, None)?;
-    app_root.write_if_changed(&bundle_dir.join("Info.plist"), &info)?;
+    app_root.write_regenerable_if_changed(&bundle_dir.join("Info.plist"), &info)?;
     Ok(())
 }
 
@@ -902,7 +902,7 @@ fn stage_rnsvg_filters_bundle(
     for path in &selected {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             let bytes = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
-            app_root.write_if_changed(&bundle_dir.join(name), &bytes)?;
+            app_root.write_regenerable_if_changed(&bundle_dir.join(name), &bytes)?;
         }
     }
     if !selected.is_empty() {
@@ -913,7 +913,7 @@ fn stage_rnsvg_filters_bundle(
             None,
             None,
         )?;
-        app_root.write_if_changed(&bundle_dir.join("Info.plist"), &info)?;
+        app_root.write_regenerable_if_changed(&bundle_dir.join("Info.plist"), &info)?;
     }
     Ok(())
 }
@@ -965,7 +965,7 @@ fn copy_tree_into_safe_root(
     for file in walk_files_under(src_dir)? {
         let rel = file.strip_prefix(src_dir).unwrap_or(&file);
         let bytes = fs::read(&file).map_err(|err| XdevError::io(&file, &err))?;
-        app_root.write_if_changed(&dest_dir.join(rel), &bytes)?;
+        app_root.write_regenerable_if_changed(&dest_dir.join(rel), &bytes)?;
     }
     Ok(())
 }

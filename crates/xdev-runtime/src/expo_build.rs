@@ -2352,10 +2352,10 @@ fn copy_expo_jsi_sources(
                     let raw =
                         fs::read_to_string(&path).map_err(|err| XdevError::io(&path, &err))?;
                     let transformed = transform_expo_jsi_java_script_error(&raw)?;
-                    safe_root.write_if_changed(&out_path, transformed.as_bytes())?;
+                    safe_root.write_regenerable_if_changed(&out_path, transformed.as_bytes())?;
                 } else {
                     let raw = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-                    safe_root.write_if_changed(&out_path, &raw)?;
+                    safe_root.write_regenerable_if_changed(&out_path, &raw)?;
                 }
             }
         }
@@ -2686,7 +2686,7 @@ fn copy_app_swift_sources(
             .is_some_and(|e| e.eq_ignore_ascii_case("swift"))
         {
             let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-            app_root.write_if_changed(&target_dir.join(entry.file_name()), &bytes)?;
+            app_root.write_regenerable_if_changed(&target_dir.join(entry.file_name()), &bytes)?;
         }
     }
     copy_root_swift_if_needed(app_root, &project_ios, app_ios_src, &target_dir)?;
@@ -3381,6 +3381,34 @@ exports.findModulesAsync = async ({ appRoot }) => ({
             skip_preflight: false,
             output_format: OutputFormat::Json,
         }
+    }
+
+    #[test]
+    fn expo_jsi_framework_is_synced_because_later_builds_only_check_that_it_exists() {
+        let dir = TempDir::new().unwrap();
+        let pkg_dir = SafeOutputRoot::open_or_create(&dir.path().join("pkg")).unwrap();
+        let products = dir.path().join("products");
+        let public = pkg_dir
+            .path()
+            .join("Sources/ExpoModulesJSI-Cxx/include/Public");
+        let swiftmodule = products.join("ExpoModulesJSI.swiftmodule");
+        fs::create_dir_all(&public).unwrap();
+        fs::create_dir_all(&swiftmodule).unwrap();
+        fs::write(products.join("libExpoModulesJSI.dylib"), "dylib").unwrap();
+        fs::write(public.join("NativeState.h"), "#pragma once\n").unwrap();
+        fs::write(swiftmodule.join("arm64.swiftdoc"), "doc").unwrap();
+
+        let before = xdev_core::overlay::staged_files_synced();
+        package_expo_jsi_xcframework(
+            &pkg_dir,
+            &products,
+            "Debug-iphoneos",
+            &dir.path().join("ExpoModulesJSI.xcframework"),
+            LinuxBuildTarget::DeviceArm64,
+        )
+        .unwrap();
+        // The dylib, header, Swift module, module map and both property lists.
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before + 6);
     }
 
     #[cfg(unix)]

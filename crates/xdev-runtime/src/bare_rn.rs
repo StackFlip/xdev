@@ -1228,17 +1228,20 @@ fn copy_app_sources_and_objc_helper(
             Some("swift") => {
                 swift_count += 1;
                 let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-                app_root.write_if_changed(&swift_dir.join(entry.file_name()), &bytes)?;
+                app_root
+                    .write_regenerable_if_changed(&swift_dir.join(entry.file_name()), &bytes)?;
             }
             Some("m" | "mm" | "c" | "cpp" | "cc") => {
                 objc_count += 1;
                 let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-                app_root
-                    .write_if_changed(&objc_dir.join("native").join(entry.file_name()), &bytes)?;
+                app_root.write_regenerable_if_changed(
+                    &objc_dir.join("native").join(entry.file_name()),
+                    &bytes,
+                )?;
             }
             Some("h" | "hpp") => {
                 let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-                app_root.write_if_changed(&objc_inc.join(entry.file_name()), &bytes)?;
+                app_root.write_regenerable_if_changed(&objc_inc.join(entry.file_name()), &bytes)?;
             }
             _ => {}
         }
@@ -1265,7 +1268,7 @@ fn emit_app_objc_helper_target(
 ) -> Result<(), XdevError> {
     let (app_root, header_bridge) = (ctx.app_root, ctx.header_bridge);
     let mod_name = objc_name.replace('-', "_");
-    app_root.write_if_changed(
+    app_root.write_regenerable_if_changed(
         &objc_inc.join("module.modulemap"),
         format!("module {mod_name} {{\n  umbrella \".\"\n  export *\n}}\n").as_bytes(),
     )?;
@@ -1300,7 +1303,7 @@ fn emit_app_objc_helper_target(
     ));
     merged.app_dependencies.push(objc_name.to_owned());
     if swift_count == 0 {
-        app_root.write_if_changed(
+        app_root.write_regenerable_if_changed(
             &swift_dir.join("EntryStub.swift"),
             format!("@_exported import {mod_name}\n").as_bytes(),
         )?;
@@ -1432,12 +1435,12 @@ fn stage_bare_rn_bundle_files(
         .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
     {
         let bytes = fs::read(&privacy).map_err(|err| XdevError::io(&privacy, &err))?;
-        app_root.write_if_changed(&res_dir.join("PrivacyInfo.xcprivacy"), &bytes)?;
+        app_root.write_regenerable_if_changed(&res_dir.join("PrivacyInfo.xcprivacy"), &bytes)?;
     }
     if embed_js {
         require_bundle(js_bundle)?;
         let bytes = fs::read(js_bundle).map_err(|err| XdevError::io(js_bundle, &err))?;
-        app_root.write_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
+        app_root.write_regenerable_if_changed(&res_dir.join("main.jsbundle"), &bytes)?;
         let nested_assets = assets_dir.join("assets");
         if nested_assets.is_dir() {
             let mut unused = Vec::new();
@@ -1450,7 +1453,10 @@ fn stage_bare_rn_bundle_files(
         }
     }
     if let Some(host) = packager_host {
-        app_root.write_if_changed(&res_dir.join("ip.txt"), format!("{host}\n").as_bytes())?;
+        app_root.write_regenerable_if_changed(
+            &res_dir.join("ip.txt"),
+            format!("{host}\n").as_bytes(),
+        )?;
     }
     Ok(())
 }
@@ -1476,7 +1482,7 @@ fn copy_bare_assets_tree(
             }
             let rel = path.strip_prefix(src_root).unwrap_or(&path);
             let bytes = fs::read(&path).map_err(|err| XdevError::io(&path, &err))?;
-            app_root.write_if_changed(&dst_root.join(rel), &bytes)?;
+            app_root.write_regenerable_if_changed(&dst_root.join(rel), &bytes)?;
             staged.push(format!(
                 "Resources/assets/{}",
                 rel.to_string_lossy().replace('\\', "/")

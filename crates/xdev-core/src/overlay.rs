@@ -3,6 +3,7 @@
 //! Enforces strict canonical containment inside `.xdev/build/` so generated files and header
 //! symlinks can never follow a symlink into `node_modules/` or user source files.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -214,6 +215,27 @@ impl Drop for StagingDir {
     }
 }
 
+thread_local! {
+    static STAGED_FILES_SYNCED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Counts the staged files the current thread has forced to stable storage.
+///
+/// Tests compare it around a writer to prove which side of the durability boundary it is on.
+#[must_use]
+pub fn staged_files_synced() -> u64 {
+    STAGED_FILES_SYNCED.get()
+}
+
+/// Whether a staged file must survive a power loss once it is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Durability {
+    /// Synced before the rename: something later trusts the file without comparing its bytes.
+    Synced,
+    /// Not synced: the next build compares the bytes and rewrites whatever a crash damaged.
+    Regenerable,
+}
+
 /// Exclusive sibling file removed on any failure before publication.
 #[derive(Debug)]
 pub struct StagedFile {
@@ -286,10 +308,22 @@ impl StagedFile {
     ///
     /// Returns an error if creating, writing, syncing or publishing the file fails.
     pub fn write_with_mode(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), XdevError> {
+        Self::write_staged(dest, bytes, mode, Durability::Synced)
+    }
+
+    fn write_staged(
+        dest: &Path,
+        bytes: &[u8],
+        mode: u32,
+        durability: Durability,
+    ) -> Result<(), XdevError> {
         let (stage, mut file) = Self::create_with_mode(dest, mode)?;
         file.write_all(bytes)
-            .and_then(|()| file.sync_all())
             .map_err(|err| XdevError::io(dest, &err))?;
+        if durability == Durability::Synced {
+            file.sync_all().map_err(|err| XdevError::io(dest, &err))?;
+            STAGED_FILES_SYNCED.set(STAGED_FILES_SYNCED.get().saturating_add(1));
+        }
         stage.publish(dest)
     }
 
@@ -474,6 +508,8 @@ impl SafeOutputRoot {
 
     /// Writes `bytes` to `target` only if changed, guaranteeing `target` never escapes the root.
     ///
+    /// A new file is synced before it is published, so it survives a power loss.
+    ///
     /// Ensures staged build outputs carry world-readable `0o644` permissions on Unix while
     /// preserving any existing execute bits on cached files.
     ///
@@ -481,6 +517,33 @@ impl SafeOutputRoot {
     ///
     /// Returns [`XdevError`] if containment fails or filesystem I/O fails.
     pub fn write_if_changed(&self, target: &Path, bytes: &[u8]) -> Result<PathBuf, XdevError> {
+        self.write_changed(target, bytes, Durability::Synced)
+    }
+
+    /// Like [`Self::write_if_changed`], but does not sync: a power loss can leave `target` empty,
+    /// truncated or missing. Readers still never see a partial file while the system is up.
+    ///
+    /// Only for build inputs that every build derives again and passes through this method before
+    /// anything reads them, so the byte comparison repairs the damage. Files that a stamp, an
+    /// existence check or a later read of the old contents trusts need [`Self::write_if_changed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] if containment fails or filesystem I/O fails.
+    pub fn write_regenerable_if_changed(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+    ) -> Result<PathBuf, XdevError> {
+        self.write_changed(target, bytes, Durability::Regenerable)
+    }
+
+    fn write_changed(
+        &self,
+        target: &Path,
+        bytes: &[u8],
+        durability: Durability,
+    ) -> Result<PathBuf, XdevError> {
         let dest = self.checked_slot(target)?;
         if let Ok(meta) = fs::symlink_metadata(&dest)
             && meta.is_file()
@@ -491,7 +554,7 @@ impl SafeOutputRoot {
             ensure_readable_output_mode(&dest, &meta)?;
             return Ok(dest);
         }
-        StagedFile::write_with_mode(&dest, bytes, 0o644)?;
+        StagedFile::write_staged(&dest, bytes, 0o644, durability)?;
         Ok(dest)
     }
 
@@ -650,7 +713,7 @@ fn write_app_delegate_modulemap(
     let map_text = format!(
         "module React_RCTAppDelegate {{\n  umbrella header {quoted_umbrella}\n  export *\n}}\n"
     );
-    output_root.write_if_changed(modulemap_dest, map_text.as_bytes())?;
+    output_root.write_regenerable_if_changed(modulemap_dest, map_text.as_bytes())?;
     Ok(())
 }
 
@@ -663,7 +726,7 @@ fn prepare_legacy_vfs_bridge(
 ) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
     let raw = fs::read_to_string(vfs_template).map_err(|err| XdevError::io(vfs_template, &err))?;
     let expanded = raw.replace("${ROOT_PATH}", &react_xcframework.to_string_lossy());
-    output_root.write_if_changed(vfs_dest, expanded.as_bytes())?;
+    output_root.write_regenerable_if_changed(vfs_dest, expanded.as_bytes())?;
     write_app_delegate_modulemap(output_root, react_xcframework, modulemap_dest)?;
     Ok((
         ReactHeaderLayout::LegacyVfsTemplate,
@@ -691,11 +754,11 @@ fn prepare_rn_headers_bridge(
     modulemap_dest: &Path,
 ) -> Result<(ReactHeaderLayout, PathBuf), XdevError> {
     let rn_map = rn_headers.join("module.modulemap");
-    output_root.write_if_changed(vfs_dest, b"{ 'version': 0, 'roots': [] }\n")?;
+    output_root.write_regenerable_if_changed(vfs_dest, b"{ 'version': 0, 'roots': [] }\n")?;
     let quoted_map = serde_json::to_string(&rn_map.to_string_lossy())
         .unwrap_or_else(|_| format!("\"{}\"", rn_map.display()));
     let bridge_map = format!("extern module React_RCTAppDelegate {quoted_map}\n");
-    output_root.write_if_changed(modulemap_dest, bridge_map.as_bytes())?;
+    output_root.write_regenerable_if_changed(modulemap_dest, bridge_map.as_bytes())?;
     Ok((
         ReactHeaderLayout::ReactNativeHeadersXcframework,
         rn_headers.to_path_buf(),
@@ -1080,7 +1143,7 @@ fn prepare_synthesized_vfs_bridge(
             format!("failed to serialize synthesized React VFS overlay: {err}"),
         )
     })?;
-    output_root.write_if_changed(vfs_dest, &vfs_bytes)?;
+    output_root.write_regenerable_if_changed(vfs_dest, &vfs_bytes)?;
     write_app_delegate_modulemap(output_root, react_xcframework, modulemap_dest)?;
     Ok((
         ReactHeaderLayout::SynthesizedVfs,
@@ -1129,7 +1192,10 @@ fn write_forwarding_headers_from_dir(
         let name = file_name.to_string_lossy();
         if filter(name.as_ref()) && seen.insert(name.clone().into_owned()) {
             let content = format!("#import <React/{name}>\n");
-            output_root.write_if_changed(&forwarding_dir.join(&file_name), content.as_bytes())?;
+            output_root.write_regenerable_if_changed(
+                &forwarding_dir.join(&file_name),
+                content.as_bytes(),
+            )?;
         }
     }
     Ok(())
@@ -1297,7 +1363,8 @@ pub fn write_swift_interop_headers(
     };
 
     for alias in aliases {
-        output_root.write_if_changed(&swift_interop_dir.join(alias), body.as_bytes())?;
+        output_root
+            .write_regenerable_if_changed(&swift_interop_dir.join(alias), body.as_bytes())?;
     }
     Ok(())
 }
@@ -2099,6 +2166,78 @@ mod tests {
         assert!(second.publish(&dest).is_err());
         assert!(!path.exists());
         assert!(dest.is_dir());
+    }
+
+    #[test]
+    fn only_regenerable_writes_skip_the_sync_and_a_damaged_file_is_repaired() {
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+        let synced_by = |write: &dyn Fn()| {
+            let before = staged_files_synced();
+            write();
+            staged_files_synced() - before
+        };
+        let durable = root.path().join("stamp");
+        assert_eq!(
+            synced_by(&|| drop(root.write_if_changed(&durable, b"v1").unwrap())),
+            1
+        );
+        // Unchanged bytes are not written, so there is nothing to sync.
+        assert_eq!(
+            synced_by(&|| drop(root.write_if_changed(&durable, b"v1").unwrap())),
+            0
+        );
+        assert_eq!(
+            synced_by(&|| StagedFile::write(&durable, b"v2").unwrap()),
+            1
+        );
+
+        let staged = root.path().join("Sources/A.swift");
+        let bytes = b"import Foundation\n";
+        let stage = || drop(root.write_regenerable_if_changed(&staged, bytes).unwrap());
+        assert_eq!(synced_by(&stage), 0);
+        // What a power loss can leave behind: no data, some of it, or unwritten blocks.
+        for damage in [&b""[..], &bytes[..4], &[0; 18][..]] {
+            fs::write(&staged, damage).unwrap();
+            assert_eq!(synced_by(&stage), 0);
+            assert_eq!(fs::read(&staged).unwrap(), bytes);
+        }
+        fs::remove_file(&staged).unwrap();
+        stage();
+        assert_eq!(fs::read(&staged).unwrap(), bytes);
+    }
+
+    #[test]
+    fn header_bridge_is_staged_without_syncs_and_repaired_after_a_crash() {
+        let dir = TempDir::new().unwrap();
+        let react = dir.path().join("React.xcframework");
+        let headers = react.join("ios-arm64/React.framework/Headers");
+        fs::create_dir_all(&headers).unwrap();
+        fs::write(headers.join("RCTBridge.h"), "// header\n").unwrap();
+        fs::write(
+            react.join("React-VFS-template.yaml"),
+            "root: ${ROOT_PATH}\n",
+        )
+        .unwrap();
+        let root = SafeOutputRoot::open_or_create(&dir.path().join("build")).unwrap();
+
+        let before = staged_files_synced();
+        let bridge = prepare_react_header_bridge(&root, &react).unwrap();
+        let staged = [
+            bridge.vfs_yaml_path,
+            bridge.app_delegate_modulemap_path,
+            bridge.react_forwarding_dir.join("RCTBridge.h"),
+        ]
+        .map(|path| (fs::read(&path).unwrap(), path));
+        for (_, path) in &staged {
+            File::create(path).unwrap();
+        }
+        prepare_react_header_bridge(&root, &react).unwrap();
+        for (bytes, path) in &staged {
+            assert_ne!(bytes, b"");
+            assert_eq!(&fs::read(path).unwrap(), bytes, "{}", path.display());
+        }
+        assert_eq!(staged_files_synced(), before);
     }
 
     #[cfg(unix)]

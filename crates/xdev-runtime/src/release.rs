@@ -1691,6 +1691,20 @@ mod tests {
     }
 
     #[test]
+    fn release_profile_is_synced_into_the_staged_bundle() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        fs::create_dir(&app).unwrap();
+        let profile = dir.path().join("profile");
+        fs::write(&profile, b"opaque").unwrap();
+        let before = xdev_core::overlay::staged_files_synced();
+        let (staged, _guard) =
+            stage_bundle(&app, Some(&profile), false, &dir.path().join("build")).unwrap();
+        assert_eq!(xdev_core::overlay::staged_files_synced(), before + 1);
+        assert!(staged.join("embedded.mobileprovision").is_file());
+    }
+
+    #[test]
     fn annotate_upload_failure_preserves_ipa_path_and_formats_retry_command() {
         let plain = Path::new("/tmp/release/Demo.ipa");
         assert_eq!(
