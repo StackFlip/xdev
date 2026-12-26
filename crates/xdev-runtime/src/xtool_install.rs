@@ -397,6 +397,7 @@ pub struct XtoolInstallContext<'a> {
     xtool_version: Option<&'a str>,
     cached_fingerprint: Option<&'a str>,
     rerun_reuses_build: bool,
+    managed_install: bool,
     pub(crate) retry_backoff: Duration,
 }
 
@@ -412,6 +413,7 @@ impl<'a> XtoolInstallContext<'a> {
             xtool_version: None,
             cached_fingerprint: None,
             rerun_reuses_build: false,
+            managed_install: false,
             retry_backoff: DEFAULT_ANISETTE_RETRY_BACKOFF,
         }
     }
@@ -420,6 +422,12 @@ impl<'a> XtoolInstallContext<'a> {
     #[must_use]
     pub(crate) const fn with_retry_backoff(mut self, retry_backoff: Duration) -> Self {
         self.retry_backoff = retry_backoff;
+        self
+    }
+
+    /// Tie the installer to xdev's lifetime when running alongside Metro, even without a TTY.
+    pub(crate) const fn with_managed_install(mut self) -> Self {
+        self.managed_install = true;
         self
     }
 
@@ -553,7 +561,7 @@ pub(crate) fn run_xtool_install_attempt(
         cmd.env("PATH", ctx.swift_path);
     }
     let mut next_beat = INSTALL_HEARTBEAT;
-    let run = run_captured(&mut cmd, INSTALL_TIMEOUT, &mut |elapsed| {
+    let run = capture(&mut cmd, ctx.managed_install, INSTALL_TIMEOUT, &mut |elapsed| {
         if elapsed >= next_beat {
             drop(writeln!(
                 std::io::stderr(),
@@ -599,12 +607,28 @@ pub(crate) fn run_captured(
     timeout: Duration,
     on_wait: &mut dyn FnMut(Duration),
 ) -> std::io::Result<CapturedRun> {
-    let mut child = cmd
-        .env_remove("XDEV_REMOTE_CACHE_TOKEN")
+    capture(cmd, false, timeout, on_wait)
+}
+
+fn capture(
+    cmd: &mut Command,
+    managed: bool,
+    timeout: Duration,
+    on_wait: &mut dyn FnMut(Duration),
+) -> std::io::Result<CapturedRun> {
+    cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut group;
+    let mut direct;
+    let child = if managed {
+        group = crate::metro::ManagedChild::spawn(cmd)?;
+        &mut group.child
+    } else {
+        direct = cmd.spawn()?;
+        &mut direct
+    };
     let stdout = child.stdout.take().map(TailReader::spawn);
     let stderr = child.stderr.take().map(TailReader::spawn);
     let started = Instant::now();
