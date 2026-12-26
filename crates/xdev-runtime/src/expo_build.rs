@@ -2593,11 +2593,12 @@ fn read_expo_public_config(
     serde_json::from_slice(&out).ok()
 }
 
-// A cold Expo 57 export used about 250 MiB per additional worker. Budget 1 GiB
-// each for larger transforms, leave 2 GiB for other work and share the CPUs. Little
-// free memory never means fewer than two workers, which need less than 1 GiB in total.
+// A cold Expo 57 export used about 250 MiB per additional worker. More than four would
+// still be faster, but took twice the memory of two. Budget 1 GiB each for larger
+// transforms, leave 2 GiB for other work and share the CPUs. Little free memory never
+// means fewer than two workers, which need less than 1 GiB in total.
 fn bundle_workers(cpus: usize, available_bytes: Option<u64>) -> usize {
-    const WORKERS_MAX: usize = 6;
+    const WORKERS_MAX: usize = 4;
     let cpu_limit = (cpus / 2).clamp(2, WORKERS_MAX).min(cpus.max(1));
     let Some(bytes) = available_bytes else {
         return cpu_limit.min(2);
@@ -2835,9 +2836,10 @@ mod tests {
             (2, 16, 2),
             (4, 16, 2),
             (8, 16, 4),
-            (12, 8, 6),
-            (128, 128, 6),
+            (12, 8, 4),
+            (128, 128, 4),
             (12, 6, 4),
+            (12, 5, 3),
             (12, 4, 2),
             (12, 2, 2),
             (12, 0, 2),
