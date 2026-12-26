@@ -38,5 +38,6 @@ For offline local dry runs on a glibc host when no musl toolchain target is inst
 ## CI Matrix & `xtoolbox` Manifest Pinning
 
 1. Pushing a tag `v<version>` matching `[workspace.package].version` in `Cargo.toml` (or triggering `workflow_dispatch`) runs [.github/workflows/release.yml](../.github/workflows/release.yml) across all 4 targets and assembles `xdev-release-assets.json`.
-2. Copy the verified `components.xdev` block (`url`, `sha256`, `bytes`) into `xtoolbox/release/components.template.json`.
-3. Verify offline with `tools/xtoolbox-release` (`build-manifest` + `verify-release`) and an isolated `XTOOLBOX_HOME` `xtoolbox install xdev && xtoolbox xdev --version` check before signing and cutting a release.
+2. The same workflow drafts the GitHub release with the tarballs and `SHA256SUMS`. Its notes start with the section of the version in [CHANGELOG.md](../CHANGELOG.md) and list all commits since the previous tag below it. Without that section the workflow stops before the builds. Preview them with `just release-notes <version>`. Check the draft and publish it on GitHub, or with `gh release edit v<version> --draft=false`.
+3. Copy the verified `components.xdev` block (`url`, `sha256`, `bytes`) into `xtoolbox/release/components.template.json`.
+4. Verify offline with `tools/xtoolbox-release` (`build-manifest` + `verify-release`) and an isolated `XTOOLBOX_HOME` `xtoolbox install xdev && xtoolbox xdev --version` check before signing and cutting a release.

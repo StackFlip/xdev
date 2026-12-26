@@ -48,6 +48,10 @@ iteration loop through three coordinated mechanisms:
    - On subsequent `xdev run:ios` invocations, if the **Native Fingerprint** matches a
      verified cached `.app` (and `--no-build-cache` is not set), skip SwiftPM
      compilation completely and proceed straight to install/launch and Metro attach.
+   - Device builds enter the cache as soon as they are verified and before they are signed or
+     installed, so a failed install never costs a rebuild. `xtool` signs a staged copy of the
+     cached, unsigned `.app` on every install. The same build is also reused after an `xtool`
+     update that follows a failed install, because only signing depends on that update.
    - Free personal Apple teams receive explicit diagnostics (and optional opt-in
      stripping of paid-only entitlements such as `aps-environment`) plus a single
      bounded retry when Apple's team device registration lags behind provisioning.

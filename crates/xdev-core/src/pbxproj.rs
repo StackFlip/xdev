@@ -23,6 +23,9 @@ const PBX_SETTINGS_MAX: usize = 512;
 /// Maximum resource file entries resolved per `PBXNativeTarget`.
 const PBX_RESOURCE_FILES_MAX: usize = 2_048;
 
+/// Maximum compiled source entries resolved per `PBXNativeTarget`.
+const PBX_SOURCE_FILES_MAX: usize = 8_192;
+
 /// Maximum ancestor `PBXGroup` hops traversed when resolving `<group>`-relative paths.
 const PBX_GROUP_DEPTH_MAX: usize = 32;
 
@@ -52,7 +55,7 @@ pub struct PbxBuildConfig {
     pub build_settings: BTreeMap<String, String>,
 }
 
-/// Extracted iOS application target from `project.pbxproj`.
+/// Extracted application or App Extension target from `project.pbxproj`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PbxAppTarget {
     /// Xcode native target name (for example `MedMate` or `NitroUI Example`).
@@ -64,6 +67,9 @@ pub struct PbxAppTarget {
     /// Resource paths declared in this target's `PBXResourcesBuildPhase` relative to `SRCROOT`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resource_files: Vec<String>,
+    /// Source paths declared in this target's `PBXSourcesBuildPhase` relative to `SRCROOT`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_files: Vec<String>,
 }
 
 impl PbxAppTarget {
@@ -88,6 +94,9 @@ impl PbxAppTarget {
 pub struct PbxProjectMetadata {
     /// Application targets (`productType = "com.apple.product-type.application"`).
     pub app_targets: Vec<PbxAppTarget>,
+    /// App Extension targets (`productType = "com.apple.product-type.app-extension"`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_targets: Vec<PbxAppTarget>,
     /// Project-level default deployment target if set on the `PBXProject` config list.
     pub project_deployment_target: Option<String>,
     /// Project-level build configurations (`Debug`, `Release`, etc.).
@@ -143,6 +152,16 @@ impl PbxProjectMetadata {
             .iter()
             .find(|t| !is_non_ios_app_target(t))
             .or_else(|| self.app_targets.first())
+    }
+
+    /// Returns App Extension targets that build for `iOS`, skipping those for other Apple
+    /// platforms (such as `watchOS` widgets).
+    #[must_use]
+    pub fn ios_extension_targets(&self) -> Vec<&PbxAppTarget> {
+        self.extension_targets
+            .iter()
+            .filter(|target| !is_non_ios_app_target(target))
+            .collect()
     }
 }
 
@@ -230,7 +249,7 @@ pub fn parse_pbxproj(input: &str) -> Result<PbxProjectMetadata, XdevError> {
 
     let records = split_object_records(objects_slice);
     let parsed = collect_pbx_objects(&records);
-    let child_to_parent = build_group_parent_map(&parsed.resources.groups);
+    let child_to_parent = build_group_parent_map(&parsed.files.groups);
 
     let project_deployment_target = parsed
         .project_config_list_id
@@ -248,33 +267,63 @@ pub fn parse_pbxproj(input: &str) -> Result<PbxProjectMetadata, XdevError> {
             collect_configs_for_list(list_id, &parsed.config_lists, &parsed.build_configs)
         });
 
-    let app_targets = parsed
-        .raw_targets
-        .into_iter()
-        .map(|raw| PbxAppTarget {
-            name: raw.name,
-            product_name: raw.product_name,
-            configurations: collect_configs_for_list(
-                &raw.config_list_id,
-                &parsed.config_lists,
-                &parsed.build_configs,
-            ),
-            resource_files: resolve_target_resource_files(
-                &raw.build_phases,
-                &parsed.resources,
-                &child_to_parent,
-            ),
-        })
-        .collect();
+    let mut app_targets = Vec::new();
+    let mut extension_targets = Vec::new();
+    for raw in &parsed.raw_targets {
+        let target = resolve_pbx_target(raw, &parsed, &child_to_parent);
+        match raw.kind {
+            PbxTargetKind::Application => app_targets.push(target),
+            PbxTargetKind::AppExtension => extension_targets.push(target),
+        }
+    }
 
     Ok(PbxProjectMetadata {
         app_targets,
+        extension_targets,
         project_deployment_target,
         project_configurations,
     })
 }
 
+fn resolve_pbx_target(
+    raw: &RawPbxTarget,
+    parsed: &PbxParsedObjects,
+    child_to_parent: &BTreeMap<String, String>,
+) -> PbxAppTarget {
+    let tables = &parsed.files;
+    PbxAppTarget {
+        name: raw.name.clone(),
+        product_name: raw.product_name.clone(),
+        configurations: collect_configs_for_list(
+            &raw.config_list_id,
+            &parsed.config_lists,
+            &parsed.build_configs,
+        ),
+        resource_files: resolve_phase_files(
+            &raw.build_phases,
+            &tables.resource_phases,
+            PBX_RESOURCE_FILES_MAX,
+            tables,
+            child_to_parent,
+        ),
+        source_files: resolve_phase_files(
+            &raw.build_phases,
+            &tables.source_phases,
+            PBX_SOURCE_FILES_MAX,
+            tables,
+            child_to_parent,
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PbxTargetKind {
+    Application,
+    AppExtension,
+}
+
 struct RawPbxTarget {
+    kind: PbxTargetKind,
     name: String,
     product_name: Option<String>,
     config_list_id: String,
@@ -296,11 +345,12 @@ struct PbxGroup {
 }
 
 #[derive(Default)]
-struct PbxResourceTables {
+struct PbxFileTables {
     build_files: BTreeMap<String, String>,
     file_refs: BTreeMap<String, PbxFileRef>,
     groups: BTreeMap<String, PbxGroup>,
     resource_phases: BTreeMap<String, Vec<String>>,
+    source_phases: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
@@ -309,7 +359,7 @@ struct PbxParsedObjects {
     build_configs: BTreeMap<String, PbxBuildConfig>,
     raw_targets: Vec<RawPbxTarget>,
     project_config_list_id: Option<String>,
-    resources: PbxResourceTables,
+    files: PbxFileTables,
 }
 
 fn collect_pbx_objects(records: &[(String, String)]) -> PbxParsedObjects {
@@ -337,17 +387,22 @@ fn collect_pbx_objects(records: &[(String, String)]) -> PbxParsedObjects {
                 out.project_config_list_id = extract_scalar_field(body, "buildConfigurationList");
             }
             "PBXResourcesBuildPhase" => {
-                out.resources
+                out.files
                     .resource_phases
+                    .insert(id.clone(), extract_id_list(body, "files"));
+            }
+            "PBXSourcesBuildPhase" => {
+                out.files
+                    .source_phases
                     .insert(id.clone(), extract_id_list(body, "files"));
             }
             "PBXBuildFile" => {
                 if let Some(file_ref) = extract_scalar_field(body, "fileRef") {
-                    out.resources.build_files.insert(id.clone(), file_ref);
+                    out.files.build_files.insert(id.clone(), file_ref);
                 }
             }
             "PBXFileReference" => {
-                out.resources.file_refs.insert(
+                out.files.file_refs.insert(
                     id.clone(),
                     PbxFileRef {
                         path: extract_scalar_field(body, "path"),
@@ -357,7 +412,7 @@ fn collect_pbx_objects(records: &[(String, String)]) -> PbxParsedObjects {
                 );
             }
             "PBXGroup" => {
-                out.resources.groups.insert(
+                out.files.groups.insert(
                     id.clone(),
                     PbxGroup {
                         path: extract_scalar_field(body, "path"),
@@ -373,11 +428,13 @@ fn collect_pbx_objects(records: &[(String, String)]) -> PbxParsedObjects {
 }
 
 fn parse_raw_pbx_target(body: &str) -> Option<RawPbxTarget> {
-    let prod_type = extract_scalar_field(body, "productType");
-    if prod_type.as_deref() != Some("com.apple.product-type.application") {
-        return None;
-    }
+    let kind = match extract_scalar_field(body, "productType")?.as_str() {
+        "com.apple.product-type.application" => PbxTargetKind::Application,
+        "com.apple.product-type.app-extension" => PbxTargetKind::AppExtension,
+        _ => return None,
+    };
     Some(RawPbxTarget {
+        kind,
         name: extract_scalar_field(body, "name")?,
         product_name: extract_scalar_field(body, "productName"),
         config_list_id: extract_scalar_field(body, "buildConfigurationList")?,
@@ -397,18 +454,20 @@ fn build_group_parent_map(groups: &BTreeMap<String, PbxGroup>) -> BTreeMap<Strin
     parent_map
 }
 
-fn resolve_target_resource_files(
+fn resolve_phase_files(
     build_phases: &[String],
-    tables: &PbxResourceTables,
+    phases: &BTreeMap<String, Vec<String>>,
+    files_max: usize,
+    tables: &PbxFileTables,
     child_to_parent: &BTreeMap<String, String>,
 ) -> Vec<String> {
     let mut resolved = BTreeSet::new();
     for phase_id in build_phases {
-        let Some(build_file_ids) = tables.resource_phases.get(phase_id) else {
+        let Some(build_file_ids) = phases.get(phase_id) else {
             continue;
         };
         for bf_id in build_file_ids {
-            if resolved.len() >= PBX_RESOURCE_FILES_MAX {
+            if resolved.len() >= files_max {
                 break;
             }
             if let Some(file_ref_id) = tables.build_files.get(bf_id)
@@ -436,7 +495,7 @@ fn clean_pbx_rel_segment(raw: &str) -> Option<&str> {
 
 fn resolve_file_ref_rel_path(
     file_ref_id: &str,
-    tables: &PbxResourceTables,
+    tables: &PbxFileTables,
     child_to_parent: &BTreeMap<String, String>,
 ) -> Option<String> {
     let file_ref = tables.file_refs.get(file_ref_id)?;
@@ -1115,5 +1174,91 @@ mod tests {
             meta.app_targets[0].resource_files,
             vec!["Bluesky/DynamicAppIcons/default_light-Icon-60x60@2x.png".to_owned()]
         );
+    }
+
+    const EXTENSION_PBX: &str = r#"// !$*UTF8*$!
+{
+  objects = {
+    BF_INDEX = { isa = PBXBuildFile; fileRef = REF_INDEX; };
+    BF_SHARED = { isa = PBXBuildFile; fileRef = REF_SHARED; };
+    BF_APP = { isa = PBXBuildFile; fileRef = REF_APP; };
+    BF_ASSETS = { isa = PBXBuildFile; fileRef = REF_ASSETS; };
+    REF_INDEX = { isa = PBXFileReference; path = index.swift; sourceTree = "<group>"; };
+    REF_SHARED = { isa = PBXFileReference; path = "../../shared/Store.swift"; sourceTree = "<group>"; };
+    REF_APP = { isa = PBXFileReference; path = Demo/AppDelegate.swift; sourceTree = "<group>"; };
+    REF_ASSETS = { isa = PBXFileReference; path = Assets.xcassets; sourceTree = "<group>"; };
+    GRP_EXT = { isa = PBXGroup; children = (REF_INDEX, REF_SHARED, REF_ASSETS); path = ExpoWidgetsTarget; sourceTree = "<group>"; };
+    GRP_MAIN = { isa = PBXGroup; children = (GRP_EXT, REF_APP); sourceTree = "<group>"; };
+    SRC_APP = { isa = PBXSourcesBuildPhase; files = (BF_APP); };
+    SRC_EXT = { isa = PBXSourcesBuildPhase; files = (BF_INDEX, BF_SHARED); };
+    RES_EXT = { isa = PBXResourcesBuildPhase; files = (BF_ASSETS); };
+    APP = { isa = PBXNativeTarget; buildConfigurationList = ALIST; buildPhases = (SRC_APP); name = Demo; productType = "com.apple.product-type.application"; };
+    WIDGET = { isa = PBXNativeTarget; buildConfigurationList = ELIST; buildPhases = (SRC_EXT, RES_EXT); name = ExpoWidgetsTarget; productName = ExpoWidgetsTarget; productType = "com.apple.product-type.app-extension"; };
+    WATCH = { isa = PBXNativeTarget; buildConfigurationList = WLIST; name = WatchWidgets; productType = "com.apple.product-type.app-extension"; };
+    TESTS = { isa = PBXNativeTarget; buildConfigurationList = ALIST; name = DemoTests; productType = "com.apple.product-type.bundle.unit-test"; };
+    ALIST = { isa = XCConfigurationList; buildConfigurations = (ADBG); };
+    ELIST = { isa = XCConfigurationList; buildConfigurations = (EDBG); };
+    WLIST = { isa = XCConfigurationList; buildConfigurations = (WDBG); };
+    ADBG = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = dev.demo.app; }; name = Debug; };
+    EDBG = {
+      isa = XCBuildConfiguration;
+      buildSettings = {
+        CODE_SIGN_ENTITLEMENTS = "ExpoWidgetsTarget/ExpoWidgetsTarget.entitlements";
+        INFOPLIST_FILE = ExpoWidgetsTarget/Info.plist;
+        PRODUCT_BUNDLE_IDENTIFIER = "dev.demo.app.$(TARGET_NAME)";
+      };
+      name = Debug;
+    };
+    WDBG = { isa = XCBuildConfiguration; buildSettings = { SDKROOT = watchos; }; name = Debug; };
+  };
+}"#;
+
+    #[test]
+    fn extracts_app_extension_targets_with_sources_and_signing_settings() {
+        let meta = parse_pbxproj(EXTENSION_PBX).unwrap();
+        assert_eq!(meta.app_targets.len(), 1);
+        assert_eq!(
+            meta.app_targets[0].source_files,
+            vec!["Demo/AppDelegate.swift".to_owned()]
+        );
+
+        let widget = &meta.extension_targets[0];
+        assert_eq!(widget.name, "ExpoWidgetsTarget");
+        assert_eq!(
+            widget.source_files,
+            vec![
+                "ExpoWidgetsTarget/../../shared/Store.swift".to_owned(),
+                "ExpoWidgetsTarget/index.swift".to_owned(),
+            ]
+        );
+        assert_eq!(
+            widget.resource_files,
+            vec!["ExpoWidgetsTarget/Assets.xcassets".to_owned()]
+        );
+        let debug = &widget.configurations["Debug"];
+        assert_eq!(
+            debug.entitlements_file.as_deref(),
+            Some("ExpoWidgetsTarget/ExpoWidgetsTarget.entitlements")
+        );
+        assert_eq!(
+            debug.info_plist_file.as_deref(),
+            Some("ExpoWidgetsTarget/Info.plist")
+        );
+        assert_eq!(
+            debug.bundle_identifier.as_deref(),
+            Some("dev.demo.app.$(TARGET_NAME)")
+        );
+    }
+
+    #[test]
+    fn ios_extension_targets_skip_watchos_extensions() {
+        let meta = parse_pbxproj(EXTENSION_PBX).unwrap();
+        assert_eq!(meta.extension_targets.len(), 2);
+        let names: Vec<&str> = meta
+            .ios_extension_targets()
+            .iter()
+            .map(|target| target.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["ExpoWidgetsTarget"]);
     }
 }

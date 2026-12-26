@@ -149,6 +149,8 @@ fn plan_expo_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
 
     match &options.device {
         DeviceSelector::Auto => {}
+        // Expo shows its own list for a bare `--device`.
+        DeviceSelector::Ask => args.push("--device".to_owned()),
         DeviceSelector::GenericBuildOnly => {
             args.push("--device".to_owned());
             args.push("generic".to_owned());
@@ -227,7 +229,7 @@ fn plan_nitro_ui_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
             args.push("--device".to_owned());
             args.push(udid.clone());
         }
-        DeviceSelector::GenericBuildOnly | DeviceSelector::Auto => {
+        DeviceSelector::GenericBuildOnly | DeviceSelector::Auto | DeviceSelector::Ask => {
             args.push("--build-only".to_owned());
         }
     }
@@ -355,7 +357,7 @@ fn plan_xcode_project_run_ios(options: &RunIosOptions) -> PassthroughInvocation 
             args.push("-destination".to_owned());
             args.push(format!("name={name}"));
         }
-        DeviceSelector::Auto => {
+        DeviceSelector::Auto | DeviceSelector::Ask => {
             args.push("-sdk".to_owned());
             args.push("iphoneos".to_owned());
         }
@@ -502,6 +504,22 @@ mod tests {
 
     fn to_vec(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_bare_device_flag_leaves_the_question_to_expo() {
+        let plan = |args: &[&str], kind| {
+            let Command::RunIos(options) = parse_command(&to_vec(args), Path::new("/app")).unwrap()
+            else {
+                panic!("expected RunIos");
+            };
+            plan_run_ios_passthrough(kind, &options).unwrap().args
+        };
+        let asked = plan(&["run:ios", "-d"], ProjectKind::Expo);
+        assert_eq!(asked.last().map(String::as_str), Some("--device"));
+        let device = "--device".to_owned();
+        assert!(!plan(&["run:ios"], ProjectKind::Expo).contains(&device));
+        assert!(!plan(&["run:ios", "-d"], ProjectKind::BareReactNative).contains(&device));
     }
 
     #[test]

@@ -64,6 +64,11 @@ automated tests.
 
 - Commit cleanly on `main` with one logical change per commit. Never push.
 - Write standalone commit messages explaining *what* changed and *why*.
+- A commit that changes something for users adds a line to the top section of
+  [CHANGELOG.md](CHANGELOG.md), which becomes the GitHub release notes. Say what the
+  user notices, not how it was done, on one line without wrapping or em dashes.
+  Under `Breaking changes`, also say what to do. If that version already has a tag, start
+  a section for the next version.
 - AI attribution is mandatory on every AI-created commit. End the message with one
   `Co-Authored-By: <Provider> <Exact Model> <attribution-email>` trailer for the model
   making the commit and each contributing subagent model, e.g.:

@@ -64,5 +64,6 @@ disallowed-methods = [
     { path = "std::env::set_current_dir", reason = "process-global mutation" },
     { path = "std::env::temp_dir", reason = "ambient state; accept explicit paths" },
     { path = "std::env::home_dir", reason = "resolve paths through explicit environment config, never home_dir" },
+    { path = "std::io::Stderr::lock", reason = "other threads report progress on stderr and would wait forever" },
     { path = "std::process::abort", reason = "return structured errors instead of skipping Drop cleanup" },
 ]
