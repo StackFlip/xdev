@@ -1034,8 +1034,7 @@ enum DigestOutcome {
     Fatal(XdevError),
 }
 
-enum DownloadOutcome {
-    Complete(Option<StreamDigests>),
+pub(crate) enum DownloadError {
     ResetPartial,
     Retryable(XdevError),
     Fatal(XdevError),
@@ -1117,7 +1116,7 @@ impl HttpTimings {
         connect: Duration::from_secs(30),
         response: HTTP_IDLE_TIMEOUT,
         body_idle: HTTP_IDLE_TIMEOUT,
-        retry_delay: Duration::from_millis(200),
+        retry_delay: RETRY_DELAY,
         digest_window: Duration::from_secs(45),
     };
 }
@@ -1145,15 +1144,17 @@ impl ArtifactHttp {
             timings,
         }
     }
-
-    /// Waits before the next attempt: 0.2, 0.6, 1.8, 5.4, then 16.2 seconds by default.
-    fn pause_before_retry(&self, failures: u32) {
-        let factor = 3u32.saturating_pow(failures.saturating_sub(1).min(4));
-        std::thread::sleep(self.timings.retry_delay.saturating_mul(factor));
-    }
 }
 
-fn is_transient_status(status: u16) -> bool {
+pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(200);
+
+/// Waits 0.2, 0.6, 1.8, 5.4, then 16.2 seconds by default.
+fn pause_before_retry(delay: Duration, failures: u32) {
+    let factor = 3u32.saturating_pow(failures.saturating_sub(1).min(4));
+    std::thread::sleep(delay.saturating_mul(factor));
+}
+
+pub(crate) fn is_transient_status(status: u16) -> bool {
     status == 429 || (500..=599).contains(&status)
 }
 
@@ -1236,7 +1237,7 @@ fn try_fetch_digest_sidecar(
             break;
         }
         if attempt < DIGEST_ATTEMPTS_MAX {
-            http.pause_before_retry(attempt);
+            pause_before_retry(http.timings.retry_delay, attempt);
         }
     }
     Err(last_error)
@@ -1368,51 +1369,69 @@ fn download_with_resume_loop(
     progress: &mut Option<&mut dyn Write>,
     report_interval: Duration,
 ) -> Result<Option<StreamDigests>, XdevError> {
+    let display_name = archive_display_name(final_path);
+    retry_download(
+        partial_file_bytes(part_path),
+        http.timings.retry_delay,
+        |bytes| {
+            let existing_bytes = partial_file_bytes(part_path);
+            if existing_bytes > ARTIFACT_ARCHIVE_BYTES_MAX {
+                drop(fs::remove_file(part_path));
+                return Err(DownloadError::Fatal(XdevError::new(
+                    ErrorCode::ManifestTooLarge,
+                    format!("partial download exceeds {ARTIFACT_ARCHIVE_BYTES_MAX} bytes"),
+                )));
+            }
+            let result = download_once(
+                &http.agent,
+                url,
+                part_path,
+                existing_bytes,
+                &display_name,
+                label,
+                needs_sha1,
+                progress,
+                report_interval,
+            );
+            match &result {
+                Err(DownloadError::ResetPartial) => drop(fs::remove_file(part_path)),
+                Err(DownloadError::Retryable(_)) => *bytes = partial_file_bytes(part_path),
+                _ => {}
+            }
+            result
+        },
+    )
+}
+
+/// The attempt reports the retained prefix length. Repeated bytes after a restart
+/// do not count as progress. A rejected Range permits one fresh start.
+pub(crate) fn retry_download<T>(
+    initial_bytes: u64,
+    delay: Duration,
+    mut attempt: impl FnMut(&mut u64) -> Result<T, DownloadError>,
+) -> Result<T, XdevError> {
     let mut last_error = String::new();
     let mut reset_used = false;
     let mut failures: u32 = 0;
-    let display_name = archive_display_name(final_path);
-    // The largest partial file so far. A server that ignores Range restarts from zero, and
-    // fetching the same bytes again is not progress.
-    let mut bytes_max = partial_file_bytes(part_path);
+    let mut bytes = initial_bytes;
+    let mut bytes_max = bytes;
     for _ in 0..DOWNLOAD_ATTEMPTS_MAX {
-        let existing_bytes = partial_file_bytes(part_path);
-        if existing_bytes > ARTIFACT_ARCHIVE_BYTES_MAX {
-            drop(fs::remove_file(part_path));
-            return Err(XdevError::new(
-                ErrorCode::ManifestTooLarge,
-                format!("partial download exceeds {ARTIFACT_ARCHIVE_BYTES_MAX} bytes"),
-            ));
-        }
-
-        match download_once(
-            &http.agent,
-            url,
-            part_path,
-            existing_bytes,
-            &display_name,
-            label,
-            needs_sha1,
-            progress,
-            report_interval,
-        ) {
-            DownloadOutcome::Complete(digests) => return Ok(digests),
-            DownloadOutcome::ResetPartial if !reset_used => {
+        match attempt(&mut bytes) {
+            Ok(value) => return Ok(value),
+            Err(DownloadError::ResetPartial) if !reset_used => {
                 reset_used = true;
+                bytes = 0;
                 bytes_max = 0;
-                let _ = fs::remove_file(part_path).ok();
             }
-            DownloadOutcome::ResetPartial => {
-                let _ = fs::remove_file(part_path).ok();
+            Err(DownloadError::ResetPartial) => {
                 return Err(XdevError::new(
                     ErrorCode::IoError,
                     "HTTP 416 persisted after clearing partial download",
                 ));
             }
-            DownloadOutcome::Fatal(err) => return Err(err),
-            DownloadOutcome::Retryable(err) => {
+            Err(DownloadError::Fatal(err)) => return Err(err),
+            Err(DownloadError::Retryable(err)) => {
                 err.message().clone_into(&mut last_error);
-                let bytes = partial_file_bytes(part_path);
                 if bytes > bytes_max {
                     bytes_max = bytes;
                     failures = 0;
@@ -1421,11 +1440,10 @@ fn download_with_resume_loop(
                 if failures >= DOWNLOAD_FAILURES_MAX {
                     break;
                 }
-                http.pause_before_retry(failures);
+                pause_before_retry(delay, failures);
             }
         }
     }
-
     Err(XdevError::new(
         ErrorCode::IoError,
         format!("download failed after repeated attempts: {last_error}"),
@@ -1450,55 +1468,9 @@ fn download_once(
     needs_sha1: bool,
     progress: &mut Option<&mut dyn Write>,
     report_interval: Duration,
-) -> DownloadOutcome {
-    let mut req = agent.get(url);
-    if existing_bytes > 0 {
-        req = req.header("Range", &format!("bytes={existing_bytes}-"));
-    }
-    let Ok(response) = req.call() else {
-        return DownloadOutcome::Retryable(XdevError::new(
-            ErrorCode::IoError,
-            "artifact HTTP request failed",
-        ));
-    };
-    let status = response.status().as_u16();
-    if status == 416 && existing_bytes > 0 {
-        return DownloadOutcome::ResetPartial;
-    }
-    if matches!(status, 401 | 403 | 404) {
-        return DownloadOutcome::Fatal(XdevError::new(
-            ErrorCode::IoError,
-            format!("HTTP {status}"),
-        ));
-    }
-    if is_transient_status(status) {
-        return DownloadOutcome::Retryable(XdevError::new(
-            ErrorCode::IoError,
-            format!("transient HTTP {status}"),
-        ));
-    }
-    if status != 200 && status != 206 {
-        return DownloadOutcome::Fatal(XdevError::new(
-            ErrorCode::IoError,
-            format!("unexpected HTTP {status}"),
-        ));
-    }
-
-    let header_len = response
-        .headers()
-        .get("Content-Length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-    let content_range = response
-        .headers()
-        .get("Content-Range")
-        .and_then(|v| v.to_str().ok());
-    let resuming = status == 206 && existing_bytes > 0;
-    let expected_len =
-        match resolve_download_expected_len(status, existing_bytes, header_len, content_range) {
-            Ok(len) => len,
-            Err(outcome) => return outcome,
-        };
+) -> Result<Option<StreamDigests>, DownloadError> {
+    let (response, expected_len) = request_archive(agent.get(url), existing_bytes)?;
+    let resuming = response.status().as_u16() == 206 && existing_bytes > 0;
     let ctx = DownloadStreamContext {
         part_path,
         existing_bytes,
@@ -1510,10 +1482,61 @@ fn download_once(
         needs_sha1,
     };
     match stream_response_body(response, &ctx, progress) {
-        Ok(digests) => DownloadOutcome::Complete(digests),
-        Err(err) if err.code() == ErrorCode::ManifestTooLarge => DownloadOutcome::Fatal(err),
-        Err(err) => DownloadOutcome::Retryable(err),
+        Ok(digests) => Ok(digests),
+        Err(err) if err.code() == ErrorCode::ManifestTooLarge => Err(DownloadError::Fatal(err)),
+        Err(err) => Err(DownloadError::Retryable(err)),
     }
+}
+
+/// Apply the same HTTP status and range checks to framework and remote cache GETs.
+pub(crate) fn request_archive(
+    mut req: ureq::RequestBuilder<ureq::typestate::WithoutBody>,
+    existing_bytes: u64,
+) -> Result<(ureq::http::Response<ureq::Body>, Option<u64>), DownloadError> {
+    if existing_bytes > 0 {
+        req = req.header("Range", &format!("bytes={existing_bytes}-"));
+    }
+    let Ok(response) = req.call() else {
+        return Err(DownloadError::Retryable(XdevError::new(
+            ErrorCode::IoError,
+            "artifact HTTP request failed",
+        )));
+    };
+    let status = response.status().as_u16();
+    if status == 416 && existing_bytes > 0 {
+        return Err(DownloadError::ResetPartial);
+    }
+    if matches!(status, 401 | 403 | 404) {
+        return Err(DownloadError::Fatal(XdevError::new(
+            ErrorCode::IoError,
+            format!("HTTP {status}"),
+        )));
+    }
+    if is_transient_status(status) {
+        return Err(DownloadError::Retryable(XdevError::new(
+            ErrorCode::IoError,
+            format!("transient HTTP {status}"),
+        )));
+    }
+    if status != 200 && status != 206 {
+        return Err(DownloadError::Fatal(XdevError::new(
+            ErrorCode::IoError,
+            format!("unexpected HTTP {status}"),
+        )));
+    }
+
+    let header_len = response
+        .headers()
+        .get("Content-Length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    let content_range = response
+        .headers()
+        .get("Content-Range")
+        .and_then(|v| v.to_str().ok());
+    let expected_len =
+        resolve_download_expected_len(status, existing_bytes, header_len, content_range)?;
+    Ok((response, expected_len))
 }
 
 fn resolve_download_expected_len(
@@ -1521,12 +1544,12 @@ fn resolve_download_expected_len(
     existing_bytes: u64,
     header_len: Option<u64>,
     content_range: Option<&str>,
-) -> Result<Option<u64>, DownloadOutcome> {
+) -> Result<Option<u64>, DownloadError> {
     if status != 206 {
         return Ok(header_len);
     }
     let Some((start, end, total)) = content_range.and_then(parse_content_range) else {
-        return Err(DownloadOutcome::Fatal(XdevError::new(
+        return Err(DownloadError::Fatal(XdevError::new(
             ErrorCode::InvalidManifest,
             "server HTTP 206 returned invalid Content-Range",
         )));
@@ -1536,7 +1559,7 @@ fn resolve_download_expected_len(
         && end.saturating_add(1) == total
         && header_len.is_none_or(|cl| cl == range_len);
     if !range_ok {
-        return Err(DownloadOutcome::Fatal(XdevError::new(
+        return Err(DownloadError::Fatal(XdevError::new(
             ErrorCode::InvalidManifest,
             "server HTTP 206 returned mismatched Content-Range",
         )));
