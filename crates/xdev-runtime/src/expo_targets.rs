@@ -25,9 +25,9 @@ use xdev_core::overlay::{
 };
 use xdev_core::plist_util::build_bundle_info_plist;
 use xdev_core::podspec::{
-    DerivedPodTarget, DerivedTargetKind, PodSpec, PodspecResolveContext, PodspecSpmDependency,
-    PodspecSpmRequirement, active_subspecs as core_active_subspecs, is_isolated_objc_subspec,
-    matches_podspec_exclude, plan_targets_from_podspec, resolve_podspec,
+    DerivedPodTarget, DerivedTargetKind, PodSpec, PodspecResolveContext, PodspecResolver,
+    PodspecSpmDependency, PodspecSpmRequirement, active_subspecs as core_active_subspecs,
+    is_isolated_objc_subspec, matches_podspec_exclude, plan_targets_from_podspec,
 };
 use xdev_core::spm_config::{
     PackageSwiftTargetLayout, SPM_CONFIG_BYTES_MAX, SpmFileMapping, SpmManifestPatch,
@@ -1505,21 +1505,24 @@ pub fn prepare_expo_module_targets(
         BuildConfiguration::Release => "release",
     };
 
-    for module in &manifest.modules {
-        emit_single_expo_module(ctx, module, flavor, &mut out)?;
-    }
+    podspec_context(ctx).with_resolver(|resolver| {
+        for module in &manifest.modules {
+            emit_single_expo_module(resolver, ctx, module, flavor, &mut out)?;
+        }
 
-    Ok(out)
+        Ok(out)
+    })
 }
 
 fn emit_single_expo_module(
+    resolver: &mut PodspecResolver<'_>,
     ctx: &BuildContext<'_>,
     module: &ExpoModuleEntry,
     flavor: &str,
     out: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
     if module.package_name == "expo-modules-core" {
-        return emit_expo_modules_core_companions(ctx, module, out);
+        return emit_expo_modules_core_companions(resolver, ctx, module, out);
     }
     if matches!(module.package_name.as_str(), "expo" | "expo-modules-jsi") {
         return Ok(());
@@ -1579,7 +1582,8 @@ fn emit_single_expo_module(
     }
 
     if podspec_path.is_file() {
-        let added = emit_podspec_fallback_targets(ctx, &pkg_root, &podspec_path, true, out)?;
+        let added =
+            emit_resolved_podspec_targets(resolver, ctx, &pkg_root, &podspec_path, true, out)?;
         out.app_dependencies.extend(added);
     } else {
         out.pending_packages.push(module.package_name.clone());
@@ -1588,6 +1592,7 @@ fn emit_single_expo_module(
 }
 
 fn emit_expo_modules_core_companions(
+    resolver: &mut PodspecResolver<'_>,
     ctx: &BuildContext<'_>,
     module: &ExpoModuleEntry,
     out: &mut GeneratedTargetSet,
@@ -1605,7 +1610,8 @@ fn emit_expo_modules_core_companions(
         }
         let podspec_path = resolve_expo_podspec_path(&pod.podspec_dir, &pod.pod_name);
         if podspec_path.is_file() {
-            let added = emit_podspec_fallback_targets(ctx, &pkg_root, &podspec_path, true, out)?;
+            let added =
+                emit_resolved_podspec_targets(resolver, ctx, &pkg_root, &podspec_path, true, out)?;
             out.app_dependencies.extend(added);
         }
         return Ok(());
@@ -1693,45 +1699,53 @@ pub fn prepare_rn_library_targets(
     skip_packages: &BTreeSet<String>,
 ) -> Result<GeneratedTargetSet, XdevError> {
     let mut out = GeneratedTargetSet::default();
-    for (pkg_name, dep) in &manifest.dependencies {
-        if pkg_name == "expo" || skip_packages.contains(pkg_name) {
-            continue;
-        }
-        let version = read_pkg_version(&dep.root).unwrap_or_else(|| "0.0.0".to_owned());
-        if let Some((prod, use_sibling_package_swift)) = load_rn_spm_or_quirk(
-            pkg_name,
-            &dep.root,
-            autolinking_pkg_root,
-            ctx.installed_rn_packages,
-        )? {
-            if emit_spm_product_targets_with_options(
-                ctx,
-                &dep.root,
-                &version,
-                &prod,
-                SpmEmitOptions {
-                    is_expo_module: false,
-                    swift_v6: false,
-                    use_sibling_package_swift,
-                },
-                &mut out,
-            )? {
-                append_non_codegen_names(&prod.targets, &mut out.app_dependencies);
+    podspec_context(ctx).with_resolver(|resolver| {
+        for (pkg_name, dep) in &manifest.dependencies {
+            if pkg_name == "expo" || skip_packages.contains(pkg_name) {
+                continue;
             }
-            continue;
-        }
+            let version = read_pkg_version(&dep.root).unwrap_or_else(|| "0.0.0".to_owned());
+            if let Some((prod, use_sibling_package_swift)) = load_rn_spm_or_quirk(
+                pkg_name,
+                &dep.root,
+                autolinking_pkg_root,
+                ctx.installed_rn_packages,
+            )? {
+                if emit_spm_product_targets_with_options(
+                    ctx,
+                    &dep.root,
+                    &version,
+                    &prod,
+                    SpmEmitOptions {
+                        is_expo_module: false,
+                        swift_v6: false,
+                        use_sibling_package_swift,
+                    },
+                    &mut out,
+                )? {
+                    append_non_codegen_names(&prod.targets, &mut out.app_dependencies);
+                }
+                continue;
+            }
 
-        if let Some(ios) = &dep.platforms.ios
-            && ios.podspec_path.is_file()
-        {
-            let added =
-                emit_podspec_fallback_targets(ctx, &dep.root, &ios.podspec_path, false, &mut out)?;
-            out.app_dependencies.extend(added);
-        } else {
-            out.pending_packages.push(pkg_name.clone());
+            if let Some(ios) = &dep.platforms.ios
+                && ios.podspec_path.is_file()
+            {
+                let added = emit_resolved_podspec_targets(
+                    resolver,
+                    ctx,
+                    &dep.root,
+                    &ios.podspec_path,
+                    false,
+                    &mut out,
+                )?;
+                out.app_dependencies.extend(added);
+            } else {
+                out.pending_packages.push(pkg_name.clone());
+            }
         }
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 fn load_rn_spm_or_quirk(
@@ -3371,21 +3385,25 @@ fn link_header_with_flat_alias(
     Ok(expected)
 }
 
-fn emit_podspec_fallback_targets(
+fn podspec_context<'a>(ctx: &'a BuildContext<'_>) -> PodspecResolveContext<'a> {
+    PodspecResolveContext {
+        cache_dir: ctx.app_root.path().parent(),
+        project_dir: Some(ctx.project_dir),
+        ios_dir: ctx.project_ios_dir,
+        ruby_bin: ctx.ruby_bin,
+        env_fingerprint: None,
+    }
+}
+
+fn emit_resolved_podspec_targets(
+    resolver: &mut PodspecResolver<'_>,
     ctx: &BuildContext<'_>,
     pkg_root: &Path,
     podspec_path: &Path,
     is_expo_module: bool,
     out: &mut GeneratedTargetSet,
 ) -> Result<Vec<String>, XdevError> {
-    let resolve_ctx = PodspecResolveContext {
-        cache_dir: ctx.app_root.path().parent(),
-        project_dir: Some(ctx.project_dir),
-        ios_dir: ctx.project_ios_dir,
-        ruby_bin: ctx.ruby_bin,
-        env_fingerprint: None,
-    };
-    let spec = resolve_podspec(podspec_path, &resolve_ctx)?;
+    let spec = resolver.resolve(podspec_path)?;
     let spec_base = podspec_path.parent().unwrap_or(pkg_root);
     let mut vendored_deps = attach_vendored_frameworks(spec_base, &spec, out);
     attach_xcconfig_xcframeworks(ctx, &spec, out, &mut vendored_deps);
@@ -4097,35 +4115,37 @@ pub fn discover_podspec_target_aliases(
         ruby_bin: ctx.ruby_bin,
         env_fingerprint: None,
     };
-    for (pod_name, pkg_root, podspec, is_expo) in candidates {
-        let Ok(raw) = fs::read_to_string(&podspec) else {
-            continue;
-        };
-        if !raw.contains("module_name") && !raw.contains("header_dir") {
-            continue;
+    resolve_ctx.with_resolver(|resolver| {
+        for (pod_name, pkg_root, podspec, is_expo) in candidates {
+            let Ok(raw) = fs::read_to_string(&podspec) else {
+                continue;
+            };
+            if !raw.contains("module_name") && !raw.contains("header_dir") {
+                continue;
+            }
+            let spec = resolver.resolve(&podspec)?;
+            if podspec_module_name(&spec).is_none() {
+                continue;
+            }
+            let spec_base = podspec.parent().unwrap_or(&pkg_root);
+            let rel_files: Vec<String> = walk_package_files(spec_base)?
+                .iter()
+                .filter_map(|p| p.strip_prefix(spec_base).ok())
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|rel| !rel.contains("build/generated/ios/ReactCodegen/"))
+                .collect();
+            let mut planned = plan_targets_from_podspec(&spec, &rel_files);
+            if is_expo {
+                reorient_expo_mixed_targets(spec_base, &spec.name, &mut planned);
+            }
+            apply_podspec_module_name(&spec, &mut planned);
+            let public = planned_podspec_public_targets(&spec, &planned);
+            if public != vec![pod_name.clone()] {
+                aliases.insert(pod_name, public);
+            }
         }
-        let spec = resolve_podspec(&podspec, &resolve_ctx)?;
-        if podspec_module_name(&spec).is_none() {
-            continue;
-        }
-        let spec_base = podspec.parent().unwrap_or(&pkg_root);
-        let rel_files: Vec<String> = walk_package_files(spec_base)?
-            .iter()
-            .filter_map(|p| p.strip_prefix(spec_base).ok())
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .filter(|rel| !rel.contains("build/generated/ios/ReactCodegen/"))
-            .collect();
-        let mut planned = plan_targets_from_podspec(&spec, &rel_files);
-        if is_expo {
-            reorient_expo_mixed_targets(spec_base, &spec.name, &mut planned);
-        }
-        apply_podspec_module_name(&spec, &mut planned);
-        let public = planned_podspec_public_targets(&spec, &planned);
-        if public != vec![pod_name.clone()] {
-            aliases.insert(pod_name, public);
-        }
-    }
-    Ok(aliases)
+        Ok(aliases)
+    })
 }
 
 fn collect_podspec_alias_candidates(
@@ -7076,6 +7096,25 @@ mod tests {
 
     use super::*;
     use xdev_core::overlay::prepare_react_header_bridge;
+
+    fn emit_podspec_fallback_targets(
+        ctx: &BuildContext<'_>,
+        pkg_root: &Path,
+        podspec_path: &Path,
+        is_expo_module: bool,
+        out: &mut GeneratedTargetSet,
+    ) -> Result<Vec<String>, XdevError> {
+        podspec_context(ctx).with_resolver(|resolver| {
+            emit_resolved_podspec_targets(
+                resolver,
+                ctx,
+                pkg_root,
+                podspec_path,
+                is_expo_module,
+                out,
+            )
+        })
+    }
 
     struct NitroFixture {
         project_dir: PathBuf,
@@ -10052,7 +10091,11 @@ let package = Package(name: "expo-modules-core", targets: [
         let (_pkg, manifest) = setup_source_expo_core_fixture(h.dir.path());
         let ctx = h.ctx();
         let mut out = GeneratedTargetSet::default();
-        emit_expo_modules_core_companions(&ctx, &manifest.modules[0], &mut out).unwrap();
+        podspec_context(&ctx)
+            .with_resolver(|resolver| {
+                emit_expo_modules_core_companions(resolver, &ctx, &manifest.modules[0], &mut out)
+            })
+            .unwrap();
 
         assert_eq!(out.app_dependencies, vec!["ExpoModulesCore"]);
         let joined = out.targets.join("\n");
