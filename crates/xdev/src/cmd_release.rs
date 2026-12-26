@@ -19,11 +19,12 @@ use xdev_runtime::cache::{
     write_human_cache_du,
 };
 use xdev_runtime::debug_symbols::DebugSymbolsReport;
+use xdev_runtime::lazy_toolchain::LazyToolchain;
 use xdev_runtime::release::{
     ReleaseBuildMode, RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build,
     write_atomic_bytes,
 };
-use xdev_runtime::toolchain::{EnvSnapshot, probe_toolchain};
+use xdev_runtime::toolchain::EnvSnapshot;
 
 /// Executes `xdev build`.
 pub(crate) fn run_build_command(
@@ -34,8 +35,9 @@ pub(crate) fn run_build_command(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> u8 {
-    let probe = probe_toolchain(host, env);
-    match run_release_build(options, &probe, env, remote_env) {
+    // Packaging a ready app with --app-bundle never needs the toolchain.
+    let toolchain = LazyToolchain::new(host, env.clone());
+    match run_release_build(options, &toolchain, env, remote_env) {
         Ok(report) => emit_json_or_human(
             serde_json::to_string_pretty(&report),
             options.output_format,

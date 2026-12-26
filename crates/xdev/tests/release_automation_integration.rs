@@ -193,6 +193,62 @@ fn release_ipa_build_validates_roundtrips_and_hands_off_to_mock_xtoolbox_upload(
 }
 
 #[test]
+fn packaging_a_finished_app_starts_no_toolchain_program() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::write(root.join("Package.swift"), "").unwrap();
+    let app = create_valid_app_bundle(root, "Demo").unwrap();
+    fs::write(app.join("embedded.mobileprovision"), b"profile").unwrap();
+    let calls = root.join("calls");
+    // `cp` writes the mocks, so no concurrent test can hold them open while they start.
+    let install = r#"mkdir bin && printf '#!/bin/sh\nprintf "%%s\\n" "${0##*/} $*" >> "%s"\n' "$PWD/calls" > mock
+        for tool in xtoolbox swift swiftc xtool; do cp mock "bin/$tool" && chmod 755 "bin/$tool"; done"#;
+    let installed = Command::new("/bin/sh")
+        .args(["-ec", install])
+        .current_dir(root)
+        .status()
+        .unwrap();
+    assert!(installed.success());
+
+    let planned = isolated(root)
+        .args(["build", "--release", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(planned.status.success(), "{planned:?}");
+    assert!(!calls.exists(), "{:?}", fs::read_to_string(&calls));
+
+    let ipa = root.join("Demo.ipa");
+    let packaged = isolated(root)
+        .args(["build", "--release", "--upload", "--json", "--app-bundle"])
+        .arg(&app)
+        .arg("--output")
+        .arg(&ipa)
+        .output()
+        .unwrap();
+    assert!(packaged.status.success(), "{packaged:?}");
+    let report: serde_json::Value = serde_json::from_slice(&packaged.stdout).unwrap();
+    assert_eq!(report["validated"], true);
+    assert_eq!(report["uploaded"], true);
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        format!("xtoolbox upload {}\n", ipa.display())
+    );
+
+    // Building the app itself still asks for the toolchain. Other hosts refuse before they need one.
+    let built = isolated(root)
+        .args(["build", "--release", "--json"])
+        .output()
+        .unwrap();
+    assert!(!built.status.success());
+    let recorded = fs::read_to_string(&calls).unwrap();
+    assert_eq!(
+        recorded.contains("swift --version\n"),
+        cfg!(target_os = "linux"),
+        "{recorded}"
+    );
+}
+
+#[test]
 fn release_ipa_validator_rejects_bad_plist_signing_rpath_and_symlink_escape() {
     let dir = TempDir::new().unwrap();
 

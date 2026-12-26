@@ -25,13 +25,12 @@ use xdev_core::release::{
     plan_test_shards,
 };
 
+use crate::lazy_toolchain::LazyToolchain;
 use crate::metro::{ManagedDevServer, plan_linux_dev_server, resolve_advertise_host};
 use crate::plan::plan_project_build;
 use crate::release::{RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build};
 use crate::simctl::{SimctlBackend, redact_output};
-use crate::toolchain::{
-    EnvSnapshot, ToolchainProbe, probe_toolchain, resolve_js_runtime, resolve_usbmuxd_socket,
-};
+use crate::toolchain::{EnvSnapshot, resolve_js_runtime, resolve_usbmuxd_socket};
 use crate::usbmux::{list_usb_devices, retry_interrupted};
 
 const RPC_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(120);
@@ -138,14 +137,16 @@ pub struct XdevRpcState {
     pub env: EnvSnapshot,
     /// Explicit release, remote cache, and `RPC` environment snapshot.
     pub remote_env: RemoteCacheEnv,
-    /// Probed host toolchain state.
-    pub probe: ToolchainProbe,
+    /// Host toolchain, probed by the first request that needs it.
+    pub toolchain: LazyToolchain,
     /// Managed live `Metro` session state.
     pub metro: MetroControlState,
 }
 
 impl XdevRpcState {
     /// Constructs [`XdevRpcState`] using explicit `project_dir`, `host`, and captured env snapshots.
+    ///
+    /// Starts no program, so a server answers its first request at once.
     #[must_use]
     pub fn new(
         project_dir: PathBuf,
@@ -153,13 +154,13 @@ impl XdevRpcState {
         env: EnvSnapshot,
         remote_env: RemoteCacheEnv,
     ) -> Self {
-        let probe = probe_toolchain(host, &env);
+        let toolchain = LazyToolchain::new(host, env.clone());
         Self {
             project_dir,
             host,
             env,
             remote_env,
-            probe,
+            toolchain,
             metro: MetroControlState::default(),
         }
     }
@@ -256,14 +257,16 @@ fn dispatch_rpc_method(
             )
         }
         "status" => {
+            // Probe first: Metro can exit while the probe runs.
+            let probe = state.toolchain.probe();
             let metro = state.metro.snapshot();
             let payload = serde_json::json!({
                 "protocol": XDEV_RPC_PROTOCOL_VERSION,
                 "version": XDEV_VERSION,
                 "host": state.host,
                 "project_dir": state.project_dir,
-                "toolchain_ready": state.probe.ready_for_linux_build(),
-                "usbmuxd_available": state.probe.usbmuxd_available,
+                "toolchain_ready": probe.ready_for_linux_build(),
+                "usbmuxd_available": probe.usbmuxd_available,
                 "metro": metro,
             });
             (XdevRpcResponse::ok(id, payload), false)
@@ -350,7 +353,7 @@ fn handle_plan_rpc(
             format!("invalid configuration '{cfg_str}' (expected Debug or Release)"),
         ));
     };
-    let report = plan_project_build(&dir, cfg, state.host, &state.probe, &state.env)
+    let report = plan_project_build(&dir, cfg, state.host, state.toolchain.probe(), &state.env)
         .map_err(|e| ("internal_error", e.to_string()))?;
     to_rpc_json(report)
 }
@@ -379,7 +382,7 @@ fn handle_metro_start(
 
     if !dry_run {
         let start_opts = build_metro_start_options(&dir, port, host_mode, clear_cache);
-        let runtime = resolve_js_runtime(summary.kind, &state.probe)
+        let runtime = resolve_js_runtime(summary.kind, state.toolchain.probe())
             .map_err(|e| ("internal_error", e.to_string()))?;
         let (node_bin, bun_bin) = match runtime.kind {
             crate::toolchain::JsRuntimeKind::Node => (Some(runtime.binary.as_path()), None),
@@ -531,7 +534,7 @@ fn handle_build_release(
         dry_run,
         output_format: OutputFormat::Json,
     };
-    let report = run_release_build(&opts, &state.probe, &state.env, &state.remote_env)
+    let report = run_release_build(&opts, &state.toolchain, &state.env, &state.remote_env)
         .map_err(|e| ("internal_error", e.to_string()))?;
     to_rpc_json(report)
 }
@@ -635,18 +638,23 @@ fn run_simctl_checked(
     state: &XdevRpcState,
     args: &[&str],
 ) -> Result<Vec<u8>, (&'static str, String)> {
-    let simctl_bin = state.probe.simctl_bin.as_deref().ok_or_else(|| {
-        (
-            "internal_error",
-            "simctl not found via XTOOLBOX_SIMCTL, xtoolbox, or PATH".to_owned(),
-        )
-    })?;
+    let simctl_bin = state
+        .toolchain
+        .probe()
+        .simctl_bin
+        .as_deref()
+        .ok_or_else(|| {
+            (
+                "internal_error",
+                "simctl not found via XTOOLBOX_SIMCTL, xtoolbox, or PATH".to_owned(),
+            )
+        })?;
     let env = EnvSnapshot {
         xtoolbox_simctl: Some(simctl_bin.to_owned()),
         xsim_allow_host_ports: state.env.xsim_allow_host_ports.clone(),
         ..EnvSnapshot::default()
     };
-    SimctlBackend::discover(state.probe.host, &env)
+    SimctlBackend::discover(state.toolchain.host(), &env)
         .and_then(|backend| backend.rpc_command(args))
         .map(String::into_bytes)
         .map_err(|err| ("internal_error", err.to_string()))
@@ -1624,5 +1632,73 @@ mod tests {
             reload_call.result.unwrap()["structuredContent"]["reloaded"],
             true
         );
+    }
+
+    /// Mock tools that append their name and arguments to `<root>/calls`.
+    fn recorded_toolchain(root: &Path) -> EnvSnapshot {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in ["xtoolbox", "swift", "swiftc", "xtool"] {
+            let path = bin.join(tool);
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' \"{tool} $*\" >> '{}/calls'\n",
+                root.display()
+            );
+            fs::write(&path, script).unwrap();
+            crate::test_support::make_executable(&path).unwrap();
+        }
+        EnvSnapshot {
+            path: bin.to_string_lossy().into_owned(),
+            usbmuxd_socket_address: Some(root.join("usbmuxd").display().to_string()),
+            ..EnvSnapshot::default()
+        }
+    }
+
+    fn rpc_result(state: &mut XdevRpcState, method: &str) -> serde_json::Value {
+        let request = serde_json::json!({ "id": 1, "method": method, "params": {"dry_run": true} });
+        let (response, _) = dispatch_xdev_rpc(state, &request.to_string());
+        assert!(response.ok, "{method}: {response:?}");
+        response.result.unwrap()
+    }
+
+    #[test]
+    fn toolchain_is_probed_once_by_the_first_request_that_needs_it() {
+        let dir = TempDir::new().unwrap();
+        let manifest = r#"{"dependencies":{"expo":"58"}}"#;
+        fs::write(dir.path().join("package.json"), manifest).unwrap();
+        let env = recorded_toolchain(dir.path());
+        let calls = dir.path().join("calls");
+        let mut state = XdevRpcState::new(
+            dir.path().to_owned(),
+            HostPlatform::Linux,
+            env,
+            RemoteCacheEnv::default(),
+        );
+
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+        );
+        let mut output = Vec::new();
+        serve_mcp_stdio(&mut state, &mut Cursor::new(input), &mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().lines().count(), 2);
+        for method in ["ping", "schema", "detect", "metro.start", "metro.reload"] {
+            rpc_result(&mut state, method);
+        }
+        rpc_result(&mut state, "metro.status");
+        assert!(!calls.exists(), "{:?}", fs::read_to_string(&calls));
+
+        // A tool installed after the server started is still found.
+        fs::write(dir.path().join("usbmuxd"), "").unwrap();
+        let status = rpc_result(&mut state, "status");
+        let first = fs::read_to_string(&calls).unwrap();
+        assert!(first.contains("swift --version\n"), "{first}");
+        assert!(first.contains("xtool --version\n"), "{first}");
+        assert_eq!(status["usbmuxd_available"], true);
+        assert_eq!(status["toolchain_ready"], false);
+
+        assert_eq!(rpc_result(&mut state, "status"), status);
+        assert!(state.toolchain.probe().swift_bin.is_some());
+        assert_eq!(fs::read_to_string(&calls).unwrap(), first);
     }
 }
