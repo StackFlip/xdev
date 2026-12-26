@@ -5,17 +5,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
 
+use flate2::Crc;
 use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
-use flate2::{Compression, Crc};
 use plist::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::{ErrorCode, XdevError};
 use crate::macho::{CPU_TYPE_ARM64, RpathAuditReport, verify_app_rpath_for_cpu};
 use crate::model::{BuildConfiguration, OutputFormat};
+use crate::ordered_deflate::{
+    CHUNK_BYTES, CHUNK_RUNS_MAX, DeflatedChunk, DeflatedRun, RawChunk, RawRun, deflate_in_order,
+    worker_count,
+};
 use crate::overlay::{SafeOutputRoot, StagedFile, StagingDir, retry_interrupted};
 
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
@@ -186,30 +190,45 @@ struct ZipRecord {
     local_header_offset: u32,
 }
 
-struct CountingWriter<W> {
-    inner: W,
-    written: u64,
+/// A regular file whose compressed bytes are being written.
+struct OpenZipEntry {
+    local_pos: u64,
+    local_header_offset: u32,
+    crc: Crc,
+    compressed: u64,
+    uncompressed: u64,
+    /// Whether the local header still has zeros where the CRC and sizes belong.
+    header_unsized: bool,
 }
 
-impl<W: Write> Write for CountingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.written = self
-            .written
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-        Ok(n)
-    }
+/// Reads regular files in archive order into bounded chunks.
+struct BundleReader<'a> {
+    entries: std::slice::Iter<'a, CollectedAppEntry>,
+    open: Option<OpenBundleFile<'a>>,
+}
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
+struct OpenBundleFile<'a> {
+    path: &'a Path,
+    file: File,
+    bytes_read: u64,
+}
+
+/// Writes local entries in archive order while their compressed bytes arrive.
+struct IpaWriter<'a> {
+    out: BufWriter<File>,
+    dest_path: &'a Path,
+    entries: &'a [CollectedAppEntry],
+    /// Finished entries. Its length is the index of the next entry to write.
+    records: Vec<ZipRecord>,
+    open: Option<OpenZipEntry>,
+    uncompressed_total: u64,
 }
 
 /// Packages `app_bundle` (`<App>.app`) into a deterministic `Payload/<App>.app/...` `.ipa` ZIP archive.
 ///
 /// Enforces path-traversal and symlink containment inside `app_bundle`, streams payloads through
-/// `flate2` deflate + pure-Rust `CRC32`, syncs to a sibling temp file, and atomically renames
-/// into `output_ipa`.
+/// parallel `flate2` deflate + pure-Rust `CRC32`, syncs to a sibling temp file, and atomically renames
+/// into `output_ipa`. The archive bytes do not depend on the number of CPUs.
 ///
 /// # Errors
 ///
@@ -233,7 +252,8 @@ pub fn package_app_to_ipa(
     }
 
     let (stage, file) = StagedFile::create(output_ipa)?;
-    let (entries_written, uncompressed_bytes) = write_zip_entries(file, stage.path(), &entries)?;
+    let (entries_written, uncompressed_bytes) =
+        write_zip_entries(file, stage.path(), &entries, worker_count())?;
     let archive_bytes = fs::metadata(stage.path())
         .map_err(|err| XdevError::io(output_ipa, &err))?
         .len();
@@ -467,88 +487,276 @@ fn write_zip_entries(
     file: File,
     dest_path: &Path,
     entries: &[CollectedAppEntry],
+    workers: NonZeroUsize,
 ) -> Result<(usize, u64), XdevError> {
-    let mut out = BufWriter::new(file);
-    let mut records = Vec::with_capacity(entries.len());
-    let mut total_uncompressed: u64 = 0;
+    let mut reader = BundleReader {
+        entries: entries.iter(),
+        open: None,
+    };
+    let mut writer = IpaWriter {
+        out: BufWriter::new(file),
+        dest_path,
+        entries,
+        records: Vec::with_capacity(entries.len()),
+        open: None,
+        uncompressed_total: 0,
+    };
+    deflate_in_order(
+        workers,
+        || reader.next_chunk(),
+        |chunk| writer.write_chunk(&chunk),
+    )?;
+    writer.finish()
+}
 
-    for entry in entries {
-        let (rec, raw_len) = write_single_zip_entry(&mut out, entry, dest_path)?;
-        total_uncompressed = total_uncompressed.saturating_add(raw_len);
-        if total_uncompressed > IPA_BYTES_MAX {
+impl BundleReader<'_> {
+    /// Returns the next full chunk, a shorter last one, or `None` after the last file.
+    fn next_chunk(&mut self) -> Result<Option<RawChunk>, XdevError> {
+        let mut bytes = vec![0_u8; CHUNK_BYTES];
+        let mut filled = 0_usize;
+        let mut runs = Vec::new();
+        while runs.len() < CHUNK_RUNS_MAX {
+            let Some(space) = bytes.get_mut(filled..).filter(|space| !space.is_empty()) else {
+                break;
+            };
+            if self.open.is_none() {
+                self.open = self.open_next_file()?;
+            }
+            let Some(open) = &mut self.open else {
+                break;
+            };
+            let run = open.read_run(space)?;
+            filled = filled.saturating_add(run.bytes);
+            if run.ends_file {
+                self.open = None;
+            }
+            runs.push(run);
+        }
+        bytes.truncate(filled);
+        Ok((!runs.is_empty()).then_some(RawChunk { bytes, runs }))
+    }
+}
+
+impl<'a> BundleReader<'a> {
+    fn open_next_file(&mut self) -> Result<Option<OpenBundleFile<'a>>, XdevError> {
+        let next = self.entries.find_map(|entry| match &entry.kind {
+            AppEntryKind::Regular(path, _) => Some(path.as_path()),
+            AppEntryKind::Dir | AppEntryKind::Symlink(_) => None,
+        });
+        let Some(path) = next else {
+            return Ok(None);
+        };
+        let file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
+        Ok(Some(OpenBundleFile {
+            path,
+            file,
+            bytes_read: 0,
+        }))
+    }
+}
+
+impl OpenBundleFile<'_> {
+    /// Fills `space` unless the file ends first.
+    fn read_run(&mut self, space: &mut [u8]) -> Result<RawRun, XdevError> {
+        let mut bytes = 0_usize;
+        let mut ends_file = false;
+        while let Some(free) = space.get_mut(bytes..).filter(|free| !free.is_empty()) {
+            let read = retry_interrupted(|| self.file.read(free))
+                .map_err(|err| XdevError::io(self.path, &err))?;
+            if read == 0 {
+                ends_file = true;
+                break;
+            }
+            bytes = bytes.saturating_add(read);
+        }
+        self.bytes_read = self.bytes_read.saturating_add(bytes as u64);
+        if self.bytes_read > IPA_BYTES_MAX {
+            return Err(XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                format!(
+                    "bundle file exceeds {IPA_BYTES_MAX} bytes: {}",
+                    self.path.display()
+                ),
+            ));
+        }
+        Ok(RawRun { bytes, ends_file })
+    }
+}
+
+impl IpaWriter<'_> {
+    fn write_chunk(&mut self, chunk: &DeflatedChunk) -> Result<(), XdevError> {
+        let mut rest = chunk.bytes.as_slice();
+        for run in &chunk.runs {
+            let (deflated, tail) = rest
+                .split_at_checked(run.deflated_bytes)
+                .ok_or_else(|| invalid_zip("compressed run exceeds its chunk"))?;
+            rest = tail;
+            self.write_run(run, deflated)?;
+        }
+        assert_eq!(rest.len(), 0);
+        Ok(())
+    }
+
+    fn write_run(&mut self, run: &DeflatedRun, deflated: &[u8]) -> Result<(), XdevError> {
+        let mut open = match self.open.take() {
+            Some(open) => open,
+            None => self.begin_regular_entry(run)?,
+        };
+        self.out
+            .write_all(deflated)
+            .map_err(|err| XdevError::io(self.dest_path, &err))?;
+        open.crc.combine(&run.crc);
+        open.compressed = open.compressed.saturating_add(run.deflated_bytes as u64);
+        open.uncompressed = open.uncompressed.saturating_add(run.raw_bytes as u64);
+        if run.ends_file {
+            self.finish_regular_entry(&open)
+        } else {
+            self.open = Some(open);
+            Ok(())
+        }
+    }
+
+    /// Writes the local header, already complete when the whole file is in `first`.
+    fn begin_regular_entry(&mut self, first: &DeflatedRun) -> Result<OpenZipEntry, XdevError> {
+        self.write_unstreamed_entries()?;
+        let (local_pos, local_header_offset) = self.local_header_position()?;
+        let entry = self
+            .entries
+            .get(self.records.len())
+            .ok_or_else(|| invalid_zip("compressed data has no ZIP entry"))?;
+        let (crc32, compressed, uncompressed) = if first.ends_file {
+            (
+                first.crc.sum(),
+                zip32_size(first.deflated_bytes as u64, "compressed")?,
+                zip32_size(first.raw_bytes as u64, "uncompressed")?,
+            )
+        } else {
+            (0, 0, 0)
+        };
+        write_local_header(
+            &mut self.out,
+            ZIP_METHOD_DEFLATE,
+            crc32,
+            compressed,
+            uncompressed,
+            zip_name_len(&entry.zip_name)?,
+            entry.zip_name.as_bytes(),
+            self.dest_path,
+        )?;
+        Ok(OpenZipEntry {
+            local_pos,
+            local_header_offset,
+            crc: Crc::new(),
+            compressed: 0,
+            uncompressed: 0,
+            header_unsized: !first.ends_file,
+        })
+    }
+
+    fn finish_regular_entry(&mut self, open: &OpenZipEntry) -> Result<(), XdevError> {
+        let entries = self.entries;
+        let Some(CollectedAppEntry {
+            zip_name,
+            kind: AppEntryKind::Regular(_, mode),
+        }) = entries.get(self.records.len())
+        else {
+            return Err(invalid_zip("compressed data has no ZIP entry"));
+        };
+        let record = ZipRecord {
+            zip_name: zip_name.clone(),
+            method: ZIP_METHOD_DEFLATE,
+            crc32: open.crc.sum(),
+            compressed_size: zip32_size(open.compressed, "compressed")?,
+            uncompressed_size: zip32_size(open.uncompressed, "uncompressed")?,
+            external_attrs: mode << 16,
+            local_header_offset: open.local_header_offset,
+        };
+        if open.header_unsized {
+            patch_local_header(&mut self.out, open.local_pos, &record, self.dest_path)?;
+        }
+        self.push_record(record, open.uncompressed)
+    }
+
+    /// Writes the directories and symlinks that come before the next regular file.
+    fn write_unstreamed_entries(&mut self) -> Result<(), XdevError> {
+        let entries = self.entries;
+        while let Some(entry) = entries.get(self.records.len()) {
+            if matches!(entry.kind, AppEntryKind::Regular(..)) {
+                break;
+            }
+            let (_, offset) = self.local_header_position()?;
+            let name = &entry.zip_name;
+            let name_len = zip_name_len(name)?;
+            let (out, bytes, dest) = (&mut self.out, name.as_bytes(), self.dest_path);
+            let (record, raw_len) = if let AppEntryKind::Symlink(target) = &entry.kind {
+                write_symlink_zip_entry(out, name, name_len, bytes, target, offset, dest)?
+            } else {
+                write_dir_zip_entry(out, name, name_len, bytes, offset, dest)?
+            };
+            self.push_record(record, raw_len)?;
+        }
+        Ok(())
+    }
+
+    fn local_header_position(&mut self) -> Result<(u64, u32), XdevError> {
+        let position = self
+            .out
+            .stream_position()
+            .map_err(|err| XdevError::io(self.dest_path, &err))?;
+        let offset = u32::try_from(position).map_err(|_| {
+            XdevError::new(
+                ErrorCode::ManifestTooLarge,
+                "IPA archive exceeds 4 GiB ZIP32 offset limit",
+            )
+        })?;
+        Ok((position, offset))
+    }
+
+    fn push_record(&mut self, record: ZipRecord, raw_len: u64) -> Result<(), XdevError> {
+        self.uncompressed_total = self.uncompressed_total.saturating_add(raw_len);
+        if self.uncompressed_total > IPA_BYTES_MAX {
             return Err(XdevError::new(
                 ErrorCode::ManifestTooLarge,
                 format!("uncompressed IPA payload exceeds {IPA_BYTES_MAX} bytes"),
             ));
         }
-        records.push(rec);
+        self.records.push(record);
+        Ok(())
     }
 
-    finalize_zip_central_directory(&mut out, &records, dest_path)?;
-    let inner = out.into_inner().map_err(|err| {
-        XdevError::new(
-            ErrorCode::IoError,
-            format!("failed flushing IPA writer: {err}"),
-        )
-    })?;
-    inner
-        .sync_all()
-        .map_err(|err| XdevError::io(dest_path, &err))?;
-    Ok((records.len(), total_uncompressed))
+    fn finish(mut self) -> Result<(usize, u64), XdevError> {
+        self.write_unstreamed_entries()?;
+        assert!(self.open.is_none());
+        assert_eq!(self.records.len(), self.entries.len());
+        finalize_zip_central_directory(&mut self.out, &self.records, self.dest_path)?;
+        let file = self.out.into_inner().map_err(|err| {
+            XdevError::new(
+                ErrorCode::IoError,
+                format!("failed flushing IPA writer: {err}"),
+            )
+        })?;
+        file.sync_all()
+            .map_err(|err| XdevError::io(self.dest_path, &err))?;
+        Ok((self.records.len(), self.uncompressed_total))
+    }
 }
 
-fn write_single_zip_entry(
-    out: &mut BufWriter<File>,
-    entry: &CollectedAppEntry,
-    dest_path: &Path,
-) -> Result<(ZipRecord, u64), XdevError> {
-    let local_pos = out
-        .stream_position()
-        .map_err(|err| XdevError::io(dest_path, &err))?;
-    let local_header_offset = u32::try_from(local_pos).map_err(|_| {
-        XdevError::new(
-            ErrorCode::ManifestTooLarge,
-            "IPA archive exceeds 4 GiB ZIP32 offset limit",
-        )
-    })?;
-    let name_bytes = entry.zip_name.as_bytes();
-    let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
+fn zip_name_len(zip_name: &str) -> Result<u16, XdevError> {
+    u16::try_from(zip_name.len()).map_err(|_| {
         XdevError::new(
             ErrorCode::InvalidManifest,
-            format!("ZIP entry name too long: {}", entry.zip_name),
+            format!("ZIP entry name too long: {zip_name}"),
         )
-    })?;
+    })
+}
 
-    match &entry.kind {
-        AppEntryKind::Dir => write_dir_zip_entry(
-            out,
-            &entry.zip_name,
-            name_len,
-            name_bytes,
-            local_header_offset,
-            dest_path,
-        ),
-        AppEntryKind::Symlink(target) => write_symlink_zip_entry(
-            out,
-            &entry.zip_name,
-            name_len,
-            name_bytes,
-            target,
-            local_header_offset,
-            dest_path,
-        ),
-        AppEntryKind::Regular(src_path, mode) => write_deflated_regular_entry(
-            out,
-            local_pos,
-            local_header_offset,
-            &entry.zip_name,
-            name_len,
-            name_bytes,
-            src_path,
-            *mode,
-            dest_path,
-        ),
-    }
+fn zip32_size(bytes: u64, label: &str) -> Result<u32, XdevError> {
+    u32::try_from(bytes).map_err(|_| {
+        XdevError::new(
+            ErrorCode::ManifestTooLarge,
+            format!("{label} entry exceeds 4 GiB"),
+        )
+    })
 }
 
 fn write_dir_zip_entry(
@@ -624,111 +832,26 @@ fn write_symlink_zip_entry(
     ))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "streams regular file into ZIP local entry and patches CRC/sizes in place"
-)]
-fn write_deflated_regular_entry(
+/// Fills in the CRC and sizes that were unknown when the local header was written.
+fn patch_local_header(
     out: &mut BufWriter<File>,
     local_pos: u64,
-    local_header_offset: u32,
-    zip_name: &str,
-    name_len: u16,
-    name_bytes: &[u8],
-    src_path: &Path,
-    mode: u32,
+    record: &ZipRecord,
     dest_path: &Path,
-) -> Result<(ZipRecord, u64), XdevError> {
-    write_local_header(
-        out,
-        ZIP_METHOD_DEFLATE,
-        0,
-        0,
-        0,
-        name_len,
-        name_bytes,
-        dest_path,
-    )?;
-    let (crc32, comp_u64, uncomp_u64) = stream_deflate_file(src_path, out, dest_path)?;
-    let comp_u32 = u32::try_from(comp_u64).map_err(|_| {
-        XdevError::new(
-            ErrorCode::ManifestTooLarge,
-            "compressed entry exceeds 4 GiB",
-        )
-    })?;
-    let uncomp_u32 = u32::try_from(uncomp_u64).map_err(|_| {
-        XdevError::new(
-            ErrorCode::ManifestTooLarge,
-            "uncompressed entry exceeds 4 GiB",
-        )
-    })?;
-
+) -> Result<(), XdevError> {
     retry_interrupted(|| out.seek(SeekFrom::Start(local_pos.saturating_add(14))))
         .map_err(|err| XdevError::io(dest_path, &err))?;
-    out.write_all(&crc32.to_le_bytes())
-        .map_err(|err| XdevError::io(dest_path, &err))?;
-    out.write_all(&comp_u32.to_le_bytes())
-        .map_err(|err| XdevError::io(dest_path, &err))?;
-    out.write_all(&uncomp_u32.to_le_bytes())
-        .map_err(|err| XdevError::io(dest_path, &err))?;
-    retry_interrupted(|| out.seek(SeekFrom::End(0)))
-        .map_err(|err| XdevError::io(dest_path, &err))?;
-
-    Ok((
-        ZipRecord {
-            zip_name: zip_name.to_owned(),
-            method: ZIP_METHOD_DEFLATE,
-            crc32,
-            compressed_size: comp_u32,
-            uncompressed_size: uncomp_u32,
-            external_attrs: mode << 16,
-            local_header_offset,
-        },
-        uncomp_u64,
-    ))
-}
-
-fn stream_deflate_file(
-    src_path: &Path,
-    out: &mut BufWriter<File>,
-    dest_path: &Path,
-) -> Result<(u32, u64, u64), XdevError> {
-    let mut src = File::open(src_path).map_err(|err| XdevError::io(src_path, &err))?;
-    let counter = CountingWriter {
-        inner: out,
-        written: 0,
-    };
-    let mut enc = DeflateEncoder::new(counter, Compression::default());
-    let mut buf = vec![0u8; STREAM_BUFFER_BYTES].into_boxed_slice();
-    let mut crc = Crc::new();
-    let mut uncomp: u64 = 0;
-
-    loop {
-        let read = retry_interrupted(|| src.read(&mut buf))
-            .map_err(|err| XdevError::io(src_path, &err))?;
-        if read == 0 {
-            break;
-        }
-        let Some(chunk) = buf.get(..read) else {
-            break;
-        };
-        crc.update(chunk);
-        uncomp = uncomp.saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-        if uncomp > IPA_BYTES_MAX {
-            return Err(XdevError::new(
-                ErrorCode::ManifestTooLarge,
-                format!(
-                    "bundle file exceeds {IPA_BYTES_MAX} bytes: {}",
-                    src_path.display()
-                ),
-            ));
-        }
-        enc.write_all(chunk)
+    for field in [
+        record.crc32,
+        record.compressed_size,
+        record.uncompressed_size,
+    ] {
+        out.write_all(&field.to_le_bytes())
             .map_err(|err| XdevError::io(dest_path, &err))?;
     }
-
-    let counter = enc.finish().map_err(|err| XdevError::io(dest_path, &err))?;
-    Ok((crc.sum(), counter.written, uncomp))
+    retry_interrupted(|| out.seek(SeekFrom::End(0)))
+        .map_err(|err| XdevError::io(dest_path, &err))?;
+    Ok(())
 }
 
 #[expect(
@@ -2758,6 +2881,174 @@ mod tests {
         entry.crc32 ^= 1;
         let err = stream_zip_entry(&mut file, &entry, &ipa, &mut std::io::sink()).unwrap_err();
         assert!(err.message().contains("CRC32"));
+    }
+
+    /// An app with every kind of entry and files on both sides of the chunk boundary.
+    fn write_mixed_app(app: &Path) {
+        fs::create_dir_all(app.join("Assets/Empty")).unwrap();
+        let mut state = 1_u32;
+        let mut noise = |len: usize| -> Vec<u8> {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    state.to_be_bytes()[0]
+                })
+                .collect()
+        };
+        fs::write(app.join("Demo"), noise(CHUNK_BYTES + 1)).unwrap();
+        fs::write(app.join("main.jsbundle"), b"let a=1;".repeat(150_000)).unwrap();
+        fs::write(app.join("exact"), noise(CHUNK_BYTES)).unwrap();
+        fs::write(app.join("nothing"), b"").unwrap();
+        for index in 0..600 {
+            let bytes = format!("asset {index} ").repeat(index % 7);
+            fs::write(app.join(format!("Assets/{index:03}.txt")), bytes).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("Demo", app.join("Current")).unwrap();
+    }
+
+    fn package_with_workers(app: &Path, ipa: &Path, workers: usize) -> (usize, u64) {
+        let entries = collect_app_entries(&fs::canonicalize(app).unwrap(), "Demo.app").unwrap();
+        let workers = NonZeroUsize::new(workers).unwrap();
+        write_zip_entries(File::create(ipa).unwrap(), ipa, &entries, workers).unwrap()
+    }
+
+    #[test]
+    fn ipa_bytes_do_not_depend_on_worker_count() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        write_mixed_app(&app);
+        let serial = dir.path().join("serial.ipa");
+        let written = package_with_workers(&app, &serial, 1);
+        let expected = fs::read(&serial).unwrap();
+        for workers in [2, 8] {
+            let ipa = dir.path().join(format!("{workers}.ipa"));
+            assert_eq!(package_with_workers(&app, &ipa, workers), written);
+            assert!(fs::read(&ipa).unwrap() == expected, "{workers} workers");
+        }
+        let public = dir.path().join("public.ipa");
+        package_app_to_ipa(&app, &public).unwrap();
+        assert!(fs::read(&public).unwrap() == expected);
+    }
+
+    #[test]
+    fn chunked_ipa_entries_keep_plain_headers_and_original_bytes() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        write_mixed_app(&app);
+        let ipa = dir.path().join("Demo.ipa");
+        package_with_workers(&app, &ipa, 4);
+        let archive = fs::read(&ipa).unwrap();
+        let (mut file, entries) = open_ipa(&ipa).unwrap();
+        let mut end = 0;
+        for entry in &entries {
+            // No gaps, data descriptors, extra fields or ZIP64: entries follow each other directly.
+            assert_eq!(entry.local_header_offset, end);
+            let header = usize::try_from(entry.local_header_offset).unwrap();
+            assert_eq!(read_le_u16(&archive, header + 4), Some(ZIP_VERSION_NEEDED));
+            assert_eq!(read_le_u16(&archive, header + 6), Some(0));
+            assert_eq!(read_le_u16(&archive, header + 28), Some(0));
+            end = entry.data_offset + entry.compressed_size;
+
+            let mut raw = Vec::new();
+            stream_zip_entry(&mut file, entry, &ipa, &mut raw).unwrap();
+            if entry.name.ends_with('/') {
+                assert_eq!(raw, b"");
+            } else if entry.is_symlink() {
+                assert_eq!(raw, b"Demo");
+            } else {
+                let rel = entry.name.strip_prefix("Payload/Demo.app/").unwrap();
+                assert!(raw == fs::read(app.join(rel)).unwrap(), "{rel}");
+            }
+        }
+        assert_eq!(
+            read_le_u32(&archive, usize::try_from(end).unwrap()),
+            Some(ZIP_CD_SIG)
+        );
+        assert!(entries.len() > 600);
+    }
+
+    /// Devices and App Store tools do not use our reader, so an Apple extractor must agree with it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_ditto_extracts_chunked_entries_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        write_mixed_app(&app);
+        let ipa = dir.path().join("Demo.ipa");
+        package_with_workers(&app, &ipa, 4);
+        let out = dir.path().join("out");
+        let status = std::process::Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .args([&ipa, &out])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut files = 0;
+        for entry in collect_app_entries(&fs::canonicalize(&app).unwrap(), "Demo.app").unwrap() {
+            if let AppEntryKind::Regular(source, _) = &entry.kind {
+                let unpacked = fs::read(out.join(&entry.zip_name)).unwrap();
+                assert!(unpacked == fs::read(source).unwrap(), "{}", entry.zip_name);
+                files += 1;
+            }
+        }
+        assert_eq!(files, 604);
+        let link = fs::read_link(out.join("Payload/Demo.app/Current")).unwrap();
+        assert_eq!(link, Path::new("Demo"));
+    }
+
+    #[test]
+    fn bundle_reader_batches_small_files_and_splits_large_ones() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        fs::create_dir(&app).unwrap();
+        for index in 0..1_000 {
+            fs::write(app.join(format!("{index:04}")), [1; 100]).unwrap();
+        }
+        fs::write(app.join("large"), vec![2; CHUNK_BYTES * 2]).unwrap();
+        let entries = collect_app_entries(&fs::canonicalize(&app).unwrap(), "Demo.app").unwrap();
+        let mut reader = BundleReader {
+            entries: entries.iter(),
+            open: None,
+        };
+        let (mut chunks, mut files, mut raw) = (0, 0, 0);
+        while let Some(chunk) = reader.next_chunk().unwrap() {
+            assert!(chunk.bytes.len() <= CHUNK_BYTES);
+            assert!(chunk.runs.len() <= CHUNK_RUNS_MAX);
+            chunks += 1;
+            files += chunk.runs.iter().filter(|run| run.ends_file).count();
+            raw += chunk.bytes.len();
+        }
+        assert_eq!(files, 1_001);
+        assert_eq!(raw, 100_000 + CHUNK_BYTES * 2);
+        assert!(chunks <= 6, "{chunks} chunks");
+    }
+
+    #[test]
+    fn failed_packaging_reports_the_error_and_leaves_no_partial_archive() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        write_mixed_app(&app);
+        let entries = collect_app_entries(&fs::canonicalize(&app).unwrap(), "Demo.app").unwrap();
+        let ipa = dir.path().join("Demo.ipa");
+        for workers in [1, 4] {
+            let workers = NonZeroUsize::new(workers).unwrap();
+            let (stage, _) = StagedFile::create(&ipa).unwrap();
+            // A read-only handle fails on the first real write, like a full disk.
+            let read_only = File::open(stage.path()).unwrap();
+            let err = write_zip_entries(read_only, stage.path(), &entries, workers).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::IoError);
+
+            // A file that disappears after the bundle was listed fails half-way through.
+            fs::rename(app.join("main.jsbundle"), dir.path().join("moved")).unwrap();
+            let file = File::create(stage.path()).unwrap();
+            let err = write_zip_entries(file, stage.path(), &entries, workers).unwrap_err();
+            assert!(err.message().contains("main.jsbundle"));
+            fs::rename(dir.path().join("moved"), app.join("main.jsbundle")).unwrap();
+            drop(stage);
+        }
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
     }
 
     #[test]

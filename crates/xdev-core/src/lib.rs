@@ -26,6 +26,7 @@ pub mod glob;
 pub mod ibtool;
 pub mod macho;
 pub mod model;
+mod ordered_deflate;
 pub mod overlay;
 pub mod pbxproj;
 pub mod plist_util;

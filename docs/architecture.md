@@ -110,7 +110,9 @@ and `LC_BUILD_VERSION` / `LC_RPATH` consistency.
 ### Release IPA, Coverage Sharding, Remote Cache & Unified Automation (Stage 5.3)
 
 - `xdev build --release` packages `.app` bundles into `.ipa` archives using pure-Rust CRC32 +
-  `flate2` deflate with path-traversal containment and atomic rename, validates `Info.plist`,
+  `flate2` deflate with path-traversal containment and atomic rename. `ordered_deflate.rs`
+  compresses 1 MiB chunks on up to eight threads and joins them in order, so the archive bytes do
+  not depend on the CPU count and memory stays bounded. `xdev` then validates `Info.plist`,
   provisioning, entitlements (`get-task-allow`), and Mach-O `@rpath` gates offline, and hands
   off `--upload` directly to `xtoolbox upload`.
 - `hermes.rs` compiles `main.jsbundle` to bytecode for `Release` builds of Expo and bare React
