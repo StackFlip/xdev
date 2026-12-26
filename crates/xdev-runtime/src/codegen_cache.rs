@@ -142,6 +142,11 @@ pub fn compute_codegen_input_stamp(input: &CodegenStampInput<'_>) -> String {
         CodegenTargetKind::BareReactNative => "bare-rn",
     };
     hash_str(&mut hasher, "kind", kind_tag);
+    hash_str(
+        &mut hasher,
+        "project_dir",
+        &input.project_dir.to_string_lossy(),
+    );
     hash_str(&mut hasher, "rn_root", &input.rn_root.to_string_lossy());
     if let Some(expo) = input.expo_root {
         hash_str(&mut hasher, "expo_root", &expo.to_string_lossy());
@@ -177,6 +182,19 @@ pub fn try_load_valid_codegen_cache(
         return None;
     }
     Some(record)
+}
+
+/// Invalidate the previous record before touching outputs. A failed generation can
+/// leave a partial tree that must never satisfy the previous input stamp.
+pub(crate) fn reset_codegen(build_root: &SafeOutputRoot) -> Result<(), XdevError> {
+    let stamp = build_root.assert_contained(Path::new(CODEGEN_STAMP_FILE))?;
+    match fs::remove_file(&stamp) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            return Err(XdevError::io(&stamp, &err));
+        }
+        _ => {}
+    }
+    crate::build_common::reset_generated(build_root, "codegen")
 }
 
 /// Persists `<build_root>/codegen-stamp.json` atomically after codegen succeeds.
@@ -483,6 +501,28 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    #[test]
+    fn partial_regeneration_cannot_reuse_a_previous_stamp() {
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(dir.path()).unwrap();
+        let output = root.path().join("codegen");
+        let kind = CodegenTargetKind::BareReactNative;
+        let record = CodegenCacheRecord::new(
+            kind,
+            "old".to_owned(),
+            RnAutolinkingManifest::default(),
+            None,
+            None,
+        );
+        seed_codegen_dir(&output, false);
+        store_codegen_cache(&root, &record).unwrap();
+        assert!(try_load_valid_codegen_cache(&root, &output, kind, "old").is_some());
+        reset_codegen(&root).unwrap();
+        assert!(!output.exists());
+        seed_codegen_dir(&output, false);
+        assert!(try_load_valid_codegen_cache(&root, &output, kind, "old").is_none());
     }
 
     fn seed_stamp_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
