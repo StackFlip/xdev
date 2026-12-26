@@ -722,51 +722,21 @@ pub fn resolve_usbmuxd_socket(env: &EnvSnapshot) -> PathBuf {
 /// Probes the local toolchain using only the supplied [`EnvSnapshot`] (no ambient env reads).
 #[must_use]
 pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe {
-    let mut issues = Vec::new();
     let search_dirs = build_search_dirs(env);
     let xtoolbox_bin = find_in_dirs(&search_dirs, "xtoolbox");
+    let xtoolbox = xtoolbox_bin.as_deref();
 
-    let swift_bin = resolve_managed_binary(
-        env.xtoolbox_swift.as_deref(),
-        xtoolbox_bin.as_deref(),
-        "swift",
-        env,
-    )
-    .or_else(|| find_swift_binary(&search_dirs, env.home.as_deref()));
-
-    let (swift_version, swift_cpp_include) = if let Some(bin) = &swift_bin {
-        inspect_swift_toolchain(bin, &mut issues)
-    } else {
-        if host == HostPlatform::Linux {
-            issues.push(
-                "swift toolchain not found via XTOOLBOX_SWIFT, xtoolbox, PATH, or mise".to_owned(),
-            );
-        }
-        (None, None)
-    };
-
-    let xtool_bin = resolve_managed_binary(
-        env.xtoolbox_xtool.as_deref(),
-        xtoolbox_bin.as_deref(),
-        "xtool",
-        env,
-    )
-    .or_else(|| find_in_dirs(&search_dirs, "xtool"));
-    let (xtool_version, xtool_meets_floor) =
-        inspect_xtool(xtool_bin.as_deref(), host, env, &mut issues);
-
-    let simctl_bin = resolve_managed_binary(
-        env.xtoolbox_simctl.as_deref(),
-        xtoolbox_bin.as_deref(),
-        "simctl",
-        env,
-    )
-    .or_else(|| find_in_dirs(&search_dirs, "simctl"))
-    .or_else(|| {
-        (host == HostPlatform::MacOs && Path::new("/usr/bin/xcrun").is_file())
-            .then(|| PathBuf::from("/usr/bin/xcrun"))
+    // These probes start external tools and do not depend on each other. Each one returns its own
+    // issues, so the report order does not depend on which tool answers first.
+    let (swift, xtool, simctl_bin) = std::thread::scope(|scope| {
+        let swift = scope.spawn(|| probe_swift(host, env, xtoolbox, &search_dirs));
+        let xtool = scope.spawn(|| probe_xtool(host, env, xtoolbox, &search_dirs));
+        let simctl_bin = resolve_simctl(host, env, xtoolbox, &search_dirs);
+        (join_probe(swift), join_probe(xtool), simctl_bin)
     });
 
+    let mut issues = swift.issues;
+    issues.extend(xtool.issues);
     let darwin_sdk = locate_darwin_sdk(env, &mut issues, host);
     let ruby_bin = find_in_dirs(&search_dirs, "ruby");
     let node_bin = find_in_dirs(&search_dirs, "node");
@@ -776,12 +746,12 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
 
     ToolchainProbe {
         host,
-        swift_bin,
-        swift_version,
-        swift_cpp_include,
-        xtool_bin,
-        xtool_version,
-        xtool_meets_floor,
+        swift_bin: swift.bin,
+        swift_version: swift.version,
+        swift_cpp_include: swift.cpp_include,
+        xtool_bin: xtool.bin,
+        xtool_version: xtool.version,
+        xtool_meets_floor: xtool.meets_floor,
         simctl_bin,
         darwin_sdk,
         ruby_bin,
@@ -793,27 +763,98 @@ pub fn probe_toolchain(host: HostPlatform, env: &EnvSnapshot) -> ToolchainProbe 
     }
 }
 
+#[derive(Default)]
+struct SwiftProbe {
+    bin: Option<PathBuf>,
+    version: Option<String>,
+    cpp_include: Option<PathBuf>,
+    issues: Vec<String>,
+}
+
+#[derive(Default)]
+struct XtoolProbe {
+    bin: Option<PathBuf>,
+    version: Option<String>,
+    meets_floor: bool,
+    issues: Vec<String>,
+}
+
+fn join_probe<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
+fn probe_swift(
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    xtoolbox_bin: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> SwiftProbe {
+    let mut probe = SwiftProbe::default();
+    let Some(found) =
+        resolve_managed_binary(env.xtoolbox_swift.as_deref(), xtoolbox_bin, "swift", env)
+            .or_else(|| find_swift_binary(search_dirs, env.home.as_deref()))
+    else {
+        if host == HostPlatform::Linux {
+            probe.issues.push(
+                "swift toolchain not found via XTOOLBOX_SWIFT, xtoolbox, PATH, or mise".to_owned(),
+            );
+        }
+        return probe;
+    };
+    let (bin, target_info) = match managed_swift_driver(&found) {
+        Some((driver, info)) => (driver, Some(info)),
+        None => (found, None),
+    };
+    (probe.version, probe.cpp_include) =
+        inspect_swift_toolchain(&bin, target_info, &mut probe.issues);
+    probe.bin = Some(bin);
+    probe
+}
+
+fn probe_xtool(
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    xtoolbox_bin: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> XtoolProbe {
+    let mut probe = XtoolProbe {
+        bin: resolve_managed_binary(env.xtoolbox_xtool.as_deref(), xtoolbox_bin, "xtool", env)
+            .or_else(|| find_in_dirs(search_dirs, "xtool")),
+        ..XtoolProbe::default()
+    };
+    (probe.version, probe.meets_floor) =
+        inspect_xtool(probe.bin.as_deref(), host, env, &mut probe.issues);
+    probe
+}
+
+fn resolve_simctl(
+    host: HostPlatform,
+    env: &EnvSnapshot,
+    xtoolbox_bin: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    resolve_managed_binary(env.xtoolbox_simctl.as_deref(), xtoolbox_bin, "simctl", env)
+        .or_else(|| find_in_dirs(search_dirs, "simctl"))
+        .or_else(|| {
+            (host == HostPlatform::MacOs && Path::new("/usr/bin/xcrun").is_file())
+                .then(|| PathBuf::from("/usr/bin/xcrun"))
+        })
+}
+
 fn resolve_managed_binary(
     override_path: Option<&Path>,
     xtoolbox_bin: Option<&Path>,
     tool: &str,
     env: &EnvSnapshot,
 ) -> Option<PathBuf> {
-    if let Some(explicit) = override_path {
-        let resolved = if tool == "swift" {
-            resolve_swift_path(explicit.to_path_buf())
-        } else {
-            executable(explicit).then(|| explicit.to_path_buf())
-        };
-        if resolved.is_some() {
-            return resolved;
-        }
+    if let Some(explicit) = override_path
+        && executable(explicit)
+    {
+        return Some(explicit.to_path_buf());
     }
     xtoolbox_bin.and_then(|bin| query_xtoolbox_which(bin, tool, env))
-}
-
-fn resolve_swift_path(path: PathBuf) -> Option<PathBuf> {
-    executable(&path).then(|| managed_swift_driver(&path).unwrap_or(path))
 }
 
 fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str, env: &EnvSnapshot) -> Option<PathBuf> {
@@ -833,30 +874,37 @@ fn query_xtoolbox_which(xtoolbox_bin: &Path, tool: &str, env: &EnvSnapshot) -> O
     let val: serde_json::Value = serde_json::from_slice(&probe_output(&mut cmd)?).ok()?;
     let path_str = val.get("path")?.as_str()?;
     let resolved = PathBuf::from(path_str);
-    if tool == "swift" {
-        return resolve_swift_path(resolved);
-    }
     executable(&resolved).then_some(resolved)
 }
 
 // Invoke xtoolbox's Swiftly proxy with its private configuration once. Pass the
-// actual driver to downstream builds so SwiftPM also finds the sibling tools.
-fn managed_swift_driver(proxy: &Path) -> Option<PathBuf> {
+// actual driver to downstream builds so SwiftPM also finds the sibling tools. The
+// target info comes from that driver's toolchain, so return it instead of asking again.
+fn managed_swift_driver(proxy: &Path) -> Option<(PathBuf, serde_json::Value)> {
     let bin = proxy.parent()?;
     let home = bin.parent()?.join("home");
     if !fs::read_link(proxy).ok()?.ends_with("swiftly") || !home.join("config.json").is_file() {
         return None;
     }
-    let data = probe_output(
+    let info = query_target_info(
         Command::new(bin.join("swiftc"))
             .env("SWIFTLY_HOME_DIR", home)
-            .env("SWIFTLY_BIN_DIR", bin)
-            .arg("-print-target-info"),
+            .env("SWIFTLY_BIN_DIR", bin),
     )?;
-    let info: serde_json::Value = serde_json::from_slice(&data).ok()?;
-    let path = Path::new(info.pointer("/paths/runtimeResourcePath")?.as_str()?);
-    let driver = path.parent()?.parent()?.join("bin/swift");
-    (driver.is_absolute() && executable(&driver)).then_some(driver)
+    let driver = toolchain_root(&info)?.join("bin/swift");
+    (driver.is_absolute() && executable(&driver)).then_some((driver, info))
+}
+
+fn query_target_info(swiftc: &mut Command) -> Option<serde_json::Value> {
+    serde_json::from_slice(&probe_output(swiftc.arg("-print-target-info"))?).ok()
+}
+
+/// Toolchain `usr` directory: the parent of `lib/swift` in the reported resource path.
+fn toolchain_root(target_info: &serde_json::Value) -> Option<&Path> {
+    let resources = target_info
+        .pointer("/paths/runtimeResourcePath")?
+        .as_str()?;
+    Path::new(resources).parent()?.parent()
 }
 
 /// Parses an `xtool --version` string (for example `"xtool 1.24.0"`) and checks the `>= 1.24.0, < 2.0` range.
@@ -1048,7 +1096,7 @@ pub(crate) fn find_executable_in_env(env: &EnvSnapshot, name: &str) -> Option<Pa
 }
 
 fn find_swift_binary(search_dirs: &[PathBuf], home: Option<&Path>) -> Option<PathBuf> {
-    if let Some(found) = find_in_dirs(search_dirs, "swift").and_then(resolve_swift_path) {
+    if let Some(found) = find_in_dirs(search_dirs, "swift") {
         return Some(found);
     }
     if let Some(home_dir) = home {
@@ -1062,30 +1110,20 @@ fn find_swift_binary(search_dirs: &[PathBuf], home: Option<&Path>) -> Option<Pat
 
 fn inspect_swift_toolchain(
     swift_bin: &Path,
+    target_info: Option<serde_json::Value>,
     issues: &mut Vec<String>,
 ) -> (Option<String>, Option<PathBuf>) {
-    let version = capture_first_line(swift_bin, &["--version"]);
-    let compiler_bin = swift_bin.with_file_name("swiftc");
-    let mut cpp_include = None;
-
-    if let Some(output) = probe_output(Command::new(&compiler_bin).arg("-print-target-info"))
-        && let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&output)
-        && let Some(runtime_res) = doc
-            .get("paths")
-            .and_then(|paths| paths.get("runtimeResourcePath"))
-            .and_then(serde_json::Value::as_str)
-    {
-        let include_dir = Path::new(runtime_res)
-            .parent()
-            .and_then(Path::parent)
-            .map(|root| root.join("include"));
-        if let Some(dir) = include_dir
-            && dir.join("swift").join("bridging").is_file()
-        {
-            cpp_include = Some(dir);
-        }
-    }
-
+    let swiftc = swift_bin.with_file_name("swiftc");
+    let target_info = target_info.or_else(|| query_target_info(&mut Command::new(&swiftc)));
+    let version = target_info
+        .as_ref()
+        .and_then(|info| reported_swift_version(swift_bin, &swiftc, info))
+        .or_else(|| capture_first_line(swift_bin, &["--version"]));
+    let cpp_include = target_info
+        .as_ref()
+        .and_then(toolchain_root)
+        .map(|root| root.join("include"))
+        .filter(|dir| dir.join("swift").join("bridging").is_file());
     if cpp_include.is_none() {
         issues.push(
             "selected Swift toolchain is missing C++ bridging header (include/swift/bridging)"
@@ -1093,6 +1131,40 @@ fn inspect_swift_toolchain(
         );
     }
     (version, cpp_include)
+}
+
+/// Returns the compiler version from `target_info` when it equals the first line of
+/// `swift --version`.
+///
+/// The version is part of the native fingerprint, so a different spelling would invalidate or
+/// mis-share native builds. Swift.org release compilers fill both from one function. Accept only
+/// that banner, and only when `swift` and `swiftc` are the same file inside the reported
+/// toolchain. Apple compilers, development snapshots, and shims must answer `--version`.
+fn reported_swift_version(
+    swift: &Path,
+    swiftc: &Path,
+    target_info: &serde_json::Value,
+) -> Option<String> {
+    let version = target_info.get("compilerVersion")?.as_str()?;
+    let driver = swift.canonicalize().ok()?;
+    let bin = toolchain_root(target_info)?
+        .join("bin")
+        .canonicalize()
+        .ok()?;
+    let same_toolchain =
+        driver.parent() == Some(bin.as_path()) && swiftc.canonicalize().ok()? == driver;
+    (same_toolchain && is_swift_release_banner(version)).then(|| version.to_owned())
+}
+
+/// Matches exactly `Swift version 6.4.3 (swift-6.4.3-RELEASE)`.
+fn is_swift_release_banner(version: &str) -> bool {
+    let is_number =
+        |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    version
+        .strip_prefix("Swift version ")
+        .and_then(|rest| rest.strip_suffix("-RELEASE)"))
+        .and_then(|rest| rest.split_once(" (swift-"))
+        .is_some_and(|(number, tag)| is_number(number) && is_number(tag))
 }
 
 fn inspect_xtool(
@@ -1261,7 +1333,8 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
         symlink(&script, &real).unwrap();
         assert_eq!(managed_swift_driver(&bin.join("swift")), None);
         fs::write(root.join("home/config.json"), "{}").unwrap();
-        assert_eq!(managed_swift_driver(&bin.join("swift")), Some(real.clone()));
+        let (driver, _) = managed_swift_driver(&bin.join("swift")).unwrap();
+        assert_eq!(driver, real);
 
         let via_override = probe_toolchain(
             HostPlatform::Linux,
@@ -1280,6 +1353,193 @@ printf '{"paths":{"runtimeResourcePath":"%s/usr/lib/swift"}}' "$(dirname "$SWIFT
             },
         );
         assert_eq!(via_path.swift_bin.as_ref(), Some(&real));
+    }
+
+    #[cfg(unix)]
+    fn write_script(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        crate::test_support::make_executable(path).unwrap();
+    }
+
+    /// Writes a toolchain whose `swift` and `swiftc` link to one driver, like a Swift.org release.
+    /// The driver logs each call. `--version` prints `version_line`.
+    #[cfg(unix)]
+    fn write_swift_toolchain(root: &Path, compiler_version: &str, version_line: &str) -> PathBuf {
+        use std::os::unix::fs::symlink;
+        let bin = root.join("usr/bin");
+        write_script(
+            &bin.join("swift-driver"),
+            &format!(
+                r#"echo "$(basename "$0") $*" >> "{root}/calls"
+if [ "$1" = --version ]; then echo '{version_line}'; echo 'Target: x86_64-unknown-linux-gnu'; exit; fi
+printf '%s' '{{{compiler_version}"paths":{{"runtimeResourcePath":"{root}/usr/lib/swift"}}}}'"#,
+                root = root.display()
+            ),
+        );
+        symlink("swift-driver", bin.join("swift")).unwrap();
+        symlink("swift-driver", bin.join("swiftc")).unwrap();
+        fs::create_dir_all(root.join("usr/include/swift")).unwrap();
+        fs::write(root.join("usr/include/swift/bridging"), "").unwrap();
+        bin.join("swift")
+    }
+
+    #[cfg(unix)]
+    fn probe_with_swift(host: HostPlatform, swift: PathBuf) -> ToolchainProbe {
+        let env = EnvSnapshot {
+            xtoolbox_swift: Some(swift),
+            ..EnvSnapshot::default()
+        };
+        probe_toolchain(host, &env)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftly_release_toolchain_is_queried_once() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let banner = "Swift version 6.4.3 (swift-6.4.3-RELEASE)";
+        let compiler_version = format!(r#""compilerVersion":"{banner}","#);
+        let driver = write_swift_toolchain(root, &compiler_version, banner);
+        let proxy = root.join("managed/bin");
+        write_script(
+            &proxy.join("swiftly"),
+            &format!(r#"exec "{}/usr/bin/$(basename "$0")" "$@""#, root.display()),
+        );
+        symlink("swiftly", proxy.join("swift")).unwrap();
+        symlink("swiftly", proxy.join("swiftc")).unwrap();
+        fs::create_dir_all(root.join("managed/home")).unwrap();
+        fs::write(root.join("managed/home/config.json"), "{}").unwrap();
+
+        let probe = probe_with_swift(HostPlatform::Linux, proxy.join("swift"));
+        assert_eq!(probe.swift_bin, Some(driver));
+        assert_eq!(probe.swift_version.as_deref(), Some(banner));
+        assert_eq!(probe.swift_cpp_include, Some(root.join("usr/include")));
+        assert_eq!(
+            fs::read_to_string(root.join("calls")).unwrap(),
+            "swiftc -print-target-info\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unverified_compiler_versions_still_ask_swift_for_its_version() {
+        for reported in [
+            None,
+            Some("Apple Swift version 6.3.3 (swiftlang-6.3.3.1.3 clang-2100.1.1.101)"),
+            Some("Swift version 6.5-dev (LLVM 0123456789abcde, Swift 0123456789abcde)"),
+            Some("Swift version 6.4 (swift-DEVELOPMENT-SNAPSHOT-2026-08-01-a)"),
+            Some("Swift version 6.4 (swift-6.4-RELEASE) "),
+            Some("Swift version 6.4 effective-5.10 (swift-6.4-RELEASE)"),
+            Some("Swift version  (swift--RELEASE)"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let field = reported.map_or_default(|v| format!(r#""compilerVersion":"{v}","#));
+            let swift = write_swift_toolchain(tmp.path(), &field, "answer from --version");
+            for host in [HostPlatform::Linux, HostPlatform::MacOs] {
+                let probe = probe_with_swift(host, swift.clone());
+                assert_eq!(
+                    probe.swift_version.as_deref(),
+                    Some("answer from --version"),
+                    "{reported:?} {host:?}"
+                );
+                assert_eq!(
+                    probe.swift_cpp_include,
+                    Some(tmp.path().join("usr/include"))
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swiftc_from_another_toolchain_does_not_supply_the_swift_version() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new().unwrap();
+        let other = tmp.path().join("other");
+        write_swift_toolchain(
+            &other,
+            r#""compilerVersion":"Swift version 6.4.3 (swift-6.4.3-RELEASE)","#,
+            "unused",
+        );
+        // `swift` and `swiftc` are different programs.
+        let mixed = tmp.path().join("mixed");
+        write_script(&mixed.join("swift"), "echo 'Swift version 6.2 (mixed)'");
+        symlink(other.join("usr/bin/swiftc"), mixed.join("swiftc")).unwrap();
+        // One shim serves both names and reports a toolchain that it does not belong to.
+        let shims = tmp.path().join("shims");
+        write_script(
+            &shims.join("shim"),
+            &format!(
+                r#"[ "$1" = --version ] && echo 'Swift version 6.2 (shim)' && exit
+exec "{}/usr/bin/swiftc" "$@""#,
+                other.display()
+            ),
+        );
+        symlink("shim", shims.join("swift")).unwrap();
+        symlink("shim", shims.join("swiftc")).unwrap();
+
+        for (dir, expected) in [
+            (mixed, "Swift version 6.2 (mixed)"),
+            (shims, "Swift version 6.2 (shim)"),
+        ] {
+            let probe = probe_with_swift(HostPlatform::Linux, dir.join("swift"));
+            assert_eq!(probe.swift_version.as_deref(), Some(expected));
+            assert_eq!(probe.swift_cpp_include, Some(other.join("usr/include")));
+        }
+    }
+
+    /// `swiftc` cannot answer before `xtool` starts, and `xtool` cannot answer before `swiftc`
+    /// reads. A sequential probe times out on one of them.
+    #[cfg(unix)]
+    #[test]
+    fn swift_and_xtool_probes_overlap_and_keep_the_issue_order() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let gate = root.join("gate");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&gate)
+                .status()
+                .unwrap()
+                .success()
+        );
+        write_script(&root.join("bin/swift"), "echo 'Swift version 6.2 (test)'");
+        write_script(
+            &root.join("bin/swiftc"),
+            &format!(
+                r#"read -r _ < "{}"; printf '%s' '{{"paths":{{"runtimeResourcePath":"/missing/lib/swift"}}}}'"#,
+                gate.display()
+            ),
+        );
+        let xtool = root.join("bin/xtool");
+        write_script(
+            &xtool,
+            &format!(r#"echo go > "{}"; echo 'xtool 1.0.0'"#, gate.display()),
+        );
+        let env = EnvSnapshot {
+            xtoolbox_xtool: Some(xtool),
+            xtoolbox_swift: Some(root.join("bin/swift")),
+            ..EnvSnapshot::default()
+        };
+        let probe = probe_toolchain(HostPlatform::Linux, &env);
+        assert_eq!(probe.xtool_version.as_deref(), Some("1.0.0"));
+        assert_eq!(
+            probe.swift_version.as_deref(),
+            Some("Swift version 6.2 (test)")
+        );
+        let order: Vec<bool> = [
+            "C++ bridging header",
+            "below recommended floor",
+            "Darwin SDK",
+        ]
+        .iter()
+        .zip(&probe.issues)
+        .map(|(text, issue)| issue.contains(text))
+        .collect();
+        assert_eq!(order, [true; 3], "{:?}", probe.issues);
+        assert_eq!(probe.issues.len(), 3);
     }
 
     #[test]
