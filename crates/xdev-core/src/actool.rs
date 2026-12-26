@@ -16,7 +16,7 @@ use crate::car::{
     CarAppIconEntry, CarAppearance, CarAsset, CarBitmapRendition, CarColorRendition, CarColorSpace,
     CarCompileOptions, CarIdiom, compile_car,
 };
-use crate::png_codec::{decode_png, downsample_rgba, encode_png};
+use crate::png_codec::{RgbaImage, decode_png, downsample_rgba, encode_png};
 
 /// Emulated `actool` bundle version reported via `--version`.
 pub const ACTOOL_BUNDLE_VERSION: &str = "25098";
@@ -1054,26 +1054,8 @@ fn stage_vector_entry(
     let scales: Vec<u8> = parse_scale(item).map_or_else(|| vec![1, 2, 3], |s| vec![s]);
     for scale in scales {
         let suffix = scale_suffix(scale);
-        let rel_str = format!("{}{suffix}.png", rel_base.display());
-        let dst = ctx.output_dir.join(&rel_str);
-        if ctx.staged.insert(rel_str) {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|err| format!("failed creating {}: {err}", parent.display()))?;
-            }
-            if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
-                return Err(format!("refusing symlink output path {}", dst.display()));
-            }
-            if raster(src_path, &dst, scale)
-                && fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file() && m.len() > 0)
-            {
-                ctx.outputs.push(dst.clone());
-            }
-        }
-        if dst.is_file()
-            && let Ok(bytes) = read_bounded_asset_bytes(&dst)
-            && let Ok(image) = decode_png(&bytes)
-        {
+        let rel_png = format!("{}{suffix}.png", rel_base.display());
+        if let Some(image) = rasterize_vector_scale(ctx, raster, src_path, rel_png, scale)? {
             ctx.car_renditions.push(CarBitmapRendition {
                 rendition_name: format!("{}{suffix}.png", ctx.asset.name),
                 appearance,
@@ -1085,6 +1067,47 @@ fn stage_vector_entry(
         }
     }
     Ok(())
+}
+
+/// Rasterizes one imageset entry at one scale and decodes the result.
+///
+/// Loose PNG files cannot express variants, so only the first entry keeps its file. Later entries
+/// (such as a dark variant) are needed only inside `Assets.car`.
+fn rasterize_vector_scale(
+    ctx: &mut ImageStageCtx<'_>,
+    raster: VectorRasterizer<'_>,
+    src_path: &Path,
+    rel_png: String,
+    scale: u8,
+) -> Result<Option<RgbaImage>, String> {
+    let keeps_file = ctx.staged.insert(rel_png.clone());
+    let dst = ctx.output_dir.join(if keeps_file {
+        rel_png
+    } else {
+        format!("{rel_png}.variant.png")
+    });
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("failed creating {}: {err}", parent.display()))?;
+    }
+    if fs::symlink_metadata(&dst).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("refusing symlink output path {}", dst.display()));
+    }
+    let is_written = raster(src_path, &dst, scale)
+        && fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let image = if is_written {
+        read_bounded_asset_bytes(&dst)
+            .and_then(|bytes| decode_png(&bytes))
+            .ok()
+    } else {
+        None
+    };
+    if !keeps_file {
+        drop(fs::remove_file(&dst));
+    } else if is_written {
+        ctx.outputs.push(dst);
+    }
+    Ok(image)
 }
 
 #[derive(Debug, Default)]
@@ -1122,7 +1145,7 @@ fn is_single_size_appicon(images: &[JsonValue]) -> bool {
 
 fn emit_loose_single_size_icons(
     icon_name: &str,
-    base_image: &crate::png_codec::RgbaImage,
+    base_image: &RgbaImage,
     output_dir: &Path,
     outputs: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
@@ -1696,7 +1719,7 @@ mod tests {
     }
 
     fn make_png(w: u32, h: u32, rgba_pixel: [u8; 4]) -> Vec<u8> {
-        let img = crate::png_codec::RgbaImage {
+        let img = RgbaImage {
             width: w,
             height: h,
             rgba: rgba_pixel.repeat((w * h) as usize),
@@ -1798,6 +1821,57 @@ mod tests {
         assert!(root.contains_key("CFBundleIcons~ipad"));
         let out_txt = String::from_utf8(stdout).unwrap();
         assert!(out_txt.contains("Assets.car"));
+    }
+
+    #[test]
+    fn rasterizes_each_vector_variant_of_an_imageset_separately() {
+        let dir = TempDir::new().unwrap();
+        let set = dir.path().join("Assets.xcassets/Vec.imageset");
+        fs::create_dir_all(&set).unwrap();
+        fs::write(set.join("light.svg"), "<svg/>").unwrap();
+        fs::write(set.join("dark.svg"), "<svg/>").unwrap();
+        fs::write(
+            set.join("Contents.json"),
+            r#"{"images":[{"idiom":"universal","filename":"light.svg"},{"idiom":"universal","filename":"dark.svg","appearances":[{"appearance":"luminosity","value":"dark"}]}]}"#,
+        )
+        .unwrap();
+        let light = make_png(4, 4, [255, 255, 255, 255]);
+        let dark = make_png(4, 4, [0, 0, 0, 255]);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let rasterizer = |src: &Path, dst: &Path, scale: u8| -> bool {
+            let name = src.file_name().unwrap().to_str().unwrap().to_owned();
+            let png = if name == "dark.svg" { &dark } else { &light };
+            calls.borrow_mut().push((name, scale));
+            fs::write(dst, png).is_ok()
+        };
+
+        let out_dir = dir.path().join("out");
+        let args: Vec<String> = [
+            "--compile",
+            out_dir.to_str().unwrap(),
+            dir.path().join("Assets.xcassets").to_str().unwrap(),
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let code = run_actool(&args, Some(&rasterizer), &mut stdout, &mut stderr);
+        assert_eq!(code, 0);
+
+        let expected = ["light.svg", "dark.svg"]
+            .into_iter()
+            .flat_map(|name| [1, 2, 3].map(|scale| (name.to_owned(), scale)))
+            .collect::<Vec<_>>();
+        assert_eq!(calls.into_inner(), expected);
+        let car = fs::read(out_dir.join("Assets.car")).unwrap();
+        assert_eq!(crate::car::validate_car_bytes(&car).unwrap().renditions, 6);
+        // The loose files are the light variant, and nothing of the dark one stays behind.
+        let mut loose: Vec<_> = fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        loose.sort();
+        assert_eq!(loose, ["Assets.car", "Vec.png", "Vec@2x.png", "Vec@3x.png"]);
+        assert_eq!(fs::read(out_dir.join("Vec.png")).unwrap(), light);
     }
 
     #[test]

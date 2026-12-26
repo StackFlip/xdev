@@ -1438,6 +1438,17 @@ fn validate_staged_app_bundle(
     })
 }
 
+/// Reads the executable's filename from `<app_bundle>/Info.plist`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the plist is missing, invalid, or names anything but a filename.
+pub fn app_executable_name(app_bundle: &Path) -> Result<String, XdevError> {
+    let path = app_bundle.join("Info.plist");
+    let bytes = read_bounded_bytes(&path, IPA_PLIST_BYTES_MAX)?;
+    executable_name(&parse_plist_dict(&bytes, &path)?)
+}
+
 struct ParsedReleasePlist {
     bundle_identifier: String,
     bundle_version: String,
@@ -1447,27 +1458,36 @@ struct ParsedReleasePlist {
     device_family: Vec<i64>,
 }
 
-fn parse_release_info_plist(bytes: &[u8], path: &Path) -> Result<ParsedReleasePlist, XdevError> {
+fn parse_plist_dict(bytes: &[u8], path: &Path) -> Result<plist::Dictionary, XdevError> {
     let val = Value::from_reader(Cursor::new(bytes)).map_err(|err| {
         XdevError::new(
             ErrorCode::InvalidManifest,
             format!("invalid Info.plist at {}: {err}", path.display()),
         )
     })?;
-    let Some(dict) = val.as_dictionary() else {
-        return Err(XdevError::new(
+    val.into_dictionary().ok_or_else(|| {
+        XdevError::new(
             ErrorCode::InvalidManifest,
             "Info.plist root must be a dictionary",
-        ));
-    };
+        )
+    })
+}
+
+fn executable_name(dict: &plist::Dictionary) -> Result<String, XdevError> {
+    let name = require_plist_str(dict, "CFBundleExecutable")?;
+    if Path::new(&name).file_name() != Some(name.as_ref()) {
+        return Err(invalid_zip("CFBundleExecutable must be a filename"));
+    }
+    Ok(name)
+}
+
+fn parse_release_info_plist(bytes: &[u8], path: &Path) -> Result<ParsedReleasePlist, XdevError> {
+    let dict = &parse_plist_dict(bytes, path)?;
 
     let bundle_identifier = require_plist_str(dict, "CFBundleIdentifier")?;
     let bundle_version = require_plist_str(dict, "CFBundleVersion")?;
     let short_version = require_plist_str(dict, "CFBundleShortVersionString")?;
-    let executable_name = require_plist_str(dict, "CFBundleExecutable")?;
-    if Path::new(&executable_name).file_name() != Some(executable_name.as_ref()) {
-        return Err(invalid_zip("CFBundleExecutable must be a filename"));
-    }
+    let executable_name = executable_name(dict)?;
     let minimum_os_version = require_plist_str(dict, "MinimumOSVersion")?;
     let device_family = require_plist_device_family(dict)?;
 

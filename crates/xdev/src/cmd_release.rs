@@ -18,6 +18,7 @@ use xdev_runtime::cache::{
     CacheStatusReport, clean_caches, inspect_cache_du, native_cache, write_human_cache_clean,
     write_human_cache_du,
 };
+use xdev_runtime::debug_symbols::DebugSymbolsReport;
 use xdev_runtime::release::{
     ReleaseBuildMode, RemoteBinaryCacheClient, RemoteCacheEnv, run_release_build,
     write_atomic_bytes,
@@ -40,8 +41,15 @@ pub(crate) fn run_build_command(
             options.output_format,
             stdout,
             || {
+                let symbols = report
+                    .debug_symbols
+                    .as_ref()
+                    .map_or_else(String::new, describe_debug_symbols);
+                let source_map = report.source_map.as_ref().map_or_else(String::new, |map| {
+                    format!("\nJavaScript source map -> {}", map.display())
+                });
                 format!(
-                    "release build {:?} ({}) -> {} [mode: {:?}, validated: {}, uploaded: {}]",
+                    "release build {:?} ({}) -> {} [mode: {:?}, validated: {}, uploaded: {}]{symbols}{source_map}",
                     report.configuration,
                     report.export_method.as_str(),
                     report.ipa_path.display(),
@@ -53,6 +61,27 @@ pub(crate) fn run_build_command(
         ),
         Err(err) => crate::emit_error(&release_hint(err), options.output_format, stdout, stderr),
     }
+}
+
+/// Lines for the human report: where the symbols are, and which binaries kept theirs and why.
+fn describe_debug_symbols(symbols: &DebugSymbolsReport) -> String {
+    let mut lines = String::new();
+    if !symbols.bundles.is_empty() {
+        lines.push_str("\ndebug symbols -> ");
+        lines.push_str(&symbols.directory.to_string_lossy());
+        lines.push_str(" (keep them with the .ipa to read its crash reports)");
+    }
+    for left in &symbols.unstripped {
+        for part in [
+            "\nnote: ",
+            &left.binary,
+            " keeps its debug symbols: ",
+            &left.reason,
+        ] {
+            lines.push_str(part);
+        }
+    }
+    lines
 }
 
 fn release_hint(err: XdevError) -> XdevError {

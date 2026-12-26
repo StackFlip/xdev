@@ -105,6 +105,7 @@ fn run_xdev_isolated_with_usbmuxd(
         .env_remove("XDEV_BUILD_DIR")
         .env_remove("XDEV_CACHE_DIR")
         .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_DATA_HOME")
         .env_remove("XTOOLBOX_HOME")
         .env_remove("XTOOLBOX_DATA_DIR")
         .env_remove("XTOOLBOX_CACHE_DIR")
@@ -487,24 +488,7 @@ fn invalid_lifecycle_inputs_never_mutate_devices() {
     assert!(calls.lines().all(|line| line.starts_with("list ")));
 }
 
-#[test]
-fn eleven_iphone_profiles_select_by_name_and_udid() {
-    let dir = TempDir::new().unwrap();
-    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
-    let app = create_dummy_app(dir.path(), "Demo", "dev.stackflip.Demo").unwrap();
-    let models = [
-        "15",
-        "15 Plus",
-        "15 Pro",
-        "16",
-        "16 Plus",
-        "16 Pro",
-        "16 Pro Max",
-        "16e",
-        "17",
-        "17 Pro",
-        "17 Pro Max",
-    ];
+fn iphone_profile_inventory(models: &[&str]) -> (serde_json::Value, Vec<serde_json::Value>) {
     let mut types = Vec::new();
     let mut devices = Vec::new();
     for (index, model) in models.iter().enumerate() {
@@ -525,6 +509,28 @@ fn eleven_iphone_profiles_select_by_name_and_udid() {
     let inventory = serde_json::json!({"devicetypes":types, "devices":{"ios":devices},
         "runtimes":[{"identifier":"ios","platform":"iOS","version":"26.5","name":"iOS 26.5",
             "supportedDeviceTypes":types,"isAvailable":true}]});
+    (inventory, devices)
+}
+
+#[test]
+fn eleven_iphone_profiles_select_by_name_and_udid() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let app = create_dummy_app(dir.path(), "Demo", "dev.stackflip.Demo").unwrap();
+    let models = [
+        "15",
+        "15 Plus",
+        "15 Pro",
+        "16",
+        "16 Plus",
+        "16 Pro",
+        "16 Pro Max",
+        "16e",
+        "17",
+        "17 Pro",
+        "17 Pro Max",
+    ];
+    let (inventory, devices) = iphone_profile_inventory(&models);
     fs::write(state.join("inventory.json"), inventory.to_string()).unwrap();
     let run = |args: &[&str]| {
         let out = run_xdev_isolated(args, Some(&simctl), &bin, &home).unwrap();
@@ -545,16 +551,25 @@ fn eleven_iphone_profiles_select_by_name_and_udid() {
         for selector in [name, udid] {
             let result = run(&["sim", "bootstatus", selector, "--json"]);
             assert_eq!(result["udid"], udid);
-            let result = run(&[
-                "run:ios",
-                "--binary",
-                app.to_str().unwrap(),
-                "--simulator",
-                "-d",
-                selector,
-                "--json",
-            ]);
-            assert_eq!(result["simulator_udid"], udid);
+            let app_path = app.to_str().unwrap();
+            // On macOS run:ios delegates to the project CLI. Use sim install
+            // there so both hosts exercise the mocked Simulator Interface.
+            if cfg!(target_os = "macos") {
+                let result = run(&["sim", "install", selector, app_path, "--json"]);
+                assert_eq!(result["udid"], udid);
+                assert_eq!(result["installed"], true);
+            } else {
+                let result = run(&[
+                    "run:ios",
+                    "--binary",
+                    app_path,
+                    "--simulator",
+                    "-d",
+                    selector,
+                    "--json",
+                ]);
+                assert_eq!(result["simulator_udid"], udid);
+            }
         }
     }
 }
@@ -1040,7 +1055,7 @@ fn xtoolbox_plan_forwards_filters_and_preserves_native_reports() {
 #[cfg(unix)]
 #[test]
 fn swift_executable_synthesizes_a_contained_plan_and_parses_stdout() {
-    let dir = TempDir::new().unwrap();
+    let dir = TempDir::new_in(tempfile::env::temp_dir().canonicalize().unwrap()).unwrap();
     let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
     fs::write(state.join("summary.json"), SWIFT_SUMMARY).unwrap();
     let swift = dir.path().join("SwiftTests");
@@ -1557,44 +1572,82 @@ fn negative_space_rejects_malformed_json_and_missing_driver() {
     }
 }
 
+/// Keeps one iOS 16 device, which launches apps through `xtool`, attached until the test process exits.
 #[cfg(target_os = "linux")]
-fn spawn_mock_usbmuxd_listener(
-    sock_path: &Path,
-    udid: &str,
-) -> io::Result<std::thread::JoinHandle<io::Result<()>>> {
+fn attach_usb_device(sock_path: &Path, udid: &'static str) -> io::Result<()> {
+    let listener = std::os::unix::net::UnixListener::bind(sock_path)?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            serve_usbmuxd_client(stream?, udid)?;
+        }
+        io::Result::Ok(())
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn serve_usbmuxd_client(mut stream: std::os::unix::net::UnixStream, udid: &str) -> io::Result<()> {
     use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixListener;
 
-    let listener = UnixListener::bind(sock_path)?;
-    let udid = udid.to_owned();
-    Ok(std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept()?;
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf)?;
-        let total_len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(io::Error::other)?;
-        let mut req_body = vec![0u8; total_len.saturating_sub(4)];
-        stream.read_exact(&mut req_body)?;
+    let mut len_buf = [0u8; 4];
+    stream.read_exact(&mut len_buf)?;
+    let total_len = usize::try_from(u32::from_le_bytes(len_buf)).map_err(io::Error::other)?;
+    let mut req_body = vec![0u8; total_len.saturating_sub(4)];
+    stream.read_exact(&mut req_body)?;
 
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-<plist version=\"1.0\"><dict><key>DeviceList</key><array><dict>\
+    let connects = String::from_utf8_lossy(&req_body).contains("<string>Connect</string>");
+    let reply = if connects {
+        "<key>Number</key><integer>0</integer>".to_owned()
+    } else {
+        format!(
+            "<key>DeviceList</key><array><dict>\
 <key>DeviceID</key><integer>1</integer>\
 <key>Properties</key><dict>\
 <key>ConnectionType</key><string>USB</string>\
 <key>ProductID</key><integer>4776</integer>\
 <key>SerialNumber</key><string>{udid}</string>\
-</dict></dict></array></dict></plist>\n"
-        );
-        let frame_len = u32::try_from(16 + xml.len()).map_err(io::Error::other)?;
-        let mut frame = Vec::with_capacity(16 + xml.len());
-        frame.extend_from_slice(&frame_len.to_le_bytes());
-        frame.extend_from_slice(&1u32.to_le_bytes());
-        frame.extend_from_slice(&8u32.to_le_bytes());
-        frame.extend_from_slice(&1u32.to_le_bytes());
-        frame.extend_from_slice(xml.as_bytes());
-        stream.write_all(&frame)
-    }))
+</dict></dict></array>"
+        )
+    };
+    let xml = format!("<plist version=\"1.0\"><dict>{reply}</dict></plist>\n");
+    let frame_len = u32::try_from(16 + xml.len()).map_err(io::Error::other)?;
+    let mut frame = Vec::with_capacity(16 + xml.len());
+    frame.extend_from_slice(&frame_len.to_le_bytes());
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(&8u32.to_le_bytes());
+    frame.extend_from_slice(&1u32.to_le_bytes());
+    frame.extend_from_slice(xml.as_bytes());
+    stream.write_all(&frame)?;
+    if !connects {
+        return Ok(());
+    }
+
+    // Lockdown answers the iOS version, the only question before `xtool` takes over.
+    stream.read_exact(&mut len_buf)?;
+    let request_len = usize::try_from(u32::from_be_bytes(len_buf)).map_err(io::Error::other)?;
+    stream.read_exact(&mut vec![0u8; request_len])?;
+    let version =
+        "<plist version=\"1.0\"><dict><key>Value</key><string>16.7.2</string></dict></plist>";
+    let version_len = u32::try_from(version.len()).map_err(io::Error::other)?;
+    stream.write_all(&version_len.to_be_bytes())?;
+    stream.write_all(version.as_bytes())
+}
+
+/// Makes the simulator toolchain produce device builds without its stale bundle, with `xtool install` failing while
+/// `<root>/device-locked` exists and no Apple session while `<root>/logged-out` exists.
+#[cfg(target_os = "linux")]
+fn use_device_toolchain(root: &Path, bin_dir: &Path) -> io::Result<()> {
+    fs::write(root.join("sim-x86_64.macho"), device_arm64_macho_bytes())?;
+    fs::rename(bin_dir.join("xtool"), bin_dir.join("xtool-build"))?;
+    write_executable(
+        &bin_dir.join("xtool"),
+        &format!(
+            "#!/bin/sh\nif [ \"$*\" = 'auth status' ] && [ -e '{}' ]; then echo 'Logged out'; exit 0; fi\nif [ \"${{1:-}}\" = install ] && [ -e '{}' ]; then echo 'Error: the device is locked' >&2; exit 1; fi\n'{}' \"$@\" || exit $?\nrm -f xtool/*.app/main.jsbundle\n",
+            root.join("logged-out").display(),
+            root.join("device-locked").display(),
+            bin_dir.join("xtool-build").display()
+        ),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -1649,7 +1702,7 @@ fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
     )
     .unwrap();
     let sock_path = dir.path().join("usbmuxd.sock");
-    let server = spawn_mock_usbmuxd_listener(&sock_path, "00008120-USB-DEMO").unwrap();
+    attach_usb_device(&sock_path, "00008120-USB-DEMO").unwrap();
     let usb_out = run_xdev_isolated_with_usbmuxd(
         &[
             "run:ios",
@@ -1665,7 +1718,6 @@ fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
         &sock_path,
     )
     .unwrap();
-    server.join().unwrap().unwrap();
     assert!(usb_out.status.success());
     assert_eq!(usb_out.stderr, [] as [u8; 0]);
     let usb_json: serde_json::Value = serde_json::from_slice(&usb_out.stdout).unwrap();
@@ -1673,6 +1725,7 @@ fn run_ios_binary_without_simulator_flag_routes_to_booted_sim_or_usb() {
     assert_eq!(usb_json["installed"], true);
     let logged = fs::read_to_string(&xtool_log).unwrap();
     assert!(logged.contains("install --udid 00008120-USB-DEMO"));
+    assert!(logged.contains("launch --udid 00008120-USB-DEMO"));
 }
 
 #[cfg(target_os = "linux")]
@@ -1692,7 +1745,7 @@ fn run_ios_binary_auto_prefers_usb_device_when_attached() {
     .unwrap();
 
     let sock_path = dir.path().join("usbmuxd-auto.sock");
-    let server = spawn_mock_usbmuxd_listener(&sock_path, "00008120-USB-AUTO").unwrap();
+    attach_usb_device(&sock_path, "00008120-USB-AUTO").unwrap();
     let out = run_xdev_isolated_with_usbmuxd(
         &["run:ios", "--binary", app.to_str().unwrap(), "--json"],
         Some(&simctl),
@@ -1701,7 +1754,6 @@ fn run_ios_binary_auto_prefers_usb_device_when_attached() {
         &sock_path,
     )
     .unwrap();
-    server.join().unwrap().unwrap();
 
     assert!(out.status.success());
     assert_eq!(out.stderr, [] as [u8; 0]);
@@ -1715,6 +1767,16 @@ fn run_ios_binary_auto_prefers_usb_device_when_attached() {
 
 #[cfg(target_os = "linux")]
 fn sim_x86_64_macho_bytes() -> Vec<u8> {
+    macho_bytes(0x0100_0007, 3, 7) // CPU_TYPE_X86_64, PLATFORM_IOSSIMULATOR
+}
+
+#[cfg(target_os = "linux")]
+fn device_arm64_macho_bytes() -> Vec<u8> {
+    macho_bytes(0x0100_000c, 0, 2) // CPU_TYPE_ARM64, PLATFORM_IOS
+}
+
+#[cfg(target_os = "linux")]
+fn macho_bytes(cpu_type: u32, cpu_subtype: u32, platform: u32) -> Vec<u8> {
     let mut cmds = Vec::new();
     cmds.extend_from_slice(&0x19_u32.to_le_bytes()); // LC_SEGMENT_64 __TEXT
     cmds.extend_from_slice(&(72u32 + 80).to_le_bytes());
@@ -1744,15 +1806,15 @@ fn sim_x86_64_macho_bytes() -> Vec<u8> {
 
     cmds.extend_from_slice(&0x32_u32.to_le_bytes()); // LC_BUILD_VERSION
     cmds.extend_from_slice(&24_u32.to_le_bytes());
-    cmds.extend_from_slice(&7_u32.to_le_bytes()); // PLATFORM_IOSSIMULATOR
+    cmds.extend_from_slice(&platform.to_le_bytes());
     cmds.extend_from_slice(&(16_u32 << 16).to_le_bytes()); // minos 16.0
     cmds.extend_from_slice(&((26_u32 << 16) | (5_u32 << 8)).to_le_bytes()); // sdk 26.5
     cmds.extend_from_slice(&0_u32.to_le_bytes()); // ntools
 
     let mut out = Vec::with_capacity(4096 + 64);
     out.extend_from_slice(&0xfeed_facf_u32.to_le_bytes());
-    out.extend_from_slice(&0x0100_0007_u32.to_le_bytes()); // CPU_TYPE_X86_64
-    out.extend_from_slice(&3_u32.to_le_bytes());
+    out.extend_from_slice(&cpu_type.to_le_bytes());
+    out.extend_from_slice(&cpu_subtype.to_le_bytes());
     out.extend_from_slice(&2_u32.to_le_bytes()); // MH_EXECUTE
     out.extend_from_slice(&3_u32.to_le_bytes()); // ncmds
     out.extend_from_slice(&u32::try_from(cmds.len()).unwrap_or(0).to_le_bytes());
@@ -1848,6 +1910,7 @@ fn run_sim_build_cmd(
         .env_remove("XDEV_BUILD_DIR")
         .env_remove("XDEV_CACHE_DIR")
         .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_DATA_HOME")
         .env_remove("XTOOLBOX_HOME")
         .env_remove("XTOOLBOX_DATA_DIR")
         .env_remove("XTOOLBOX_CACHE_DIR");
@@ -1889,11 +1952,7 @@ fn run_ios_linux_nitro_ui_simulator_installs_and_passes_dev_server_url() {
         "main.hbc",
     )
     .unwrap();
-    write_executable(
-        &bin_dir.join("bun"),
-        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"--version\" ]; then echo '1.3.0'; exit 0; fi\nif [ \"${1:-}\" = \"run\" ] && [ \"${2:-}\" = \"nitro-ui\" ] && [ \"${3:-}\" = \"prepare\" ]; then\n  mkdir -p .nitro/app .nitro/native/nitro-ui-runtime .nitro/native/nitro-ui-dev\n  printf '// stub\\n' > .nitro/app/Package.swift\n  printf '// stub\\n' > .nitro/native/nitro-ui-runtime/Package.swift\n  printf '// stub\\n' > .nitro/native/nitro-ui-dev/Package.swift\nfi\n",
-    )
-    .unwrap();
+    write_mock_nitro_bun(&bin_dir).unwrap();
     let proj = setup_nitro_sim_project(dir.path()).unwrap();
     let args = [
         "run:ios",
@@ -2295,4 +2354,152 @@ fn run_ios_linux_bare_rn_requires_compatible_metro_unless_no_bundler() {
     assert_eq!(ej["js_bundle_mode"], "embedded");
     assert_eq!(ej["metro_ready"], false);
     assert_eq!(ej["metro_status"], "embedded");
+}
+
+#[cfg(target_os = "linux")]
+fn write_mock_nitro_bun(bin_dir: &Path) -> io::Result<()> {
+    write_executable(
+        &bin_dir.join("bun"),
+        "#!/bin/sh\nset -eu\nif [ \"${1:-}\" = \"--version\" ]; then echo '1.3.0'; exit 0; fi\nif [ \"${1:-}\" = \"run\" ] && [ \"${2:-}\" = \"nitro-ui\" ] && [ \"${3:-}\" = \"prepare\" ]; then\n  mkdir -p .nitro/app .nitro/native/nitro-ui-runtime .nitro/native/nitro-ui-dev\n  printf '// stub\\n' > .nitro/app/Package.swift\n  printf '// stub\\n' > .nitro/native/nitro-ui-runtime/Package.swift\n  printf '// stub\\n' > .nitro/native/nitro-ui-dev/Package.swift\nfi\n",
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(test)]
+mod device_install {
+    use super::*;
+
+    /// Runs a device build that is stopped by the sign-in check, then one whose install fails, and
+    /// checks that the last run only installs.
+    fn assert_failed_install_keeps_build(root: &Path, xtool_log: &Path, run: &dyn Fn() -> Output) {
+        fs::write(root.join("logged-out"), "").unwrap();
+        let stopped = run();
+        let error: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("`xtoolbox xtool auth login`"), "{error}");
+        fs::remove_file(root.join("logged-out")).unwrap();
+
+        fs::write(root.join("device-locked"), "").unwrap();
+        let failed = run();
+        assert!(!failed.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&failed.stdout).unwrap();
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("unlock the device"), "{error}");
+        assert!(hint.contains("Build is cached (fingerprint "), "{error}");
+
+        fs::remove_file(root.join("device-locked")).unwrap();
+        let retried = run();
+        let report: serde_json::Value = serde_json::from_slice(&retried.stdout).unwrap();
+        assert_eq!(report["cache_hit"], true, "{report}");
+        assert_eq!(report["installed"], true, "{report}");
+        let calls = fs::read_to_string(xtool_log).unwrap();
+        assert_eq!(calls.matches("dev build").count(), 1, "{calls}");
+        assert!(calls.contains("install --udid USB-1 "), "{calls}");
+    }
+
+    #[test]
+    fn nitro_ui_device_install_failure_keeps_the_build() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(root).unwrap();
+        let (sdk_bundle, xtool_log) = create_linux_sim_toolchain(
+            root,
+            &bin_dir,
+            "NitroSimApp",
+            "dev.stackflip.nitrosim",
+            "stale.txt",
+        )
+        .unwrap();
+        use_device_toolchain(root, &bin_dir).unwrap();
+        write_mock_nitro_bun(&bin_dir).unwrap();
+        let proj = setup_nitro_sim_project(root).unwrap();
+        let sock = root.join("usbmuxd.sock");
+        attach_usb_device(&sock, "USB-1").unwrap();
+        let run = || {
+            run_sim_build_cmd(
+                &bin_dir,
+                &home_dir,
+                &simctl,
+                &sdk_bundle,
+                &[("USBMUXD_SOCKET_ADDRESS", sock.to_str().unwrap())],
+                &["run:ios", proj.to_str().unwrap(), "-d", "USB-1", "--json"],
+            )
+            .unwrap()
+        };
+        assert_failed_install_keeps_build(root, &xtool_log, &run);
+    }
+
+    #[test]
+    fn bare_rn_device_install_failure_keeps_the_build() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let fx = create_bare_rn_sim_fixture(root).unwrap();
+        use_device_toolchain(root, &fx.bin_dir).unwrap();
+        let sock = root.join("usbmuxd.sock");
+        attach_usb_device(&sock, "USB-1").unwrap();
+        let (port, stop, metro) = spawn_mock_http_status(b"packager-status:running").unwrap();
+        let port = port.to_string();
+        let run = || {
+            run_sim_build_cmd(
+                &fx.bin_dir,
+                &fx.home_dir,
+                &fx.simctl,
+                &fx.sdk_bundle,
+                &[
+                    ("USBMUXD_SOCKET_ADDRESS", sock.to_str().unwrap()),
+                    ("XDEV_CACHE_DIR", fx.cache_dir.to_str().unwrap()),
+                    ("XDEV_OFFLINE", "1"),
+                ],
+                &[
+                    "run:ios",
+                    fx.proj.to_str().unwrap(),
+                    "-d",
+                    "USB-1",
+                    "-p",
+                    &port,
+                    "--json",
+                ],
+            )
+            .unwrap()
+        };
+        assert_failed_install_keeps_build(root, &fx.xtool_log, &run);
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        metro.join().unwrap();
+    }
+
+    #[test]
+    fn binary_device_install_checks_sign_in_first() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let (simctl, bin_dir, home_dir, _) = install_mock_simctl_fixture(root).unwrap();
+        let app = create_dummy_app(root, "DemoApp", "dev.stackflip.Demo").unwrap();
+        let xtool_log = root.join("xtool.log");
+        write_executable(
+            &bin_dir.join("xtool"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$*\" = 'auth status' ]; then echo 'Logged out'; fi\n",
+                xtool_log.display()
+            ),
+        )
+        .unwrap();
+        let sock = root.join("usbmuxd.sock");
+        attach_usb_device(&sock, "USB-1").unwrap();
+        let app = app.to_str().unwrap();
+        let run = |extra: &[&str]| {
+            let mut args = vec!["run:ios", "--binary", app, "-d", "USB-1", "--json"];
+            args.extend(extra);
+            run_xdev_isolated_with_usbmuxd(&args, Some(&simctl), &bin_dir, &home_dir, &sock)
+                .unwrap()
+        };
+        let stopped = run(&[]);
+        assert!(!stopped.status.success());
+        let error: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
+        let hint = error["hint"].as_str().unwrap();
+        assert!(hint.contains("`xtoolbox xtool auth login`"), "{error}");
+        let install = "install --udid USB-1 ";
+        assert!(!fs::read_to_string(&xtool_log).unwrap().contains(install));
+
+        assert!(run(&["--skip-preflight"]).status.success());
+        assert!(fs::read_to_string(&xtool_log).unwrap().contains(install));
+    }
 }

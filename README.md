@@ -48,7 +48,39 @@ xdev test                   # Run XCTest / XCUITest suites on a simulator
 xdev build --release        # Package and validate a release .ipa (hands off to xtoolbox upload)
 ```
 
+`xdev run:ios` picks a booted or available simulator. Add `-d` to choose from a list of simulators and
+connected devices, or `-d <name|udid>` to name one.
+
+Simulators on Linux cannot reach services on your computer unless a port is allowed when they boot. `xdev`
+allows the Metro port (`8081` and the one given with `--port`). If a simulator was started without `xdev`
+and an app cannot load its JavaScript, shut it down and run `xdev run:ios --simulator` again. Set
+`XSIM_ALLOW_HOST_PORTS=3000,8081` to allow more ports, such as a local API server.
+
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
+
+### Release builds
+
+React Native and Expo apps are compiled to Hermes bytecode when the installed `hermesc` matches the
+app's Hermes version, so that they start without parsing JavaScript. Otherwise the bundle stays
+source text, and `--json` reports `"javascript": "source"`. The source map of the bytecode goes to
+`<name>.dSYMs/main.jsbundle.map`:
+
+```sh
+npx metro-symbolicate dist/MyApp-1.2.dSYMs/main.jsbundle.map < javascript-error.txt
+```
+
+On Linux, `xdev build --release` strips the app it builds and writes the debug symbols to
+`<name>.dSYMs` beside the `.ipa`. This also removes the headers and Swift modules of embedded
+frameworks. Large React Native apps become about half as big. Keep the folder with the `.ipa`:
+the names and source lines in its crash reports can only be read with the symbols of the same build.
+
+```sh
+xdev build --release --output dist/MyApp-1.2.ipa   # also writes dist/MyApp-1.2.dSYMs/
+xtoolbox symbolicate crash.ips --binary dist/MyApp-1.2.dSYMs
+```
+
+Prebuilt frameworks such as React Native come without object files, so their symbols contain
+function names but no source lines. An app passed with `--app-bundle` is packaged unchanged.
 
 ### Linux build outputs and cache retention
 

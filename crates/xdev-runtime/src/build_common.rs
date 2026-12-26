@@ -6,14 +6,15 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read as _, Seek as _, SeekFrom, Write};
+use std::io::{IsTerminal as _, Read as _, Seek as _, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use plist::Value;
 use sha2::{Digest, Sha256};
-use xdev_core::codesign::adhoc_sign_app_bundle;
+use xdev_core::app_extension::app_extension_bundles;
+use xdev_core::codesign::{adhoc_sign_app_bundle, read_app_group_entitlements};
 use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
@@ -36,7 +37,11 @@ use crate::metro::resolve_advertise_host;
 use crate::nitro_ui::read_nitro_ui_app_config;
 use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, resolve_usbmuxd_socket};
+use crate::usb_launch::{UsbLaunchRequest, launch_usb_app_with_fallback};
 use crate::usbmux::{UsbDevice, list_usb_devices};
+use crate::xtool_install::{
+    XtoolFailureClass, XtoolInstallContext, XtoolInstallError, run_xtool_install_attempt,
+};
 
 /// Target Apple architecture and SDK slice for Linux cross-compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -341,7 +346,9 @@ pub fn resolve_linux_build_target_with_stderr(
         DeviceSelector::Named(name) => {
             resolve_named_device_target(options, name, should_install, env, stderr)
         }
-        DeviceSelector::Auto => resolve_auto_device_target(options, should_install, env, stderr),
+        DeviceSelector::Auto | DeviceSelector::Ask => {
+            resolve_auto_device_target(options, should_install, env, stderr)
+        }
     }
 }
 
@@ -440,7 +447,8 @@ fn resolve_explicit_simulator_target_with_stderr(
         return Ok((target, None));
     }
 
-    let backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
+    let mut backend = SimctlBackend::discover(HostPlatform::Linux, env)?;
+    backend.allow_host_port(options.port);
     let inventory = backend.list_inventory()?;
     let device = match resolve_sim_device_for_host(&inventory, options) {
         Ok(device) => device,
@@ -473,8 +481,9 @@ pub(crate) fn try_resolve_sim_target(
     ),
     SimTargetLookupError,
 > {
-    let backend = SimctlBackend::discover(HostPlatform::Linux, env)
+    let mut backend = SimctlBackend::discover(HostPlatform::Linux, env)
         .map_err(SimTargetLookupError::SimctlFailed)?;
+    backend.allow_host_port(options.port);
     let inventory = backend
         .list_inventory()
         .map_err(SimTargetLookupError::SimctlFailed)?;
@@ -843,7 +852,18 @@ pub(crate) fn cache_matches_target(
 }
 
 fn prune_static_frameworks_in_app_bundle(root: &SafeOutputRoot) -> Result<(), XdevError> {
-    let fws_dir = root.path().join("Frameworks");
+    prune_static_frameworks_in_dir(root, Path::new("Frameworks"))?;
+    for extension in app_extension_bundles(root.path())? {
+        prune_static_frameworks_in_dir(root, &Path::new(&extension.label()).join("Frameworks"))?;
+    }
+    Ok(())
+}
+
+fn prune_static_frameworks_in_dir(
+    root: &SafeOutputRoot,
+    relative_dir: &Path,
+) -> Result<(), XdevError> {
+    let fws_dir = root.path().join(relative_dir);
     if !non_symlink_dir(&fws_dir) {
         return Ok(());
     }
@@ -863,7 +883,7 @@ fn prune_static_frameworks_in_app_bundle(root: &SafeOutputRoot) -> Result<(), Xd
         }
         let fw_bin = fw_path.join(stem);
         if is_regular_non_symlink_file(&fw_bin, u64::MAX) && is_static_archive_binary(&fw_bin)? {
-            let contained = root.assert_contained(&Path::new("Frameworks").join(&name))?;
+            let contained = root.assert_contained(&relative_dir.join(&name))?;
             fs::remove_dir_all(&contained).map_err(|err| XdevError::io(&contained, &err))?;
         }
     }
@@ -1215,9 +1235,6 @@ pub fn default_fingerprint_context(
     }
 }
 
-/// Number of attempts for transient USB `xtool install` calls.
-const INSTALL_RETRIES_MAX: u32 = 2;
-
 /// Resolves the shared `xdev` cache base directory without falling back to `build_root`.
 pub(crate) fn resolve_cache_base(env: &EnvSnapshot) -> Option<PathBuf> {
     if let Some(explicit) = &env.xdev_cache_dir {
@@ -1434,7 +1451,7 @@ const BUILD_POLL_SLEEP: Duration = Duration::from_millis(50);
 /// Emits a concise phase banner on `stderr` in human CLI output mode (no-op in `--json` mode).
 pub(crate) fn emit_build_phase(output_format: OutputFormat, message: &str) {
     if output_format == OutputFormat::Human {
-        let mut err = std::io::stderr().lock();
+        let mut err = std::io::stderr();
         drop(writeln!(err, "==> {message}"));
         drop(err.flush());
     }
@@ -1493,7 +1510,7 @@ impl BuildPhaseTimings {
 
     pub(crate) fn emit_if_human(&self, output_format: OutputFormat) {
         if output_format == OutputFormat::Human {
-            let mut err = std::io::stderr().lock();
+            let mut err = std::io::stderr();
             drop(writeln!(err, "{}", self.format_summary_line()));
             drop(err.flush());
         }
@@ -1519,10 +1536,15 @@ pub fn run_checked_cmd(
         extra_env,
         None,
         BUILD_HEARTBEAT_INTERVAL,
+        false,
         &mut stderr,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared subprocess progress runner with TTY-aware heartbeat handling"
+)]
 pub(crate) fn run_checked_cmd_with_progress(
     program: &Path,
     args: &[&str],
@@ -1530,6 +1552,7 @@ pub(crate) fn run_checked_cmd_with_progress(
     extra_env: &[(&str, &str)],
     progress_label: Option<&str>,
     heartbeat_interval: Duration,
+    is_tty: bool,
     stderr: &mut dyn Write,
 ) -> Result<(), XdevError> {
     if let Some(label) = progress_label {
@@ -1558,6 +1581,7 @@ pub(crate) fn run_checked_cmd_with_progress(
         program,
         progress_label,
         heartbeat_interval,
+        is_tty,
         started,
         stderr,
     )?;
@@ -1569,9 +1593,10 @@ pub(crate) fn run_checked_cmd_with_progress(
     }
     if let Some(label) = progress_label {
         let elapsed_tenths = started.elapsed().as_millis() / 100;
+        let prefix = if is_tty { "\r\x1b[2K" } else { "" };
         drop(writeln!(
             stderr,
-            "[{label}] completed in {}.{}s",
+            "{prefix}[{label}] completed in {}.{}s",
             elapsed_tenths / 10,
             elapsed_tenths % 10
         ));
@@ -1585,6 +1610,7 @@ fn wait_child_with_heartbeat(
     program: &Path,
     progress_label: Option<&str>,
     heartbeat_interval: Duration,
+    is_tty: bool,
     started: Instant,
     stderr: &mut dyn Write,
 ) -> Result<std::process::ExitStatus, XdevError> {
@@ -1594,7 +1620,7 @@ fn wait_child_with_heartbeat(
             format!("failed waiting on {}: {err}", program.display()),
         )
     };
-    let Some(label) = progress_label else {
+    let Some(label) = progress_label.filter(|_| !is_tty) else {
         return retry_interrupted(|| child.wait()).map_err(wait_error);
     };
     let mut last_beat = started;
@@ -1938,6 +1964,7 @@ fn run_xtool_checked_with_stamp_progress(
     let stamp = compute_xcbuilddata_stamp(swift_path, cfg, triple);
     invalidate_stale_xcbuilddata(pkg_dir, &stamp)?;
     let mut stderr = std::io::stderr();
+    let is_tty = stderr.is_terminal();
     let res = run_checked_cmd_with_progress(
         xtool_bin,
         args,
@@ -1945,6 +1972,7 @@ fn run_xtool_checked_with_stamp_progress(
         &[("PATH", swift_path)],
         progress_label,
         BUILD_HEARTBEAT_INTERVAL,
+        is_tty,
         &mut stderr,
     );
     match res {
@@ -1978,34 +2006,6 @@ pub fn run_xtool_build_signed(
         cfg,
         None,
     )
-}
-
-/// Runs `xtool dev run --configuration <cfg>` inside `pkg_dir`.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if simulator deployment is requested on Linux or `xtool dev run` fails.
-pub fn run_xtool_dev_run(
-    xtool_bin: &Path,
-    pkg_dir: &Path,
-    config: BuildConfiguration,
-    device: &DeviceSelector,
-    swift_path: &str,
-) -> Result<(), XdevError> {
-    let cfg = xtool_configuration_flag(config);
-    let mut args = vec!["dev", "run", "--configuration", cfg];
-    let udid_buf;
-    match device {
-        DeviceSelector::Named(udid) => {
-            udid_buf = udid.clone();
-            args.push("--udid");
-            args.push(&udid_buf);
-        }
-        DeviceSelector::Auto => {}
-        DeviceSelector::GenericBuildOnly => return Ok(()),
-    }
-
-    run_xtool_checked_with_stamp(xtool_bin, &args, pkg_dir, swift_path, cfg, None)
 }
 
 /// Runs `xtool dev build --configuration <debug|release>` inside `pkg_dir`.
@@ -2081,35 +2081,6 @@ pub fn run_xtool_build_for_triple_with_output(
     )
 }
 
-/// Installs an `.app` bundle or `.ipa` archive onto the selected device via `xtool install`.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if installation fails.
-pub fn run_xtool_install(
-    xtool_bin: &Path,
-    artifact_path: &Path,
-    device: &DeviceSelector,
-    swift_path: &str,
-) -> Result<(), XdevError> {
-    let resolved = resolve_install_artifact_path(artifact_path, None);
-    let art_str = resolved.to_string_lossy().into_owned();
-    let cwd = resolved.parent().unwrap_or_else(|| Path::new("."));
-    let mut args = vec!["install"];
-    let udid_buf;
-    match device {
-        DeviceSelector::Named(udid) => {
-            udid_buf = udid.clone();
-            args.push("--udid");
-            args.push(&udid_buf);
-        }
-        DeviceSelector::Auto => {}
-        DeviceSelector::GenericBuildOnly => return Ok(()),
-    }
-    args.push(&art_str);
-    run_checked_cmd(xtool_bin, &args, cwd, &[("PATH", swift_path)])
-}
-
 fn build_xtool_launch_args(
     bundle_identifier: &str,
     device: &DeviceSelector,
@@ -2121,7 +2092,7 @@ fn build_xtool_launch_args(
             args.push("--udid".to_owned());
             args.push(udid.clone());
         }
-        DeviceSelector::Auto => {}
+        DeviceSelector::Auto | DeviceSelector::Ask => {}
         DeviceSelector::GenericBuildOnly => return None,
     }
     if !extra_args.is_empty() {
@@ -2160,6 +2131,8 @@ pub fn run_xtool_launch(
 pub(crate) enum UsbLaunchOutcome {
     Launched,
     UnavailableExpected,
+    /// Launch is unavailable; the text says what the user can do about it.
+    UnavailableWithGuidance(String),
     FailedUnexpected(String),
 }
 
@@ -2227,35 +2200,6 @@ pub(crate) fn try_xtool_launch_quiet(
     }
 }
 
-/// Installs an `.app` or `.ipa` (with bounded retry) and attempts to launch `bundle_identifier`.
-///
-/// If `xtool launch` fails due to expected USB launch restrictions (for example missing bundle ID
-/// after free-team prefixing or unavailable lockdown `debugserver`), a clean note is written to
-/// stderr; unexpected `xtool launch` failures emit a warning. Returns `Ok(())` once installation
-/// succeeds so the build cache and dev server stay alive.
-///
-/// # Errors
-///
-/// Returns [`XdevError`] if installation fails.
-pub fn install_and_launch_app(
-    xtool_bin: &Path,
-    artifact_path: &Path,
-    bundle_identifier: &str,
-    device: &DeviceSelector,
-    swift_path: &str,
-    launch_args: &[&str],
-) -> Result<(), XdevError> {
-    install_and_launch_app_with_hook(
-        xtool_bin,
-        artifact_path,
-        bundle_identifier,
-        device,
-        swift_path,
-        launch_args,
-        None,
-    )
-}
-
 fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> String {
     let resolved = resolve_install_artifact_path(artifact_path, None);
     read_prebuilt_bundle_metadata(&resolved)
@@ -2265,13 +2209,8 @@ fn resolve_launch_bundle_identifier(artifact_path: &Path, fallback: &str) -> Str
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-fn parse_xtool_signing_identity_prefix(stdout: &str) -> Option<String> {
-    let raw_value = stdout.lines().find_map(|raw_line| {
-        let trimmed = raw_line.trim();
-        trimmed
-            .strip_prefix("- Team ID:")
-            .or_else(|| trimmed.strip_prefix("- Issuer ID:"))
-    })?;
+fn extract_identity_prefix_from_line(trimmed: &str, label: &str) -> Option<String> {
+    let raw_value = trimmed.strip_prefix(label)?;
     let segment = raw_value.trim().split('-').next()?.trim();
     if segment.is_empty() || !segment.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         return None;
@@ -2279,7 +2218,23 @@ fn parse_xtool_signing_identity_prefix(stdout: &str) -> Option<String> {
     Some(segment.to_ascii_uppercase())
 }
 
-fn query_xtool_signing_identity_prefix(xtool_bin: &Path, swift_path: &str) -> Option<String> {
+fn parse_xtool_signing_identity_prefix(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|raw_line| {
+        let trimmed = raw_line.trim();
+        extract_identity_prefix_from_line(trimmed, "- Team ID:")
+            .or_else(|| extract_identity_prefix_from_line(trimmed, "- Issuer ID:"))
+    })
+}
+
+/// Extracts the `XTL-` prefix segment only for Xcode-signed (Team ID) sessions, since `xtool`
+/// assigns App Groups solely in `.xcode` auth mode (`DeveloperServicesAssignAppGroupsOperation`).
+fn parse_xtool_xcode_app_group_prefix(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .find_map(|raw_line| extract_identity_prefix_from_line(raw_line.trim(), "- Team ID:"))
+}
+
+fn query_xtool_auth_status(xtool_bin: &Path, swift_path: &str) -> Option<String> {
     let output = Command::new(xtool_bin)
         .args(["auth", "status"])
         .env("PATH", swift_path)
@@ -2289,8 +2244,135 @@ fn query_xtool_signing_identity_prefix(xtool_bin: &Path, swift_path: &str) -> Op
     if !output.status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn query_xtool_signing_identity_prefix(xtool_bin: &Path, swift_path: &str) -> Option<String> {
+    let stdout = query_xtool_auth_status(xtool_bin, swift_path)?;
     parse_xtool_signing_identity_prefix(&stdout)
+}
+
+fn query_xtool_xcode_app_group_prefix(xtool_bin: &Path, swift_path: &str) -> Option<String> {
+    let stdout = query_xtool_auth_status(xtool_bin, swift_path)?;
+    parse_xtool_xcode_app_group_prefix(&stdout)
+}
+
+fn apply_xtool_app_group_prefix(group_id: &str, identity_prefix: &str) -> Option<String> {
+    let rest = group_id.strip_prefix("group.")?;
+    if rest.is_empty() || rest.starts_with("XTL-") || identity_prefix.is_empty() {
+        return None;
+    }
+    Some(format!("group.XTL-{identity_prefix}.{rest}"))
+}
+
+const PLIST_REWRITE_DEPTH_MAX: usize = 32;
+
+fn rewrite_plist_strings(
+    value: &mut Value,
+    replacements: &BTreeMap<String, String>,
+    depth: usize,
+) -> bool {
+    if depth >= PLIST_REWRITE_DEPTH_MAX {
+        return false;
+    }
+    match value {
+        Value::String(text) => {
+            if let Some(updated) = replacements.get(text.as_str()) {
+                *text = updated.clone();
+                return true;
+            }
+            false
+        }
+        Value::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= rewrite_plist_strings(item, replacements, depth.saturating_add(1));
+            }
+            changed
+        }
+        Value::Dictionary(dict) => {
+            let mut changed = false;
+            for (_, entry) in dict.iter_mut() {
+                changed |= rewrite_plist_strings(entry, replacements, depth.saturating_add(1));
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn collect_staged_bundle_executables(
+    staged_app: &Path,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), XdevError> {
+    let mut plists = Vec::new();
+    let mut executables = Vec::new();
+    let main_plist = staged_app.join("Info.plist");
+    if main_plist.is_file() {
+        plists.push(main_plist.clone());
+        if let Ok(Value::Dictionary(dict)) = Value::from_file(&main_plist)
+            && let Some(exe) = dict.get("CFBundleExecutable").and_then(Value::as_string)
+            && !exe.is_empty()
+            && !exe.contains('/')
+            && !exe.contains('\\')
+            && !exe.contains('\0')
+            && exe != "."
+            && exe != ".."
+        {
+            executables.push(staged_app.join(exe));
+        }
+    }
+    for ext in app_extension_bundles(staged_app)? {
+        plists.push(ext.path.join("Info.plist"));
+        executables.push(ext.executable_path());
+    }
+    Ok((plists, executables))
+}
+
+fn collect_bundle_app_groups(app_dir: &Path) -> Result<(Vec<PathBuf>, Vec<String>), XdevError> {
+    let (plists, executables) = collect_staged_bundle_executables(app_dir)?;
+    let mut groups = Vec::new();
+    for exe in executables {
+        if !exe.is_file() {
+            continue;
+        }
+        groups.extend(read_app_group_entitlements(&exe)?);
+    }
+    Ok((plists, groups))
+}
+
+fn rewrite_staged_app_group_plists(
+    staged_app: &Path,
+    identity_prefix: &str,
+) -> Result<usize, XdevError> {
+    let (plists, groups) = collect_bundle_app_groups(staged_app)?;
+    let mut replacements = BTreeMap::new();
+    for group in groups {
+        if let Some(prefixed) = apply_xtool_app_group_prefix(&group, identity_prefix) {
+            replacements.insert(group, prefixed);
+        }
+    }
+    if replacements.is_empty() {
+        return Ok(0);
+    }
+    let mut updated_count = 0usize;
+    for plist_path in plists {
+        if !plist_path.is_file() {
+            continue;
+        }
+        let Ok(mut doc) = Value::from_file(&plist_path) else {
+            continue;
+        };
+        if rewrite_plist_strings(&mut doc, &replacements, 0) {
+            doc.to_file_xml(&plist_path).map_err(|err| {
+                XdevError::new(
+                    ErrorCode::IoError,
+                    format!("failed writing {}: {err}", plist_path.display()),
+                )
+            })?;
+            updated_count = updated_count.saturating_add(1);
+        }
+    }
+    Ok(updated_count)
 }
 
 fn apply_xtool_bundle_id_prefix(base_bundle_id: &str, identity_prefix: Option<&str>) -> String {
@@ -2339,19 +2421,52 @@ fn stage_unsigned_app_for_xtool_install(
     Ok((artifact_path.to_path_buf(), None))
 }
 
+fn extract_initial_url_arg<'a>(launch_args: &'a [&str]) -> Option<&'a str> {
+    let mut iter = launch_args.iter().copied();
+    while let Some(arg) = iter.next() {
+        if arg == "--initialUrl" {
+            return iter.next().map(str::trim).filter(|val| !val.is_empty());
+        }
+    }
+    None
+}
+
+fn format_usb_launch_unavailable_note(launch_args: &[&str]) -> String {
+    match extract_initial_url_arg(launch_args) {
+        Some(url) => format!(
+            "note: installed on device; open the app on your device and connect to {url} (automatic USB launch unavailable)"
+        ),
+        None => "note: installed on device; open the app on your device (automatic USB launch unavailable)".to_owned(),
+    }
+}
+
 fn launch_installed_usb_app_quiet_with_id(
-    xtool_bin: &Path,
+    ctx: &XtoolInstallContext<'_>,
     launch_bundle_id: &str,
     device: &DeviceSelector,
-    swift_path: &str,
     launch_args: &[&str],
 ) {
-    match try_xtool_launch_quiet(xtool_bin, launch_bundle_id, device, swift_path, launch_args) {
+    match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
+        ctx.xtool_bin,
+        launch_bundle_id,
+        device,
+        ctx.swift_path,
+        launch_args,
+        ctx.env,
+    )) {
         UsbLaunchOutcome::Launched => {}
         UsbLaunchOutcome::UnavailableExpected => {
             drop(writeln!(
                 std::io::stderr(),
-                "note: installed on device; open the app on your device (automatic USB launch unavailable)"
+                "{}",
+                format_usb_launch_unavailable_note(launch_args)
+            ));
+        }
+        UsbLaunchOutcome::UnavailableWithGuidance(guidance) => {
+            drop(writeln!(
+                std::io::stderr(),
+                "{}\nhint: {guidance}",
+                format_usb_launch_unavailable_note(launch_args)
             ));
         }
         UsbLaunchOutcome::FailedUnexpected(detail) => {
@@ -2369,52 +2484,107 @@ fn launch_installed_usb_app_quiet_with_id(
 /// Unsigned `.app` bundles are staged in a temporary sibling directory before `xtool install` so
 /// cached `.app` artifacts are never mutated; when `xtool install` signs inside its own staging
 /// directory without modifying the staged bundle, the signed `XTL-` prefix is derived from
-/// `xtool auth status` and forwarded to `before_launch` and `xtool launch`.
+/// `xtool auth status` and forwarded to `before_launch` and the launch. Only transient USB failures
+/// of the installation are retried; anything else fails on the first attempt, reported using the
+/// build state in `ctx`.
 ///
-/// Expected USB launch restrictions emit a clean note to stderr while unexpected `xtool launch`
-/// failures emit a warning; returns `Ok(())` once installation succeeds so the build cache and live
+/// Expected USB launch restrictions emit a clean note to stderr while unexpected launch failures
+/// emit a warning; returns `Ok(())` once installation succeeds so the build cache and live
 /// dev server remain active.
 ///
 /// # Errors
 ///
 /// Returns [`XdevError`] if installation or `before_launch` fails.
-pub fn install_and_launch_app_with_hook(
-    xtool_bin: &Path,
+pub fn install_and_launch_app_in_context(
+    ctx: &XtoolInstallContext<'_>,
     artifact_path: &Path,
     bundle_identifier: &str,
     device: &DeviceSelector,
-    swift_path: &str,
     launch_args: &[&str],
     before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<(), XdevError> {
     if *device == DeviceSelector::GenericBuildOnly {
         return Ok(());
     }
-    let mut last_err = None;
-    for _ in 0..INSTALL_RETRIES_MAX {
-        let (install_path, _stage_guard) = stage_unsigned_app_for_xtool_install(artifact_path)?;
-        match run_xtool_install(xtool_bin, &install_path, device, swift_path) {
-            Ok(()) => {
-                let plist_bundle_id =
-                    resolve_launch_bundle_identifier(&install_path, bundle_identifier);
-                let launch_bundle_id =
-                    resolve_xtool_bundle_identifier(xtool_bin, &plist_bundle_id, swift_path);
-                if let Some(hook) = before_launch {
-                    hook(Some(&launch_bundle_id))?;
+    let plist_bundle_id = {
+        let install_path = install_staged_with_retry(ctx, artifact_path, device)?;
+        resolve_launch_bundle_identifier(&install_path.0, bundle_identifier)
+    };
+    let launch_bundle_id =
+        resolve_xtool_bundle_identifier(ctx.xtool_bin, &plist_bundle_id, ctx.swift_path);
+    if let Some(hook) = before_launch {
+        hook(Some(&launch_bundle_id))?;
+    }
+    launch_installed_usb_app_quiet_with_id(ctx, &launch_bundle_id, device, launch_args);
+    Ok(())
+}
+
+/// Installs `artifact_path` as is, repeating only transient failures.
+pub(crate) fn install_with_retry(
+    ctx: &XtoolInstallContext<'_>,
+    artifact_path: &Path,
+    device: &DeviceSelector,
+) -> Result<(), XdevError> {
+    retry_transient_install(ctx.retry_backoff, || {
+        run_xtool_install_attempt(ctx, artifact_path, device)
+    })
+}
+
+/// Installs a fresh staged copy per attempt, returning the installed bundle and its guard.
+fn install_staged_with_retry(
+    ctx: &XtoolInstallContext<'_>,
+    artifact_path: &Path,
+    device: &DeviceSelector,
+) -> Result<(PathBuf, Option<StagingDir>), XdevError> {
+    let app_group_prefix = if artifact_path.is_dir()
+        && !artifact_path.join("_CodeSignature").exists()
+        && collect_bundle_app_groups(artifact_path)?.1.iter().any(|g| {
+            g.strip_prefix("group.")
+                .is_some_and(|rest| !rest.is_empty() && !rest.starts_with("XTL-"))
+        }) {
+        query_xtool_xcode_app_group_prefix(ctx.xtool_bin, ctx.swift_path)
+    } else {
+        None
+    };
+    retry_transient_install(ctx.retry_backoff, || {
+        let staged = stage_unsigned_app_for_xtool_install(artifact_path)?;
+        if staged.1.is_some()
+            && let Some(prefix) = app_group_prefix.as_deref()
+        {
+            rewrite_staged_app_group_plists(&staged.0, prefix)?;
+        }
+        run_xtool_install_attempt(ctx, &staged.0, device)?;
+        Ok(staged)
+    })
+}
+
+fn retry_transient_install<T>(
+    backoff: Duration,
+    mut attempt: impl FnMut() -> Result<T, XtoolInstallError>,
+) -> Result<T, XdevError> {
+    let mut attempts = 1;
+    loop {
+        match attempt() {
+            Ok(installed) => return Ok(installed),
+            Err(failed) if attempts < failed.class.max_install_attempts() => {
+                if failed.class == XtoolFailureClass::AnisetteServerBusy {
+                    let delay = backoff.saturating_mul(attempts);
+                    if !delay.is_zero() {
+                        drop(writeln!(
+                            std::io::stderr(),
+                            "note: Anisette sign-in server is temporarily busy; retrying install in {}s (attempt {}/{})...",
+                            delay.as_secs(),
+                            attempts + 1,
+                            failed.class.max_install_attempts(),
+                        ));
+                        std::thread::sleep(delay);
+                    }
                 }
-                launch_installed_usb_app_quiet_with_id(
-                    xtool_bin,
-                    &launch_bundle_id,
-                    device,
-                    swift_path,
-                    launch_args,
-                );
-                return Ok(());
+                attempts += 1;
             }
-            Err(err) => last_err = Some(err),
+            Err(failed) => return Err(failed.error),
         }
     }
-    Err(last_err.unwrap_or_else(|| XdevError::new(ErrorCode::IoError, "xtool install failed")))
 }
 
 /// Installs and launches a prebuilt `--binary` (`.app` directory or `.ipa` archive).
@@ -2443,13 +2613,21 @@ pub fn install_prebuilt_binary(
         |bin| prepend_swift_path(bin, &env.path),
     );
 
-    install_and_launch_app(
-        xtool_bin,
+    crate::xtool_preflight::run_xtool_usb_preflight(
+        options,
+        LinuxBuildTarget::DeviceArm64,
+        probe,
+        env,
+        &mut std::io::stderr(),
+    )?;
+    install_and_launch_app_in_context(
+        &XtoolInstallContext::new(xtool_bin, &swift_path, env)
+            .with_xtool_version(probe.xtool_version.as_deref()),
         binary_path,
         &bundle_id,
         &options.device,
-        &swift_path,
         &[],
+        None,
     )?;
     Ok((app_name, bundle_id))
 }
@@ -2923,6 +3101,7 @@ mod tests {
     use xdev_core::model::InstallPolicy;
 
     use super::*;
+    use crate::mock_usbmuxd::env_with_ios16_device;
 
     #[test]
     fn linker_note_is_only_for_human_simulator_builds() {
@@ -2993,6 +3172,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         };
         assert_eq!(
@@ -3035,6 +3215,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         };
         assert!(can_reuse_native_build_cache(&opts));
@@ -3365,7 +3546,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt as _;
             let mock_xtool = dir.path().join("xtool");
             let log_path = dir.path().join("xtool.log");
             let script = format!(
@@ -3373,14 +3553,17 @@ mod tests {
                 log_path.to_string_lossy().replace('\'', "'\\''")
             );
             fs::write(&mock_xtool, script).unwrap();
-            fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::make_executable(&mock_xtool).unwrap();
 
-            install_and_launch_app_with_hook(
-                &mock_xtool,
+            install_and_launch_app_in_context(
+                &XtoolInstallContext::new(
+                    &mock_xtool,
+                    "",
+                    &env_with_ios16_device(dir.path(), "USB-1"),
+                ),
                 &app_dir,
                 "com.example.Demo",
                 &DeviceSelector::Auto,
-                "",
                 &["-NitroUIDevServerURL", "http://127.0.0.1:8081"],
                 None,
             )
@@ -3399,7 +3582,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_and_launch_warns_and_succeeds_when_usb_launch_fails() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
@@ -3416,19 +3598,18 @@ mod tests {
             log_path.to_string_lossy().replace('\'', "'\\''")
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_ran = false;
         let mut hook = |_: Option<&str>| {
             hook_ran = true;
             Ok(())
         };
-        install_and_launch_app_with_hook(
-            &mock_xtool,
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
             &app_dir,
             "com.example.Demo",
             &DeviceSelector::Auto,
-            "",
             &["-NitroUIDevServerURL", "http://127.0.0.1:8081"],
             Some(&mut hook),
         )
@@ -3440,6 +3621,94 @@ mod tests {
         assert!(lines[0].starts_with("install "));
         assert_eq!(lines[1], "auth status");
         assert!(lines[2].starts_with("launch "));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_launch_removes_staging_dir_before_before_launch_hook() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::write(
+            app_dir.join("Info.plist"),
+            "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.Demo</string><key>CFBundleExecutable</key><string>Demo</string></dict></plist>",
+        )
+        .unwrap();
+
+        let mock_xtool = dir.path().join("xtool");
+        let log_path = dir.path().join("xtool.log");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+            log_path.to_string_lossy().replace('\'', "'\\''")
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
+
+        let mut stages_during_hook = Vec::new();
+        let mut hook = |_: Option<&str>| {
+            for entry in fs::read_dir(dir.path()).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                if name.starts_with(".xdev-stage-") {
+                    stages_during_hook.push(name);
+                }
+            }
+            Ok(())
+        };
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some(dir.path().join("absent.sock").display().to_string()),
+            ..EnvSnapshot::default()
+        };
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env),
+            &app_dir,
+            "com.example.Demo",
+            &DeviceSelector::Named("USB-1".to_owned()),
+            &[],
+            Some(&mut hook),
+        )
+        .unwrap();
+
+        let logged = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            logged.lines().next().is_some_and(|line| {
+                line.starts_with("install ") && line.contains(".xdev-stage-")
+            }),
+            "expected staged install call, got: {logged}"
+        );
+        assert!(
+            stages_during_hook.is_empty(),
+            "staging dir still existed during before_launch: {stages_during_hook:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_native_usb_launch_does_not_fail_the_install() {
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let xtool = dir.path().join("xtool");
+        let calls = dir.path().join("xtool.log");
+        fs::write(
+            &xtool,
+            format!("#!/bin/sh\necho \"$1\" >> '{}'\n", calls.display()),
+        )
+        .unwrap();
+        crate::test_support::make_executable(&xtool).unwrap();
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some(dir.path().join("absent.sock").display().to_string()),
+            ..EnvSnapshot::default()
+        };
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&xtool, "", &env),
+            &app_dir,
+            "com.example.Demo",
+            &DeviceSelector::Named("USB-1".to_owned()),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&calls).unwrap(), "install\nauth\n");
     }
 
     #[test]
@@ -3557,8 +3826,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn run_xtool_checked_with_stamp_preserves_fresh_xcbuilddata_after_late_failure() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let pkg = dir.path().join("pkg");
         let stale_db = pkg.join(".build/out/Intermediates.noindex/XCBuildData/stale/build.db");
@@ -3583,7 +3850,7 @@ mod tests {
             fresh = fresh_db.display(),
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let err_early = run_xtool_checked_with_stamp(
             &mock_xtool,
@@ -3682,8 +3949,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_and_launch_stages_unsigned_copy_and_passes_signed_bundle_id_to_hook() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
@@ -3700,19 +3965,18 @@ mod tests {
             log_path.to_string_lossy().replace('\'', "'\\''")
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_bundle_id: Option<String> = None;
         let mut hook = |bundle_id: Option<&str>| {
             hook_bundle_id = bundle_id.map(str::to_owned);
             Ok(())
         };
-        install_and_launch_app_with_hook(
-            &mock_xtool,
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
             &app_dir,
             "com.example.Demo",
             &DeviceSelector::Auto,
-            "",
             &["--initialUrl", "http://192.168.10.210:8081"],
             Some(&mut hook),
         )
@@ -3776,8 +4040,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn install_and_launch_derives_xtl_bundle_id_from_xtool_auth_status() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
@@ -3794,19 +4056,18 @@ mod tests {
             log_path.to_string_lossy().replace('\'', "'\\''")
         );
         fs::write(&mock_xtool, script).unwrap();
-        fs::set_permissions(&mock_xtool, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_bundle_id: Option<String> = None;
         let mut hook = |bundle_id: Option<&str>| {
             hook_bundle_id = bundle_id.map(str::to_owned);
             Ok(())
         };
-        install_and_launch_app_with_hook(
-            &mock_xtool,
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
             &app_dir,
             "com.example.Demo",
             &DeviceSelector::Auto,
-            "",
             &["--initialUrl", "http://192.168.10.210:8081"],
             Some(&mut hook),
         )
@@ -3830,6 +4091,111 @@ mod tests {
             lines[2],
             "launch -- XTL-67Y3DWNY2B.com.example.Demo --initialUrl http://192.168.10.210:8081"
         );
+    }
+
+    #[test]
+    fn parses_xcode_app_group_prefix_and_formats_group_id() {
+        let apple_id = "Logged in.\n- Apple ID: dev@example.com\n- Team ID: 67y3dwny2b\n";
+        assert_eq!(
+            parse_xtool_xcode_app_group_prefix(apple_id).as_deref(),
+            Some("67Y3DWNY2B")
+        );
+        let asc = "Logged in.\n- ASC key ID: ABC123\n- Issuer ID: 1a2b3c4d-5678-90ab-cdef\n";
+        assert_eq!(parse_xtool_xcode_app_group_prefix(asc), None);
+
+        assert_eq!(
+            apply_xtool_app_group_prefix("group.com.otalog.app", "67Y3DWNY2B").as_deref(),
+            Some("group.XTL-67Y3DWNY2B.com.otalog.app")
+        );
+        assert_eq!(
+            apply_xtool_app_group_prefix("group.XTL-67Y3DWNY2B.com.otalog.app", "67Y3DWNY2B"),
+            None
+        );
+        assert_eq!(
+            apply_xtool_app_group_prefix("com.otalog.app", "67Y3DWNY2B"),
+            None
+        );
+        assert_eq!(
+            apply_xtool_app_group_prefix("group.com.otalog.app", ""),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rewrites_staged_app_group_plists_without_mutating_cached_app() {
+        use xdev_core::codesign::embed_entitlements;
+
+        fn minimal_arm64_macho() -> Vec<u8> {
+            let mut buf = vec![0u8; 4096];
+            buf[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+            buf[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+            buf[12..16].copy_from_slice(&2u32.to_le_bytes());
+            buf[16..20].copy_from_slice(&1u32.to_le_bytes());
+            buf[20..24].copy_from_slice(&72u32.to_le_bytes());
+            let mut seg = [0u8; 72];
+            seg[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+            seg[4..8].copy_from_slice(&72u32.to_le_bytes());
+            seg[8..18].copy_from_slice(b"__LINKEDIT");
+            seg[24..32].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+            seg[32..40].copy_from_slice(&4096u64.to_le_bytes());
+            seg[40..48].copy_from_slice(&0u64.to_le_bytes());
+            seg[48..56].copy_from_slice(&4096u64.to_le_bytes());
+            buf[32..104].copy_from_slice(&seg);
+            buf
+        }
+
+        let dir = TempDir::new().unwrap();
+        let app_dir = dir.path().join("Demo.app");
+        let ext_dir = app_dir.join("PlugIns/ExpoWidgetsTarget.appex");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let entitlements = br#"<plist version="1.0"><dict><key>com.apple.security.application-groups</key><array><string>group.com.otalog.app</string></array></dict></plist>"#;
+        let main_exe = app_dir.join("Demo");
+        let ext_exe = ext_dir.join("ExpoWidgetsTarget");
+        fs::write(&main_exe, minimal_arm64_macho()).unwrap();
+        fs::write(&ext_exe, minimal_arm64_macho()).unwrap();
+        embed_entitlements(&main_exe, "com.otalog.app", entitlements).unwrap();
+        embed_entitlements(&ext_exe, "com.otalog.app.ExpoWidgetsTarget", entitlements).unwrap();
+
+        let main_plist = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.otalog.app</string><key>CFBundleExecutable</key><string>Demo</string><key>ExpoWidgetsAppGroupIdentifier</key><string>group.com.otalog.app</string></dict></plist>\n";
+        let ext_plist = "<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.otalog.app.ExpoWidgetsTarget</string><key>CFBundleExecutable</key><string>ExpoWidgetsTarget</string><key>ExpoWidgetsAppGroupIdentifier</key><string>group.com.otalog.app</string><key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key><string>com.apple.widgetkit-extension</string></dict></dict></plist>\n";
+        fs::write(app_dir.join("Info.plist"), main_plist).unwrap();
+        fs::write(ext_dir.join("Info.plist"), ext_plist).unwrap();
+
+        let captured_main = dir.path().join("captured-main.plist");
+        let captured_ext = dir.path().join("captured-ext.plist");
+        let mock_xtool = dir.path().join("xtool");
+        let script = format!(
+            "#!/bin/sh\nset -eu\nif [ \"$1\" = \"auth\" ] && [ \"${{2:-}}\" = \"status\" ]; then\n  printf 'Logged in.\\n- Team ID: 67Y3DWNY2B\\n'\nelif [ \"$1\" = \"install\" ]; then\n  cp \"$2/Info.plist\" '{}'\n  cp \"$2/PlugIns/ExpoWidgetsTarget.appex/Info.plist\" '{}'\nfi\n",
+            captured_main.display(),
+            captured_ext.display()
+        );
+        fs::write(&mock_xtool, script).unwrap();
+        crate::test_support::make_executable(&mock_xtool).unwrap();
+
+        install_and_launch_app_in_context(
+            &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
+            &app_dir,
+            "com.otalog.app",
+            &DeviceSelector::Auto,
+            &[],
+            None,
+        )
+        .unwrap();
+
+        let cached_main = fs::read_to_string(app_dir.join("Info.plist")).unwrap();
+        let cached_ext = fs::read_to_string(ext_dir.join("Info.plist")).unwrap();
+        assert!(cached_main.contains("<string>group.com.otalog.app</string>"));
+        assert!(cached_ext.contains("<string>group.com.otalog.app</string>"));
+        assert!(!cached_main.contains("XTL-67Y3DWNY2B"));
+        assert!(!cached_ext.contains("XTL-67Y3DWNY2B"));
+
+        let sent_main = fs::read_to_string(&captured_main).unwrap();
+        let sent_ext = fs::read_to_string(&captured_ext).unwrap();
+        assert!(sent_main.contains("<string>group.XTL-67Y3DWNY2B.com.otalog.app</string>"));
+        assert!(sent_ext.contains("<string>group.XTL-67Y3DWNY2B.com.otalog.app</string>"));
+        assert!(sent_main.contains("<string>com.otalog.app</string>"));
+        assert!(sent_ext.contains("<string>com.apple.widgetkit-extension</string>"));
     }
 
     #[test]
@@ -4014,6 +4380,9 @@ mod tests {
         fat_bytes.extend_from_slice(&0u32.to_be_bytes());
         fat_bytes.extend_from_slice(ar_bytes);
         fs::write(static_fat.join("Sentry"), &fat_bytes).unwrap();
+        let extension_static = app_dir.join("PlugIns/Widgets.appex/Frameworks/Sentry.framework");
+        fs::create_dir_all(&extension_static).unwrap();
+        fs::write(extension_static.join("Sentry"), &fat_bytes).unwrap();
 
         let dynamic_fw = fws_dir.join("ExpoImage.framework");
         fs::create_dir_all(&dynamic_fw).unwrap();
@@ -4032,6 +4401,7 @@ mod tests {
         finalize_app_bundle_info_plist(&app_dir).unwrap();
         assert!(!static_thin.exists());
         assert!(!static_fat.exists());
+        assert!(!extension_static.exists());
         assert!(dynamic_fw.is_dir());
         assert!(has_binary_info_plist(&app_dir));
         #[cfg(unix)]
@@ -4329,6 +4699,7 @@ mod tests {
                 &[],
                 None,
                 Duration::ZERO,
+                false,
                 &mut stderr,
             );
             assert_eq!(result.is_ok(), code == 0);
@@ -4352,6 +4723,7 @@ mod tests {
             &[],
             Some("swift build (debug)"),
             Duration::from_millis(25),
+            false,
             &mut stderr,
         )
         .unwrap();
@@ -4359,6 +4731,44 @@ mod tests {
         assert!(out.contains("==> swift build (debug)..."), "{out}");
         assert!(out.contains("[swift build (debug)] still running"), "{out}");
         assert!(out.contains("[swift build (debug)] completed in"), "{out}");
+        assert!(!out.contains("\x1b[2K"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_checked_cmd_with_progress_skips_competing_heartbeat_on_tty() {
+        let dir = TempDir::new().unwrap();
+        let mut stderr = Vec::new();
+        run_checked_cmd_with_progress(
+            Path::new("/bin/sh"),
+            &["-c", "sleep 0.08"],
+            dir.path(),
+            &[],
+            Some("swift build (debug)"),
+            Duration::from_millis(25),
+            true,
+            &mut stderr,
+        )
+        .unwrap();
+        let out = String::from_utf8(stderr).unwrap();
+        assert!(out.contains("==> swift build (debug)...\n"), "{out}");
+        assert!(!out.contains("still running"), "{out}");
+        assert!(
+            out.contains("\r\x1b[2K[swift build (debug)] completed in"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn format_usb_launch_unavailable_note_includes_initial_url_when_present() {
+        assert_eq!(
+            format_usb_launch_unavailable_note(&[]),
+            "note: installed on device; open the app on your device (automatic USB launch unavailable)"
+        );
+        assert_eq!(
+            format_usb_launch_unavailable_note(&["--initialUrl", "http://192.168.10.210:8081"]),
+            "note: installed on device; open the app on your device and connect to http://192.168.10.210:8081 (automatic USB launch unavailable)"
+        );
     }
 
     #[cfg(unix)]
@@ -4440,6 +4850,7 @@ mod tests {
             simulator: false,
             sim_os: None,
             sim_arch: None,
+            skip_preflight: false,
             output_format: OutputFormat::Human,
         }
     }

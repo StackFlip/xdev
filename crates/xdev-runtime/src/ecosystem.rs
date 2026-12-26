@@ -20,24 +20,25 @@ use xdev_core::fingerprint::{
     CachedBuildEntry, NativeBuildCache, compute_native_fingerprint, fingerprint_app_dir,
 };
 use xdev_core::macho::{RpathAuditReport, verify_app_rpath_dependencies};
-use xdev_core::model::{
-    BuildConfiguration, DeviceSelector, InstallPolicy, ProjectKind, RunIosOptions,
-};
+use xdev_core::model::{BuildConfiguration, ProjectKind, RunIosOptions};
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::encode_xml_plist;
 
+use crate::build_cache::{BuildCacheSlot, lookup_build, wants_install};
 use crate::build_common::{
     LinuxBuildTarget, SimInstallTarget, SimLaunchOutcome, cache_app_path, cache_matches_target,
-    can_reuse_native_build_cache, copy_app_bundle_to, default_fingerprint_context,
-    ensure_build_nofile_limit, install_and_launch_app, install_and_launch_on_simulator, lock_build,
+    copy_app_bundle_to, default_fingerprint_context, ensure_build_nofile_limit,
+    install_and_launch_app_in_context, install_and_launch_on_simulator, lock_build,
     prepare_simulator_app_bundle, prepend_swift_path, resolve_build_root, resolve_cache_base,
-    resolve_linux_build_target, run_xtool_build_for_triple_with_output, validate_app_name,
+    run_xtool_build_for_triple_with_output, validate_app_name,
 };
 use crate::darwin_tools::{
     build_swift_tool_path_cached, prepare_darwin_platform_overlay_for_build,
 };
 use crate::passthrough::PassthroughInvocation;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, child_stderr_stdio, executable, remedy};
+use crate::xtool_install::XtoolInstallContext;
+use crate::xtool_preflight::resolve_checked_build_target;
 
 /// Discovered Stage 5.1 multi-framework and auxiliary CLI binaries from [`EnvSnapshot`].
 ///
@@ -408,7 +409,8 @@ fn build_shim_scripts(spec: &ShimScriptSpec<'_>) -> Vec<(&'static str, String)> 
     let cc_sim_x64_sh = format!(
         "#!/bin/sh\nsdk_root=\"${{SDKROOT:-{sim_sdk_root}}}\"\nexec \"{clang_bin}\" --target=x86_64-apple-ios-simulator -isysroot \"$sdk_root\" -fuse-ld=\"{lld_path}\" -mlinker-version=907 \"$@\"\n"
     );
-    let plutil_sh = "#!/bin/sh\nif command -v python3 >/dev/null 2>&1; then\n  exec python3 -c 'import json,plistlib,sys\nargs=sys.argv[1:]\nif \"-lint\" in args:\n  plistlib.loads(open(args[-1],\"rb\").read()); sys.exit(0)\nif \"-convert\" in args:\n  i=args.index(\"-convert\"); fmt=args[i+1]; p=args[-1]; d=plistlib.loads(open(p,\"rb\").read())\n  out=json.dumps(d).encode() if fmt==\"json\" else plistlib.dumps(d)\n  if \"-o\" in args:\n    o=args[args.index(\"-o\")+1]\n    sys.stdout.buffer.write(out) if o==\"-\" else open(o,\"wb\").write(out)\n  else:\n    open(p,\"wb\").write(out)\n' \"$@\"\nfi\nexit 0\n".to_owned();
+    let quoted_exe = crate::nitro_ui::shell_single_quote(xdev_bin);
+    let plutil_sh = format!("#!/bin/sh\nexec {quoted_exe} __nitro-shim plutil \"$@\"\n");
     let codesign_sh = "#!/bin/sh\nexit 0\n".to_owned();
     let ditto_sh = "#!/bin/sh\nif [ \"$#\" -ge 2 ]; then\n  src=\"$1\"; dst=\"$2\"\n  mkdir -p \"$(dirname \"$dst\")\"\n  cp -a \"$src\" \"$dst\"\nfi\n".to_owned();
     let ld_sh = format!("#!/bin/sh\nexec \"{lld_path}\" \"$@\"\n");
@@ -798,8 +800,7 @@ pub fn run_linux_swift_package_build(
     let manifest = XtoolManifest::read(project)?;
     let yaml = &manifest.0;
     let product = swift_product(project, yaml)?;
-    let should_install = should_install_device(options);
-    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let (target, sim_install) = resolve_checked_build_target(options, probe, env)?;
     let root = SafeOutputRoot::open_or_create(&resolve_build_root(project, env))?;
     let req = EcosystemCacheRequest {
         kind: ProjectKind::SwiftPackage,
@@ -882,18 +883,10 @@ fn stage_swift_app(
             target: req.target,
             sim_install: req.sim_install,
         },
+        ArtifactCache::Record(state.slot()),
         req.options,
         req.probe,
         req.env,
-    )?;
-    record_cache_if_app_bundle(
-        &mut state.cache,
-        &state.cache_path,
-        &state.fingerprint,
-        name,
-        Some(&bundle_identifier),
-        &artifact_path,
-        installed || req.target.is_simulator(),
     )?;
     Ok(make_ecosystem_report(
         EcosystemReportMeta {
@@ -1088,8 +1081,7 @@ pub fn run_linux_xcode_project_build(
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
     check_bazel_rules_apple_unsupported(&options.project_dir)?;
-    let should_install = should_install_device(options);
-    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let (target, sim_install) = resolve_checked_build_target(options, probe, env)?;
     let build_root = resolve_build_root(&options.project_dir, env);
     let cache_state = prepare_ecosystem_cache(&EcosystemCacheRequest {
         kind: ProjectKind::XcodeProject,
@@ -1106,7 +1098,6 @@ pub fn run_linux_xcode_project_build(
     if let Some(hit_report) = cache_state.hit_report {
         return Ok(hit_report);
     }
-    let mut fp_cache = cache_state.cache;
 
     let xb_cmd = build_xcodebuild_cmd_from_run_ios(options, target);
     let res = run_xcodebuild_standin(&options.project_dir, &xb_cmd, probe, env, xdev_exe)?;
@@ -1135,7 +1126,7 @@ pub fn run_linux_xcode_project_build(
     finish_xcode_project_build(
         options,
         meta,
-        &mut fp_cache,
+        cache_state.cache,
         &cache_state.cache_path,
         &(target, sim_install.as_ref()),
         &(probe, env),
@@ -1145,7 +1136,7 @@ pub fn run_linux_xcode_project_build(
 fn finish_xcode_project_build(
     options: &RunIosOptions,
     meta: EcosystemReportMeta,
-    cache: &mut NativeBuildCache,
+    mut cache: NativeBuildCache,
     cache_path: &Path,
     sim: &(LinuxBuildTarget, Option<&SimInstallTarget>),
     runtime: &(&ToolchainProbe, &EnvSnapshot),
@@ -1160,18 +1151,14 @@ fn finish_xcode_project_build(
             target,
             sim_install,
         },
+        ArtifactCache::Record(BuildCacheSlot {
+            cache: &mut cache,
+            cache_path,
+            fingerprint: &meta.fingerprint,
+        }),
         options,
         probe,
         env,
-    )?;
-    record_cache_if_app_bundle(
-        cache,
-        cache_path,
-        &meta.fingerprint,
-        &meta.app_name,
-        None,
-        &meta.artifact_path,
-        installed || target.is_simulator(),
     )?;
     Ok(make_ecosystem_report(
         meta,
@@ -1245,8 +1232,7 @@ pub fn run_linux_flutter_build(
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let should_install = should_install_device(options);
-    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let (target, sim_install) = resolve_checked_build_target(options, probe, env)?;
     let plan = plan_flutter_build_for_target(
         &options.project_dir,
         options.configuration,
@@ -1324,18 +1310,10 @@ fn execute_flutter_build(
             target,
             sim_install,
         },
+        ArtifactCache::Record(cache_state.slot()),
         options,
         probe,
         env,
-    )?;
-    record_cache_if_app_bundle(
-        &mut cache_state.cache,
-        &cache_state.cache_path,
-        &cache_state.fingerprint,
-        &plan.app_name,
-        plan.bundle_identifier.as_deref(),
-        &artifact_path,
-        installed || target.is_simulator(),
     )?;
 
     Ok(make_ecosystem_report(
@@ -1431,8 +1409,7 @@ pub fn run_linux_kmp_build(
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let should_install = should_install_device(options);
-    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let (target, sim_install) = resolve_checked_build_target(options, probe, env)?;
     let plan = plan_kmp_build_for_target(
         &options.project_dir,
         options.configuration,
@@ -1444,8 +1421,8 @@ pub fn run_linux_kmp_build(
         ProjectKind::KotlinMultiplatform,
         options.configuration,
         target,
-        probe,
-        env,
+        probe.xtool_version.as_deref(),
+        &(probe, env),
     )?;
 
     let eco_probe = probe_ecosystem_tools(env);
@@ -1468,6 +1445,7 @@ pub fn run_linux_kmp_build(
             target,
             sim_install: sim_install.as_ref(),
         },
+        ArtifactCache::Uncached,
         options,
         probe,
         env,
@@ -1571,8 +1549,7 @@ pub fn run_linux_rust_ios_build(
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let should_install = should_install_device(options);
-    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let (target, sim_install) = resolve_checked_build_target(options, probe, env)?;
     let build_root = resolve_build_root(&options.project_dir, env);
     let mut eco_probe = probe_ecosystem_tools(env);
     // Prefer Swift's llvm-ar over the generic ar fallback, but keep an explicit llvm-ar.
@@ -1656,18 +1633,10 @@ fn execute_rust_ios_build(
             target,
             sim_install,
         },
+        ArtifactCache::Record(cache_state.slot()),
         options,
         probe,
         env,
-    )?;
-    record_cache_if_app_bundle(
-        &mut cache_state.cache,
-        &cache_state.cache_path,
-        &cache_state.fingerprint,
-        &plan.display_name,
-        Some(&plan.bundle_identifier),
-        &app_bundle,
-        installed || target.is_simulator(),
     )?;
 
     Ok(make_ecosystem_report(
@@ -1912,8 +1881,7 @@ pub fn run_linux_dotnet_ios_build(
     env: &EnvSnapshot,
     xdev_exe: Option<&Path>,
 ) -> Result<EcosystemBuildReport, XdevError> {
-    let should_install = should_install_device(options);
-    let (target, sim_install) = resolve_linux_build_target(options, should_install, env)?;
+    let (target, sim_install) = resolve_checked_build_target(options, probe, env)?;
     let build_root = resolve_build_root(&options.project_dir, env);
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(
@@ -1936,8 +1904,8 @@ pub fn run_linux_dotnet_ios_build(
         ProjectKind::DotnetIos,
         options.configuration,
         target,
-        probe,
-        env,
+        probe.xtool_version.as_deref(),
+        &(probe, env),
     )?;
     target.emit_linker_note(options.output_format, &mut std::io::stderr());
     execute_dotnet_ios_build(
@@ -1994,6 +1962,7 @@ fn execute_dotnet_ios_build(
             target,
             sim_install,
         },
+        ArtifactCache::Uncached,
         options,
         probe,
         env,
@@ -2263,17 +2232,22 @@ fn run_checked_ecosystem_cmd(
     Ok(())
 }
 
-const fn should_install_device(options: &RunIosOptions) -> bool {
-    matches!(options.install, InstallPolicy::Install)
-        && !matches!(options.device, DeviceSelector::GenericBuildOnly)
-}
-
 struct EcosystemCacheState {
     _lock: File,
     cache: NativeBuildCache,
     cache_path: PathBuf,
     fingerprint: String,
     hit_report: Option<EcosystemBuildReport>,
+}
+
+impl EcosystemCacheState {
+    fn slot(&mut self) -> BuildCacheSlot<'_> {
+        BuildCacheSlot {
+            cache: &mut self.cache,
+            cache_path: &self.cache_path,
+            fingerprint: &self.fingerprint,
+        }
+    }
 }
 
 struct EcosystemCacheRequest<'a> {
@@ -2331,10 +2305,12 @@ fn compute_target_fingerprint(
     kind: ProjectKind,
     configuration: BuildConfiguration,
     target: LinuxBuildTarget,
-    probe: &ToolchainProbe,
-    env: &EnvSnapshot,
+    xtool_version: Option<&str>,
+    runtime: &(&ToolchainProbe, &EnvSnapshot),
 ) -> Result<String, XdevError> {
+    let (probe, env) = *runtime;
     let mut fp_ctx = default_fingerprint_context(project_dir, kind, configuration, probe, env);
+    fp_ctx.xtool_version = xtool_version.map(str::to_owned);
     fp_ctx.target_triple = target.is_simulator().then(|| target.triple().to_owned());
     Ok(compute_native_fingerprint(project_dir, &fp_ctx)?.sha256)
 }
@@ -2343,44 +2319,18 @@ fn prepare_ecosystem_cache(
     req: &EcosystemCacheRequest<'_>,
 ) -> Result<EcosystemCacheState, XdevError> {
     let lock = lock_build(&SafeOutputRoot::open_or_create(req.build_root)?)?;
-    let fingerprint = compute_target_fingerprint(
-        &req.options.project_dir,
-        req.kind,
-        req.configuration,
-        req.target,
-        req.probe,
-        req.env,
-    )?;
-    let fingerprint = match req.xtool_manifest {
-        Some(manifest) => manifest.fingerprint(&fingerprint),
-        None => fingerprint,
-    };
     let cache_path = req.build_root.join("fingerprint-cache.json");
     let cache = NativeBuildCache::load_or_empty(&cache_path)?;
-    let need_signed = should_install_device(req.options) && !req.target.is_simulator();
-    let hit_report = if can_reuse_native_build_cache(req.options)
-        && let Some(hit) = cache.lookup_valid_for(&fingerprint, need_signed)
-        && (req.kind != ProjectKind::SwiftPackage
-            || cache_matches_target(
-                hit,
-                req.build_root,
-                req.target,
-                req.probe
-                    .darwin_sdk
-                    .as_ref()
-                    .map(|sdk| sdk.sdk_version.as_str()),
-                false,
-            )) {
-        Some(reuse_cached_ecosystem_build(
-            req.kind,
-            req.options,
-            hit,
-            req.target,
-            req.sim_install,
-            req.shim_dir,
-            req.probe,
-            req.env,
-        )?)
+    let found = lookup_build(
+        req.options,
+        &cache,
+        req.build_root,
+        req.probe.xtool_version.as_deref(),
+        &|xtool_version| ecosystem_fingerprint(req, xtool_version),
+        &|hit| ecosystem_cache_matches(req, hit),
+    )?;
+    let hit_report = if let Some(hit) = &found.hit {
+        Some(reuse_cached_ecosystem_build(req, hit)?)
     } else {
         req.target
             .emit_linker_note(req.options.output_format, &mut std::io::stderr());
@@ -2390,45 +2340,67 @@ fn prepare_ecosystem_cache(
         _lock: lock,
         cache,
         cache_path,
-        fingerprint,
+        fingerprint: found.fingerprint,
         hit_report,
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "verifies cached ecosystem .app bundle and installs on simulator or USB"
-)]
+fn ecosystem_fingerprint(
+    req: &EcosystemCacheRequest<'_>,
+    xtool_version: Option<&str>,
+) -> Result<String, XdevError> {
+    let fingerprint = compute_target_fingerprint(
+        &req.options.project_dir,
+        req.kind,
+        req.configuration,
+        req.target,
+        xtool_version,
+        &(req.probe, req.env),
+    )?;
+    Ok(match req.xtool_manifest {
+        Some(manifest) => manifest.fingerprint(&fingerprint),
+        None => fingerprint,
+    })
+}
+
+fn ecosystem_cache_matches(req: &EcosystemCacheRequest<'_>, hit: &CachedBuildEntry) -> bool {
+    let sdk = req.probe.darwin_sdk.as_ref();
+    req.kind != ProjectKind::SwiftPackage
+        || cache_matches_target(
+            hit,
+            req.build_root,
+            req.target,
+            sdk.map(|sdk| sdk.sdk_version.as_str()),
+            false,
+        )
+}
+
 fn reuse_cached_ecosystem_build(
-    kind: ProjectKind,
-    options: &RunIosOptions,
+    req: &EcosystemCacheRequest<'_>,
     hit: &CachedBuildEntry,
-    target: LinuxBuildTarget,
-    sim_install: Option<&SimInstallTarget>,
-    shim_dir: &Path,
-    probe: &ToolchainProbe,
-    env: &EnvSnapshot,
 ) -> Result<EcosystemBuildReport, XdevError> {
+    let target = req.target;
     let (rpath_audit, installed, sim_out) = finalize_built_artifact(
         &ArtifactTarget {
             path: &hit.app_bundle_path,
             app_name: &hit.app_name,
             bundle_id_hint: Some(&hit.bundle_identifier),
             target,
-            sim_install,
+            sim_install: req.sim_install,
         },
-        options,
-        probe,
-        env,
+        ArtifactCache::Reused(&hit.fingerprint),
+        req.options,
+        req.probe,
+        req.env,
     )?;
     Ok(EcosystemBuildReport {
-        kind,
+        kind: req.kind,
         app_name: hit.app_name.clone(),
         bundle_identifier: Some(hit.bundle_identifier.clone()),
         artifact_path: hit.app_bundle_path.clone(),
         fingerprint: hit.fingerprint.clone(),
         cache_hit: true,
-        shim_dir: shim_dir.to_path_buf(),
+        shim_dir: req.shim_dir.to_path_buf(),
         rpath_audit,
         target_triple: target.triple().to_owned(),
         simulator: target.is_simulator(),
@@ -2448,8 +2420,38 @@ struct ArtifactTarget<'a> {
     sim_install: Option<&'a SimInstallTarget>,
 }
 
+/// How a build artifact relates to the project's fingerprint cache.
+enum ArtifactCache<'a> {
+    /// Built just now; recorded once verified and before it is installed.
+    Record(BuildCacheSlot<'a>),
+    /// Found in the cache under this fingerprint.
+    Reused(&'a str),
+    /// This project kind rebuilds every time.
+    Uncached,
+}
+
+impl<'a> ArtifactCache<'a> {
+    /// Records a fresh bundle and returns the fingerprint a later run can reuse it by.
+    fn commit(
+        self,
+        artifact: &ArtifactTarget<'_>,
+        bundle_id: &str,
+    ) -> Result<Option<&'a str>, XdevError> {
+        match self {
+            Self::Record(slot) if artifact.path.join("Info.plist").is_file() => {
+                let fingerprint = slot.fingerprint;
+                slot.record(artifact.app_name, bundle_id, artifact.path, artifact.target)?;
+                Ok(Some(fingerprint))
+            }
+            Self::Reused(fingerprint) => Ok(Some(fingerprint)),
+            Self::Record(_) | Self::Uncached => Ok(None),
+        }
+    }
+}
+
 fn finalize_built_artifact(
     artifact: &ArtifactTarget<'_>,
+    cache: ArtifactCache<'_>,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
@@ -2477,8 +2479,12 @@ fn finalize_built_artifact(
         None
     };
 
-    if should_install_device(options) && is_app {
-        let bundle_id = resolve_bundle_id(artifact.path, artifact.bundle_id_hint);
+    if !is_app {
+        return Ok((rpath_audit, false, SimLaunchOutcome::default()));
+    }
+    let bundle_id = resolve_bundle_id(artifact.path, artifact.bundle_id_hint);
+    let cached = cache.commit(artifact, &bundle_id)?;
+    if wants_install(options) {
         if artifact.target.is_simulator() {
             let sim_out = install_and_launch_on_simulator(
                 artifact.sim_install,
@@ -2489,7 +2495,7 @@ fn finalize_built_artifact(
             )?;
             return Ok((rpath_audit, true, sim_out));
         }
-        install_ecosystem_usb(artifact.path, &bundle_id, options, probe, env)?;
+        install_ecosystem_usb(artifact.path, &bundle_id, cached, options, probe, env)?;
         return Ok((rpath_audit, true, SimLaunchOutcome::default()));
     }
 
@@ -2544,19 +2550,20 @@ fn xtool_build_tools<'a>(
 fn install_ecosystem_usb(
     artifact_path: &Path,
     bundle_id: &str,
+    cached_fingerprint: Option<&str>,
     options: &RunIosOptions,
     probe: &ToolchainProbe,
     env: &EnvSnapshot,
 ) -> Result<(), XdevError> {
     let (xtool_bin, swift_path) = xtool_build_tools(probe, env)?;
-    install_and_launch_app(
-        xtool_bin,
-        artifact_path,
-        bundle_id,
-        &options.device,
-        &swift_path,
-        &[],
-    )
+    let build_root = resolve_build_root(&options.project_dir, env);
+    let mut ctx = XtoolInstallContext::new(xtool_bin, &swift_path, env)
+        .with_build_root(&build_root)
+        .with_xtool_version(probe.xtool_version.as_deref());
+    if let Some(fingerprint) = cached_fingerprint {
+        ctx = ctx.with_cached_build(fingerprint, options);
+    }
+    install_and_launch_app_in_context(&ctx, artifact_path, bundle_id, &options.device, &[], None)
 }
 
 fn resolve_bundle_id(app_bundle: &Path, hint: Option<&str>) -> String {
@@ -2673,34 +2680,6 @@ fn stage_built_app_bundle(
     Ok(source.to_path_buf())
 }
 
-fn record_cache_if_app_bundle(
-    cache: &mut NativeBuildCache,
-    cache_path: &Path,
-    fingerprint: &str,
-    app_name: &str,
-    bundle_id_hint: Option<&str>,
-    artifact_path: &Path,
-    installed: bool,
-) -> Result<(), XdevError> {
-    if artifact_path.extension().and_then(|e| e.to_str()) == Some("app")
-        && artifact_path.join("Info.plist").is_file()
-    {
-        let bundle_identifier = resolve_bundle_id(artifact_path, bundle_id_hint);
-        cache.entries.insert(
-            fingerprint.to_owned(),
-            CachedBuildEntry {
-                fingerprint: fingerprint.to_owned(),
-                app_name: app_name.to_owned(),
-                bundle_identifier,
-                app_bundle_path: artifact_path.to_path_buf(),
-                signed: installed,
-            },
-        );
-        cache.save_atomic(cache_path)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -2790,7 +2769,9 @@ mod tests {
             .unwrap();
         assert!(shims.shim_dir.join("xcrun").is_file());
         assert!(shims.shim_dir.join("xcodebuild").is_file());
-        assert!(shims.shim_dir.join("plutil").is_file());
+        let plutil = fs::read_to_string(shims.shim_dir.join("plutil")).unwrap();
+        assert!(plutil.contains("__nitro-shim plutil"));
+        assert!(!plutil.contains("python"));
 
         let xcode_stub = ensure_dotnet_xcode_stub(&build_root, &probe).unwrap();
         assert!(xcode_stub.join("Contents/Info.plist").is_file());

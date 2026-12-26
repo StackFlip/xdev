@@ -26,6 +26,7 @@ Also accepts the two-word alias `xdev run ios [dir] [options]`.
 | `-o`, `--output <path>` | Output directory/file path | Parsed | Copy final `.app`/`.ipa` artifact to path | Forwarded verbatim |
 | `--no-build-cache` | Boolean (default reuse) | Parsed | Bypass **Native Fingerprint** & SwiftPM build caches | Forwarded verbatim |
 | `--no-install` | Boolean (default install) | Parsed | Build & verify `.app` without signing/installing | Forwarded verbatim |
+| `--skip-preflight` | **xdev extension** | Parsed | Build for a USB device without first checking the `xtool` session and Anisette data | Ignored (Xcode signs the app) |
 | `--no-bundler` | Boolean (default start) | Parsed | Skip launching **Metro Bundler** (embed production JS if needed) | Forwarded verbatim |
 | `--unstable-rebundle` | Boolean | Parsed | Re-embed JS bundle into cached `.app` without native compile | Forwarded verbatim |
 | `--dev-client <ipa>` | **xdev extension** (ADR-003) | Parsed | Re-sign & install prebuilt **Dev Client** `.ipa`, open **USB Reverse Tunnel** + Metro immediately | Supported on macOS too (install IPA + start Metro) |
