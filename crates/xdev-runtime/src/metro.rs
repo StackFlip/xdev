@@ -860,9 +860,12 @@ pub fn run_linux_start(
     attach_metro_watch_filter(&mut plan, kind, None, probe, env, stderr);
     disable_expo_js_bonjour_if_avahi_available(&mut plan, kind, env);
     bypass_unhealthy_watchman_if_needed(&mut plan, kind, probe, env, stderr);
+    let json_mode = options.output_format == OutputFormat::Json;
     let expo_config =
         read_bonjour_expo_config(kind, &options.project_dir, probe.node_bin.as_deref(), env);
-    let (_bonjour, _) = spawn_bonjour_advertiser(
+    // Metro starts loading before the advert is ready. It owns the terminal from here on.
+    let mut server = ManagedDevServer::spawn_with_tty(&plan, json_mode, true)?;
+    let (bonjour, _) = spawn_bonjour_advertiser(
         kind,
         &options.project_dir,
         plan.port,
@@ -871,7 +874,8 @@ pub fn run_linux_start(
         None,
         env,
     );
-    spawn_dev_server(&plan, options.output_format == OutputFormat::Json)
+    server.attach_bonjour(bonjour);
+    server.wait_until_exit()
 }
 
 fn dev_shim_device_hint_from_run_ios(options: &RunIosOptions) -> String {
@@ -1126,28 +1130,6 @@ fn build_dev_server_command(plan: &DevServerPlan, json_mode: bool) -> Command {
         cmd.env(k, v);
     }
     cmd
-}
-
-fn spawn_dev_server(plan: &DevServerPlan, json_mode: bool) -> Result<u8, XdevError> {
-    if json_mode {
-        return ManagedDevServer::spawn_background(plan, true)?.wait_until_exit();
-    }
-    let status = build_dev_server_command(plan, json_mode)
-        .status()
-        .map_err(|err| {
-            XdevError::new(
-                ErrorCode::IoError,
-                format!(
-                    "failed starting dev server `{}`: {err}",
-                    plan.program.display()
-                ),
-            )
-        })?;
-    let code = status
-        .code()
-        .and_then(|c| u8::try_from(c).ok())
-        .unwrap_or(1);
-    Ok(code)
 }
 
 fn resolve_node_cli_script(project_dir: &Path, rel_path: &str) -> PathBuf {
@@ -2191,6 +2173,68 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_launches_metro_while_the_expo_config_is_read() {
+        use crate::test_support::make_executable;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let proj = dir.path().join("proj");
+        let bin_dir = dir.path().join("bin");
+        let calls_dir = dir.path().join("calls");
+        std::fs::create_dir_all(proj.join("node_modules/expo/bin")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(proj.join("node_modules/expo/bin/cli"), "// cli\n").unwrap();
+        write_recording_avahi(&bin_dir, &calls_dir);
+        // The config is answered only once Metro runs, and Metro exits once it is advertised.
+        let node = bin_dir.join("node");
+        std::fs::write(
+            &node,
+            r#"#!/bin/sh
+PATH=/usr/bin:/bin
+wait_for() { n=0; while ! ls $1 >/dev/null 2>&1; do n=$((n+1)); [ $n -lt 200 ] || exit 9; sleep 0.05; done; }
+if [ "$2" = config ]; then
+  wait_for metro-started
+  echo '{"name":"Read During Start"}'
+  exit 0
+fi
+: > metro-started
+wait_for '../calls/*.args'
+exit 7
+"#,
+        )
+        .unwrap();
+        make_executable(&node).unwrap();
+        let env = EnvSnapshot {
+            path: bin_dir.to_string_lossy().into_owned(),
+            packager_hostname: Some("127.0.0.1".to_owned()),
+            xdev_build_dir: Some(dir.path().join("build")),
+            ..EnvSnapshot::default()
+        };
+        let probe = ToolchainProbe {
+            node_bin: Some(node),
+            ..test_probe_with_socket(dir.path().join("sock"))
+        };
+        let args = args(&["start", "--port", "18099", "--json"]);
+        let Ok(Command::Start(options)) = parse_command(&args, &proj) else {
+            panic!("expected start options");
+        };
+
+        let code = run_linux_start(
+            ProjectKind::Expo,
+            &options,
+            &probe,
+            &env,
+            None,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(code, 7, "Metro's exit code is passed on");
+        let calls = collect_recorded_avahi_calls(&calls_dir);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0][1], "Read During Start");
     }
 
     #[cfg(target_os = "linux")]
