@@ -8,6 +8,12 @@ use xdev_core::png_codec::{ColorSpaceHint, RgbaImage, encode_png};
 
 use crate::toolchain::EnvSnapshot;
 
+/// Match the physical paths reported by build tools even when the temporary
+/// directory is an alias, such as /var on macOS. Keep links inside the fixture.
+pub(crate) fn canonical_tempdir() -> io::Result<tempfile::TempDir> {
+    tempfile::tempdir_in(tempfile::env::temp_dir().canonicalize()?)
+}
+
 /// Make a script that this process has just written executable, so that it can be started at once.
 ///
 /// A child forked by a concurrent test inherits every open descriptor until it executes its

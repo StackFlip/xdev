@@ -368,7 +368,15 @@ fn handle_cache_http_conn(
     auth_log: &HttpLog,
     tamper_get_body: bool,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    // Accepted sockets can inherit the listener's nonblocking mode on macOS.
+    // Wait for the request even if accept finishes before the first byte arrives.
+    let timeout = Some(Duration::from_secs(2));
+    if stream.set_nonblocking(false).is_err()
+        || stream.set_read_timeout(timeout).is_err()
+        || stream.set_write_timeout(timeout).is_err()
+    {
+        return;
+    }
     let Ok(cloned) = stream.try_clone() else {
         return;
     };
@@ -447,14 +455,35 @@ fn route_cache_http(
 
 fn run_cache_cli(args: &[&str], url: &str, token: &str) -> io::Result<std::process::Output> {
     let project = TempDir::new()?;
+    // Cache status also checks the native build root under HOME.
+    let root = project.path().canonicalize()?;
     Command::new(xdev_bin())
         .args(args)
         .env_clear()
-        .current_dir(project.path())
-        .env("HOME", project.path())
+        .current_dir(&root)
+        .env("HOME", &root)
         .env("XDEV_REMOTE_CACHE_URL", url)
         .env("XDEV_REMOTE_CACHE_TOKEN", token)
         .output()
+}
+
+#[test]
+fn cache_mock_waits_for_request_on_nonblocking_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    let store = CacheStore::default();
+    let writer = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        client
+            .write_all(b"PUT /archive HTTP/1.1\r\nContent-Length: 4\r\n\r\ntest")
+            .unwrap();
+        client
+    });
+    handle_cache_http_conn(&mut stream, &store, &HttpLog::default(), false);
+    let _client = writer.join().unwrap();
+    assert_eq!(store.lock().unwrap()["/archive"], b"test");
 }
 
 #[test]
@@ -570,7 +599,7 @@ fn loopback_remote_cache_supports_offline_bypass() {
 
 #[test]
 fn loopback_remote_cache_rejects_tampered_sha256_fail_closed() {
-    let dir = TempDir::new().unwrap();
+    let dir = TempDir::new_in(tempfile::env::temp_dir().canonicalize().unwrap()).unwrap();
     let (tamper_url, _ah, _st, _srv) = spawn_loopback_cache_server(true).unwrap();
     let archive = dir.path().join("sdk.tar.gz");
     fs::write(&archive, b"original-archive-bytes").unwrap();
@@ -594,7 +623,11 @@ fn loopback_remote_cache_rejects_tampered_sha256_fail_closed() {
         .env("XDEV_REMOTE_CACHE_URL", &tamper_url)
         .output()
         .unwrap();
-    assert!(push_out.status.success());
+    assert!(
+        push_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&push_out.stdout)
+    );
 
     let dest = dir.path().join("tampered.tar.gz");
     let pull_out = isolated(dir.path())

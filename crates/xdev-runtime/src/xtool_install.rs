@@ -800,7 +800,7 @@ mod tests {
 
         /// A mock `xtool` that records every call and runs `install_body` for `xtool install`.
         fn fixture(install_body: &str) -> Fixture {
-            let dir = TempDir::new().unwrap();
+            let dir = crate::test_support::canonical_tempdir().unwrap();
             let app = dir.path().join("Demo.app");
             fs::create_dir_all(&app).unwrap();
             fs::write(

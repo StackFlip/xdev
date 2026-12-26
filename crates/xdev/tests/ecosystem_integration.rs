@@ -39,7 +39,7 @@ mod tests {
 
     impl HermeticEnv {
         fn new() -> Self {
-            let root = TempDir::new().unwrap();
+            let root = TempDir::new_in(tempfile::env::temp_dir().canonicalize().unwrap()).unwrap();
             let bin_dir = root.path().join("bin");
             let sdk_bundle = root.path().join("darwin.artifactbundle");
             let macho_fixture = root.path().join("minimal-arm64.macho");

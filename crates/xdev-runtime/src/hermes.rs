@@ -290,12 +290,12 @@ mod tests {
 
     #[test]
     fn uses_a_compiler_only_when_it_matches_the_vm() {
-        let dir = TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let (rn_root, package) = react_native(&dir, VM);
         assert_eq!(find(&rn_root), Some(package.join(HOST_COMPILER)));
 
         // Another version would crash at launch, and the bundled one is for the older engine.
-        let dir = TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let (rn_root, _) = react_native(&dir, "250829098.0.17");
         assert_eq!(find(&rn_root), None);
 

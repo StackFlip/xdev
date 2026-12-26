@@ -1219,7 +1219,7 @@ printf '%s\n' "$REPLY"
 
     #[test]
     fn local_simulator_attach_keeps_private_python_and_never_starts_the_stub() {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new_in(tempfile::env::temp_dir().canonicalize().unwrap()).unwrap();
         let py = dir.path().join("python");
         fs::create_dir_all(py.join("lib")).unwrap();
         fs::write(py.join("lib/libpython3.12.so"), "").unwrap();

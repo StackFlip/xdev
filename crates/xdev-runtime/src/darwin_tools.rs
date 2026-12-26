@@ -1230,7 +1230,7 @@ mod tests {
                 "-background none -density 144 {src}[0] -strip {out}.png",
             ),
         ] {
-            let dir = TempDir::new().unwrap();
+            let dir = crate::test_support::canonical_tempdir().unwrap();
             let catalog = dir.path().join("Images.xcassets");
             write_vector_imageset(&catalog, "Logo", extension).unwrap();
             let env = mock_rasterizer_env(dir.path(), &[tool]).unwrap();

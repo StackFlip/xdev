@@ -2187,7 +2187,7 @@ mod tests {
     fn write_watchman_bypass_shim_and_prepend_path_preserves_existing_path() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let proj = dir.path().join("app");
         let build_dir = dir.path().join("build");
         std::fs::create_dir_all(&proj).unwrap();
@@ -2306,7 +2306,7 @@ mod tests {
         drop(non_tty);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn test_probe_with_socket(sock: PathBuf) -> ToolchainProbe {
         ToolchainProbe {
             host: HostPlatform::Linux,
@@ -2330,7 +2330,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn attach_nitro_dev_shims_wires_env_for_nitro_ui_only() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let proj = dir.path().join("nitro-app");
         std::fs::create_dir_all(&proj).unwrap();
         let build_root = dir.path().join("build");
@@ -2391,7 +2391,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn attach_expo_dev_shims_prepends_require_and_env_for_expo_linux_only() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let proj = dir.path().join("expo-app");
         std::fs::create_dir_all(&proj).unwrap();
         let build_root = dir.path().join("build");
@@ -2513,6 +2513,24 @@ mod tests {
         )
         .unwrap();
         let preload = build_root.join("shims/metro-watch/metro-watch-filter.cjs");
+        // The Rust plan above uses a Linux probe, but Node runs on the actual host.
+        if !cfg!(target_os = "linux") {
+            let passthrough_js = r"
+const assert = require('assert');
+const { Watcher } = require(process.argv[1]);
+const opts = { rootDir: process.argv[2], ignorePatternForWatch: /foo-ignored/ };
+assert.strictEqual(new Watcher(opts).opts, opts);
+";
+            run_watch_filter_node_check(
+                &preload,
+                &watcher_mod,
+                proj,
+                build_root,
+                false,
+                passthrough_js,
+            );
+            return;
+        }
         let check_js = r"
 const assert = require('assert');
 const path = require('path');
@@ -2544,7 +2562,7 @@ assert.strictEqual(re.test(path.join(root, '.xdev')), true);
     #[cfg(unix)]
     #[test]
     fn attach_metro_watch_filter_excludes_build_dir_and_skips_node_modules_watches() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::canonical_tempdir().unwrap();
         let proj = dir.path().join("expo-app");
         let build_root = proj.join("build");
         std::fs::create_dir_all(&proj).unwrap();
