@@ -1032,7 +1032,7 @@ pub fn install_and_launch_on_simulator(
     app_bundle_path: &Path,
     bundle_id: &str,
     launch_args: &[String],
-    before_launch: Option<BeforeLaunchHook<'_>>,
+    mut before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<SimLaunchOutcome, XdevError> {
     let Some(sim) = sim_install else {
         return Err(XdevError::new(
@@ -1040,11 +1040,14 @@ pub fn install_and_launch_on_simulator(
             "simulator installation requested but no simulator device was resolved",
         ));
     };
+    if let Some(hook) = before_launch.as_mut() {
+        hook(LaunchStage::Installing)?;
+    }
     let _boot = sim.backend.boot_if_needed(&sim.device.device.udid)?;
     sim.backend
         .install_app(&sim.device.device.udid, app_bundle_path)?;
     if let Some(hook) = before_launch {
-        hook(Some(bundle_id))?;
+        hook(LaunchStage::Launching { bundle_id })?;
     }
     let launch = sim.backend.launch_app(
         &sim.device.device.udid,
@@ -1119,9 +1122,21 @@ pub fn usb_device_udid_attached(env: &EnvSnapshot, udid: &str) -> bool {
         .any(|dev| dev.udid.eq_ignore_ascii_case(udid))
 }
 
-/// Optional callback invoked after app installation succeeds and strictly before launch
-/// (for example to wait for Metro HTTP `/status` readiness and pass the signed bundle identifier).
-pub type BeforeLaunchHook<'a> = &'a mut dyn FnMut(Option<&str>) -> Result<(), XdevError>;
+/// Point between a finished native build and the app launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchStage<'a> {
+    /// The app is built and its installation is about to start.
+    Installing,
+    /// The app is installed and is launched next.
+    Launching {
+        /// Bundle identifier of the installed app after signing.
+        bundle_id: &'a str,
+    },
+}
+
+/// Optional callback invoked around app installation, for example to start Metro and to wait for
+/// its HTTP `/status` readiness strictly before launch. An error stops the run.
+pub type BeforeLaunchHook<'a> = &'a mut dyn FnMut(LaunchStage<'_>) -> Result<(), XdevError>;
 
 /// Default Expo dev-only modules excluded when building a standalone offline embedded bundle.
 pub const DEFAULT_STANDALONE_EXCLUDES: [&str; 4] = [
@@ -2501,10 +2516,13 @@ pub fn install_and_launch_app_in_context(
     bundle_identifier: &str,
     device: &DeviceSelector,
     launch_args: &[&str],
-    before_launch: Option<BeforeLaunchHook<'_>>,
+    mut before_launch: Option<BeforeLaunchHook<'_>>,
 ) -> Result<(), XdevError> {
     if *device == DeviceSelector::GenericBuildOnly {
         return Ok(());
+    }
+    if let Some(hook) = before_launch.as_mut() {
+        hook(LaunchStage::Installing)?;
     }
     let plist_bundle_id = {
         let install_path = install_staged_with_retry(ctx, artifact_path, device)?;
@@ -2513,7 +2531,9 @@ pub fn install_and_launch_app_in_context(
     let launch_bundle_id =
         resolve_xtool_bundle_identifier(ctx.xtool_bin, &plist_bundle_id, ctx.swift_path);
     if let Some(hook) = before_launch {
-        hook(Some(&launch_bundle_id))?;
+        hook(LaunchStage::Launching {
+            bundle_id: &launch_bundle_id,
+        })?;
     }
     launch_installed_usb_app_quiet_with_id(ctx, &launch_bundle_id, device, launch_args);
     Ok(())
@@ -3610,8 +3630,8 @@ mod tests {
         crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_ran = false;
-        let mut hook = |_: Option<&str>| {
-            hook_ran = true;
+        let mut hook = |stage: LaunchStage<'_>| {
+            hook_ran |= matches!(stage, LaunchStage::Launching { .. });
             Ok(())
         };
         install_and_launch_app_in_context(
@@ -3654,7 +3674,10 @@ mod tests {
         crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut stages_during_hook = Vec::new();
-        let mut hook = |_: Option<&str>| {
+        let mut hook = |stage: LaunchStage<'_>| {
+            if stage == LaunchStage::Installing {
+                return Ok(());
+            }
             for entry in fs::read_dir(dir.path()).unwrap() {
                 let name = entry.unwrap().file_name().to_string_lossy().into_owned();
                 if name.starts_with(".xdev-stage-") {
@@ -3977,8 +4000,10 @@ mod tests {
         crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_bundle_id: Option<String> = None;
-        let mut hook = |bundle_id: Option<&str>| {
-            hook_bundle_id = bundle_id.map(str::to_owned);
+        let mut hook = |stage: LaunchStage<'_>| {
+            if let LaunchStage::Launching { bundle_id } = stage {
+                hook_bundle_id = Some(bundle_id.to_owned());
+            }
             Ok(())
         };
         install_and_launch_app_in_context(
@@ -4068,8 +4093,10 @@ mod tests {
         crate::test_support::make_executable(&mock_xtool).unwrap();
 
         let mut hook_bundle_id: Option<String> = None;
-        let mut hook = |bundle_id: Option<&str>| {
-            hook_bundle_id = bundle_id.map(str::to_owned);
+        let mut hook = |stage: LaunchStage<'_>| {
+            if let LaunchStage::Launching { bundle_id } = stage {
+                hook_bundle_id = Some(bundle_id.to_owned());
+            }
             Ok(())
         };
         install_and_launch_app_in_context(

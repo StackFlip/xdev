@@ -2760,6 +2760,7 @@ mod tests {
     use xdev_core::model::{DeviceSelector, InstallPolicy};
 
     use super::*;
+    use crate::build_common::LaunchStage;
     use crate::build_common::resolve_linux_build_target as resolve_expo_build_target;
     #[cfg(unix)]
     use crate::usbmux::encode_usbmux_plist_packet;
@@ -3091,14 +3092,14 @@ exit 0\n",
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
 
-        let mut hook = |_: Option<&str>| -> Result<(), XdevError> {
+        let mut hook = |stage: LaunchStage<'_>| -> Result<(), XdevError> {
             use std::fs::OpenOptions;
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)
                 .unwrap();
-            writeln!(file, "metro-ready").unwrap();
+            writeln!(file, "{stage:?}").unwrap();
             Ok(())
         };
         let outcome = install_and_launch_on_simulator(
@@ -3116,20 +3117,26 @@ exit 0\n",
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(events.len(), 5);
-        assert!(events[0].starts_with("boot "));
-        assert!(events[1].starts_with("bootstatus "));
-        assert!(events[2].starts_with("install "));
-        assert_eq!(events[3], "metro-ready");
-        assert!(events[4].starts_with("launch "));
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0], "Installing");
+        assert!(events[1].starts_with("boot "));
+        assert!(events[2].starts_with("bootstatus "));
+        assert!(events[3].starts_with("install "));
+        assert_eq!(events[4], "Launching { bundle_id: \"dev.stackflip.demo\" }");
+        assert!(events[5].starts_with("launch "));
 
         // Hook error prevents simctl launch from executing.
         let err_log = dir.path().join("simctl-abort.log");
         let simctl_abort = write_recording_simctl(dir.path(), SAMPLE_SIM_INVENTORY, &err_log);
         let env_abort = env_with(Some(simctl_abort), &dir.path().join("missing-usbmuxd.sock"));
         let (_t2, sim_abort) = resolve_expo_build_target(&opts, true, &env_abort).unwrap();
-        let mut failing_hook = |_: Option<&str>| -> Result<(), XdevError> {
-            Err(XdevError::new(ErrorCode::IoError, "metro timed out"))
+        let mut failing_hook = |stage: LaunchStage<'_>| -> Result<(), XdevError> {
+            match stage {
+                LaunchStage::Installing => Ok(()),
+                LaunchStage::Launching { .. } => {
+                    Err(XdevError::new(ErrorCode::IoError, "metro timed out"))
+                }
+            }
         };
         let err = install_and_launch_on_simulator(
             sim_abort.as_ref(),
