@@ -488,24 +488,7 @@ fn invalid_lifecycle_inputs_never_mutate_devices() {
     assert!(calls.lines().all(|line| line.starts_with("list ")));
 }
 
-#[test]
-fn eleven_iphone_profiles_select_by_name_and_udid() {
-    let dir = TempDir::new().unwrap();
-    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
-    let app = create_dummy_app(dir.path(), "Demo", "dev.stackflip.Demo").unwrap();
-    let models = [
-        "15",
-        "15 Plus",
-        "15 Pro",
-        "16",
-        "16 Plus",
-        "16 Pro",
-        "16 Pro Max",
-        "16e",
-        "17",
-        "17 Pro",
-        "17 Pro Max",
-    ];
+fn iphone_profile_inventory(models: &[&str]) -> (serde_json::Value, Vec<serde_json::Value>) {
     let mut types = Vec::new();
     let mut devices = Vec::new();
     for (index, model) in models.iter().enumerate() {
@@ -526,6 +509,28 @@ fn eleven_iphone_profiles_select_by_name_and_udid() {
     let inventory = serde_json::json!({"devicetypes":types, "devices":{"ios":devices},
         "runtimes":[{"identifier":"ios","platform":"iOS","version":"26.5","name":"iOS 26.5",
             "supportedDeviceTypes":types,"isAvailable":true}]});
+    (inventory, devices)
+}
+
+#[test]
+fn eleven_iphone_profiles_select_by_name_and_udid() {
+    let dir = TempDir::new().unwrap();
+    let (simctl, bin, home, state) = install_mock_simctl_fixture(dir.path()).unwrap();
+    let app = create_dummy_app(dir.path(), "Demo", "dev.stackflip.Demo").unwrap();
+    let models = [
+        "15",
+        "15 Plus",
+        "15 Pro",
+        "16",
+        "16 Plus",
+        "16 Pro",
+        "16 Pro Max",
+        "16e",
+        "17",
+        "17 Pro",
+        "17 Pro Max",
+    ];
+    let (inventory, devices) = iphone_profile_inventory(&models);
     fs::write(state.join("inventory.json"), inventory.to_string()).unwrap();
     let run = |args: &[&str]| {
         let out = run_xdev_isolated(args, Some(&simctl), &bin, &home).unwrap();
@@ -546,16 +551,25 @@ fn eleven_iphone_profiles_select_by_name_and_udid() {
         for selector in [name, udid] {
             let result = run(&["sim", "bootstatus", selector, "--json"]);
             assert_eq!(result["udid"], udid);
-            let result = run(&[
-                "run:ios",
-                "--binary",
-                app.to_str().unwrap(),
-                "--simulator",
-                "-d",
-                selector,
-                "--json",
-            ]);
-            assert_eq!(result["simulator_udid"], udid);
+            let app_path = app.to_str().unwrap();
+            // On macOS run:ios delegates to the project CLI. Use sim install
+            // there so both hosts exercise the mocked Simulator Interface.
+            if cfg!(target_os = "macos") {
+                let result = run(&["sim", "install", selector, app_path, "--json"]);
+                assert_eq!(result["udid"], udid);
+                assert_eq!(result["installed"], true);
+            } else {
+                let result = run(&[
+                    "run:ios",
+                    "--binary",
+                    app_path,
+                    "--simulator",
+                    "-d",
+                    selector,
+                    "--json",
+                ]);
+                assert_eq!(result["simulator_udid"], udid);
+            }
         }
     }
 }
