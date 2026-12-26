@@ -5,12 +5,12 @@
 //! (`XCODE_EXTRA_PLATFORM_FOLDERS`) without mutating the read-only Darwin SDK, and configures
 //! `swift` / `swift-build` wrappers when needed without touching `node_modules/`.
 
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 use xdev_core::actool::run_actool;
 use xdev_core::error::{ErrorCode, XdevError};
@@ -964,10 +964,14 @@ pub(crate) fn run_actool_with_rasterizers(
 ) -> u8 {
     let svg_tool = find_svg_rasterizer(env);
     let pdf_tool = find_pdf_rasterizer(env);
-    let converted = RefCell::new(BTreeMap::<PathBuf, bool>::new());
+    let converted = Mutex::new(BTreeMap::<PathBuf, bool>::new());
     let raster = |src: &Path, dst: &Path, scale: u8| -> bool {
         let ok = rasterize_vector_asset(svg_tool.as_ref(), pdf_tool.as_ref(), src, dst, scale);
-        *converted.borrow_mut().entry(src.to_path_buf()).or_default() |= ok;
+        *converted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(src.to_path_buf())
+            .or_default() |= ok;
         ok
     };
     // Warnings go first, so that they never end up inside or after the results a caller may parse.
@@ -975,6 +979,7 @@ pub(crate) fn run_actool_with_rasterizers(
     let code = run_actool(args, Some(&raster), &mut results, stderr);
     let missing: Vec<PathBuf> = converted
         .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
         .into_iter()
         .filter_map(|(src, ok)| (!ok).then_some(src))
         .collect();
@@ -1244,7 +1249,10 @@ mod tests {
                 .replace("{out}", out.to_str().unwrap());
             let calls = fs::read_to_string(dir.path().join(format!("{tool}.args"))).unwrap();
             assert_eq!(calls.lines().count(), 3, "{tool}");
-            assert_eq!(calls.lines().nth(1), Some(expected.as_str()), "{tool}");
+            assert!(
+                calls.lines().any(|call| call == expected),
+                "{tool}: {calls}"
+            );
 
             // Only results are left: no scratch directories and none of the tool's own files.
             let mut outputs: Vec<_> = fs::read_dir(dir.path().join("out"))

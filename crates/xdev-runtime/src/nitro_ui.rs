@@ -20,6 +20,7 @@ use xdev_core::overlay::{SafeOutputRoot, render_xtool_yml};
 use xdev_core::pbxproj::read_pbxproj;
 use xdev_core::plist_util::{prepare_ios_info_plist, stamp_ios_sdk_info_plist};
 use xdev_core::storyboard::compile_launch_storyboard_to_dir;
+use xdev_core::vector_pool::{convert_ordered, vector_workers};
 
 use crate::build_cache::{BuildCacheSlot, lookup_build, wants_install};
 use crate::build_common::{
@@ -706,23 +707,62 @@ fn convert_jpeg_to_png(tool: &Path, src: &Path, dst_png: &Path) -> bool {
     ok
 }
 
+/// Finished conversions: the source image and scale, and the temporary file with the result.
+type ConvertedSvgs = BTreeMap<(PathBuf, u8), PathBuf>;
+
+/// Converts the `image.svg` of every imageset at scales 1 to 3, several at the same time.
+///
+/// The files get temporary names, so that the caller alone decides the order in which results
+/// replace each other. Failed conversions are left out.
+fn convert_imageset_svgs(
+    res_root: &SafeOutputRoot,
+    sets: &[PathBuf],
+    rasterizer: Option<&SvgRasterizer>,
+) -> Result<ConvertedSvgs, XdevError> {
+    let Some(tool) = rasterizer else {
+        return Ok(ConvertedSvgs::new());
+    };
+    let mut jobs = Vec::new();
+    for svg_path in sets.iter().map(|set| set.join("image.svg")) {
+        if !is_regular_file(&svg_path) {
+            continue;
+        }
+        for scale in 1..=3u8 {
+            let temporary = format!(".vector-{}.png", jobs.len());
+            let dst = res_root.assert_contained(Path::new(&temporary))?;
+            jobs.push(((svg_path.clone(), scale), dst));
+        }
+    }
+    let converted = convert_ordered(&jobs, vector_workers(), |((src, scale), dst)| {
+        rasterize_svg_to_png(tool, src, dst, *scale)
+    });
+    Ok(jobs
+        .into_iter()
+        .zip(converted)
+        .filter_map(|(job, is_converted)| is_converted.then_some(job))
+        .collect())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+}
+
 fn stage_imageset_svg(
     res_root: &SafeOutputRoot,
     stem: &str,
     svg_path: &Path,
-    rasterizer: Option<&SvgRasterizer>,
+    converted: &ConvertedSvgs,
 ) -> Result<Vec<String>, XdevError> {
     let mut staged = Vec::new();
-    if let Some(tool) = rasterizer {
-        for (scale, dst_name) in [
-            (1u8, format!("{stem}.png")),
-            (2u8, format!("{stem}@2x.png")),
-            (3u8, format!("{stem}@3x.png")),
-        ] {
-            let dst_path = res_root.assert_contained(Path::new(&dst_name))?;
-            if rasterize_svg_to_png(tool, svg_path, &dst_path, scale) {
-                staged.push(format!("Resources/{dst_name}"));
-            }
+    for (scale, dst_name) in [
+        (1u8, format!("{stem}.png")),
+        (2u8, format!("{stem}@2x.png")),
+        (3u8, format!("{stem}@3x.png")),
+    ] {
+        let dst_path = res_root.assert_contained(Path::new(&dst_name))?;
+        if let Some(png) = converted.get(&(svg_path.to_path_buf(), scale)) {
+            fs::rename(png, &dst_path).map_err(|err| XdevError::io(&dst_path, &err))?;
+            staged.push(format!("Resources/{dst_name}"));
         }
     }
     if staged.is_empty() {
@@ -797,7 +837,7 @@ fn stage_nitro_asset_catalog_images(
     }
 
     let res_root = wrapper_root.open_subdir(Path::new("Resources"))?;
-    let rasterizer = find_svg_rasterizer(env);
+    let converted = convert_imageset_svgs(&res_root, &sets, find_svg_rasterizer(env).as_ref())?;
     let jpeg_tool = find_jpeg_converter(env);
     let mut staged = Vec::new();
     for imageset_dir in sets {
@@ -808,13 +848,8 @@ fn stage_nitro_asset_catalog_images(
             ));
         };
         let svg_path = imageset_dir.join("image.svg");
-        if fs::symlink_metadata(&svg_path).is_ok_and(|meta| meta.is_file()) {
-            staged.extend(stage_imageset_svg(
-                &res_root,
-                stem,
-                &svg_path,
-                rasterizer.as_ref(),
-            )?);
+        if is_regular_file(&svg_path) {
+            staged.extend(stage_imageset_svg(&res_root, stem, &svg_path, &converted)?);
         } else {
             staged.extend(stage_imageset_bitmaps(
                 &res_root,
@@ -2255,6 +2290,12 @@ mod tests {
             fs::read(wrapper.path().join("Resources/nitro_image_png@2x.png")).unwrap(),
             b"png2"
         );
+        let mut files: Vec<_> = fs::read_dir(wrapper.path().join("Resources"))
+            .unwrap()
+            .map(|entry| format!("Resources/{}", entry.unwrap().file_name().display()))
+            .collect();
+        files.sort();
+        assert_eq!(files, staged);
         let calls = fs::read_to_string(&log_file).unwrap();
         assert!(calls.contains("-background none -density 96"));
         assert!(calls.contains("-background none -density 192"));
