@@ -2,20 +2,32 @@
 //!
 //! Works only on a staged copy of the app, and strips a binary only once its `.dSYM` is on disk
 //! and carries the same `LC_UUID`, so a crash report stays readable after the build is gone.
+//!
+//! `dsymutil` is slow for an app executable, so each `.dSYM` with source lines records what it was
+//! made from, and a later release of the same native code keeps it. The `LC_UUID` cannot decide
+//! that: it stays the same when an edit only moves code to other lines.
 
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use xdev_core::codesign::{has_restorable_adhoc_signature, restore_adhoc_signature};
 use xdev_core::error::{ErrorCode, XdevError};
-use xdev_core::macho::{app_binaries, inspect_macho_file};
+use xdev_core::macho::{MachOInspection, app_binaries, debug_object_files, inspect_macho_file};
 use xdev_core::overlay::StagingDir;
+use xdev_core::release::sha256_file_streaming;
 
 use crate::toolchain::{EnvSnapshot, ToolchainProbe};
 
 /// Longest part of a failed tool's own message repeated to the user.
 const TOOL_MESSAGE_CHARS_MAX: usize = 300;
+
+/// Record inside a `.dSYM` of the inputs it was made from and of its own files.
+const RECORD_FILE: &str = "Contents/Resources/xdev-inputs.txt";
+/// First line of the record. Change it whenever the `dsymutil` arguments or the record change.
+const RECORD_HEADER: &str = "xdev-dsym 1";
+const RECORD_BYTES_MAX: u64 = 1024;
 
 /// The two tools that separate debug symbols on Linux.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,23 +215,21 @@ impl SeparationJob<'_> {
         let uuid = built.uuid.ok_or("it has no UUID to match symbols with")?;
         let is_app = !label.contains('/');
 
-        // Stage each result beside its destination, so both renames stay on one filesystem.
-        let symbols_stage = StagingDir::create(self.directory).map_err(|err| message(&err))?;
-        let strip_stage = StagingDir::create(self.app_root).map_err(|err| message(&err))?;
-        let staged_dsym = symbols_stage.path().join("symbols.dSYM");
-        run_tool(
-            &self.tools.dsymutil,
-            &[binary, Path::new("-o"), &staged_dsym],
-        )?;
+        let path = self.directory.join(dsym_name(self.app_root, label));
         let dwarf_name = binary.file_name().ok_or("it has no name")?;
-        let staged_dwarf = staged_dsym
-            .join("Contents/Resources/DWARF")
-            .join(dwarf_name);
-        let mut symbols = inspect(&staged_dwarf)?;
-        if symbols.uuid.as_deref() != Some(uuid.as_str()) {
-            return Err("dsymutil wrote symbols for a different binary".to_owned());
-        }
+        let dwarf = Path::new("Contents/Resources/DWARF").join(dwarf_name);
+        let inputs = self.symbol_inputs(binary);
+        let reusable = inputs
+            .as_ref()
+            .is_some_and(|inputs| is_reusable(&path, &dwarf, inputs, &uuid));
+        let fresh = if reusable {
+            None
+        } else {
+            Some(self.write_symbols(binary, &dwarf, inputs.as_ref(), &uuid)?)
+        };
 
+        // Stage each result beside its destination, so both renames stay on one filesystem.
+        let strip_stage = StagingDir::create(self.app_root).map_err(|err| message(&err))?;
         let stripped = strip_stage.path().join("stripped");
         self.strip(binary, &stripped, is_app, signed.as_deref())?;
         if inspect(&stripped)?.uuid.as_deref() != Some(uuid.as_str()) {
@@ -233,27 +243,78 @@ impl SeparationJob<'_> {
             .map_err(|err| err.to_string())?
             .len();
 
-        let path = self.directory.join(dsym_name(self.app_root, label));
-        // The object files of an app from the build cache can be gone. Keep earlier, better symbols.
-        let existing = inspect(&path.join("Contents/Resources/DWARF").join(dwarf_name)).ok();
-        match existing {
-            Some(old)
-                if old.uuid == symbols.uuid && old.has_debug_info && !symbols.has_debug_info =>
-            {
-                symbols = old;
-            }
-            _ => replace_dsym(&staged_dsym, &path)?,
-        }
+        let source_lines = match fresh {
+            None => true,
+            Some(fresh) => fresh.publish(&path, &dwarf)?,
+        };
         fs::rename(&stripped, binary).map_err(|err| err.to_string())?;
         Ok((
             DebugSymbolBundle {
                 binary: label.to_owned(),
                 path,
                 uuid,
-                source_lines: symbols.has_debug_info,
+                source_lines,
             },
             size_before.saturating_sub(size_after),
         ))
+    }
+
+    /// Runs `dsymutil` in a staging directory beside the destination and checks its result.
+    fn write_symbols(
+        &self,
+        binary: &Path,
+        dwarf: &Path,
+        inputs: Option<&SymbolInputs>,
+        uuid: &str,
+    ) -> Result<StagedSymbols, String> {
+        let stage = StagingDir::create(self.directory).map_err(|err| message(&err))?;
+        let dsym = stage.path().join("symbols.dSYM");
+        run_tool(&self.tools.dsymutil, &[binary, Path::new("-o"), &dsym])?;
+        let symbols = inspect(&dsym.join(dwarf))?;
+        if symbols.uuid.as_deref() != Some(uuid) {
+            return Err("dsymutil wrote symbols for a different binary".to_owned());
+        }
+        // The record travels in the bundle, so one rename publishes both. Without it the next
+        // release only runs dsymutil again.
+        if symbols.has_debug_info
+            && let Some(inputs) = inputs
+            // Another build can replace the object files while dsymutil reads them.
+            && self.object_identities(binary).as_ref() == Some(&inputs.objects)
+            && let Some(record) = record_of(&dsym, dwarf, inputs)
+        {
+            drop(fs::write(dsym.join(RECORD_FILE), record));
+        }
+        Ok(StagedSymbols {
+            _stage: stage,
+            dsym,
+            symbols,
+        })
+    }
+
+    /// Describes everything that decides the source lines in the `.dSYM` of `binary`: its content,
+    /// `dsymutil`, and every object file it names. `None` when there are no object files to read.
+    fn symbol_inputs(&self, binary: &Path) -> Option<SymbolInputs> {
+        let objects = self.object_identities(binary)?;
+        let binary = sha256_file_streaming(binary).ok()?;
+        Some(SymbolInputs { binary, objects })
+    }
+
+    /// Digest of the identities of `dsymutil` and of the object files `binary` names. Those files
+    /// have hundreds of megabytes, too many to read for every release.
+    fn object_identities(&self, binary: &Path) -> Option<String> {
+        use sha2::Digest as _;
+
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(file_identity(&self.tools.dsymutil)?);
+        let mut found = false;
+        for object in debug_object_files(binary).ok()? {
+            hasher.update(object.as_os_str().as_encoded_bytes());
+            // Prebuilt libraries come without their object files, and dsymutil skips those.
+            let identity = file_identity(&object);
+            found |= identity.is_some();
+            hasher.update(identity.unwrap_or_else(|| "\0absent\n".to_owned()));
+        }
+        found.then(|| format!("{:x}", hasher.finalize()))
     }
 
     /// Writes `binary` without its debug symbols to `stripped`. `signed` holds the original bytes
@@ -283,7 +344,84 @@ impl SeparationJob<'_> {
     }
 }
 
-fn inspect(path: &Path) -> Result<xdev_core::macho::MachOInspection, String> {
+/// What a `.dSYM` was made from, see [`SeparationJob::symbol_inputs`].
+struct SymbolInputs {
+    binary: String,
+    objects: String,
+}
+
+/// A checked `.dSYM` that is not in its place yet.
+struct StagedSymbols {
+    /// Removes the staged files when dropped.
+    _stage: StagingDir,
+    dsym: PathBuf,
+    symbols: MachOInspection,
+}
+
+impl StagedSymbols {
+    /// Moves the bundle to `path` and returns whether the symbols there have source lines.
+    fn publish(self, path: &Path, dwarf: &Path) -> Result<bool, String> {
+        // The object files of an app from the build cache can be gone. Keep earlier, better symbols.
+        if !self.symbols.has_debug_info
+            && inspect(&path.join(dwarf))
+                .is_ok_and(|old| old.uuid == self.symbols.uuid && old.has_debug_info)
+        {
+            return Ok(true);
+        }
+        replace_dsym(&self.dsym, path)?;
+        Ok(self.symbols.has_debug_info)
+    }
+}
+
+/// Returns whether the `.dSYM` at `path` is complete, unchanged, and made from `inputs`.
+fn is_reusable(path: &Path, dwarf: &Path, inputs: &SymbolInputs, uuid: &str) -> bool {
+    let record = path.join(RECORD_FILE);
+    let dwarf_path = path.join(dwarf);
+    let linked = [&record, &dwarf_path]
+        .into_iter()
+        .flat_map(|file| file.ancestors().take_while(|part| part.starts_with(path)))
+        .any(Path::is_symlink);
+    if linked
+        || !inspect(&dwarf_path)
+            .is_ok_and(|old| old.uuid.as_deref() == Some(uuid) && old.has_debug_info)
+    {
+        return false;
+    }
+    let mut recorded = String::new();
+    fs::File::open(&record)
+        .and_then(|file| file.take(RECORD_BYTES_MAX).read_to_string(&mut recorded))
+        .is_ok()
+        && record_of(path, dwarf, inputs).is_some_and(|expected| expected == recorded)
+}
+
+/// Text of the record for the bundle at `dsym`. It does not depend on where the bundle is.
+fn record_of(dsym: &Path, dwarf: &Path, inputs: &SymbolInputs) -> Option<String> {
+    let plist = file_identity(&dsym.join("Contents/Info.plist"))?;
+    let dwarf = file_identity(&dsym.join(dwarf))?;
+    let SymbolInputs { binary, objects } = inputs;
+    Some(format!(
+        "{RECORD_HEADER}\nbinary {binary}\nobjects {objects}\nInfo.plist{plist}symbols{dwarf}"
+    ))
+}
+
+/// Identifies one version of a file without reading it. Any write changes the last value, the
+/// change time, which programs cannot set.
+fn file_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::metadata(path).ok()?;
+    Some(format!(
+        " {} {} {} {}.{:09} {}.{:09}\n",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec()
+    ))
+}
+
+fn inspect(path: &Path) -> Result<MachOInspection, String> {
     inspect_macho_file(path, false).map_err(|err| message(&err))
 }
 
@@ -418,7 +556,9 @@ pub(crate) mod tests {
             &tools.dsymutil,
             &format!(
                 "echo 'warning: no object file' >&2\nmkdir -p \"$3/Contents/Resources/DWARF\"\n\
+                 basename \"$1\" >> '{}'\necho plist > \"$3/Contents/Info.plist\"\n\
                  cp '{}' \"$3/Contents/Resources/DWARF/$(basename \"$1\")\"",
+                dir.path().join("dsymutil.log").display(),
                 dir.path().join("dwarf").display()
             ),
         );
@@ -556,6 +696,192 @@ pub(crate) mod tests {
         let replaced = separate(&fixture);
         assert_eq!(replaced.bundles[0].uuid, "CC".repeat(16));
         assert!(!replaced.bundles[0].source_lines);
+    }
+
+    /// A Mach-O with [`UUID_A`] whose debug info is in `objects`.
+    fn macho_linked_from(objects: &[&Path]) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut entries = Vec::new();
+        for object in objects {
+            entries.extend(u32::try_from(strings.len()).unwrap().to_le_bytes());
+            entries.extend([0x66, 0, 1, 0]);
+            entries.extend([0; 8]);
+            strings.extend(format!("{}(member.o)\0", object.display()).into_bytes());
+        }
+        let entries_at = 80 + u32::try_from(strings.len()).unwrap();
+        let count = u32::try_from(objects.len()).unwrap();
+        let mut out = [0xfeed_facfu32, 0x0100_000c, 0, 2, 2, 48, 0, 0, 0x1b, 24]
+            .map(u32::to_le_bytes)
+            .concat();
+        out.extend(UUID_A);
+        out.extend(
+            [2, 24, entries_at, count, 80, entries_at - 80]
+                .map(u32::to_le_bytes)
+                .concat(),
+        );
+        out.extend(strings);
+        out.extend(entries);
+        out.extend(b"codeSYMBOLS");
+        out
+    }
+
+    /// An app linked from one archive, released once.
+    fn released_once() -> (Fixture, Vec<u8>, PathBuf) {
+        let fixture = fixture(b"", &macho(Some(UUID_A), false, true, "lines 1"));
+        let archive = fixture.dir.path().join("libKit.a");
+        fs::write(&archive, "lines 1").unwrap();
+        let built = macho_linked_from(&[&archive]);
+        fs::write(fixture.app.join("Demo"), &built).unwrap();
+        assert_eq!(separate(&fixture).unstripped, []);
+        assert_eq!(dsymutil_runs(&fixture), 1);
+        (fixture, built, archive)
+    }
+
+    /// Writes other content of any size to an existing file, as a later build would.
+    fn rewrite(path: &Path, bytes: &[u8]) {
+        fs::write(path, bytes).unwrap();
+        // File times can be too coarse to tell two writes in one test apart.
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    }
+
+    fn dsymutil_runs(fixture: &Fixture) -> usize {
+        let log = fs::read_to_string(fixture.dir.path().join("dsymutil.log")).unwrap();
+        log.lines().filter(|name| *name == "Demo").count()
+    }
+
+    /// Releases a fresh copy of the same app again.
+    fn release_again(fixture: &Fixture, built: &[u8]) -> DebugSymbolsReport {
+        fs::write(fixture.app.join("Demo"), built).unwrap();
+        let kit = fixture.app.join("Frameworks/Kit.framework/Kit");
+        fs::write(kit, macho(Some(UUID_A), false, false, "codeSYMBOLS")).unwrap();
+        separate(fixture)
+    }
+
+    #[test]
+    fn an_unchanged_executable_reuses_its_dsym() {
+        let (fixture, built, _) = released_once();
+        let dsym = fixture.symbols.join("Demo.app.dSYM");
+        // Reuse needs no room beside the symbols, so a read-only directory is fine.
+        let read_only = |mode| {
+            fs::set_permissions(&fixture.symbols, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        read_only(0o555);
+        let report = release_again(&fixture, &built);
+        read_only(0o755);
+
+        assert_eq!(dsymutil_runs(&fixture), 1);
+        assert_eq!(report.bundles[0].path, dsym);
+        assert_eq!(report.bundles[0].uuid, "AA".repeat(16));
+        assert!(report.bundles[0].source_lines);
+        let stripped = fs::read(fixture.app.join("Demo")).unwrap();
+        assert!(stripped.ends_with(b"code"));
+    }
+
+    #[test]
+    fn moved_source_lines_are_never_answered_from_an_old_dsym() {
+        let (fixture, built, archive) = released_once();
+        // The linker writes the same executable and UUID when only line numbers change.
+        rewrite(&archive, b"lines 2");
+        let moved = macho(Some(UUID_A), false, true, "lines 2");
+        fs::write(fixture.dir.path().join("dwarf"), &moved).unwrap();
+        release_again(&fixture, &built);
+        assert_eq!(dsymutil_runs(&fixture), 2);
+        let dwarf = fixture
+            .symbols
+            .join("Demo.app.dSYM/Contents/Resources/DWARF/Demo");
+        assert_eq!(fs::read(dwarf).unwrap(), moved);
+
+        // A deleted archive also counts as a change, and the better symbols stay.
+        fs::remove_file(&archive).unwrap();
+        let empty = macho(Some(UUID_A), false, false, "");
+        fs::write(fixture.dir.path().join("dwarf"), empty).unwrap();
+        assert!(release_again(&fixture, &built).bundles[0].source_lines);
+        assert_eq!(dsymutil_runs(&fixture), 3);
+    }
+
+    /// Replaces `path` by a link to its moved content.
+    fn replace_by_link(path: &Path) {
+        let moved = path.with_extension("moved");
+        fs::rename(path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, path).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_or_foreign_dsym_is_written_again() {
+        type Damage = fn(&Path);
+        const DWARF: &str = "Contents/Resources/DWARF/Demo";
+        let damages: [(&str, Damage); 9] = [
+            ("truncated symbols", |dsym| {
+                let bytes = fs::read(dsym.join(DWARF)).unwrap();
+                fs::write(dsym.join(DWARF), &bytes[..bytes.len() - 1]).unwrap();
+            }),
+            ("symbols of another build with this UUID", |dsym| {
+                let other = macho(Some(UUID_A), false, true, "lines 9");
+                rewrite(&dsym.join(DWARF), &other);
+            }),
+            ("symbols with another UUID", |dsym| {
+                let other = macho(Some([0xBB; 16]), false, true, "lines 1");
+                rewrite(&dsym.join(DWARF), &other);
+            }),
+            ("no symbols", |dsym| {
+                fs::remove_file(dsym.join(DWARF)).unwrap();
+            }),
+            ("no property list", |dsym| {
+                fs::remove_file(dsym.join("Contents/Info.plist")).unwrap();
+            }),
+            ("no record", |dsym| {
+                fs::remove_file(dsym.join(RECORD_FILE)).unwrap();
+            }),
+            ("truncated record", |dsym| {
+                let bytes = fs::read(dsym.join(RECORD_FILE)).unwrap();
+                fs::write(dsym.join(RECORD_FILE), &bytes[..bytes.len() - 9]).unwrap();
+            }),
+            ("linked symbols", |dsym| replace_by_link(&dsym.join(DWARF))),
+            ("linked directory", |dsym| {
+                replace_by_link(&dsym.join("Contents"));
+            }),
+        ];
+        for (name, damage) in damages {
+            let (fixture, built, _) = released_once();
+            let dsym = fixture.symbols.join("Demo.app.dSYM");
+            damage(&dsym);
+            let report = release_again(&fixture, &built);
+            assert_eq!(report.unstripped, [], "{name}");
+            assert_eq!(dsymutil_runs(&fixture), 2, "{name}");
+            assert!(!dsym.join("Contents").is_symlink(), "{name}");
+            assert_eq!(
+                fs::read(dsym.join(DWARF)).unwrap(),
+                macho(Some(UUID_A), false, true, "lines 1"),
+                "{name}"
+            );
+            // The new bundle is reusable again.
+            release_again(&fixture, &built);
+            assert_eq!(dsymutil_runs(&fixture), 2, "{name}");
+        }
+    }
+
+    #[test]
+    fn symbols_of_another_dsymutil_or_without_a_fixed_input_are_not_reused() {
+        let (fixture, built, archive) = released_once();
+        let tool = fs::read_to_string(&fixture.tools.dsymutil).unwrap();
+        rewrite(
+            &fixture.tools.dsymutil,
+            format!("{tool}# next\n").as_bytes(),
+        );
+        release_again(&fixture, &built);
+        assert_eq!(dsymutil_runs(&fixture), 2);
+
+        // The archive changes while dsymutil reads it, so nobody knows which lines it saw.
+        let racing = format!("{tool}echo more >> '{}'\n", archive.display());
+        rewrite(&fixture.tools.dsymutil, racing.as_bytes());
+        release_again(&fixture, &built);
+        rewrite(&fixture.tools.dsymutil, tool.as_bytes());
+        let record = fixture.symbols.join("Demo.app.dSYM").join(RECORD_FILE);
+        assert!(!record.exists());
+        release_again(&fixture, &built);
+        assert_eq!(dsymutil_runs(&fixture), 4);
+        assert!(record.is_file());
     }
 
     #[test]
