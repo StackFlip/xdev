@@ -2968,6 +2968,35 @@ mod tests {
         assert!(entries.len() > 600);
     }
 
+    /// Devices and App Store tools do not use our reader, so an Apple extractor must agree with it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn apple_ditto_extracts_chunked_entries_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        write_mixed_app(&app);
+        let ipa = dir.path().join("Demo.ipa");
+        package_with_workers(&app, &ipa, 4);
+        let out = dir.path().join("out");
+        let status = std::process::Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .args([&ipa, &out])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let mut files = 0;
+        for entry in collect_app_entries(&fs::canonicalize(&app).unwrap(), "Demo.app").unwrap() {
+            if let AppEntryKind::Regular(source, _) = &entry.kind {
+                let unpacked = fs::read(out.join(&entry.zip_name)).unwrap();
+                assert!(unpacked == fs::read(source).unwrap(), "{}", entry.zip_name);
+                files += 1;
+            }
+        }
+        assert_eq!(files, 604);
+        let link = fs::read_link(out.join("Payload/Demo.app/Current")).unwrap();
+        assert_eq!(link, Path::new("Demo"));
+    }
+
     #[test]
     fn bundle_reader_batches_small_files_and_splits_large_ones() {
         let dir = TempDir::new().unwrap();
