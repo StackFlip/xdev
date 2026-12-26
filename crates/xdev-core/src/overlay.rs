@@ -355,6 +355,23 @@ pub fn relative_path(from_dir: &Path, to_path: &Path) -> PathBuf {
     out
 }
 
+const COMPARE_BUFFER_BYTES: usize = 8192;
+
+/// A short read, trailing data or an I/O error requires a fresh staged write.
+fn matches_output(mut reader: impl Read, bytes: &[u8]) -> bool {
+    let mut buffer = [0_u8; COMPARE_BUFFER_BYTES];
+    for chunk in bytes.chunks(COMPARE_BUFFER_BYTES) {
+        let Some(part) = buffer.get_mut(..chunk.len()) else {
+            return false;
+        };
+        if reader.read_exact(part).is_err() || part != chunk {
+            return false;
+        }
+    }
+    // The file may have grown since the metadata check.
+    matches!(retry_interrupted(|| reader.read(&mut [0])), Ok(0))
+}
+
 /// Canonicalized build output directory enforcing strict write and symlink containment.
 #[derive(Debug, Clone)]
 pub struct SafeOutputRoot {
@@ -469,17 +486,10 @@ impl SafeOutputRoot {
             && meta.is_file()
             && meta.len() == u64::try_from(bytes.len()).unwrap_or(u64::MAX)
             && let Ok(file) = File::open(&dest)
+            && matches_output(file, bytes)
         {
-            let mut existing = Vec::new();
-            if file
-                .take(meta.len().saturating_add(1))
-                .read_to_end(&mut existing)
-                .is_ok()
-                && existing == bytes
-            {
-                ensure_readable_output_mode(&dest, &meta)?;
-                return Ok(dest);
-            }
+            ensure_readable_output_mode(&dest, &meta)?;
+            return Ok(dest);
         }
         StagedFile::write_with_mode(&dest, bytes, 0o644)?;
         Ok(dest)
@@ -1625,6 +1635,25 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn compares_outputs_in_chunks_and_requires_exact_length() {
+        assert!(matches_output(io::empty(), b""));
+        assert!(!matches_output(b"x".as_slice(), b""));
+        let bytes = vec![42; COMPARE_BUFFER_BYTES + 1];
+        assert!(matches_output(bytes.as_slice(), &bytes));
+
+        let mut other = bytes.clone();
+        assert_eq!(other.pop(), Some(42));
+        assert!(!matches_output(other.as_slice(), &bytes));
+        assert!(!matches_output(bytes.as_slice(), &other));
+        other.push(43);
+        assert!(!matches_output(other.as_slice(), &bytes));
+
+        let mut different = io::Cursor::new(vec![0; bytes.len()]);
+        assert!(!matches_output(&mut different, &bytes));
+        assert_eq!(different.position(), COMPARE_BUFFER_BYTES as u64);
+    }
 
     #[test]
     fn safe_output_root_blocks_symlink_escape_into_external_dir() {
