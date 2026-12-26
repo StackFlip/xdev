@@ -2513,6 +2513,24 @@ mod tests {
         )
         .unwrap();
         let preload = build_root.join("shims/metro-watch/metro-watch-filter.cjs");
+        // The Rust plan above uses a Linux probe, but Node runs on the actual host.
+        if !cfg!(target_os = "linux") {
+            let passthrough_js = r"
+const assert = require('assert');
+const { Watcher } = require(process.argv[1]);
+const opts = { rootDir: process.argv[2], ignorePatternForWatch: /foo-ignored/ };
+assert.strictEqual(new Watcher(opts).opts, opts);
+";
+            run_watch_filter_node_check(
+                &preload,
+                &watcher_mod,
+                proj,
+                build_root,
+                false,
+                passthrough_js,
+            );
+            return;
+        }
         let check_js = r"
 const assert = require('assert');
 const path = require('path');
