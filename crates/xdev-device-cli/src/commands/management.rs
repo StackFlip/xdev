@@ -184,7 +184,10 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         Action::Provision(a) => {
             let op = match &a {
                 ProvisionAction::List => Provision::List,
-                ProvisionAction::Install { file } => Provision::Install(file),
+                ProvisionAction::Install { file } => {
+                    ctx.confirm("Install this provisioning profile.")?;
+                    Provision::Install(file)
+                }
                 ProvisionAction::Remove { uuid } => {
                     ctx.confirm("Remove this provisioning profile.")?;
                     Provision::Remove(uuid)
@@ -301,6 +304,7 @@ mod tests {
     fn confirmation_precedes_connection() {
         for args in [
             "manage provision clear",
+            "manage provision install file",
             "manage provision remove id",
             "manage profile remove id",
             "manage activation deactivate",
