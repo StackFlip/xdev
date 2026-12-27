@@ -35,7 +35,7 @@ or authorize installation.
 
 ## Private files and credentials
 
-- `manage provision dump NEW_DIRECTORY` creates a private directory (0700) and
+- `manage provision dump --output NEW_DIRECTORY` creates a private directory (0700) and
   writes each signed profile as a new 0600 file. Keep the directory private.
 - `backup create FOLDER` uses a dedicated 0700 folder and a subdirectory named
   after the device. It starts a new backup or updates an existing one. Use
@@ -95,7 +95,7 @@ identifier on the controlling terminal.
   with the organization's public DER certificate. Existing configurations
   are refused. The device determines eligibility. Retain the corresponding
   private key. To create an identity offline, run
-  `manage create-identity ORGANIZATION NEW_DIRECTORY`. This creates a private
+  `manage create-identity ORGANIZATION --output NEW_DIRECTORY`. This creates a private
   (0700) folder containing `supervisor.der` and an unencrypted PKCS#8 RSA key
   `supervisor.key` (both 0600). Keep a secure copy. Supply the DER certificate
   to `manage supervise`. For later requests on that device, use
