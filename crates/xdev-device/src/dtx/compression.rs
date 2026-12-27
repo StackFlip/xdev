@@ -1,4 +1,4 @@
-//! Apple block framing, as seen in go-ios dtx_codec/lz4decompress.go.
+//! Apple block framing, as seen in go-ios `dtx_codec/lz4decompress.go`.
 //! Keep a shared history for references crossing block boundaries.
 use super::{MAX, Result, bad, length, take};
 

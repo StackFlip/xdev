@@ -99,11 +99,14 @@ pub(crate) async fn legacy(session: &mut Session, name: &str) -> Result<Box<dyn 
 }
 const MAX: usize = 32 * 1024 * 1024;
 pub(crate) struct Client {
-    socket: Box<dyn ReadWrite>,
-    timeout: Duration,
-    id: u32,
+    peer: Peer,
     channel: i32,
     local: i32,
+}
+pub(crate) struct Peer {
+    pub(crate) io: Box<dyn ReadWrite>,
+    timeout: Duration,
+    id: u32,
     partial: BTreeMap<Key, Partial>,
     pending: VecDeque<Event>,
 }
@@ -113,8 +116,10 @@ pub(crate) struct Event {
     id: u32,
     reply: bool,
     channel: i32,
-    cost: usize,
     rejected: bool,
+    wants: bool,
+    present: bool,
+    cost: usize,
 }
 fn bad() -> DeviceError {
     DeviceError::protocol("Invalid or oversized DTX message.")
@@ -138,34 +143,45 @@ pub(crate) fn unavailable(error: DeviceError) -> DeviceError {
 pub(crate) fn arg(value: impl Into<Value>) -> AuxValue {
     AuxValue::archived_value(value)
 }
+pub(crate) async fn service(
+    session: &mut Session,
+    old: &str,
+    secure: &str,
+    remote: &str,
+) -> Result<Box<dyn ReadWrite>> {
+    match session.version().major() {
+        17.. => session
+            .raw_tunnel_service(remote)
+            .await
+            .map_err(unavailable),
+        14.. => session
+            .raw_service(secure)
+            .await
+            .map_err(unavailable)?
+            .get_socket()
+            .ok_or_else(bad),
+        _ => legacy(session, old).await,
+    }
+}
+async fn instruments_socket(session: &mut Session) -> Result<Box<dyn ReadWrite>> {
+    service(
+        session,
+        "com.apple.instruments.remoteserver",
+        "com.apple.instruments.remoteserver.DVTSecureSocketProxy",
+        "com.apple.instruments.dtservicehub",
+    )
+    .await
+}
 impl Client {
     pub(crate) fn new(socket: Box<dyn ReadWrite>, timeout: Duration) -> Self {
         Self {
-            socket,
-            timeout,
-            id: 0,
+            peer: Peer::with_timeout(socket, timeout),
             channel: 0,
             local: 0,
-            partial: BTreeMap::new(),
-            pending: VecDeque::new(),
         }
     }
     pub(crate) async fn instruments(session: &mut Session, service: &str) -> Result<Self> {
-        let socket = if session.version().major() >= 17 {
-            session
-                .raw_tunnel_service("com.apple.instruments.dtservicehub")
-                .await
-                .map_err(unavailable)?
-        } else if session.version().major() >= 14 {
-            session
-                .raw_service("com.apple.instruments.remoteserver.DVTSecureSocketProxy")
-                .await
-                .map_err(unavailable)?
-                .get_socket()
-                .ok_or_else(bad)?
-        } else {
-            legacy(session, "com.apple.instruments.remoteserver").await?
-        };
+        let socket = instruments_socket(session).await?;
         let mut client = Self::new(socket, session.timeout());
         let capabilities = Dictionary::from_iter([
             ("com.apple.private.DTXBlockCompression", Value::from(0)),
@@ -195,27 +211,20 @@ impl Client {
         Ok(())
     }
     async fn write(&mut self, method: &str, args: Vec<AuxValue>, reply: bool) -> Result<()> {
-        self.id = self.id.checked_add(1).ok_or_else(bad)?;
-        let aux = (!args.is_empty()).then(|| Aux::from_values(args));
-        let data = Message::new(
-            MessageHeader::new(0, 1, self.id, 0, self.channel, reply),
-            PayloadHeader::method_invocation(),
-            aux,
-            Some(method.into()),
+        within(
+            self.peer.timeout,
+            self.peer.send(self.channel, method, args, reply),
         )
-        .serialize();
-        within(self.timeout, async {
-            self.socket.write_all(&data).await.map_err(closed)
-        })
         .await
+        .map(drop)
     }
     pub(crate) async fn send(&mut self, method: &str, args: Vec<AuxValue>) -> Result<()> {
         self.write(method, args, false).await
     }
     pub(crate) async fn call(&mut self, method: &str, args: Vec<AuxValue>) -> Result<Value> {
         self.write(method, args, true).await?;
-        let id = self.id;
-        within(self.timeout, self.reply(id)).await
+        let id = self.peer.id;
+        within(self.peer.timeout, self.reply(id)).await
     }
 
     pub(crate) fn select(&mut self, channel: i32) {
@@ -224,6 +233,7 @@ impl Client {
     async fn reply(&mut self, id: u32) -> Result<Value> {
         let channel = self.channel;
         Ok(self
+            .peer
             .matching(|e| e.reply && e.id == id && e.channel == channel)
             .await?
             .name)
@@ -231,28 +241,199 @@ impl Client {
     pub(crate) async fn wait_for(&mut self, name: &str) -> Result<Vec<Value>> {
         let channel = self.channel;
         let event = within(
-            self.timeout,
-            self.matching(|e| !e.reply && e.channel == channel && e.name.as_string() == Some(name)),
+            self.peer.timeout,
+            self.peer
+                .matching(|e| !e.reply && e.channel == channel && e.name.as_string() == Some(name)),
         )
         .await?;
         Ok(event.args)
     }
     pub(crate) async fn next(&mut self) -> Result<Event> {
         let channel = self.channel;
-        within(self.timeout, self.matching(|e| e.channel == channel)).await
+        within(
+            self.peer.timeout,
+            self.peer.matching(|e| e.channel == channel),
+        )
+        .await
     }
     /// Unlike a request, a subscription has no deadline until a frame starts.
     pub(crate) async fn notification(&mut self) -> Result<Event> {
         let channel = self.channel;
-        self.matching(|e| (e.channel == channel || e.channel == 0) && !e.reply)
+        self.peer
+            .matching(|e| (e.channel == channel || e.channel == 0) && !e.reply)
             .await
     }
+}
+pub(crate) const CHANNEL: &str = "_requestChannelWithCode:identifier:";
+pub(crate) fn invalid() -> DeviceError {
+    DeviceError::protocol("invalid developer service message")
+}
+pub(crate) fn rejected() -> DeviceError {
+    DeviceError::new(
+        ErrorCode::Rejected,
+        "the developer service refused the request",
+    )
+    .with_hint("check the installed development build and run `xdev-device image ensure`")
+}
+
+pub(crate) fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
+    v.as_dictionary()?.get(k)
+}
+pub(crate) struct Frame {
+    pub id: u32,
+    pub channel: i32,
+    pub reply: bool,
+    pub wants: bool,
+    pub data: Option<Value>,
+    pub args: Vec<Value>,
+}
+impl Frame {
+    pub fn selector(&self) -> &str {
+        self.data
+            .as_ref()
+            .and_then(Value::as_string)
+            .unwrap_or_default()
+    }
+}
+
+impl Event {
+    fn frame(self) -> Result<Frame> {
+        Ok(Frame {
+            id: self.id,
+            channel: if self.reply {
+                self.channel
+            } else {
+                self.channel.checked_neg().ok_or_else(bad)?
+            },
+            reply: self.reply,
+            wants: self.wants,
+            data: self.present.then_some(self.name),
+            args: self.args,
+        })
+    }
+}
+#[cfg(test)]
+pub(crate) fn archive(data: &[u8], budget: &mut usize) -> Result<Value> {
+    let mut limits = Budget::new();
+    limits.bytes = *budget;
+    let result = limits.decode(data)?;
+    *budget = limits.bytes;
+    Ok(result)
+}
+impl Peer {
+    #[cfg(test)]
+    pub(crate) fn new(io: Box<dyn ReadWrite>) -> Self {
+        Self::with_timeout(io, Duration::from_secs(30))
+    }
+    pub(crate) fn with_timeout(io: Box<dyn ReadWrite>, timeout: Duration) -> Self {
+        Self {
+            io,
+            timeout,
+            id: 0,
+            partial: BTreeMap::new(),
+            pending: VecDeque::new(),
+        }
+    }
+    pub(crate) async fn read(&mut self) -> Result<Frame> {
+        let event = if let Some(event) = self.pending.pop_front() {
+            event
+        } else {
+            self.receive().await?
+        };
+        event.check()?.frame()
+    }
+    pub async fn send(
+        &mut self,
+        channel: i32,
+        method: &str,
+        args: Vec<AuxValue>,
+        reply: bool,
+    ) -> Result<u32> {
+        self.id = self.id.checked_add(1).ok_or_else(invalid)?;
+        let header = MessageHeader::new(0, 1, self.id, 0, channel, reply);
+        let aux = (!args.is_empty()).then(|| Aux::from_values(args));
+        let bytes = Message::new(
+            header,
+            PayloadHeader::method_invocation(),
+            aux,
+            Some(method.into()),
+        )
+        .serialize();
+        if bytes.len() > MAX {
+            return Err(invalid());
+        }
+        self.io.write_all(&bytes).await.map_err(closed)?;
+        Ok(self.id)
+    }
+    pub async fn answer(&mut self, f: &Frame, data: &[u8]) -> Result<()> {
+        if f.reply || !f.wants {
+            return Ok(());
+        }
+        let n = u32::try_from(data.len()).map_err(|_| invalid())?;
+        let mut header = MessageHeader::new(0, 1, f.id, 1, f.channel, false).serialize();
+        header
+            .get_mut(12..16)
+            .ok_or_else(invalid)?
+            .copy_from_slice(&n.checked_add(16).ok_or_else(invalid)?.to_le_bytes());
+        for x in [if n == 0 { 0u32 } else { 3 }, 0, n, 0] {
+            header.extend(x.to_le_bytes());
+        }
+        self.io.write_all(&header).await.map_err(closed)?;
+        self.io.write_all(data).await.map_err(closed)
+    }
+
+    pub(crate) async fn call(
+        &mut self,
+        channel: i32,
+        method: &str,
+        args: Vec<AuxValue>,
+    ) -> Result<Option<Value>> {
+        let id = self.send(channel, method, args, true).await?;
+        let f = self
+            .matching(|e| e.reply && e.id == id && e.channel == channel)
+            .await?
+            .frame()?;
+        if f.data.as_ref().and_then(Value::as_boolean) == Some(false) {
+            return Err(rejected());
+        }
+        Ok(f.data)
+    }
+    pub async fn open(&mut self, name: &str) -> Result<()> {
+        let caps = Dictionary::from_iter([
+            ("com.apple.private.DTXBlockCompression", Value::from(0)),
+            ("com.apple.private.DTXConnection", 1i64.into()),
+            (
+                "com.apple.instruments.client.processcontrol.capability.terminationCallback",
+                1i64.into(),
+            ),
+        ]);
+        self.send(0, "_notifyOfPublishedCapabilities:", vec![arg(caps)], false)
+            .await?;
+        self.call(0, CHANNEL, vec![AuxValue::U32(1), arg(name)])
+            .await?;
+        Ok(())
+    }
+}
+
+impl Peer {
     async fn matching(&mut self, matches: impl Fn(&Event) -> bool) -> Result<Event> {
         if let Some(i) = self.pending.iter().position(&matches) {
             return self.pending.remove(i).ok_or_else(bad)?.check();
         }
         for _ in 0..256 {
-            let event = self.receive().await?;
+            let mut event = self.receive().await?;
+            if event.wants {
+                let f = Frame {
+                    id: event.id,
+                    channel: event.channel.checked_neg().ok_or_else(bad)?,
+                    reply: false,
+                    wants: true,
+                    data: None,
+                    args: vec![],
+                };
+                within(self.timeout, self.answer(&f, &[])).await?;
+                event.wants = false;
+            }
             if matches(&event) {
                 return event.check();
             }
@@ -278,10 +459,10 @@ impl Client {
     }
     async fn receive(&mut self) -> Result<Event> {
         let byte = if self.partial.is_empty() {
-            self.socket.read_u8().await.map_err(closed)?
+            self.io.read_u8().await.map_err(closed)?
         } else {
             within(self.timeout, async {
-                self.socket.read_u8().await.map_err(closed)
+                self.io.read_u8().await.map_err(closed)
             })
             .await?
         };
@@ -319,6 +500,7 @@ impl Client {
                 let mut p = self.partial.remove(&k).ok_or_else(bad)?;
                 if h.index != p.next
                     || h.fragments != p.first.fragments
+                    || h.ack != p.first.ack
                     || p.body.len().saturating_add(h.size) > p.first.size
                 {
                     return Err(bad());
@@ -330,7 +512,7 @@ impl Client {
                 }
                 self.partial.insert(k, p);
             }
-            byte = self.socket.read_u8().await.map_err(closed)?;
+            byte = self.io.read_u8().await.map_err(closed)?;
         }
         Err(bad())
     }
@@ -360,32 +542,21 @@ impl Client {
         } else {
             budget.decode(data)?
         };
-        if first.conversation == 0 {
-            self.id = self.id.max(first.id);
-            if first.ack {
-                let reply = Message::new(
-                    MessageHeader::new(0, 1, first.id, 1, first.channel, false),
-                    PayloadHeader::default(),
-                    None,
-                    None,
-                );
-                self.socket
-                    .write_all(&reply.serialize())
-                    .await
-                    .map_err(closed)?;
-            }
-        }
+        self.id = self.id.max(first.id);
         Ok(Event {
             name,
             args,
             id: first.id,
             reply: first.conversation % 2 == 1,
-            rejected: kind & 0xff == 4,
+
             channel: if first.conversation % 2 == 1 {
                 first.channel
             } else {
                 first.channel.checked_neg().ok_or_else(bad)?
             },
+            rejected: kind & 0xff == 4,
+            wants: first.ack,
+            present: !data.is_empty(),
             cost: first.size.max(data.len().saturating_add(budget.cost())),
         })
     }
@@ -396,7 +567,7 @@ impl Client {
             .filter(|v| *v <= MAX)
             .ok_or_else(bad)?;
         body.resize(end, 0);
-        self.socket
+        self.io
             .read_exact(body.get_mut(start..).ok_or_else(bad)?)
             .await
             .map_err(closed)?;
@@ -406,7 +577,7 @@ impl Client {
         let mut bytes = [0; 32];
         let (head, rest) = bytes.split_first_mut().ok_or_else(bad)?;
         *head = byte;
-        self.socket.read_exact(rest).await.map_err(closed)?;
+        self.io.read_exact(rest).await.map_err(closed)?;
         let mut b = bytes.as_slice();
         if word(&mut b)? != 0x1f3d_5b79 || word(&mut b)? != 32 {
             return Err(bad());
@@ -417,15 +588,22 @@ impl Client {
         if size > MAX {
             return Err(bad());
         }
-        Ok(Header {
+        let header = Header {
             index,
             fragments,
             size,
             id: word(&mut b)?,
             conversation: word(&mut b)?,
             channel: i32::from_le_bytes(array(&mut b)?),
-            ack: word(&mut b)? == 1,
-        })
+            ack: word(&mut b)? & 1 != 0,
+        };
+        if header.conversation > 1
+            || (header.conversation == 1 && header.ack)
+            || header.channel == i32::MIN
+        {
+            return Err(bad());
+        }
+        Ok(header)
     }
 }
 impl Event {
@@ -495,10 +673,10 @@ fn launch_request(pid: u32, id: u32, channel: i32) -> Result<Vec<u8>> {
 }
 impl Client {
     pub(super) async fn launch_metrics(&mut self, pid: u32) -> Result<Value> {
-        self.id = self.id.checked_add(1).ok_or_else(bad)?;
-        let packet = launch_request(pid, self.id, self.channel)?;
-        within(self.timeout, async {
-            self.socket.write_all(&packet).await.map_err(closed)
+        self.peer.id = self.peer.id.checked_add(1).ok_or_else(bad)?;
+        let packet = launch_request(pid, self.peer.id, self.channel)?;
+        within(self.peer.timeout, async {
+            self.peer.io.write_all(&packet).await.map_err(closed)
         })
         .await?;
         let event = self.next().await?;
@@ -558,18 +736,23 @@ fn parse_aux(mut b: &[u8], budget: &mut Budget) -> Result<Vec<Value>> {
     if b.is_empty() {
         return Ok(values);
     }
-    if word(&mut b)? & 0xff != 0xf0 {
+    if !matches!(word(&mut b)?, 0xf0 | 0x1f0) || word(&mut b)? != 0 {
         return Err(bad());
     }
-    let _reserved = word(&mut b)?;
+
     if u64::from_le_bytes(array(&mut b)?) != u64::try_from(b.len()).map_err(|_| bad())? {
         return Err(bad());
     }
     while !b.is_empty() {
-        if values.len() >= 128 || word(&mut b)? != 10 {
+        if values.len() >= 128 {
             return Err(bad());
         }
-        let value = match word(&mut b)? {
+        let kind = word(&mut b)?;
+        let value = match if kind == 10 { word(&mut b)? } else { kind } {
+            1 => {
+                let n = length(&mut b)?;
+                Value::from(std::str::from_utf8(take(&mut b, n)?).map_err(|_| bad())?)
+            }
             2 => {
                 let n = length(&mut b)?;
                 if n == 0 {
@@ -578,7 +761,7 @@ fn parse_aux(mut b: &[u8], budget: &mut Budget) -> Result<Vec<Value>> {
                     budget.decode(take(&mut b, n)?)?
                 }
             }
-            3 => word(&mut b)?.into(),
+            3 | 5 => word(&mut b)?.into(),
             4 | 6 => i64::from_le_bytes(array(&mut b)?).into(),
             9 => f64::from_le_bytes(array(&mut b)?).into(),
             _ => return Err(bad()),
@@ -711,7 +894,14 @@ impl Archive<'_> {
         if let Some(items) = d.get("NS.objects") {
             return self.resolve(items, depth);
         }
-        for key in ["NS.data", "NS.string", "NS.time"] {
+        for key in [
+            "NS.data",
+            "NS.string",
+            "NS.time",
+            "NS.intval",
+            "NS.boolval",
+            "NS.real",
+        ] {
             if let Some(obj) = d.get(key) {
                 return self.resolve(obj, depth);
             }
