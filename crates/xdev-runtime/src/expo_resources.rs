@@ -640,12 +640,63 @@ pub(crate) fn stage_one_pbxproj_resource(
     let Ok(meta) = fs::metadata(&src_canon) else {
         return Ok(false);
     };
+    if meta.is_dir() {
+        if src_canon == project_canon
+            || app_root.path().starts_with(&src_canon)
+            || fs::symlink_metadata(&candidate).is_ok_and(|m| m.is_symlink())
+        {
+            return Ok(false);
+        }
+        return stage_pbx_resource_folder(app_root, &src_canon, &res_dir.join(file_name));
+    }
     if !meta.is_file() || meta.len() > PBX_RESOURCE_FILE_BYTES_MAX {
         return Ok(false);
     }
     let bytes = fs::read(&src_canon).map_err(|err| XdevError::io(&src_canon, &err))?;
     app_root.write_regenerable_if_changed(&res_dir.join(file_name), &bytes)?;
     Ok(true)
+}
+
+/// Xcode folder references preserve nested paths (e.g. a Safari extension's scripts).
+/// Bound the walk and skip links even if a linked file is inside the project.
+fn stage_pbx_resource_folder(
+    app_root: &SafeOutputRoot,
+    source: &Path,
+    destination: &Path,
+) -> Result<bool, XdevError> {
+    const ENTRIES_MAX: usize = 16_384;
+    let mut pending = vec![(source.to_owned(), destination.to_owned())];
+    let mut remaining = ENTRIES_MAX;
+    let mut staged = false;
+    while let Some((dir, out)) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(|err| XdevError::io(&dir, &err))? {
+            remaining = remaining.checked_sub(1).ok_or_else(|| {
+                XdevError::new(
+                    ErrorCode::InvalidArgument,
+                    "too many entries in resource folder",
+                )
+            })?;
+            let entry = entry.map_err(|err| XdevError::io(&dir, &err))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|n| is_safe_plain_filename(n)) else {
+                continue;
+            };
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .map_err(|err| XdevError::io(&path, &err))?;
+            if kind.is_dir() && !matches!(name, "node_modules" | "Pods" | "DerivedData") {
+                pending.push((path, out.join(name)));
+            } else if kind.is_file() && !should_skip_pbxproj_resource(name) {
+                let bytes =
+                    crate::build_common::read_bounded_bytes(&path, PBX_RESOURCE_FILE_BYTES_MAX)
+                        .map_err(|err| XdevError::io(&path, &err))?;
+                app_root.write_regenerable_if_changed(&out.join(name), &bytes)?;
+                staged = true;
+            }
+        }
+    }
+    Ok(staged)
 }
 
 fn stage_pbxproj_app_resources(
@@ -1471,6 +1522,38 @@ mod tests {
     TDBG = { isa = XCBuildConfiguration; buildSettings = { PRODUCT_BUNDLE_IDENTIFIER = "dev.stackflip.tests"; }; name = Debug; };
   };
 }"#;
+
+    #[test]
+    #[cfg(unix)]
+    fn stages_resource_folders_without_following_links_or_copying_hidden_files() {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().join("project");
+        let ios = project.join("ios");
+        let src = project.join("Share/src");
+        fs::create_dir_all(&ios).unwrap();
+        fs::create_dir_all(src.join("nested")).unwrap();
+        fs::write(src.join("nested/page.js"), b"script").unwrap();
+        fs::write(src.join(".env"), b"hidden").unwrap();
+        let outside = dir.path().join("outside");
+        fs::write(&outside, b"private").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("link")).unwrap();
+        std::os::unix::fs::symlink(dir.path(), src.join("cycle")).unwrap();
+        let out = SafeOutputRoot::open_or_create(&dir.path().join("out")).unwrap();
+        let res = out.path().join("Resources");
+        assert!(
+            stage_one_pbxproj_resource(
+                &out,
+                &res,
+                &ios,
+                &ios,
+                &project.canonicalize().unwrap(),
+                "../Share/src",
+            )
+            .unwrap()
+        );
+        assert_eq!(fs::read(res.join("src/nested/page.js")).unwrap(), b"script");
+        assert_eq!(fs::read_dir(res.join("src")).unwrap().count(), 1);
+    }
 
     #[test]
     fn stages_pbxproj_app_resources_and_skips_test_targets_and_escapes() {
