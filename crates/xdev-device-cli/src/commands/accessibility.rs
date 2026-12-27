@@ -113,7 +113,14 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
 async fn paired(ctx: &Context<'_>, setting: Preference) -> Result<()> {
     let mut session = ctx.session().await?;
     let enabled = preference(&mut session, setting).await?;
-    show(ctx, &serde_json::json!({"enabled": enabled}))
+    if matches!(setting, Preference::AssistiveTouch(None)) {
+        show(ctx, &serde_json::json!({"enabled":enabled}))
+    } else {
+        show(
+            ctx,
+            &serde_json::json!({"requested":enabled,"acknowledged":true}),
+        )
+    }
 }
 async fn events(
     ctx: &Context<'_>,
@@ -122,8 +129,8 @@ async fn events(
 ) -> Result<()> {
     let mut session = ctx.session().await?;
     let mut inspector = Inspector::connect(&mut session).await?;
-    inspector.monitor(true).await?;
     let work = async {
+        inspector.monitor(true).await?;
         let mut first = None;
         for n in 0..live
             .count
@@ -143,12 +150,12 @@ async fn events(
                 Request::Notification
             };
             let value = inspector.request(action).await?;
-            if focus.is_some() {
-                if first.as_ref() == Some(&value) {
+            if let Some(identity) = inspector.focus_identity() {
+                if first.as_ref() == Some(identity) {
                     break;
                 }
                 if n == 0 {
-                    first = Some(value.clone());
+                    first = Some(identity.clone());
                 }
             }
             show(ctx, &public_data(&value))?;
