@@ -15,6 +15,7 @@ async fn connect(session: &mut Session, name: &str) -> Result<Remote> {
 /// Changes of motion state, hinge angle or spatial orientation.
 #[derive(Debug, Clone, Copy)]
 pub enum Motion {
+    Standby,
     State,
     Hinge,
     Orientation,
@@ -36,12 +37,13 @@ fn uuid() -> String {
 }
 fn motion_request(mode: Motion) -> Result<Dictionary> {
     let action = match mode {
+        Motion::Standby => "",
         Motion::State => "streamdevicemotionstate",
         Motion::Hinge => "streamhingeangle",
         Motion::Orientation => "streamspatialorientation",
     };
     let mut input = Dictionary::new();
-    if !matches!(mode, Motion::State) {
+    if matches!(mode, Motion::Hinge | Motion::Orientation) {
         let angle = plist::plist!({"value":1.0,"unit":{"symbol":"°","converter":{"coefficient":std::f64::consts::PI/180.0,"constant":0.0}}});
         input.insert("changeThreshold".into(), angle.into());
         // Swift Duration is a signed high word and unsigned low word of attoseconds.
@@ -62,7 +64,7 @@ fn motion_request(mode: Motion) -> Result<Dictionary> {
             X::Array(vec![X::UInt64(629), X::UInt64(3)]),
         ),
     ]);
-    Ok(Dictionary::from([
+    let mut request = Dictionary::from([
         (
             "CoreDevice.CoreDeviceDDIProtocolVersion".into(),
             X::Int64(2),
@@ -87,13 +89,21 @@ fn motion_request(mode: Motion) -> Result<Dictionary> {
             ])
             .into(),
         ),
-    ]))
+    ]);
+    if matches!(mode, Motion::Standby) {
+        request.shift_remove("CoreDevice.actionIdentifier");
+        request.insert(
+            "CoreDevice.featureIdentifier".into(),
+            X::String("com.apple.coredevice.feature.streamstandbystate".into()),
+        );
+    }
+    Ok(request)
 }
 fn batch(reply: &Value) -> Result<Option<&[Value]>> {
     let refused = || {
         DeviceError::new(
             ErrorCode::Rejected,
-            "motion stream unavailable on this device",
+            "state stream unavailable on this device",
         )
     };
     let status = field(reply, "CoreDevice.XPCMessageKey.sideChannelStatus").ok_or_else(refused)?;
@@ -107,7 +117,7 @@ fn batch(reply: &Value) -> Result<Option<&[Value]>> {
         .and_then(|v| field(v, "elements"))
         .and_then(Value::as_array)
         .filter(|v| v.len() <= 10_000)
-        .ok_or_else(|| DeviceError::protocol("invalid motion batch"))?;
+        .ok_or_else(|| DeviceError::protocol("invalid state batch"))?;
     Ok(Some(rows))
 }
 /// Stream each sensor sample until completion or cancellation.
@@ -116,11 +126,19 @@ fn batch(reply: &Value) -> Result<Option<&[Value]>> {
 pub async fn motion(
     session: &mut Session,
     mode: Motion,
-    mut emit: impl FnMut(&Json) -> Result<()>,
+    emit: impl FnMut(&Json) -> Result<()>,
 ) -> Result<()> {
     let mut client = Box::pin(connect(session, "com.apple.coredevice.deviceinfo")).await?;
+    Box::pin(stream(&mut client, session.timeout(), mode, emit)).await
+}
+async fn stream(
+    client: &mut Remote,
+    timeout: Duration,
+    mode: Motion,
+    mut emit: impl FnMut(&Json) -> Result<()>,
+) -> Result<()> {
     Box::pin(within(
-        session.timeout(),
+        timeout,
         client.send_object(motion_request(mode)?, true),
     ))
     .await?;
@@ -200,6 +218,37 @@ pub async fn clock(session: &mut Session, samples: u8) -> Result<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn standby_events_and_completion() {
+        use crate::diagnostics::xpc_peer::{request, respond};
+        let (socket, mut peer) = tokio::net::UnixStream::pair().unwrap();
+        let mut client = Box::pin(Remote::new(Box::new(socket))).await.unwrap();
+        Box::pin(client.do_handshake()).await.unwrap();
+        let script = async {
+            let req = request(&mut peer, true).await;
+            let fields = req.as_dictionary().unwrap();
+            assert_eq!(
+                fields["CoreDevice.featureIdentifier"].as_string(),
+                Some("com.apple.coredevice.feature.streamstandbystate")
+            );
+            assert!(!fields.contains_key("CoreDevice.actionIdentifier"));
+            respond(&mut peer,plist::plist!({"CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[{"state":"active"},{"state":"idle"}]}}})).await;
+            respond(&mut peer,plist::plist!({"CoreDevice.XPCMessageKey.sideChannelStatus":{"finishStreaming":true}})).await;
+        };
+        let mut rows = vec![];
+        let work = stream(
+            &mut client,
+            Duration::from_secs(2),
+            Motion::Standby,
+            |row| {
+                rows.push(row.clone());
+                Ok(())
+            },
+        );
+        let ((), result) = tokio::join!(script, Box::pin(work));
+        result.unwrap();
+        assert_eq!(rows, [json!({"state":"active"}), json!({"state":"idle"})]);
+    }
     #[test]
     fn motion_envelopes_and_batches() {
         for (mode, suffix) in [
@@ -227,6 +276,18 @@ mod tests {
                 );
             }
         }
+        let request = motion_request(Motion::Standby).unwrap();
+        assert_eq!(
+            request["CoreDevice.featureIdentifier"].as_string(),
+            Some("com.apple.coredevice.feature.streamstandbystate")
+        );
+        assert!(!request.contains_key("CoreDevice.actionIdentifier"));
+        assert!(
+            request["CoreDevice.input"].as_dictionary().unwrap()["actualInput"]
+                .as_dictionary()
+                .unwrap()
+                .is_empty()
+        );
         let push = plist::plist!({"CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[1,2]}}});
         assert_eq!(batch(&push).unwrap().unwrap().len(), 2);
         assert!(batch(&plist::plist!({"CoreDevice.XPCMessageKey.sideChannelStatus":{"finishStreaming":true}})).unwrap().is_none());

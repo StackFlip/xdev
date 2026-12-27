@@ -23,17 +23,21 @@ enum Action {
     Oslog,
     /// Stream Instruments application and memory state changes
     Notifications,
+    /// Stream the legacy text log
     Syslog {
         #[arg(long)]
         text: Option<String>,
         #[arg(long)]
         invert: bool,
     },
+    /// List processes known to the logging service
     Processes,
+    /// Save a log archive to a new directory
     Collect {
-        #[arg(long)]
+        #[arg(short, long)]
         output: PathBuf,
     },
+    /// Read, post or watch system notifications
     Notify {
         #[arg(long, global = true)]
         insecure: bool,
@@ -45,25 +49,24 @@ enum Action {
 }
 #[derive(Debug, Subcommand)]
 enum Notify {
-    GetState {
-        name: String,
-    },
+    /// Read the current notification state
+    GetState { name: String },
+    /// Hold a numeric state until disconnect (requires --yes)
     SetState {
         name: String,
         #[arg(allow_negative_numbers = true)]
         state: i128,
     },
-    Post {
-        name: String,
-    },
-    Observe {
-        name: String,
-    },
+    /// Post one notification
+    Post { name: String },
+    /// Watch a notification until Ctrl-C
+    Observe { name: String },
     /// Observe the built-in names and optionally add one notification name per line
     ObserveAll {
         #[arg(long)]
         names_file: Option<PathBuf>,
     },
+    /// Watch several notifications until Ctrl-C
     ObserveMany {
         #[arg(required = true)]
         names: Vec<String>,
@@ -118,6 +121,15 @@ impl Filter {
     }
 }
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
+    if matches!(
+        command.action,
+        Action::Notify {
+            action: Notify::SetState { .. },
+            ..
+        }
+    ) {
+        ctx.confirm("Change notification state until disconnect.")?;
+    }
     let mut session = ctx.session().await?;
     let source = match command.action {
         Action::Notifications => Some(logs::Source::State),
@@ -152,7 +164,7 @@ async fn dispatch(ctx: &Context<'_>, session: &mut Session, action: Action) -> R
             Err(DeviceError::invalid("use the Instruments stream"))
         }
         Action::Processes => {
-            let result = logs::processes(session).await?;
+            let result = super::list_rows(logs::processes(session).await?)?;
             ctx.emit(&result, || format!("{result:#}"))
         }
         Action::Collect { output } => {
@@ -226,9 +238,6 @@ async fn notify(
             } else {
                 None
             };
-            if value.is_some() {
-                ctx.confirm("this changes notification state until disconnect")?;
-            }
             let mut proxy = Box::pin(logs::RemoteProxy::open(session, false)).await?;
             let result = Box::pin(xdev_device::session::within(
                 timeout,

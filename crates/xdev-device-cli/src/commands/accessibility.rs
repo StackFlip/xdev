@@ -20,17 +20,18 @@ impl std::fmt::Debug for Command {
 #[derive(Subcommand)]
 enum Action {
     /// Read `AssistiveTouch` or set it to true or false.
-    AssistiveTouch {
-        enabled: Option<bool>,
-    },
+    AssistiveTouch { enabled: Option<bool> },
     /// Turn automatic answering of incoming calls on or off.
     AutoAnswer {
         #[arg(action=clap::ArgAction::Set)]
         enabled: bool,
     },
+    /// Show supported accessibility features
     Capabilities,
+    /// List or run accessibility audits
     #[command(subcommand)]
     Audit(Audit),
+    /// Inspect or change accessibility settings
     #[command(subcommand)]
     Settings(Settings),
     /// Move the inspector focus and read optional attributes.
@@ -42,6 +43,7 @@ enum Action {
         #[command(flatten)]
         live: Live,
     },
+    /// Watch accessibility events until Ctrl-C
     Notifications(Live),
 }
 #[derive(Clone, Copy, ValueEnum)]
@@ -53,7 +55,9 @@ enum Direction {
 }
 #[derive(Subcommand)]
 enum Audit {
+    /// List supported audits
     List,
+    /// Run the selected audits
     Run {
         #[arg(required = true)]
         types: Vec<String>,
@@ -61,12 +65,20 @@ enum Audit {
 }
 #[derive(Subcommand)]
 enum Settings {
+    /// List accessibility settings
     List,
+    /// Read one accessibility setting
     Get { name: String },
+    /// Set a boolean or numeric value
     Set { name: String, value: String },
+    /// Restore default settings (requires --yes)
     Reset,
 }
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
+    let list = matches!(
+        command.action,
+        Action::Audit(Audit::List) | Action::Settings(Settings::List)
+    );
     let request = match command.action {
         Action::AssistiveTouch { enabled } => {
             return paired(ctx, Preference::AssistiveTouch(enabled)).await;
@@ -108,7 +120,11 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let mut inspector = Inspector::connect(&mut session).await?;
     let value =
         tokio::select! {()=interrupt()=>return Ok(()),result=inspector.request(request)=>result?};
-    show(ctx, &public_data(&value))
+    let data = public_data(&value);
+    if list {
+        return show(ctx, &super::list_rows(data)?);
+    }
+    show(ctx, &data)
 }
 async fn paired(ctx: &Context<'_>, setting: Preference) -> Result<()> {
     let mut session = ctx.session().await?;
@@ -183,7 +199,7 @@ mod tests {
             "settings set key true",
             "settings reset",
             "elements first --attribute AXLabel --count 2",
-            "notifications --interval 50",
+            "notifications --interval-ms 50",
         ] {
             crate::Cli::try_parse_from(
                 ["xdev-device", "accessibility"]

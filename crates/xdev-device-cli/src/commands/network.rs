@@ -36,6 +36,7 @@ enum Action {
     },
     /// Save a Bluetooth `PacketLogger` file
     Bluetooth(Sink),
+    /// List or simulate network conditions
     Condition {
         #[command(subcommand)]
         action: Profile,
@@ -54,7 +55,7 @@ enum Action {
 #[derive(Debug, Args)]
 struct Sink {
     /// Use - for standard output
-    #[arg(long)]
+    #[arg(short, long)]
     output: PathBuf,
     /// Stop after this many matching packets (default unlimited)
     #[arg(long)]
@@ -62,7 +63,9 @@ struct Sink {
 }
 #[derive(Debug, Subcommand)]
 enum Profile {
+    /// List available conditions
     List,
+    /// Clear the simulated condition
     Clear,
     /// Hold a network or thermal profile until Ctrl-C or the time limit
     Set {

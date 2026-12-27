@@ -23,7 +23,6 @@ enum Action {
     /// Check Developer Mode, lock state, images and services without changing anything
     Status,
     /// List developer images known to both the image mounter and cryptexd
-    #[command(alias = "lookup")]
     List,
     #[command(flatten)]
     Diagnostic(Diagnostic),
@@ -86,6 +85,8 @@ enum Diagnostic {
 enum Mode {
     /// Check whether Developer Mode is on
     Status,
+    /// Show Developer Mode in Settings (requires --yes)
+    Reveal,
     /// Request a reboot and confirm on the device afterwards (requires --yes)
     Enable,
 }
@@ -117,7 +118,13 @@ fn confirm(ctx: &Context<'_>, action: &Action) -> Result<()> {
         }
         Action::Devmode {
             action: Mode::Enable,
-        } => ctx.confirm("Enabling Developer Mode restarts the device."),
+        } => {
+            ctx.note("Enabling Developer Mode restarts the device. Unlock it afterward and confirm on the device.")?;
+            ctx.confirm("Restart the device to request Developer Mode.")
+        }
+        Action::Devmode {
+            action: Mode::Reveal,
+        } => ctx.confirm("Show Developer Mode in Settings."),
         Action::Unmount => {
             ctx.confirm("Removing the developer image interrupts developer services.")
         }
@@ -199,36 +206,52 @@ fn staging() -> PathBuf {
     std::env::temp_dir()
 }
 
+async fn developer_mode(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    action: Mode,
+) -> Result<()> {
+    match action {
+        Mode::Reveal => {
+            use xdev_device::diagnostics::{Control, control};
+            let reply = control(session, &Control::Reveal).await?;
+            ctx.emit(&reply, || {
+                "Check Settings > Privacy & Security > Developer Mode.".into()
+            })
+        }
+        Mode::Status => {
+            session.require_version(OsVersion::new(16, 0), "Developer Mode")?;
+            let status = Box::pin(images::status(session)).await?;
+            ctx.emit(
+                &serde_json::json!({"developer_mode":status.developer_mode}),
+                || format!("Developer Mode {:?}", status.developer_mode),
+            )
+        }
+        Mode::Enable => {
+            Box::pin(images::enable(session)).await?;
+            let message =
+                "Restart requested. Unlock the device and confirm Developer Mode on its screen.";
+            ctx.emit(
+                &serde_json::json!({"restart_requested":true,"next":message}),
+                || message.to_owned(),
+            )
+        }
+    }
+}
+
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     confirm(ctx, &command.action)?;
     let mut session = ctx.session().await?;
     let explicit = matches!(&command.action, Action::Mount { .. });
     let options = match command.action {
         Action::Diagnostic(action) => return diagnostic(ctx, &mut session, action).await,
-        Action::Status | Action::List => {
+        Action::Devmode { action } => {
+            return Box::pin(developer_mode(ctx, &mut session, action)).await;
+        }
+        Action::List => return list(ctx, &mut session).await,
+        Action::Status => {
             let status = Box::pin(images::status(&mut session)).await?;
             return ctx.emit(&status, || status.to_string());
-        }
-        Action::Devmode {
-            action: Mode::Status,
-        } => {
-            session.require_version(OsVersion::new(16, 0), "Developer Mode")?;
-            let status = Box::pin(images::status(&mut session)).await?;
-            return ctx.emit(
-                &serde_json::json!({"developer_mode":status.developer_mode}),
-                || format!("Developer Mode {:?}", status.developer_mode),
-            );
-        }
-        Action::Devmode {
-            action: Mode::Enable,
-        } => {
-            Box::pin(images::enable(&mut session)).await?;
-            let message =
-                "Restart requested. Unlock the device and confirm Developer Mode on its screen.";
-            return ctx.emit(
-                &serde_json::json!({"restart_requested":true,"next":message}),
-                || message.to_owned(),
-            );
         }
         Action::Unmount => {
             Box::pin(images::unmount(&mut session)).await?;
@@ -264,6 +287,19 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     prepare(ctx, &mut session, &options, explicit).await
 }
 
+async fn list(ctx: &Context<'_>, session: &mut xdev_device::session::Session) -> Result<()> {
+    let status = Box::pin(images::status(session)).await?;
+    let rows = [
+        ("Developer", status.developer_mounted),
+        ("Personalized", status.personalized_mounted),
+        ("Cryptex1", status.cryptex_installed),
+    ];
+    let entries = rows.map(|(name, state)| serde_json::json!({"name":name,"installed":state}));
+    ctx.emit(&entries, || {
+        rows.map(|(name, state)| format!("{name}  {state:?}"))
+            .join("\n")
+    })
+}
 async fn prepare(
     ctx: &Context<'_>,
     session: &mut xdev_device::session::Session,
@@ -308,7 +344,7 @@ mod tests {
         for args in [
             "status",
             "list",
-            "lookup",
+            "devmode reveal --yes",
             "probe",
             "probe --handle 5",
             "bridge",
@@ -331,7 +367,7 @@ mod tests {
             )
             .unwrap();
         }
-        for args in ["unmount", "devmode enable", "roll-nonce"] {
+        for args in ["unmount", "devmode reveal", "devmode enable", "roll-nonce"] {
             let inputs = Inputs {
                 args: ["xdev-device", "image"]
                     .into_iter()

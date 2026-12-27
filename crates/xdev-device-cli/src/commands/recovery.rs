@@ -60,7 +60,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let erase = matches!(&command.action, Action::Restore(_));
     let result = match command.action {
         Action::Status => {
-            serde_json::json!({"devices":recovery::modes(Path::new("/sys/bus/usb/devices"))?})
+            serde_json::json!(recovery::modes(Path::new("/sys/bus/usb/devices"))?)
         }
         Action::Enter => {
             ctx.confirm("Restart the device in recovery mode.")?;

@@ -12,7 +12,7 @@ xdev-device display layout get -o original.plist
 xdev-device display screenshot -o screen.png
 xdev-device profile hardware
 xdev-device profile processes
-xdev-device profile system --interval 1000 --count 3 --json
+xdev-device profile system --interval-ms 1000 --count 3 --json
 xdev-device accessibility capabilities
 xdev-device accessibility audit list
 xdev-device accessibility settings list
@@ -246,3 +246,24 @@ limited formats or equivalent operations on a different service.
 `cd.universal-hid-service.list-connected`, `cd.universal-hid-service.send-report`,
 `cd.universal-hid-service.multi-tap`, `cd.universal-hid-service.session`,
 `cd.display.serve-vnc`, `dev.dvt.memgraph`, `dev.dvt.allocations` and `flow.har`.
+
+## Multiple contacts and scripts
+
+```sh
+xdev-device display list-connected
+xdev-device display multi-tap 100,200 300,200
+xdev-device display session --script gestures.txt
+```
+
+A script uses one authorized sharing session. Put one instruction per line, for example `tap 100 200`, `wait 250` or `swipe 100 200 300 200`. Coordinates are screenshot pixels and waits are milliseconds. Use at most 256 instructions in 64 KiB. The screen orientation must stay fixed. Use `display send-report HEX` only for 58-byte mainTouchscreen reports on service 257. The command derives a lift for each contact. Other descriptors are refused because the client cannot infer a safe release.
+
+## Heap recording
+
+```sh
+xdev-device profile memgraph 123 --output sample.memgraph
+xdev-device profile allocations org.example.App --count 100 --yes
+```
+
+Choose a running, debuggable process. A memory graph may contain private application data. Keep the file private. With `--leaked-only`, no graph is written if the device reports zero leaks and omits the graph. Large graphs can exceed the DTX limits.
+
+Allocation recording stops an existing instance, relaunches the app with the Instruments environment and streams heap events. Stop with Ctrl-C. The process can keep running afterward. Each record includes the PID, thread, device ticks, numeric event type and address. Types 16, 18 and 19 are allocation, reallocation and free. Stack addresses are unsymbolicated. The service has no documented dropped-event counter. A missing stack baseline stops decoding.

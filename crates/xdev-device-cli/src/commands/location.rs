@@ -24,6 +24,7 @@ enum Action {
         #[arg(allow_negative_numbers = true)]
         lon: f64,
     },
+    /// Stop location simulation
     Clear,
     /// Follow GPX times, using --interval seconds where timestamps are absent
     Play {
@@ -45,11 +46,13 @@ enum Action {
         end_lat: f64,
         #[arg(allow_negative_numbers = true)]
         end_lon: f64,
+        /// Route duration in seconds
         #[arg(long, default_value = "60")]
         duration: f64,
         #[arg(long, default_value = "60")]
         steps: u32,
     },
+    /// List available location scenarios
     Scenarios,
 }
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {

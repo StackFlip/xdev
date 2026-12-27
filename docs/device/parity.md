@@ -14,9 +14,9 @@ is a moving index. The pinned handlers control this inventory.
 
 | Status | Rows |
 |---|---:|
-| offline tested | 143 |
-| partial | 146 |
-| planned | 49 |
+| offline tested | 169 |
+| partial | 149 |
+| planned | 20 |
 | excluded | 4 |
 | obsolete | 1 |
 | Python only | 9 |
@@ -154,9 +154,9 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| usbmux.list | `usbmux list` | mux | n/a · host | C usbmuxd/get_devices | U | planned (list) | none / no | Match USB and network entries to the selected identifier. |
-| bonjour.mobdev2 | `bonjour mobdev2` | mdns | ? · lan | P mdns | - | planned (list) | none / no | Resolve paired Wi-Fi devices across interfaces. |
-| version | `version` | host | n/a · host | A | - | planned (list) | none / no | Local package version only. |
+| usbmux.list | `usbmux list` | mux | n/a · host | C usbmuxd/get_devices | U | offline tested (list) | offline / no | Match USB and network entries to the selected identifier. |
+| bonjour.mobdev2 | `bonjour mobdev2` | mdns | ? · lan | P mdns | - | partial (list) | offline / no | Resolve paired Wi-Fi devices across interfaces. |
+| version | `version` | host | n/a · host | A | - | offline tested (list) | offline / no | Local package version only. |
 
 ## xdev-device info
 
@@ -222,21 +222,21 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| diagnostics.restart | `diagnostics restart` | diagnostics | ? · PU | C diagnostics_relay | - | planned (manage) | none / no | Confirm power transition and subsequent reconnect. |
-| diagnostics.shutdown | `diagnostics shutdown` | diagnostics | ? · PU | C diagnostics_relay | - | planned (manage) | none / no | Confirm power transition and subsequent reconnect. |
-| diagnostics.sleep | `diagnostics sleep` | diagnostics | ? · PU | C diagnostics_relay | - | planned (manage) | none / no | Confirm power transition and subsequent reconnect. |
-| lockdown.set | `lockdown set` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
-| lockdown.remove | `lockdown remove` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
-| lockdown.language | `lockdown language` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
-| lockdown.locale | `lockdown locale` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
-| lockdown.device-name | `lockdown device-name` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
+| diagnostics.restart | `diagnostics restart` | diagnostics | ? · PU | C diagnostics_relay | - | offline tested (manage) | offline / no | Confirm power transition and subsequent reconnect. |
+| diagnostics.shutdown | `diagnostics shutdown` | diagnostics | ? · PU | C diagnostics_relay | - | offline tested (manage) | offline / no | Confirm power transition and subsequent reconnect. |
+| diagnostics.sleep | `diagnostics sleep` | diagnostics | ? · PU | C diagnostics_relay | - | offline tested (manage) | offline / no | Confirm power transition and subsequent reconnect. |
+| lockdown.set | `lockdown set` | ld | ? · PU | P lockdown/set_value+remove_value | - | offline tested (manage) | offline / no | Verify persisted preferences and refusal of protected keys. |
+| lockdown.remove | `lockdown remove` | ld | ? · PU | P lockdown/set_value+remove_value | - | offline tested (manage) | offline / no | Verify persisted preferences and refusal of protected keys. |
+| lockdown.language | `lockdown language` | ld | ? · PU | P lockdown/set_value+remove_value | - | offline tested (manage) | offline / no | Verify persisted preferences and refusal of protected keys. |
+| lockdown.locale | `lockdown locale` | ld | ? · PU | P lockdown/set_value+remove_value | - | offline tested (manage) | offline / no | Verify persisted preferences and refusal of protected keys. |
+| lockdown.device-name | `lockdown device-name` | ld | ? · PU | P lockdown/set_value+remove_value | - | offline tested (manage) | offline / no | Verify persisted preferences and refusal of protected keys. |
 | activation.state | `activation state` | mobile_activation | ? · PU | P mobileactivationd | - | offline tested (manage) | offline / no | Verify Apple session and device acceptance with consent. |
 | activation.activate | `activation activate` | mobile_activation | ? · PU | P mobileactivationd | - | partial (manage) | offline / no | Verify Apple session and device acceptance with consent. |
 | activation.deactivate | `activation deactivate` | mobile_activation | ? · PU | P mobileactivationd | - | partial (manage) | offline / no | Verify Apple session and device acceptance with consent. |
-| amfi.reveal-developer-mode | `amfi reveal-developer-mode` | amfi | 16m · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
-| amfi.enable-developer-mode | `amfi enable-developer-mode` | amfi | 16m · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
-| amfi.developer-mode-status | `amfi developer-mode-status` | ld | 16m · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
-| amfi.trust-app-signer | `amfi trust-app-signer` | amfi | ? · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
+| amfi.reveal-developer-mode | `amfi reveal-developer-mode` | amfi | 16m · U | P amfi | - | offline tested (manage) | offline / no | Confirm prompts, reboot, unlock and signer decision. |
+| amfi.enable-developer-mode | `amfi enable-developer-mode` | amfi | 16m · U | P amfi | - | offline tested (manage) | offline / no | Confirm prompts, reboot, unlock and signer decision. |
+| amfi.developer-mode-status | `amfi developer-mode-status` | ld | 16m · U | P amfi | - | offline tested (manage) | offline / no | Confirm prompts, reboot, unlock and signer decision. |
+| amfi.trust-app-signer | `amfi trust-app-signer` | amfi | ? · U | P amfi | - | offline tested (manage) | offline / no | Confirm prompts, reboot, unlock and signer decision. |
 | profile.list | `profile list` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
 | profile.install | `profile install` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
 | profile.cloud-configuration | `profile cloud-configuration` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
@@ -258,13 +258,13 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | provision.clear | `provision clear` | misagent | ? · PU | P misagent | - | partial (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
 | provision.list | `provision list` | misagent | ? · PU | P misagent | - | offline tested (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
 | provision.dump | `provision dump` | misagent | ? · PU | P misagent | - | offline tested (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
-| idam.configuration-inquiry | `idam configuration-inquiry` | idam | ? · P | A | - | planned (manage) | none / no | Check USB audio configuration and host enumeration. |
-| idam.enable | `idam enable` | idam | ? · P | A | - | planned (manage) | none / no | Check USB audio configuration and host enumeration. |
-| idam.disable | `idam disable` | idam | ? · P | A | - | planned (manage) | none / no | Check USB audio configuration and host enumeration. |
-| power-assertion | `power-assertion` | power_assertion | ? · P | A | - | planned (manage) | none / no | Check timeout and release on disconnect. |
-| dev.arbitration.version | `developer arbitration version` | device_arbitration | D · D | A | - | planned (manage) | none / no | Check lease ownership, conflicts and release. |
-| dev.arbitration.check-in | `developer arbitration check-in` | device_arbitration | D · D | A | - | planned (manage) | none / no | Check lease ownership, conflicts and release. |
-| dev.arbitration.check-out | `developer arbitration check-out` | device_arbitration | D · D | A | - | planned (manage) | none / no | Check lease ownership, conflicts and release. |
+| idam.configuration-inquiry | `idam configuration-inquiry` | idam | ? · P | A | - | offline tested (manage) | offline / no | Check USB audio configuration and host enumeration. |
+| idam.enable | `idam enable` | idam | ? · P | A | - | offline tested (manage) | offline / no | Check USB audio configuration and host enumeration. |
+| idam.disable | `idam disable` | idam | ? · P | A | - | offline tested (manage) | offline / no | Check USB audio configuration and host enumeration. |
+| power-assertion | `power-assertion` | power_assertion | ? · P | A | - | offline tested (manage) | offline / no | Check timeout and release on disconnect. |
+| dev.arbitration.version | `developer arbitration version` | device_arbitration | D · D | A | - | offline tested (manage) | offline / no | Check lease ownership, conflicts and release. |
+| dev.arbitration.check-in | `developer arbitration check-in` | device_arbitration | D · D | A | - | offline tested (manage) | offline / no | Check lease ownership, conflicts and release. |
+| dev.arbitration.check-out | `developer arbitration check-out` | device_arbitration | D · D | A | - | offline tested (manage) | offline / no | Check lease ownership, conflicts and release. |
 | flow.supervise | profile create-keybag → supervise → install → list → remove | mobile_config+mobile_activation | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment eligibility, organization identity, prompts and policy removal. |
 
 ## xdev-device image
@@ -425,7 +425,7 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | springboard.homescreen-icon-metrics | `springboard homescreen-icon-metrics` | springboard | ? · P | P springboardservices | - | partial (display) | offline / no | Check PNG variants, layout and orientation. |
 | cd.get-display-info | `developer core-device get-display-info` | @device_info | K · K | A | - | partial (display) | offline / no | Validate display and standby event transitions. |
 | cd.monitor-display-info | `developer core-device monitor-display-info` | @device_info | K · K | A | - | partial (display) | offline / no | Validate display and standby event transitions. |
-| cd.monitor-standby-state | `developer core-device monitor-standby-state` | @device_info | K · K | A | - | planned (display) | none / no | Validate display and standby event transitions. |
+| cd.monitor-standby-state | `developer core-device monitor-standby-state` | @device_info | K · K | A | - | offline tested (display) | offline / no | Validate display and standby event transitions. |
 | cd.paste | `developer core-device paste` | @pasteboard_service | K · K | P core_device/pasteboard_service | - | partial (display) | offline / no | Check consent and promised items. |
 | cd.copy | `developer core-device copy` | @pasteboard_service | K · K | P core_device/pasteboard_service | - | partial (display) | offline / no | Check consent and promised items. |
 | cd.rotate | `developer core-device rotate` | @orientation_service | K · K | C core_device/orientation_service | - | partial (display) | offline / no | Check rotation lock. |
@@ -436,14 +436,14 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | cd.hid.raw-button | `developer core-device hid raw-button` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Confirm button and touch coordinates. Always release input. |
 | cd.hid.tap | `developer core-device hid tap` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Confirm button and touch coordinates. Always release input. |
 | cd.hid.drag | `developer core-device hid drag` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Confirm button and touch coordinates. Always release input. |
-| cd.universal-hid-service.list-connected | `developer core-device universal-hid-service list-connected` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.send-report | `developer core-device universal-hid-service send-report` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.list-connected | `developer core-device universal-hid-service list-connected` | @hid_service | K · K | P core_device/hid | - | offline tested (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.send-report | `developer core-device universal-hid-service send-report` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.tap | `developer core-device universal-hid-service tap` | @hid_service | K · K | P core_device/hid | - | offline tested (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.drag | `developer core-device universal-hid-service drag` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.multi-tap | `developer core-device universal-hid-service multi-tap` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.multi-tap | `developer core-device universal-hid-service multi-tap` | @hid_service | K · K | P core_device/hid | - | offline tested (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.multi-drag | `developer core-device universal-hid-service multi-drag` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.swipe | `developer core-device universal-hid-service swipe` | @hid_service | K · K | P core_device/hid | - | offline tested (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.session | `developer core-device universal-hid-service session` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.session | `developer core-device universal-hid-service session` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.type | `developer core-device universal-hid-service type` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.key | `developer core-device universal-hid-service key` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.display.get-media-support-info | `developer core-device display get-media-support-info` | @display_service | K · K | P core_device/display_stream | - | partial (display) | offline / no | Check format negotiation, stream teardown, audio sync and client rendering. |
@@ -469,9 +469,9 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | dev.dvt.process-id-for-bundle-id | `developer dvt process-id-for-bundle-id` | dvt | D · D | A | - | partial (profile) | offline / no | Check process_control bundle lookup with a stopped app. |
 | dev.dvt.device-information | `developer dvt device-information` | dvt | D · D | P dvt/device_info | - | partial (profile) | offline / no | Check field availability, units and process identity. |
 | dev.dvt.vm-regions | `developer dvt vm-regions` | dvt | D · D | A | - | partial (profile) | offline / no | Check vm_tracking region ranges and protections. |
-| dev.dvt.memgraph | `developer dvt memgraph` | dvt | D · D | A | - | planned (profile) | none / no | Validate leaks.memory_graph output against the selected PID. |
+| dev.dvt.memgraph | `developer dvt memgraph` | dvt | D · D | A | - | offline tested (profile) | offline / no | Validate leaks.memory_graph output against the selected PID. |
 | dev.dvt.dyld-metrics | `developer dvt dyld-metrics` | dvt | D · D | A | - | partial (profile) | offline / no | Compare dyld_metrics values across cold starts. |
-| dev.dvt.allocations | `developer dvt allocations` | dvt | D · D | A | - | planned (profile) | none / no | Validate allocations event decoding and lost samples. |
+| dev.dvt.allocations | `developer dvt allocations` | dvt | D · D | A | - | offline tested (profile) | offline / no | Validate allocations event decoding and lost samples. |
 | dev.dvt.trace-codes | `developer dvt trace-codes` | dvt | D · D | A | - | partial (profile) | offline / no | Check device_info.trace_codes against the matching kernel build. |
 | dev.dvt.name-for-uid | `developer dvt name-for-uid` | dvt | D · D | C dvt/device_info/name_for_uid | - | partial (profile) | offline / no | Check field availability, units and process identity. |
 | dev.dvt.name-for-gid | `developer dvt name-for-gid` | dvt | D · D | C dvt/device_info/name_for_gid | - | partial (profile) | offline / no | Check field availability, units and process identity. |

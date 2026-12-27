@@ -95,7 +95,7 @@ Use a matching local executable and an LLDB with the remote-ios platform.
 The app must be development-signed with `get-task-allow`.
 
 ```sh
-xdev-device debug applist
+xdev-device debug apps
 xdev-device debug launch org.example.App --executable ./App.app/App --command-file launch.lldb
 xdev-device debug attach org.example.App --executable ./App.app/App --lldb /usr/bin/lldb
 xdev-device debug serve --port 49200
@@ -119,7 +119,7 @@ if you intend to open the command file from another directory.
 On images that advertise the legacy services, use the following commands.
 
 ```sh
-xdev-device debug applist --legacy
+xdev-device debug apps --legacy
 xdev-device debug symbols list
 xdev-device debug symbols download 0 --output ./cache-0
 ```

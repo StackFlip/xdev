@@ -37,11 +37,15 @@ enum Action {
     Screenshot(Output),
     /// Write a private HTML link to a read-only loopback view. Stop with Ctrl-C.
     ServeWeb(Output),
+    /// Read the active display configuration
     Info,
     /// Poll the active display information.
     Monitor(Live),
+    /// Read screen metrics
     Metrics,
+    /// Check whether screen sharing is supported
     MediaSupport,
+    /// Read screen sharing status
     MediaStatus,
     /// Save HEVC Annex B video. Use - for stdout.
     Stream {
@@ -53,50 +57,64 @@ enum Action {
         #[command(flatten)]
         live: Live,
     },
+    /// Read or change screen orientation
     #[command(subcommand)]
     Orientation(Orientation),
+    /// Save the wallpaper or a preview
     Wallpaper {
         #[command(flatten)]
         file: Output,
         #[arg(long, value_enum)]
         preview: Option<Screen>,
     },
+    /// Save the icon of an installed app
     Icon {
         bundle: String,
         #[command(flatten)]
         file: Output,
     },
+    /// Read or replace the Home Screen layout
     #[command(subcommand)]
     Layout(Layout),
+    /// Read or replace clipboard text
     #[command(subcommand)]
     Clipboard(Clipboard),
-    Appearance {
-        style: Option<Style>,
-    },
-    TextSize {
-        size: Option<String>,
-    },
+    /// Read or change light or dark appearance
+    Appearance { style: Option<Style> },
+    /// Read or change the preferred text size
+    TextSize { size: Option<String> },
+    /// Turn increased contrast on or off
     IncreaseContrast {
         #[arg(action=clap::ArgAction::Set)]
         enabled: bool,
     },
-    GlassOpacity {
-        opacity: f32,
+    /// Set glass opacity
+    GlassOpacity { opacity: f32 },
+    /// Read or change Reduce Motion
+    ReduceMotion { enabled: Option<bool> },
+    /// Read or change Reduce Transparency
+    ReduceTransparency { enabled: Option<bool> },
+    /// Read or change button borders
+    ShowBorders { enabled: Option<bool> },
+    /// List connected HID surfaces (iOS 17 or later, tunnel)
+    ListConnected,
+    /// Tap one to five X,Y pairs simultaneously in screenshot pixels
+    MultiTap {
+        #[arg(num_args=1..=5,required=true,value_parser=coordinate)]
+        points: Vec<(u16, u16)>,
     },
-    ReduceMotion {
-        enabled: Option<bool>,
+    /// Send a hex touchscreen report to service 257, then lift all contacts
+    SendReport {
+        #[arg(value_parser=hex_report)]
+        hex: Report,
     },
-    ReduceTransparency {
-        enabled: Option<bool>,
-    },
-    ShowBorders {
-        enabled: Option<bool>,
+    /// Run tap, swipe and wait lines in one sharing session (pixels and milliseconds)
+    Session {
+        #[arg(long)]
+        script: PathBuf,
     },
     /// Tap at zero-based screenshot pixels from the top left.
-    Tap {
-        x: u16,
-        y: u16,
-    },
+    Tap { x: u16, y: u16 },
     /// Swipe between two points in screenshot pixels.
     Swipe {
         x: u16,
@@ -105,29 +123,15 @@ enum Action {
         end_y: u16,
     },
     /// Pinch horizontally around X Y, using start and end radii in pixels.
-    Pinch {
-        x: u16,
-        y: u16,
-        from: u16,
-        to: u16,
-    },
+    Pinch { x: u16, y: u16, from: u16, to: u16 },
     /// Type US keyboard characters.
-    Type {
-        text: String,
-    },
+    Type { text: String },
     /// Press a hardware button.
-    Button {
-        button: Button,
-    },
+    Button { button: Button },
     /// Press a decimal HID usage on the given usage page.
-    RawButton {
-        page: u16,
-        usage: u16,
-    },
+    RawButton { page: u16, usage: u16 },
     /// Press a decimal USB keyboard usage.
-    Key {
-        usage: u8,
-    },
+    Key { usage: u8 },
 }
 #[derive(Clone, ValueEnum)]
 enum Button {
@@ -153,22 +157,26 @@ enum Turn {
 }
 #[derive(Subcommand)]
 enum Orientation {
+    /// Read screen orientation
     Get,
+    /// Rotate the screen left or right
     Set { direction: Turn },
 }
 #[derive(Subcommand)]
 enum Clipboard {
+    /// Save clipboard text to a new file
     Get {
         #[command(flatten)]
         file: Output,
     },
-    Set {
-        text: String,
-    },
+    /// Replace clipboard text
+    Set { text: String },
 }
 #[derive(Subcommand)]
 enum Layout {
+    /// Save the Home Screen layout
     Get(Output),
+    /// Back up and replace the layout (requires --yes)
     Set {
         input: PathBuf,
         #[arg(long)]
@@ -214,6 +222,15 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             };
             return show(ctx, &public_data(&springboard(&mut s, request).await?));
         }
+        Action::ListConnected => {
+            return show(
+                ctx,
+                &Box::pin(xdev_device::display::surfaces(&mut s)).await?,
+            );
+        }
+        Action::MultiTap { points } => Input::Multi(points),
+        Action::SendReport { hex } => Input::Report(hex.0),
+        Action::Session { script } => Input::Script(steps(&script)?),
         Action::Tap { x, y } => Input::Tap(x, y),
         Action::Swipe { x, y, end_x, end_y } => Input::Swipe((x, y), (end_x, end_y)),
         Action::Pinch { x, y, from, to } => Input::Pinch((x, y), from, to),
@@ -234,6 +251,75 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     ctx.note("Close other sharing clients. Input cleanup stops all device media streams.")?;
     Box::pin(perform(&mut s, input, interrupt())).await?;
     show(ctx, &json!({"released":true}))
+}
+fn steps(path: &Path) -> Result<Vec<xdev_device::display::Step>> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(65537).read_to_string(&mut text))
+        .map_err(|e| DeviceError::local_io(path, &e))?;
+    if text.len() > 65536 {
+        return Err(DeviceError::invalid(
+            "Use a gesture script of at most 64 KiB.",
+        ));
+    }
+    parse_steps(&text)
+}
+fn parse_steps(text: &str) -> Result<Vec<xdev_device::display::Step>> {
+    use xdev_device::display::Step;
+    let mut steps = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default();
+        let bad = || {
+            DeviceError::invalid(format!(
+                "Use tap X Y, swipe X Y X Y or wait MILLISECONDS on line {}.",
+                i.saturating_add(1)
+            ))
+        };
+        let num = |s: &str| s.parse::<u16>().map_err(|_| bad());
+        match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+            [] => continue,
+            ["tap", x, y] => {
+                let p = (num(x)?, num(y)?);
+                steps.push(Step::Touch(p, p));
+            }
+            ["swipe", x, y, a, b] => {
+                steps.push(Step::Touch((num(x)?, num(y)?), (num(a)?, num(b)?)));
+            }
+            ["wait", ms] => steps.push(Step::Wait(Duration::from_millis(num(ms)?.into()))),
+            _ => return Err(bad()),
+        }
+        if steps.len() > 256 {
+            return Err(DeviceError::invalid("Use at most 256 gesture steps."));
+        }
+    }
+    if steps.is_empty() {
+        return Err(DeviceError::invalid("Add a gesture to the script."));
+    }
+    Ok(steps)
+}
+fn coordinate(s: &str) -> std::result::Result<(u16, u16), String> {
+    let bad = || "Use X,Y in screenshot pixels.".to_owned();
+    let (x, y) = s.split_once(',').ok_or_else(bad)?;
+    Ok((x.parse().map_err(|_| bad())?, y.parse().map_err(|_| bad())?))
+}
+#[derive(Clone)]
+struct Report(Vec<u8>);
+fn hex_report(s: &str) -> std::result::Result<Report, String> {
+    if s.len() != 116 || !s.is_ascii() {
+        return Err("Provide exactly 116 hexadecimal digits.".into());
+    }
+    s.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|v| {
+            std::str::from_utf8(v)
+                .ok()
+                .and_then(|s| u8::from_str_radix(s, 16).ok())
+                .ok_or_else(|| "Invalid hexadecimal byte.".to_owned())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map(Report)
 }
 async fn monitor(ctx: &Context<'_>, s: &mut Session, live: &Live) -> Result<()> {
     let work = async {
@@ -447,6 +533,16 @@ mod tests {
     }
     #[test]
     fn arguments() {
+        assert_eq!(
+            super::parse_steps("tap 3 4\nwait 100\n# test\nswipe 0 1 2 3")
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(super::parse_steps("tap 3").is_err());
+        assert!(super::hex_report("deadbeef").is_err());
+        crate::Cli::try_parse_from(["xdev-device", "display", "send-report", &"00".repeat(58)])
+            .unwrap();
         for action in [
             "screenshot -o file",
             "serve-web -o view.html",
@@ -457,7 +553,7 @@ mod tests {
             "metrics",
             "media-support",
             "media-status",
-            "stream -o - --interval 30 --count 1",
+            "stream -o - --interval-ms 30 --count 1",
             "stream --audio -o audio.rtp",
             "orientation get",
             "orientation set left",
@@ -472,6 +568,9 @@ mod tests {
             "reduce-motion true",
             "reduce-transparency false",
             "show-borders true",
+            "list-connected",
+            "multi-tap 1,2 3,4",
+            "session --script steps.txt",
             "tap 3 4",
             "pinch 300 450 150 50",
             "swipe 1 2 3 4",
