@@ -2187,11 +2187,13 @@ dependencies = [
 name = "xdev-device"
 version = "0.1.0-preview.3"
 dependencies = [
+ "flate2",
  "idevice",
  "plist",
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "ureq",
