@@ -20,7 +20,7 @@ pub(crate) struct Command {
 #[derive(Debug, Args)]
 pub(super) struct Live {
     /// Milliseconds between samples.
-    #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u32).range(1..=60000))]
+    #[arg(long="interval-ms",default_value_t=1000,value_parser=clap::value_parser!(u32).range(1..=60000))]
     pub interval: u32,
     /// Stop after this many samples. By default wait for Ctrl-C.
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
@@ -28,19 +28,35 @@ pub(super) struct Live {
 }
 #[derive(Debug, Subcommand)]
 enum Limit {
+    /// Disable the memory limit for a process (requires --yes)
     Off { pid: u32 },
 }
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Save a private memory graph of a running debuggable process
+    Memgraph {
+        #[arg(value_parser=clap::value_parser!(u32).range(1..))]
+        pid: u32,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Save only leaked objects. No file is created if there are no leaks
+        #[arg(long)]
+        leaked_only: bool,
+    },
+    /// Relaunch a debuggable app and stream heap events until Ctrl-C (requires --yes)
+    Allocations {
+        bundle: String,
+        #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
+        count: Option<u32>,
+    },
+
+    /// List or download shared cache symbols
     #[command(subcommand)]
     Symbols(SymbolAction),
-    #[command(alias = "dyld-metrics")]
-    LaunchTime {
-        pid: u32,
-    },
-    VmRegions {
-        pid: u32,
-    },
+    /// Read launch timing for a process
+    LaunchTime { pid: u32 },
+    /// Inspect virtual memory regions
+    VmRegions { pid: u32 },
     /// List processes once, or poll with --count or --watch.
     Processes {
         #[arg(long)]
@@ -52,25 +68,25 @@ enum Action {
         #[command(flatten)]
         live: Live,
     },
+    /// Read hardware information
     Hardware,
+    /// Read system information
     DeviceInformation,
+    /// List network connections
     Netstat,
-    Files {
-        path: String,
-    },
-    IsRunningPid {
-        pid: u32,
-    },
-    ProcessIdForBundleId {
-        bundle: String,
-    },
-    NameForUid {
-        uid: u32,
-    },
-    NameForGid {
-        gid: u32,
-    },
+    /// List files at a device path
+    Files { path: String },
+    /// Check whether a process is running
+    IsRunningPid { pid: u32 },
+    /// Find the process ID of an app
+    ProcessIdForBundleId { bundle: String },
+    /// Look up a user ID
+    NameForUid { uid: u32 },
+    /// Look up a group ID
+    NameForGid { gid: u32 },
+    /// List trace event codes
     TraceCodes,
+    /// Change the memory limit for a process
     #[command(subcommand)]
     MemoryLimit(Limit),
     /// Sample CPU, memory, disk and network metrics with process data.
@@ -84,14 +100,15 @@ enum Action {
         #[arg(long)]
         minimum_cpu: Option<f64>,
     },
+    /// Sample energy use for a process
     Energy {
         pid: u32,
         #[command(flatten)]
         live: Live,
     },
     /// Sample FPS and GPU counters.
-    #[command(alias = "fps")]
     Graphics(Live),
+    /// Stream network counters
     Network(Live),
     /// Watch app state changes or observe output activity and termination for a PID.
     Notifications {
@@ -138,8 +155,40 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     if matches!(command.action, Action::Har(_)) {
         ctx.confirm("Enable HTTP archive logging for all processes while monitoring.")?;
     }
+    if matches!(command.action, Action::Allocations { .. }) {
+        ctx.confirm("Stop any running instance of the app and relaunch it with heap recording.")?;
+    }
+    if matches!(command.action, Action::Symbols(SymbolAction::Fetch { .. })) {
+        ctx.confirm("Save the device's shared cache symbols to a new directory.")?;
+    }
     let mut s = ctx.session().await?;
     let q = match command.action {
+        Action::Memgraph {
+            pid,
+            output,
+            leaked_only,
+        } => {
+            let path = xdev_device::diagnostics::output_path(&output)?;
+            let (data, count) =
+                Box::pin(xdev_device::profiling::memgraph(&mut s, pid, leaked_only)).await?;
+            if !data.is_empty() {
+                let mut file = create(&path)?;
+                if let Err(error) = file.write_all(&data).and_then(|()| file.sync_all()) {
+                    let _cleanup = std::fs::remove_file(&path);
+                    return Err(DeviceError::local_io(&path, &error));
+                }
+            }
+            return show(
+                ctx,
+                &serde_json::json!({"pid":pid,"leaked_count":count,"bytes":data.len()}),
+            );
+        }
+        Action::Allocations { bundle, count } => {
+            return tokio::select! {
+                ()=interrupt()=>Ok(()),
+                result=Box::pin(xdev_device::profiling::allocations(&mut s,&bundle,count.unwrap_or(u32::MAX),|row|show(ctx,row)))=>result
+            };
+        }
         Action::Symbols(action) => return Box::pin(symbols(ctx, &mut s, action)).await,
         Action::LaunchTime { pid } => Query::Launch(pid),
         Action::VmRegions { pid } => Query::Regions(pid),
@@ -257,7 +306,9 @@ async fn sample(
 }
 #[derive(Debug, Subcommand)]
 enum SymbolAction {
+    /// List shared cache files and sizes in bytes
     List,
+    /// Download shared cache files to a new directory (requires --yes)
     Fetch {
         #[arg(short, long)]
         output: PathBuf,
@@ -268,14 +319,10 @@ async fn symbols(ctx: &Context<'_>, s: &mut Session, action: SymbolAction) -> Re
     let bytes = manifest.files().iter().map(|v| v.bytes).sum::<u64>();
     if let SymbolAction::Fetch { output } = action {
         ctx.note(&format!("{} files, {bytes} bytes.", manifest.files().len()))?;
-        ctx.confirm("Save the device's shared cache symbols to a new directory.")?;
         tokio::select! {()=interrupt()=>return Ok(()),r=manifest.fetch(s,&output)=>r?}
         return show(ctx, &serde_json::json!({"bytes":bytes,"output":output}));
     }
-    show(
-        ctx,
-        &serde_json::json!({"bytes":bytes,"files":manifest.files()}),
-    )
+    show(ctx, &serde_json::json!(manifest.files()))
 }
 #[cfg(test)]
 mod tests {
@@ -288,6 +335,8 @@ mod tests {
             "processes",
             "processes --name Test --core-device --count 2",
             "system --minimum-cpu 2.5",
+            "allocations org.example.app --count 5 --yes",
+            "memgraph 4 --output a.memgraph --leaked-only",
             "hardware",
             "device-information",
             "netstat",

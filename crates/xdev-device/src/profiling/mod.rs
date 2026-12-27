@@ -1,7 +1,9 @@
 //! List processes and record performance data.
 //! Protocol tests use scripted peers, never attached devices.
+mod heap;
 mod trace;
 use crate::dtx;
+pub use heap::{allocations, memgraph};
 mod symbols {
     //! Symbol downloads use the original service order as the file index.
     use super::read_plist;
