@@ -2230,8 +2230,10 @@ version = "0.1.0-preview.3"
 dependencies = [
  "idevice",
  "plist",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
 ]

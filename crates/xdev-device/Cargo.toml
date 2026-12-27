@@ -11,6 +11,8 @@ description = "Native Rust access to the developer services of iPhones and iPads
 [dependencies]
 idevice = { workspace = true }
 plist = { workspace = true }
+rustix = { workspace = true }
+sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
