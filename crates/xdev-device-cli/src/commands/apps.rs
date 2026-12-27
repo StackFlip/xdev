@@ -44,12 +44,17 @@ enum Action {
         kind: Kind,
         #[arg(long)]
         sizes: bool,
+        /// Include apps waiting for installation.
+        #[arg(long)]
+        placeholders: bool,
     },
     InstallRecord {
         bundle: String,
     },
+    /// Inspect one or more installed bundle IDs.
     Info {
-        bundle: String,
+        #[arg(required=true,num_args=1..=256)]
+        bundles: Vec<String>,
     },
     /// Install a signed IPA or .app folder.
     Install {
@@ -184,15 +189,23 @@ async fn start(
     }
 }
 
-async fn lookup(ctx: &Context<'_>, kind: Kind, bundle: Option<&str>, sizes: bool) -> Result<()> {
-    let apps = Box::pin(apps::list(
+async fn lookup(
+    ctx: &Context<'_>,
+    kind: Kind,
+    bundles: &[String],
+    sizes: bool,
+    placeholders: bool,
+) -> Result<()> {
+    let ids: Vec<_> = bundles.iter().map(String::as_str).collect();
+    let apps = Box::pin(apps::query(
         &mut ctx.session().await?,
         kind.name(),
-        bundle,
+        &ids,
         sizes,
+        placeholders,
     ))
     .await?;
-    if bundle.is_some() {
+    if ids.len() == 1 {
         let app = apps
             .first()
             .ok_or_else(|| DeviceError::protocol("App not found"))?;
@@ -273,22 +286,29 @@ async fn install(ctx: &Context<'_>, package: PathBuf, upgrade: bool) -> Result<(
     Ok(())
 }
 
+async fn record(ctx: &Context<'_>, bundle: &str) -> Result<()> {
+    let record = Box::pin(apps::install_record(&mut ctx.session().await?, bundle)).await?;
+    ctx.emit(&record, || {
+        format!(
+            "{}  {}  {}",
+            record.database_uuid,
+            record.sequence,
+            record.path.as_deref().unwrap_or("-")
+        )
+    })
+}
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let upgrade = matches!(command.action, Action::Upgrade { .. });
     match command.action {
-        Action::List { kind, sizes } => return lookup(ctx, kind, None, sizes).await,
+        Action::List {
+            kind,
+            sizes,
+            placeholders,
+        } => return lookup(ctx, kind, &[], sizes, placeholders).await,
         Action::InstallRecord { bundle } => {
-            let record = Box::pin(apps::install_record(&mut ctx.session().await?, &bundle)).await?;
-            return ctx.emit(&record, || {
-                format!(
-                    "{}  {}  {}",
-                    record.database_uuid,
-                    record.sequence,
-                    record.path.as_deref().unwrap_or("-")
-                )
-            });
+            return record(ctx, &bundle).await;
         }
-        Action::Info { bundle } => return lookup(ctx, Kind::Any, Some(&bundle), true).await,
+        Action::Info { bundles } => return lookup(ctx, Kind::Any, &bundles, true, false).await,
         Action::Remove { bundle, core } => {
             ctx.confirm("Removing this app also deletes its local data.")?;
             if core {
@@ -364,7 +384,8 @@ mod tests {
     #[test]
     fn arguments() {
         for args in [
-            "list --kind hidden --sizes",
+            "list --kind hidden --sizes --placeholders",
+            "info id other",
             "info id",
             "install-record id",
             "install x.ipa",

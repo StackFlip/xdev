@@ -41,6 +41,8 @@ URL without secrets. Shell history and the process list may retain command argum
 
 - `app list --kind any|user|system|hidden` asks the installation proxy for that class.
   `--sizes` requests static and data bytes. Missing attributes appear as null in JSON.
+  Add `--placeholders` for pending installations. Use `app info ID [ID ...]` for
+  up to 256 distinct bundle IDs. One ID returns one object, several return a list.
   On iOS 17 or later, `app install-record BUNDLE` requests the installation database
   UUID, sequence and local app path. It omits the persistent identifier.
 - Use `app list-instruments` for the Instruments inventory and `app list-core` for

@@ -71,8 +71,9 @@ fn parse_app((bundle_id, value): (String, Value)) -> Result<App> {
 async fn lookup(
     device: &mut Idevice,
     kind: &str,
-    bundle: Option<&str>,
+    bundles: &[&str],
     sizes: bool,
+    placeholders: bool,
 ) -> Result<Vec<App>> {
     let mut fields = vec![
         "CFBundleIdentifier",
@@ -89,8 +90,14 @@ async fn lookup(
     }
     let attributes = Value::Array(fields.into_iter().map(Value::from).collect());
     let mut options = plist::plist_dict! {"ApplicationType":kind,"ReturnAttributes":attributes};
-    if let Some(id) = bundle {
-        options.insert("BundleIDs".into(), Value::Array(vec![id.into()]));
+    if placeholders {
+        options.insert("ShowPlaceholders".into(), true.into());
+    }
+    if !bundles.is_empty() {
+        options.insert(
+            "BundleIDs".into(),
+            Value::Array(bundles.iter().copied().map(Value::from).collect()),
+        );
     }
     send(
         device,
@@ -110,12 +117,12 @@ async fn lookup(
         .into_iter()
         .map(parse_app)
         .collect::<Result<Vec<_>>>()?;
-    if let Some(id) = bundle {
-        apps.retain(|a| a.bundle_id == id);
-        if apps.is_empty() {
+    if !bundles.is_empty() {
+        apps.retain(|a| bundles.contains(&a.bundle_id.as_str()));
+        if apps.len() != bundles.len() {
             return Err(DeviceError::new(
                 ErrorCode::Rejected,
-                "This bundle ID is not installed",
+                "One or more bundle IDs are not installed",
             ));
         }
     }
@@ -131,8 +138,34 @@ pub async fn list(
     bundle: Option<&str>,
     sizes: bool,
 ) -> Result<Vec<App>> {
+    query(session, kind, bundle.as_slice(), sizes, false).await
+}
+/// Query a bounded set of unique bundle IDs. An empty list means all apps of the requested kind.
+/// # Errors
+/// Rejects invalid selectors, a missing requested app or a refused lookup.
+pub async fn query(
+    session: &mut Session,
+    kind: &str,
+    bundles: &[&str],
+    sizes: bool,
+    placeholders: bool,
+) -> Result<Vec<App>> {
+    if bundles.len() > 256
+        || bundles.iter().any(|s| s.is_empty() || !clean(s))
+        || bundles
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != bundles.len()
+    {
+        return Err(DeviceError::invalid("Use up to 256 distinct bundle IDs"));
+    }
     let mut device = session.raw_service(PROXY).await?;
-    within(session.timeout(), lookup(&mut device, kind, bundle, sizes)).await
+    within(
+        session.timeout(),
+        lookup(&mut device, kind, bundles, sizes, placeholders),
+    )
+    .await
 }
 
 #[derive(Debug)]
@@ -1223,6 +1256,8 @@ mod tests {
             let req = read_plist(&mut peer).await.unwrap();
             assert_eq!(req["Command"].as_string(), Some("Lookup"));
             let opts = req["ClientOptions"].as_dictionary().unwrap();
+            assert_eq!(opts["BundleIDs"], plist::plist!(["id", "other"]));
+            assert_eq!(opts["ShowPlaceholders"], true.into());
             assert_eq!(opts["ApplicationType"].as_string(), Some("Hidden"));
             assert!(
                 opts["ReturnAttributes"]
@@ -1230,10 +1265,15 @@ mod tests {
                     .unwrap()
                     .contains(&"StaticDiskUsage".into())
             );
-            write_plist(&mut peer,&plist::plist!({"LookupResult":{"id":{"CFBundleName":"Demo","StaticDiskUsage":34,"Secret":"discard"}}})).await;
+            write_plist(&mut peer,&plist::plist!({"LookupResult":{"other":{},"extra":{},"id":{"CFBundleName":"Demo","StaticDiskUsage":34,"Secret":"discard"}}})).await;
         };
-        let ((), result) = tokio::join!(server, lookup(&mut device, "Hidden", Some("id"), true));
+        let ((), result) = tokio::join!(
+            server,
+            lookup(&mut device, "Hidden", &["id", "other"], true, true)
+        );
         let apps = result.unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[1].bundle_id, "other");
         assert_eq!(apps[0].static_bytes, Some(34));
         assert!(!serde_json::to_string(&apps).unwrap().contains("discard"));
     }
