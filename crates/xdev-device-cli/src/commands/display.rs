@@ -273,12 +273,26 @@ async fn picture(
     )
 }
 fn image(ctx: &Context<'_>, path: &Path, bytes: &[u8]) -> Result<()> {
-    if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        ctx.note("The device returned TIFF. Saving the original TIFF bytes.")?;
-    } else if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err(DeviceError::protocol("Unknown image format."));
+    let actual = image_path(path, bytes)?;
+    if actual != path {
+        ctx.note("Adjusted the file extension to match the device image.")?;
     }
-    save(ctx, path, bytes)
+    save(ctx, &actual, bytes)
+}
+fn image_path(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
+    let extension = if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
+        "tiff"
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else {
+        return Err(DeviceError::protocol("Unknown image format."));
+    };
+    if path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+        s.eq_ignore_ascii_case(extension) || (extension == "tiff" && s.eq_ignore_ascii_case("tif"))
+    }) {
+        return Ok(path.to_owned());
+    }
+    Ok(path.with_extension(extension))
 }
 fn save(ctx: &Context<'_>, path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create(path)?;
@@ -371,7 +385,20 @@ async fn stream(
 }
 #[cfg(test)]
 mod tests {
+    use super::{Path, image_path};
     use clap::Parser;
+    #[test]
+    fn image_suffix_follows_magic() {
+        assert_eq!(
+            image_path(Path::new("screen.png"), b"MM\0*").unwrap(),
+            Path::new("screen.tiff")
+        );
+        assert_eq!(
+            image_path(Path::new("screen"), b"\x89PNG\r\n\x1a\n").unwrap(),
+            Path::new("screen.png")
+        );
+        assert!(image_path(Path::new("bad"), b"bad").is_err());
+    }
     #[test]
     fn arguments() {
         for action in [
