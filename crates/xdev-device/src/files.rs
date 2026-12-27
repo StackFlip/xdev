@@ -126,6 +126,7 @@ pub(crate) async fn receive(device: &mut Idevice) -> Result<Dictionary> {
         return Err(DeviceError::protocol("Invalid property list size"));
     }
     let data = device.read_raw(len as usize).await?;
+    crate::diagnostics::wire::preflight(&data).ok_or_else(malformed)?;
     plist::from_bytes(&data).map_err(|_| DeviceError::protocol("Malformed property list"))
 }
 
@@ -148,6 +149,40 @@ async fn vend(mut device: Idevice, id: &str, command: &str) -> Result<Idevice> {
     Ok(device)
 }
 
+async fn instrument_names(client: &mut crate::network::Server, path: &str) -> Result<Vec<String>> {
+    use idevice::dvt::message::AuxValue;
+    let mut channel = client
+        .make_channel("com.apple.instruments.server.services.deviceinfo")
+        .await?;
+    channel
+        .call_method(
+            Some("directoryListingForPath:"),
+            Some(vec![AuxValue::archived_value(path)]),
+            true,
+        )
+        .await?;
+    let items = channel
+        .read_message()
+        .await?
+        .data
+        .and_then(Value::into_array)
+        .filter(|a| a.len() <= ENTRIES_MAX)
+        .ok_or_else(|| {
+            DeviceError::new(
+                ErrorCode::Rejected,
+                "Instruments cannot list this directory",
+            )
+        })?;
+    items
+        .into_iter()
+        .map(|item| {
+            let name = item.into_string().ok_or_else(malformed)?;
+            validate_name(&name)?;
+            Ok(name)
+        })
+        .collect()
+}
+
 impl Files {
     fn wire_path(&self, path: &str) -> String {
         if !self.documents {
@@ -167,26 +202,8 @@ impl Files {
         if !path.starts_with('/') {
             return Err(DeviceError::invalid("Use an absolute device path"));
         }
-        let mut client = Box::pin(crate::apps::instruments(session)).await?;
-        within(session.timeout(), async {
-            let mut info = idevice::dvt::device_info::DeviceInfoClient::new(&mut client)
-                .await
-                .map_err(|_| malformed())?;
-            let names = info.directory_listing(path).await.map_err(|_| {
-                DeviceError::new(
-                    ErrorCode::Rejected,
-                    "Instruments cannot list this directory",
-                )
-            })?;
-            if names.len() > ENTRIES_MAX {
-                return Err(malformed());
-            }
-            for name in &names {
-                validate_name(name)?;
-            }
-            Ok(names)
-        })
-        .await
+        let mut client = Box::pin(crate::network::instruments(session)).await?;
+        within(session.timeout(), instrument_names(&mut client, path)).await
     }
 
     /// Opens the requested file service.
@@ -1453,6 +1470,43 @@ mod tests {
         net::UnixStream,
     };
 
+    async fn listing_peer(mut peer: UnixStream, name: &str) {
+        use idevice::dvt::message::{AuxValue, Message};
+        for id in [1_u32, 2] {
+            let req = Message::from_reader(&mut peer).await.unwrap();
+            let data = if id == 1 {
+                Vec::new()
+            } else {
+                assert_eq!(
+                    req.data.unwrap().as_string(),
+                    Some("directoryListingForPath:")
+                );
+                let AuxValue::Array(bytes) =
+                    AuxValue::archived_value(Value::Array(vec![name.into()]))
+                else {
+                    panic!()
+                };
+                bytes
+            };
+            let n = u32::try_from(data.len()).unwrap();
+            for v in [0x1f3d_5b79, 32, 65536, n + 16, id, 1, id - 1, 0, 3, 0, n, 0] {
+                peer.write_u32_le(v).await.unwrap();
+            }
+            peer.write_all(&data).await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn instruments_lists_absolute_directories_and_rejects_unsafe_names() {
+        for name in ["Demo.app", "../outside", "bad\nname"] {
+            let (host, peer) = UnixStream::pair().unwrap();
+            let mut client = crate::network::Server::new(host);
+            let ((), names) = tokio::join!(
+                listing_peer(peer, name),
+                instrument_names(&mut client, "/Applications")
+            );
+            assert_eq!(names.is_ok(), name == "Demo.app");
+        }
+    }
     fn pair() -> (Files, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();
         (

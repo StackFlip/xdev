@@ -7,7 +7,7 @@ use crate::{
 };
 use idevice::Idevice;
 use plist::{Dictionary, Value};
-pub(crate) use process::instruments;
+
 pub use process::{
     InstallRecord, Launch, Process, install_record, launch, list_core, list_instruments, open_url,
     remove_core, running, signal, wait,
@@ -284,7 +284,7 @@ mod process {
     };
     use idevice::{
         ReadWrite,
-        dvt::{message::AuxValue, remote_server::RemoteServerClient},
+        dvt::message::AuxValue,
         xpc::{self, XPCObject},
     };
     use plist::{Dictionary, Value};
@@ -297,7 +297,7 @@ mod process {
     const METHOD: &str =
         "launchSuspendedProcessWithDevicePath:bundleIdentifier:environment:arguments:options:";
     type Stream = Box<dyn ReadWrite>;
-    type Instruments = RemoteServerClient<Stream>;
+    use crate::network::{Server as Instruments, instruments};
 
     #[derive(Default)]
     pub struct Launch {
@@ -377,14 +377,6 @@ mod process {
         } else {
             err
         }
-    }
-    pub(crate) async fn instruments(session: &mut Session) -> Result<Instruments> {
-        if session.version().major() >= 17 {
-            session.tunnel_service().await
-        } else {
-            session.service().await
-        }
-        .map_err(developer)
     }
     async fn start_process(client: &mut Instruments, launch: &Launch) -> Result<u32> {
         let options = plist::plist_dict! {
@@ -869,21 +861,34 @@ mod process {
     /// # Errors
     /// Fails if Instruments denies or returns an invalid app list.
     pub async fn list_instruments(session: &mut Session) -> Result<Vec<super::App>> {
-        use idevice::dvt::application_listing::ApplicationListingClient;
         let mut client = Box::pin(instruments(session)).await?;
         within(session.timeout(), async {
-            let mut listing = ApplicationListingClient::new(&mut client)
-                .await
-                .map_err(|_| denied())?;
+            let mut listing = client
+                .make_channel("com.apple.instruments.server.services.device.applictionListing")
+                .await?;
+            let args = vec![
+                AuxValue::archived_value(Value::Dictionary(Dictionary::new())),
+                AuxValue::archived_value(Value::String(String::new())),
+            ];
+            listing
+                .call_method(
+                    Some("installedApplicationsMatching:registerUpdateToken:"),
+                    Some(args),
+                    true,
+                )
+                .await?;
             let apps = listing
-                .installed_applications()
-                .await
-                .map_err(|_| denied())?;
+                .read_message()
+                .await?
+                .data
+                .and_then(Value::into_array)
+                .ok_or_else(super::malformed)?;
             if apps.len() > 16_384 {
                 return Err(super::malformed());
             }
             apps.into_iter()
-                .map(|d| {
+                .map(|value| {
+                    let d = value.into_dictionary().ok_or_else(super::malformed)?;
                     let id = d
                         .get("CFBundleIdentifier")
                         .or_else(|| d.get("bundleIdentifier"))
@@ -1180,7 +1185,7 @@ mod process {
         }
         async fn launch_reply(ok: bool) {
             let (host, mut peer) = UnixStream::pair().unwrap();
-            let mut client = RemoteServerClient::new(host);
+            let mut client = Instruments::new(host);
             let server = answer(&mut peer, ok);
 
             let launch = Launch {
