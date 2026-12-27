@@ -35,6 +35,8 @@ struct Output {
 enum Action {
     /// Save the original PNG or TIFF.
     Screenshot(Output),
+    /// Write a private HTML link to a read-only loopback view. Stop with Ctrl-C.
+    ServeWeb(Output),
     Info,
     /// Poll the active display information.
     Monitor(Live),
@@ -180,6 +182,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let mut s = ctx.session().await?;
     let input = match command.action {
         Action::Monitor(live) => return monitor(ctx, &mut s, &live).await,
+        Action::ServeWeb(file) => return Box::pin(viewer::serve(ctx, &mut s, &file.output)).await,
         Action::Screenshot(file) => {
             return image(ctx, &file.output, &Box::pin(screenshot(&mut s)).await?);
         }
@@ -445,6 +448,7 @@ mod tests {
     fn arguments() {
         for action in [
             "screenshot -o file",
+            "serve-web -o view.html",
             "info",
             "monitor --count 1",
             "increase-contrast true",
@@ -481,6 +485,167 @@ mod tests {
                     .chain(action.split_whitespace()),
             )
             .unwrap();
+        }
+    }
+}
+
+mod viewer {
+    use super::{
+        Context, DeviceError, Duration, Path, Read, Result, Session, interrupt, json, screenshot,
+        write_new,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const PAGE: &str = r#"<!doctype html><meta name="viewport" content="width=device-width"><title>Device screen</title>
+<style>body{margin:0;background:#161616}img{width:100vw;height:100vh;object-fit:contain}</style>
+<img alt="Waiting for a screenshot"><script>
+const screenImage=document.querySelector("img");
+function refresh(){screenImage.src="frame"}
+screenImage.onload=()=>setTimeout(refresh,350);
+screenImage.onerror=()=>setTimeout(refresh,2000);
+refresh();
+</script>"#;
+    enum Route {
+        Page,
+        Frame,
+    }
+    fn route(request: &str, host: &str, key: &str) -> Option<Route> {
+        let (head, rest) = request.split_once("\r\n\r\n")?;
+        if !rest.is_empty() {
+            return None;
+        }
+        let mut lines = head.split("\r\n");
+        let method = lines.next()?;
+        let mut found = false;
+        let mut origin = false;
+        for line in lines {
+            let (name, value) = line.split_once(':')?;
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            if name.eq_ignore_ascii_case("Host") {
+                if found || value.trim() != host {
+                    return None;
+                }
+                found = true;
+            }
+            if name.eq_ignore_ascii_case("Origin") {
+                if origin || value.trim() != format!("http://{host}") {
+                    return None;
+                }
+                origin = true;
+            }
+        }
+        if !found {
+            return None;
+        }
+        if method == format!("GET /{key}/ HTTP/1.1") {
+            Some(Route::Page)
+        } else if method == format!("GET /{key}/frame HTTP/1.1") {
+            Some(Route::Frame)
+        } else {
+            None
+        }
+    }
+    async fn request(client: &mut TcpStream, host: &str, key: &str) -> Option<Route> {
+        let mut data = vec![0; 8192];
+        let mut used = 0;
+        while used < data.len() {
+            let n = client.read(data.get_mut(used..)?).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            used = used.checked_add(n)?;
+            let head = data.get(..used)?;
+            if head.ends_with(b"\r\n\r\n") {
+                return route(std::str::from_utf8(head).ok()?, host, key);
+            }
+        }
+        None
+    }
+    async fn respond(client: &mut TcpStream, kind: &str, body: &[u8]) -> std::io::Result<()> {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await?;
+        client.write_all(body).await
+    }
+    fn unavailable(_: std::io::Error) -> DeviceError {
+        DeviceError::protocol("Cannot open the local screen viewer.")
+    }
+    pub(super) async fn serve(ctx: &Context<'_>, session: &mut Session, path: &Path) -> Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .map_err(unavailable)?;
+        let host = listener.local_addr().map_err(unavailable)?.to_string();
+        let mut random = [0; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut random))
+            .map_err(unavailable)?;
+        let key = format!("{:032x}", u128::from_be_bytes(random));
+        let link = format!(
+            r#"<!doctype html><title>Device screen</title><a rel="noreferrer" href="http://{host}/{key}/">View device screen</a>"#
+        );
+        write_new(path, link.as_bytes())?;
+        ctx.emit(&json!({"viewer":path}), || {
+            format!(
+                "Open {} in your browser. Press Ctrl-C to stop.",
+                path.display()
+            )
+        })?;
+        tokio::select! {()=interrupt()=>Ok(()),result=run(listener,session,&host,&key)=>result}
+    }
+    async fn run(
+        listener: TcpListener,
+        session: &mut Session,
+        host: &str,
+        key: &str,
+    ) -> Result<()> {
+        let limit = Duration::from_secs(3);
+        for _ in 0..u32::MAX {
+            let (mut client, _) = listener.accept().await.map_err(unavailable)?;
+            let Ok(Some(route)) =
+                tokio::time::timeout(limit, request(&mut client, host, key)).await
+            else {
+                continue;
+            };
+            let image;
+            let (mime, bytes) = match route {
+                Route::Page => ("text/html; charset=utf-8", PAGE.as_bytes()),
+                Route::Frame => {
+                    image = Box::pin(screenshot(session)).await?;
+                    if !image.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        return Err(DeviceError::protocol("The viewer needs PNG screenshots."));
+                    }
+                    ("image/png", image.as_slice())
+                }
+            };
+            // A tab may close in the middle of a frame.
+            let _sent = tokio::time::timeout(limit, respond(&mut client, mime, bytes)).await;
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn requires_private_path_and_exact_authority() {
+            let host = "127.0.0.1:2345";
+            let valid = format!(
+                "GET /private/frame HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n\r\n"
+            );
+            assert!(matches!(route(&valid, host, "private"), Some(Route::Frame)));
+            for bad in [
+                valid.replace("private", "other"),
+                valid.replace("Origin: http://127", "Origin: http://128"),
+                valid.replace("Host: 127", "Host: 128"),
+                valid.replace("Origin:", "Host:"),
+                valid.replace("GET", "POST"),
+            ] {
+                assert!(route(&bad, host, "private").is_none());
+            }
         }
     }
 }
