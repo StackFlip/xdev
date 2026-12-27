@@ -1068,29 +1068,30 @@ fn darwin_tool_cli_ibtool_directory_and_link() {
 
 #[cfg(unix)]
 fn write_mock_plugin_server(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    let mock_server = root.join("mock_plugin_server.py");
+    let mock_server = root.join("mock_plugin_server.sh");
+    // Frames start with their length as 8 little-endian bytes. All lengths here fit into two.
+    // `dd` with single-byte blocks never reads past the current frame.
     fs::write(
         &mock_server,
-        r#"#!/usr/bin/python3
-import json, struct, sys
-stdin, stdout = sys.stdin.buffer, sys.stdout.buffer
-while True:
-    hdr = stdin.read(8)
-    if len(hdr) < 8:
-        break
-    n = struct.unpack("<Q", hdr)[0]
-    req = json.loads(stdin.read(n))
-    if "getCapability" in req:
-        resp = {"getCapabilityResult": {"capability": {"protocolVersion": 8}}}
-    else:
-        src = req["expandAttachedMacro"]["declSyntax"]["source"]
-        if "= nil" in src:
-            resp = {"expandMacroResult": {"diagnostics": [], "expandedSource": "static var defaultValue: ClerkHostBackAction? = nil"}}
-        else:
-            resp = {"expandMacroResult": {"diagnostics": [{"message": "Property missing a default value", "severity": "error"}], "expandedSource": ""}}
-    out = json.dumps(resp).encode()
-    stdout.write(struct.pack("<Q", len(out)) + out)
-    stdout.flush()
+        r#"#!/bin/sh
+PATH=/usr/bin:/bin
+while :; do
+    set -- $(dd bs=1 count=8 2>/dev/null | od -An -tu1)
+    [ "$#" -eq 8 ] || exit 0
+    [ "$(($3 + $4 + $5 + $6 + $7 + $8))" -eq 0 ] || exit 1
+    request=$(dd bs=1 count="$(($1 + $2 * 256))" 2>/dev/null)
+    case "$request" in
+        *'"getCapability"'*)
+            reply='{"getCapabilityResult": {"capability": {"protocolVersion": 8}}}' ;;
+        *'"expandAttachedMacro"'*'"source":'*'= nil'*)
+            reply='{"expandMacroResult": {"diagnostics": [], "expandedSource": "static var defaultValue: ClerkHostBackAction? = nil"}}' ;;
+        *)
+            reply='{"expandMacroResult": {"diagnostics": [{"message": "Property missing a default value", "severity": "error"}], "expandedSource": ""}}' ;;
+    esac
+    low=$(printf '%03o' "$((${#reply} % 256))")
+    high=$(printf '%03o' "$((${#reply} / 256))")
+    printf "\\$low\\$high\\000\\000\\000\\000\\000\\000%s" "$reply"
+done
 "#,
     )?;
     executable::make_executable(&mock_server)?;
