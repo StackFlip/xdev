@@ -196,7 +196,7 @@ impl Inspector {
             Request::Set(name, v) => self.setting(&name, Some(v)).await,
             Request::Move(direction, attrs) => self.move_focus(direction, &attrs).await,
             Request::Notification => {
-                let event = c.next().await?;
+                let event = c.notification().await?;
                 Ok(Dictionary::from_iter([
                     ("event", event.name),
                     ("data", Value::Array(event.args)),

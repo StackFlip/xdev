@@ -1,5 +1,16 @@
-//! One synchronous DTX channel. Compression is deliberately disabled.
-//! idevice's Message reader trusts fragment lengths before slicing the payload.
+//! Offline-tested DTX transport. Use open to select a new local channel, or
+//! select a peer's negative channel after its control request. Calls and
+//! named waits retain other events. Drop the client after cancelling an I/O
+//! operation. A quiet stream may wait indefinitely for its first byte.
+//! Fragment routing agrees with go-ios channel.go. Negotiate uncompressed
+//! traffic as in the 11.84.0 DTX protocol notes.
+use std::collections::{BTreeMap, VecDeque};
+type Key = (i32, u32, u32);
+struct Partial {
+    first: Header,
+    next: u16,
+    body: Vec<u8>,
+}
 use crate::{
     error::{DeviceError, ErrorCode, Result},
     session::{Session, within},
@@ -91,12 +102,18 @@ pub(crate) struct Client {
     timeout: Duration,
     id: u32,
     channel: i32,
+    local: i32,
+    partial: BTreeMap<Key, Partial>,
+    pending: VecDeque<Event>,
 }
 pub(crate) struct Event {
     pub name: Value,
     pub args: Vec<Value>,
     id: u32,
     reply: bool,
+    channel: i32,
+    cost: usize,
+    rejected: bool,
 }
 fn bad() -> DeviceError {
     DeviceError::protocol("Invalid or oversized DTX message.")
@@ -127,6 +144,9 @@ impl Client {
             timeout,
             id: 0,
             channel: 0,
+            local: 0,
+            partial: BTreeMap::new(),
+            pending: VecDeque::new(),
         }
     }
     pub(crate) async fn instruments(session: &mut Session, service: &str) -> Result<Self> {
@@ -157,18 +177,20 @@ impl Client {
         client.open(service).await?;
         Ok(client)
     }
-    async fn open(&mut self, service: &str) -> Result<()> {
+    pub(crate) async fn open(&mut self, service: &str) -> Result<()> {
         let name = if service.starts_with("com.") {
             service.to_owned()
         } else {
             format!("com.apple.instruments.server.services.{service}")
         };
+        self.local = self.local.checked_add(1).ok_or_else(bad)?;
+        self.channel = 0;
         self.call(
             "_requestChannelWithCode:identifier:",
-            vec![AuxValue::U32(1), arg(name)],
+            vec![AuxValue::U32(self.local.unsigned_abs()), arg(name)],
         )
         .await?;
-        self.channel = 1;
+        self.select(self.local);
         Ok(())
     }
     async fn write(&mut self, method: &str, args: Vec<AuxValue>, reply: bool) -> Result<()> {
@@ -194,59 +216,121 @@ impl Client {
         let id = self.id;
         within(self.timeout, self.reply(id)).await
     }
+
+    pub(crate) fn select(&mut self, channel: i32) {
+        self.channel = channel;
+    }
     async fn reply(&mut self, id: u32) -> Result<Value> {
-        for _ in 0..256 {
-            let event = self.next().await?;
-            if event.reply && event.id == id {
-                return Ok(event.name);
-            }
-        }
-        Err(bad())
+        let channel = self.channel;
+        Ok(self
+            .matching(|e| e.reply && e.id == id && e.channel == channel)
+            .await?
+            .name)
     }
     pub(crate) async fn wait_for(&mut self, name: &str) -> Result<Vec<Value>> {
-        within(self.timeout, self.find(name)).await
+        let channel = self.channel;
+        let event = within(
+            self.timeout,
+            self.matching(|e| !e.reply && e.channel == channel && e.name.as_string() == Some(name)),
+        )
+        .await?;
+        Ok(event.args)
     }
-    async fn find(&mut self, name: &str) -> Result<Vec<Value>> {
-        for _ in 0..512 {
-            let event = self.next().await?;
-            if event.name.as_string() == Some(name) {
-                return Ok(event.args);
+    pub(crate) async fn next(&mut self) -> Result<Event> {
+        let channel = self.channel;
+        within(self.timeout, self.matching(|e| e.channel == channel)).await
+    }
+    /// Unlike a request, a subscription has no deadline until a frame starts.
+    pub(crate) async fn notification(&mut self) -> Result<Event> {
+        let channel = self.channel;
+        self.matching(|e| e.channel == channel && !e.reply).await
+    }
+    async fn matching(&mut self, matches: impl Fn(&Event) -> bool) -> Result<Event> {
+        if let Some(i) = self.pending.iter().position(&matches) {
+            return self.pending.remove(i).ok_or_else(bad)?.check();
+        }
+        for _ in 0..256 {
+            let event = self.receive().await?;
+            if matches(&event) {
+                return event.check();
             }
+            if self.pending.len() >= 128 {
+                return Err(bad());
+            }
+            self.reserve(event.cost)?;
+            self.pending.push_back(event);
         }
         Err(bad())
     }
-    pub(crate) async fn next(&mut self) -> Result<Event> {
-        within(self.timeout, self.receive()).await
-    }
-    async fn receive(&mut self) -> Result<Event> {
-        let mut body = Vec::new();
-        let first = self.header().await?;
-        let count = first.fragments;
-        if count == 0 || count > 1024 {
+    fn reserve(&self, size: usize) -> Result<()> {
+        let used = self
+            .partial
+            .values()
+            .map(|p| p.first.size)
+            .chain(self.pending.iter().map(|e| e.cost))
+            .fold(size, usize::saturating_add);
+        if used > MAX {
             return Err(bad());
         }
-        if count == 1 {
-            self.append(&mut body, first.size).await?;
-        } else {
-            self.fragments(&mut body, &first).await?;
-        }
-        self.parse(body, first).await
+        Ok(())
     }
-    async fn fragments(&mut self, body: &mut Vec<u8>, first: &Header) -> Result<()> {
-        let count = first.fragments;
-        for index in 1..count {
-            let h = self.header().await?;
-            if h.index != index
-                || h.fragments != count
-                || h.id != first.id
-                || h.channel != first.channel
-                || h.conversation != first.conversation
-            {
+    async fn receive(&mut self) -> Result<Event> {
+        let byte = if self.partial.is_empty() {
+            self.socket.read_u8().await.map_err(closed)?
+        } else {
+            within(self.timeout, async {
+                self.socket.read_u8().await.map_err(closed)
+            })
+            .await?
+        };
+        within(self.timeout, self.finish(byte)).await
+    }
+    async fn finish(&mut self, mut byte: u8) -> Result<Event> {
+        for _ in 0..4096 {
+            let h = self.header(byte).await?;
+            let k = (h.channel, h.id, h.conversation);
+            if h.fragments == 0 || h.fragments > 1024 || h.index >= h.fragments {
                 return Err(bad());
             }
-            self.append(body, h.size).await?;
+            if h.index == 0 {
+                self.reserve(h.size)?;
+                if self.partial.contains_key(&k) || h.size < 16 {
+                    return Err(bad());
+                }
+                if h.fragments == 1 {
+                    let mut body = Vec::new();
+                    self.append(&mut body, h.size).await?;
+                    return self.parse(body, h).await;
+                }
+                if self.partial.len() >= 32 {
+                    return Err(bad());
+                }
+                self.partial.insert(
+                    k,
+                    Partial {
+                        first: h,
+                        next: 1,
+                        body: Vec::new(),
+                    },
+                );
+            } else {
+                let mut p = self.partial.remove(&k).ok_or_else(bad)?;
+                if h.index != p.next
+                    || h.fragments != p.first.fragments
+                    || p.body.len().saturating_add(h.size) > p.first.size
+                {
+                    return Err(bad());
+                }
+                self.append(&mut p.body, h.size).await?;
+                p.next = p.next.saturating_add(1);
+                if p.next == h.fragments {
+                    return self.parse(p.body, p.first).await;
+                }
+                self.partial.insert(k, p);
+            }
+            byte = self.socket.read_u8().await.map_err(closed)?;
         }
-        Ok(())
+        Err(bad())
     }
     async fn parse(&mut self, body: Vec<u8>, first: Header) -> Result<Event> {
         if first.index != 0 || body.len() != first.size {
@@ -259,12 +343,6 @@ impl Client {
         let _flags = word(&mut data)?;
         if total != data.len() || kind & 0xff == 7 {
             return Err(bad());
-        }
-        if kind & 0xff == 4 {
-            return Err(DeviceError::new(
-                ErrorCode::Rejected,
-                "The device refused the DTX request.",
-            ));
         }
         let args = parse_aux(take(&mut data, aux)?)?;
         let name = if data.is_empty() {
@@ -293,7 +371,14 @@ impl Client {
             name,
             args,
             id: first.id,
-            reply: first.conversation == 1,
+            reply: first.conversation % 2 == 1,
+            rejected: kind & 0xff == 4,
+            channel: if first.conversation % 2 == 1 {
+                first.channel
+            } else {
+                first.channel.checked_neg().ok_or_else(bad)?
+            },
+            cost: first.size,
         })
     }
     async fn append(&mut self, body: &mut Vec<u8>, size: usize) -> Result<()> {
@@ -309,9 +394,11 @@ impl Client {
             .map_err(closed)?;
         Ok(())
     }
-    async fn header(&mut self) -> Result<Header> {
+    async fn header(&mut self, byte: u8) -> Result<Header> {
         let mut bytes = [0; 32];
-        self.socket.read_exact(&mut bytes).await.map_err(closed)?;
+        let (head, rest) = bytes.split_first_mut().ok_or_else(bad)?;
+        *head = byte;
+        self.socket.read_exact(rest).await.map_err(closed)?;
         let mut b = bytes.as_slice();
         if word(&mut b)? != 0x1f3d_5b79 || word(&mut b)? != 32 {
             return Err(bad());
@@ -331,6 +418,17 @@ impl Client {
             channel: i32::from_le_bytes(array(&mut b)?),
             ack: word(&mut b)? == 1,
         })
+    }
+}
+impl Event {
+    fn check(self) -> Result<Self> {
+        if self.rejected {
+            return Err(DeviceError::new(
+                ErrorCode::Rejected,
+                "The device refused the DTX request.",
+            ));
+        }
+        Ok(self)
     }
 }
 struct Header {
@@ -583,15 +681,49 @@ mod tests {
         let (a, b) = duplex(4096);
         (Client::new(Box::new(a), Duration::from_secs(2)), b)
     }
-    fn header(index: u16, count: u16, size: u32, id: u32) -> Vec<u8> {
+    fn header(index: u16, count: u16, size: u32, id: u32, channel: i32) -> Vec<u8> {
         let mut bytes = vec![0x79, 0x5b, 0x3d, 0x1f, 32, 0, 0, 0];
         bytes.extend(index.to_le_bytes());
         bytes.extend(count.to_le_bytes());
         bytes.extend(size.to_le_bytes());
         bytes.extend(id.to_le_bytes());
         bytes.extend(1u32.to_le_bytes());
-        bytes.extend([0; 8]);
+        bytes.extend(channel.to_le_bytes());
+        bytes.extend([0; 4]);
         bytes
+    }
+
+    #[tokio::test]
+    async fn interleaved_notifications_survive_a_call() {
+        let (mut c, mut peer) = pair();
+        for channel in [-1, 2] {
+            let mut h = header(0, 2, 17, 9, channel);
+            h[20] = 0;
+            h[28] = 1;
+            peer.write_all(&h).await.unwrap();
+        }
+        for channel in [2, -1] {
+            let mut h = header(1, 2, 17, 9, channel);
+            h[20] = 0;
+            peer.write_all(&h).await.unwrap();
+            peer.write_all(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 42])
+                .await
+                .unwrap();
+        }
+        peer.write_all(&header(0, 1, 16, 1, 0)).await.unwrap();
+        peer.write_all(&[0; 16]).await.unwrap();
+        c.call("query", vec![]).await.unwrap();
+        Message::from_reader(&mut peer).await.unwrap();
+        for channel in [2i32, -1] {
+            let mut ack = [0; 48];
+            peer.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack[20], 1);
+            assert_eq!(ack[24..28], channel.to_le_bytes());
+        }
+        for channel in [1, -2] {
+            c.select(channel);
+            assert_eq!(c.notification().await.unwrap().name, Value::Data(vec![42]));
+        }
     }
     #[tokio::test]
     async fn channel_request_and_fragmented_object() {
@@ -608,7 +740,7 @@ mod tests {
                 request.values[1],
                 arg("com.apple.instruments.server.services.deviceinfo")
             );
-            peer.write_all(&header(0, 1, 16, 1)).await.unwrap();
+            peer.write_all(&header(0, 1, 16, 1, 0)).await.unwrap();
             peer.write_all(&[0; 16]).await.unwrap();
             let message = Message::from_reader(&mut peer).await.unwrap();
             assert_eq!(
@@ -621,12 +753,12 @@ mod tests {
             body.extend(u32::try_from(archive.len()).unwrap().to_le_bytes());
             body.extend([0; 4]);
             body.extend(archive);
-            peer.write_all(&header(0, 3, u32::try_from(body.len()).unwrap(), 2))
+            peer.write_all(&header(0, 3, u32::try_from(body.len()).unwrap(), 2, 1))
                 .await
                 .unwrap();
-            peer.write_all(&header(1, 3, 11, 2)).await.unwrap();
+            peer.write_all(&header(1, 3, 11, 2, 1)).await.unwrap();
             peer.write_all(&body[..11]).await.unwrap();
-            peer.write_all(&header(2, 3, u32::try_from(body.len() - 11).unwrap(), 2))
+            peer.write_all(&header(2, 3, u32::try_from(body.len() - 11).unwrap(), 2, 1))
                 .await
                 .unwrap();
             peer.write_all(&body[11..]).await.unwrap();
@@ -650,7 +782,7 @@ mod tests {
             (u32::MAX, 0, ErrorCode::Protocol),
         ] {
             let (mut c, mut peer) = pair();
-            peer.write_all(&header(0, 1, size, 1)).await.unwrap();
+            peer.write_all(&header(0, 1, size, 1, 0)).await.unwrap();
             let mut body = [0; 16];
             body[0] = kind;
             peer.write_all(&body).await.unwrap();

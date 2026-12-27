@@ -546,7 +546,7 @@ impl Monitor {
             return Ok((public_data(&result), vec![]));
         }
         for _ in 0..32 {
-            let event = self.client.next().await?;
+            let event = self.client.notification().await?;
             if event.args.is_empty() && event.name.as_array().is_some_and(Vec::is_empty) {
                 continue;
             }
