@@ -232,6 +232,33 @@ fn native_layers_read_only_selected_files_and_clean_up() {
     }
 }
 #[test]
+fn a_linked_staging_folder_works() {
+    let dir = TempDir::new().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let mut manifest = b"<plist version=\"1.0\"><dict><key>BuildIdentities</key><array><dict/></array></dict></plist>".to_vec();
+    manifest.resize(4608, b'\n');
+    let mut disk = volume();
+    disk[10 * 512..18 * 512].copy_from_slice(&manifest[..4096]);
+    disk[19 * 512..20 * 512].copy_from_slice(&manifest[4096..]);
+    let path = dir.path().join("blob");
+    fs::write(&path, dmg(&disk, false)).unwrap();
+    let options = super::Options {
+        staging: Some(link),
+        image: Some(path),
+        ..super::Options::default()
+    };
+    let active = Arc::new(());
+    let version = crate::version::OsVersion::new(27, 2);
+    let bundle = super::files::Bundle::find(&options, version, Arc::downgrade(&active)).unwrap();
+    assert!(bundle.manifest().is_ok());
+    drop(bundle);
+    assert_eq!(real.read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn checksums_sizes_and_cancellation_fail_closed() {
     let dir = TempDir::new().unwrap();
     let active = Arc::new(());

@@ -109,11 +109,12 @@ mod tests {
     #[test]
     fn newest_present_xip_and_legacy_bundle_are_independent() {
         let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
         let env = EnvSnapshot {
-            xtoolbox_data_dir: Some(temp.path().into()),
+            xtoolbox_data_dir: Some(base.clone()),
             ..EnvSnapshot::default()
         };
-        let root = temp.path().join("apple");
+        let root = base.join("apple");
         let blobs = root.join("blobs/sha256");
         fs::create_dir_all(&blobs).unwrap();
         let index = root.join("index.json");
@@ -147,7 +148,7 @@ mod tests {
         fs::remove_file(&latest).unwrap();
         std::os::unix::fs::symlink(blobs.join("a".repeat(64)), latest).unwrap();
         assert_eq!(paths(&env, false), [blobs.join("a".repeat(64))]);
-        let app = temp.path().join("sdks/darwin.artifactbundle/Xcode.app");
+        let app = base.join("sdks/darwin.artifactbundle/Xcode.app");
         fs::create_dir_all(&app).unwrap();
         assert_eq!(paths(&env, true), [app]);
     }

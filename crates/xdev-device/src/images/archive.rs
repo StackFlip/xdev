@@ -191,6 +191,8 @@ impl Archive {
         active: Weak<()>,
     ) -> Result<Self> {
         let token = RandomState::new().hash_one(path);
+        // Extracted files are compared with this folder after resolving links, such as /tmp on macOS.
+        let staging = staging.canonicalize().map_err(|e| problem(&e))?;
         let dir = staging.join(format!(".ddi-{token:016x}"));
         fs::DirBuilder::new()
             .mode(0o700)

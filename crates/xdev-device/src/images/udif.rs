@@ -68,7 +68,7 @@ pub(super) fn unpack(file: &File, out: &mut File, guard: &Guard) -> io::Result<(
     let mut disk = Disk::default();
     for run in table.get(204..).ok_or_else(bad)?.as_chunks::<40>().0 {
         guard.check()?;
-        disk.append(file, out, run, sectors, size)?;
+        disk.append(file, out, run, sectors, size, guard)?;
     }
     check(disk.ended && disk.sector == sectors && disk.offset == size)?;
     checksum(k, 80, &disk.packed)?;
@@ -94,6 +94,7 @@ impl Disk {
         run: &[u8],
         sectors: u64,
         size: u64,
+        guard: &Guard,
     ) -> io::Result<()> {
         let kind = word(run, 0)?;
         let count = long(run, 16)?;
@@ -113,7 +114,7 @@ impl Disk {
         let len = count * 512;
         if matches!(kind, 0 | 2) {
             check(packed == 0)?;
-            return self.zeros(out, len, kind == 0);
+            return self.zeros(out, len, kind == 0, guard);
         }
         check(len <= RUN)?;
         let data = match kind {
@@ -137,10 +138,11 @@ impl Disk {
 
     /// Empty areas take no space in the image, so one run can cover most of the volume.
     /// Ignored runs contribute nothing to the partition checksum.
-    fn zeros(&mut self, out: &mut File, len: u64, counted: bool) -> io::Result<()> {
+    fn zeros(&mut self, out: &mut File, len: u64, counted: bool, guard: &Guard) -> io::Result<()> {
         let zeros = vec![0; usize::try_from(len.min(MIB)).map_err(|_| bad())?];
         let mut left = len;
         while left > 0 {
+            guard.check()?;
             let n = usize::try_from(left.min(MIB)).map_err(|_| bad())?;
             let part = zeros.get(..n).ok_or_else(bad)?;
             if counted {
@@ -160,6 +162,9 @@ mod tests {
     #[test]
     fn one_empty_run_can_exceed_the_limit_for_packed_runs() {
         let sectors = RUN / 512 + 3;
+        let active = std::sync::Arc::new(());
+        let guard = Guard::new(std::sync::Arc::downgrade(&active), None);
+        let cancelled = Guard::new(std::sync::Weak::new(), None);
         for kind in [0_u32, 2] {
             let mut run = [0; 40];
             run[..4].copy_from_slice(&kind.to_be_bytes());
@@ -167,12 +172,20 @@ mod tests {
             let file = tempfile::tempfile().unwrap();
             let mut out = tempfile::tempfile().unwrap();
             let mut disk = Disk::default();
-            disk.append(&file, &mut out, &run, sectors, 0).unwrap();
+            disk.append(&file, &mut out, &run, sectors, 0, &guard)
+                .unwrap();
             assert_eq!(out.metadata().unwrap().len(), sectors * 512);
             assert_eq!(disk.unpacked.sum() != 0, kind == 0);
+            let mut out = tempfile::tempfile().unwrap();
             assert!(
                 Disk::default()
-                    .append(&file, &mut out, &run, sectors - 1, 0)
+                    .append(&file, &mut out, &run, sectors, 0, &cancelled)
+                    .is_err()
+            );
+            assert_eq!(out.metadata().unwrap().len(), 0);
+            assert!(
+                Disk::default()
+                    .append(&file, &mut out, &run, sectors - 1, 0, &guard)
                     .is_err()
             );
         }
