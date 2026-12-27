@@ -169,7 +169,7 @@ xdev-device --udid UDID --pairing-dir ~/.xdev-pairing --usb-network '[fe80::1%3]
 
 The first directory is untrusted. The client checks the UDID, opens
 `com.apple.internal.dt.coredevice.untrusted.tunnelservice` over RemoteXPC,
-and verifies the stored device key before requesting a TCP listener. Pairing
+and verifies the stored device key before requesting a listener. Pairing
 requires explicit consent. The TCP stack operates in the process. Bringing
 up the USB interface or configuring host routes can still require an
 administrator. This path needs testing on hardware.
@@ -177,30 +177,84 @@ administrator. This path needs testing on hardware.
 | Version | Transport evidence |
 |---|---|
 | Before 17 | Use lockdown. Developer tunnels require iOS 17 or later. |
-| 17.0–17.3 | No CoreDeviceProxy. Try remote pairing over Bonjour or the configured USB interface. An authenticated TCP listener must be available. |
+| 17.0–17.3 | No CoreDeviceProxy. Try remote pairing over Bonjour or the configured USB interface. Use explicit QUIC if the device only offers it. |
 | 17.4–18.1 | CoreDeviceProxy is the default over USB. Remote pairing can request TCP. QUIC is an alternative on some releases. |
 | 18.2 and later | CoreDeviceProxy over USB or remote TCP. The protocol reference reports that Apple removed QUIC. |
 
-The [11.84.0 userspace transport selection](https://github.com/doronz88/pymobiledevice3/blob/v11.84.0/pymobiledevice3/remote/userspace_tunnel.py)
-tries remote pairing before 17.4. Its [tunnel protocol](https://github.com/doronz88/pymobiledevice3/blob/v11.84.0/pymobiledevice3/remote/tunnel_service.py)
-describes both transports. [go-ios](https://github.com/danielpaulus/go-ios/blob/main/ios/tunnel/tunnel.go)
-uses QUIC for the older USB network route. These sources do not establish
-a release-by-release TCP listener cutoff. The CLI requires iOS 17 or later
-and a valid TCP listener response. No fallback to a weaker cipher or QUIC
-is attempted.
+The [11.84.0 userspace selection](https://github.com/doronz88/pymobiledevice3/blob/v11.84.0/pymobiledevice3/remote/userspace_tunnel.py)
+tries remote pairing before 17.4. The exact TCP cutoff is unknown.
 
-QUIC would help users on 17.0–17.3 with only a QUIC listener, and users
-on 17.4–18.1 who need wireless access and lack a TCP listener. It would
-require a new dependency such as `quinn`, authenticated certificate setup,
-listener negotiation, a control stream, an IPv6 datagram adapter with MTU
-handling, cancellation and interop tests. Estimate one to two engineer-weeks
-plus device qualification. It would not help on 18.2 or newer.
+### Choosing a listener
+
+TCP is the default on both routes. Neither reference below identifies a
+specific reply that means only TCP is unavailable. A timeout, a pairing
+failure or a malformed reply cannot establish that. There is no automatic
+retry over QUIC. If the device only offers QUIC, select it explicitly.
+
+```sh
+xdev device --udid UDID --pairing-dir ~/.xdev-pairing --wireless --quic=17.4 tunnel services
+xdev device --udid UDID --pairing-dir ~/.xdev-pairing --usb-network '[fe80::1%3]:58783' --quic tunnel services
+```
+
+Use the actual iOS version for Wi-Fi. The remote pairing greeting has no
+reliable version field in these references. USB uses the initial directory.
+Only versions from 17.0 up to but excluding 18.2 pass the check. A wrong
+version supplied by the user or an untrusted USB directory could cause an
+attempt on a newer device. The client checks the version and UDID again
+inside the tunnel before returning a session.
+
+### QUIC authentication
+
+After checking the stored pairing identity, the client generates a fresh
+RSA-2048 key and self-signed certificate in memory. The encrypted listener
+request carries the public key as base64 DER SubjectPublicKeyInfo. The
+encrypted reply must contain a port and `devicePublicKey` in the same format.
+The client pins that key for this connection only. It checks the leaf
+certificate's public key and verifies the TLS 1.3 handshake signature with
+ring. A replacement certificate with the same key still needs proof of
+possession. Host names, public roots and certificate dates do not decide trust.
+
+A local attacker can spoof discovery, relay or drop traffic, observe packet
+sizes and timing, or interrupt the connection. Without the pairing or
+listener keys they cannot substitute a listener, read the tunnel or inject
+authenticated traffic. A compromised device can still send bad service data.
+The private key and its PKCS#8 encoding use zeroizing types. The TLS backend
+owns its internal signing key and does not promise to erase every copy.
+
+### Wire references and limits
+
+- [pymobiledevice3 v11.84.0](https://github.com/doronz88/pymobiledevice3/blob/v11.84.0/pymobiledevice3/remote/tunnel_service.py)
+  shows the RSA key, ALPN `RemotePairingTunnelProtocol`, 1024-byte padding
+  datagram, 1420-byte MTU request and 14000-byte DATAGRAM frame setting.
+  It uses a 30-second idle timeout and pings at half that interval. It
+  reports QUIC removal in 18.2 and disables server certificate validation.
+- [go-ios listener](https://github.com/danielpaulus/go-ios/blob/main/ios/tunnel/untrusted.go)
+  reads `devicePublicKey` from the encrypted reply as DER SubjectPublicKeyInfo.
+  [Its transport](https://github.com/danielpaulus/go-ios/blob/main/ios/tunnel/tunnel.go)
+  uses a self-signed client certificate, the same ALPN, one-second keep-alives
+  and a 1280-byte MTU request. It skips server verification. Both sources
+  carry one raw IPv6 packet per datagram.
+- [RFC 9000](https://www.rfc-editor.org/rfc/rfc9000#section-10.1) describes
+  idle timeout negotiation and [path MTU](https://www.rfc-editor.org/rfc/rfc9000#section-14).
+  [RFC 9001](https://www.rfc-editor.org/rfc/rfc9001#section-8.1) covers TLS
+  and ALPN. [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221#section-5)
+  limits DATAGRAM frames by peer and path. They cannot be fragmented.
+
+xdev uses 30 seconds idle and 15 seconds between keep-alives. It starts
+with a 1400-byte UDP payload limit and checks Quinn's current datagram
+limit before sending. It requires room for 1280 bytes. After padding,
+one bidirectional stream carries `CDTunnel`, a two-byte big-endian length
+and JSON. The client sends `clientHandshakeRequest` with MTU 1280.
+The reply must fit 16384 bytes and supply distinct IPv6 addresses, MTU
+1280 and a nonzero RSD port. Each datagram queue and each direction of
+the adapter pipe has a 14000-byte budget. A bad IPv6 length ends the
+tunnel. The session and any open services share the same driver lifetime.
 
 ## Verification
 
 Offline tests exercise PIN setup, signed peer verification, an encrypted
 listener request, TLS, CDTunnel, IPv6/TCP, a RemoteXPC directory and one
-echo service. Separate tests cover refusal, malformed input, private files,
+echo service over TCP and QUIC. Separate tests cover refusal, malformed input, private files,
 loopback forwarding, half-close and rejection of cross-origin HTTP requests.
 The simulated device uses ring for X25519, HKDF-SHA512, ChaCha20-Poly1305
 and Ed25519 verification during pair verification and listener setup. Setup

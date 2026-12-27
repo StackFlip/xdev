@@ -240,6 +240,7 @@ pub async fn heartbeat(mut client: idevice::heartbeat::HeartbeatClient) -> Resul
     }
 }
 
+pub(crate) mod quic;
 pub(crate) mod tls;
 mod wireless;
 pub(crate) use wireless::wireless;

@@ -131,6 +131,7 @@ redundant_feature_names = "warn"
 [workspace.dependencies]
 aes = "=0.8.4"
 der = { version = "=0.7.10", features = ["derive", "oid", "alloc"] }
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 ring = "=0.17.14"
 rsa = { version = "=0.9.10", features = ["sha2"] }
 x509-cert = { version = "=0.2.5", default-features = false, features = ["builder"] }

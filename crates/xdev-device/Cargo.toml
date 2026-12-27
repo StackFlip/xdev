@@ -18,6 +18,7 @@ getrandom = { workspace = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }
 idevice-srp = { workspace = true }
+quinn = { workspace = true }
 ring = { workspace = true }
 rsa = { workspace = true }
 subtle = { workspace = true }

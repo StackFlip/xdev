@@ -30,15 +30,12 @@ implementation to maintain.
 | Ship the device commands inside `xdev`? | Yes (owner, 2026-12-27). |
 | Names of the crates | Keep `xdev-device` and `xdev-device-cli` (owner, 2026-12-27). |
 | Add `nusb` for raw USB? | No (owner, 2026-12-27). `xdev` cannot bring a device back out of recovery. |
-| Add `quinn` for QUIC? | Yes (owner, 2026-12-27). In progress. |
+| Add `quinn` for QUIC? | Yes (owner, 2026-12-27). Implemented for paired network tunnels. |
 
-### `quinn`: wireless on some older versions
+### `quinn` on iOS 17.0 through 18.1
 
-The wireless connection can use TCP, which works here, or QUIC, a newer transport protocol. Some
-devices on iOS 17.0 to 18.1 may offer only QUIC. Apple dropped it in 18.2, according to the protocol
-notes in the [pairing guide](pairing-and-tunnels.md).
-
-- **Gain:** wireless on those versions.
-- **Cost:** one more dependency, and a device on such a version for testing.
-- **Not affected:** those devices can use the cable from iOS 17.4. Newer ones, such as an iPad on
-  27.2.1, do not need QUIC.
+TCP remains the default. Use [explicit QUIC](pairing-and-tunnels.md#choosing-a-listener)
+if only QUIC is available. The client checks the device key from the encrypted
+listener reply. Test this on older hardware over Wi-Fi and USB networking.
+Record how a device refuses TCP before considering automatic selection.
+The reference reports that Apple removed QUIC in 18.2.

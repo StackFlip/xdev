@@ -9,6 +9,7 @@ replaced by `std` without undue risk or complexity.
 | Crate | Version | Scope | Why it is needed |
 | :--- | :--- | :--- | :--- |
 | `der` | `=0.7.10` | `xdev-device` | Encode attached CMS supervision signatures. |
+| `quinn` | `=0.11.12` | `xdev-device` (no default features, `runtime-tokio`, `rustls-ring`) | QUIC streams and datagrams for paired developer tunnels on iOS 17.0–18.1. Uses the existing ring TLS backend. |
 | `ring` | `=0.17.14` | `xdev-device` | Derive backup keys with PBKDF2. |
 | `rsa` | `=0.9.10` | `xdev-device` | Generate and sign with a dedicated supervision key. The crate has an open timing advisory (RUSTSEC-2023-0071). Signing here is blinded, local and started by the owner, and private keys never decrypt data from others. |
 | `x509-cert` | `=0.2.5` | `xdev-device` | Issue and parse supervision certificates. |

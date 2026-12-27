@@ -214,9 +214,9 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | remote.browse | `remote browse` | rsd | R · R | P rsd+tunneld+remote_pairing | T | partial (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
 | remote.rsd-info | `remote rsd-info` | rsd | R · R | P rsd+tunneld+remote_pairing | T | offline tested (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
 | remote.auxiliary-metadata | `remote auxiliary-metadata` | rsd | R · R | P rsd+tunneld+remote_pairing | T | partial (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
-| remote.start-tunnel | `remote start-tunnel` | rsd | R · R | P rsd+tunneld+remote_pairing | T | offline tested (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
+| remote.start-tunnel | `remote start-tunnel` | rsd | R · R | P rsd+tunneld+remote_pairing | T | offline tested (tunnel) | offline / no | TCP by default. Explicit QUIC on 17.0–18.1. Check the device key and listener response on hardware. |
 | svc.base | lockdown_service and remote/remote_service | ld+rsd | ? · P | P lockdown+rsd | L | offline tested (tunnel) | offline / no | Check lazy start, cancellation and session closure. |
-| flow.tunnel | remote browse → start-tunnel or tunneld → rsd-info | proxy+rsd+rp | R · R | P core_device_proxy+remote_pairing | T | partial (tunnel) | offline / no | Test 17.0–17.3 separately from 17.4+ USB. Check wireless and userspace cleanup. |
+| flow.tunnel | remote browse → start-tunnel or tunneld → rsd-info | proxy+rsd+rp | R · R | P core_device_proxy+remote_pairing | T | partial (tunnel) | offline / no | Loopback TCP and QUIC reach RSD and echo. Check Wi-Fi and USB networking on 17.0–17.3 and 17.4–18.1. |
 
 ## xdev-device manage
 
