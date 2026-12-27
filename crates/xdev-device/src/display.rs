@@ -48,6 +48,38 @@ mod input {
         );
         Ok((normalize(p.0, width)?, normalize(p.1, height)?))
     }
+    fn native((x, y): (u16, u16), rotation: &str) -> Result<(u16, u16)> {
+        match rotation {
+            "rot0" => Ok((x, y)),
+            "rot90" => Ok((y, !x)),
+            "rot180" => Ok((!x, !y)),
+            "rot270" => Ok((!y, x)),
+            _ => Err(DeviceError::protocol(
+                "Cannot determine the primary display rotation.",
+            )),
+        }
+    }
+    async fn rotation(session: &mut Session) -> Result<String> {
+        let info = Box::pin(super::configure(session, super::Setting::Info)).await?;
+        let displays = info
+            .as_dictionary()
+            .and_then(|v| v.get("displays"))
+            .and_then(plist::Value::as_array)
+            .ok_or_else(invalid)?;
+        let primary = displays
+            .iter()
+            .filter_map(plist::Value::as_dictionary)
+            .find(|d| {
+                displays.len() == 1
+                    || d.get("primary").and_then(plist::Value::as_boolean) == Some(true)
+            })
+            .ok_or_else(invalid)?;
+        Ok(primary
+            .get("currentOrientation")
+            .and_then(plist::Value::as_string)
+            .unwrap_or("rot0")
+            .to_owned())
+    }
     fn lerp(a: u16, b: u16, i: u32) -> Result<u16> {
         let total = u32::from(a)
             .saturating_mul(20u32.saturating_sub(i))
@@ -119,7 +151,9 @@ mod input {
         cancel: impl Future<Output = ()>,
     ) -> Result<()> {
         let image = Box::pin(screenshot(session)).await?;
-        let (a, b) = (point(a, &image)?, point(b, &image)?);
+        let rotation = rotation(session).await?;
+        let a = native(point(a, &image)?, &rotation)?;
+        let b = native(point(b, &image)?, &rotation)?;
         let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
             .await
             .map_err(unavailable)?;
@@ -284,6 +318,13 @@ mod input {
             .await;
             assert_eq!(result.is_err(), fail);
             assert_eq!(reports, [(0xc2, 1, 2), (2, 1, 2)]);
+        }
+        #[test]
+        fn landscape_uses_native_panel_axes() {
+            assert_eq!(native((123, 456), "rot270").unwrap(), (65079, 123));
+            assert_eq!(native((123, 456), "rot90").unwrap(), (456, 65412));
+            assert_eq!(native((0, 65535), "rot180").unwrap(), (65535, 0));
+            assert!(native((1, 2), "unknown").is_err());
         }
         #[test]
         fn exact_contact_and_release() {
