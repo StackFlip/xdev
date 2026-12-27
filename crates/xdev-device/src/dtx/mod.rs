@@ -447,7 +447,7 @@ impl Peer {
                 let mut p = self.partial.remove(&k).ok_or_else(bad)?;
                 if h.index != p.next
                     || h.fragments != p.first.fragments
-                    || h.ack != p.first.ack
+                    || (h.ack && !p.first.ack)
                     || p.body.len().saturating_add(h.size) > p.first.size
                 {
                     return Err(bad());
