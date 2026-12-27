@@ -14,6 +14,7 @@ mod input {
     pub enum Input {
         Tap(u16, u16),
         Swipe((u16, u16), (u16, u16)),
+        Pinch((u16, u16), u16, u16),
         Button(u16, u16),
         Key(u8),
         Type(String),
@@ -131,6 +132,7 @@ mod input {
         match input {
             Input::Tap(x, y) => gesture(session, (x, y), (x, y), cancel).await,
             Input::Swipe(a, b) => gesture(session, a, b, cancel).await,
+            Input::Pinch(center, from, to) => pinch(session, center, from, to, cancel).await,
             Input::Key(code) => press(session, None, code.into(), cancel).await,
             Input::Button(page, code) => press(session, Some(page), code, cancel).await,
             Input::Type(text) => {
@@ -143,6 +145,59 @@ mod input {
                 keyboard(session, &sequence, cancel).await
             }
         }
+    }
+    type Point = (u16, u16);
+    fn ends((x, y): Point, radius: u16) -> Result<[Point; 2]> {
+        if radius == 0 {
+            return Err(DeviceError::invalid("Use a positive pinch radius."));
+        }
+        Ok([
+            (x.checked_sub(radius).ok_or_else(invalid)?, y),
+            (x.checked_add(radius).ok_or_else(invalid)?, y),
+        ])
+    }
+    fn fingers(
+        a: [Point; 2],
+        b: [Point; 2],
+        i: u32,
+        touching: bool,
+    ) -> Result<[idevice::core_device::TouchscreenContact; 2]> {
+        let finger = |identity, start: Point, end: Point| -> Result<_> {
+            Ok(idevice::core_device::TouchscreenContact {
+                identity,
+                touching,
+                x: lerp(start.0, end.0, i)?,
+                y: lerp(start.1, end.1, i)?,
+            })
+        };
+        let [left, right] = a;
+        let [last_left, last_right] = b;
+        Ok([finger(0, left, last_left)?, finger(1, right, last_right)?])
+    }
+    async fn pinch(
+        session: &mut Session,
+        center: Point,
+        from: u16,
+        to: u16,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let image = Box::pin(screenshot(session)).await?;
+        let rotation = rotation(session).await?;
+        let project = |p| native(point(p, &image)?, &rotation);
+        let pair = |r| -> Result<_> {
+            let [a, b] = ends(center, r)?;
+            Ok([project(a)?, project(b)?])
+        };
+        let (start, end) = (pair(from)?, pair(to)?);
+        let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
+            .await
+            .map_err(unavailable)?;
+        let timeout = session.timeout();
+        contact_sequence(20, cancel, async |state, i| {
+            let contacts = fingers(start, end, i, state == TOUCHSCREEN_STATE_CONTACT)?;
+            Box::pin(within(timeout, c.send_multitouch(&contacts, None))).await
+        })
+        .await
     }
     async fn gesture(
         session: &mut Session,
@@ -169,23 +224,32 @@ mod input {
         cancel: impl Future<Output = ()>,
         mut send: impl AsyncFnMut(u8, u16, u16) -> Result<()>,
     ) -> Result<()> {
-        let mut pos = a;
+        contact_sequence(if a == b { 0 } else { 20 }, cancel, async |state, i| {
+            send(state, lerp(a.0, b.0, i)?, lerp(a.1, b.1, i)?).await
+        })
+        .await
+    }
+    async fn contact_sequence(
+        steps: u32,
+        cancel: impl Future<Output = ()>,
+        mut send: impl AsyncFnMut(u8, u32) -> Result<()>,
+    ) -> Result<()> {
+        let mut last = 0;
         tokio::pin!(cancel);
+        let delay = Duration::from_millis(if steps == 0 { 50 } else { 15 });
         let result = async {
-            let steps = if a == b { 0 } else { 20 };
-            let delay = Duration::from_millis(if a == b { 50 } else { 15 });
             for i in 0..=steps {
-                pos = (lerp(a.0, b.0, i)?, lerp(a.1, b.1, i)?);
-                send(TOUCHSCREEN_STATE_CONTACT, pos.0, pos.1).await?;
+                last = i;
+                send(TOUCHSCREEN_STATE_CONTACT, i).await?;
                 tokio::select! {
-                    () = &mut cancel => break,
-                    () = tokio::time::sleep(delay) => {}
+                    ()=&mut cancel=>break,
+                    ()=tokio::time::sleep(delay)=>{}
                 }
             }
             Ok(())
         }
         .await;
-        let lift = send(TOUCHSCREEN_STATE_RELEASE, pos.0, pos.1).await;
+        let lift = send(TOUCHSCREEN_STATE_RELEASE, last).await;
         lift.and(result)
     }
     type Key = (u16, bool);
@@ -318,6 +382,21 @@ mod input {
             .await;
             assert_eq!(result.is_err(), fail);
             assert_eq!(reports, [(0xc2, 1, 2), (2, 1, 2)]);
+        }
+        #[test]
+        fn pinch_preserves_both_identities_through_release() {
+            let a = ends((200, 50), 100).unwrap();
+            let b = ends((200, 50), 40).unwrap();
+            for (touching, first, second) in [(true, 192, 193), (false, 0, 1)] {
+                let contacts = fingers(a, b, 10, touching).unwrap();
+                let raw =
+                    idevice::core_device::build_multitouch_report(&contacts, Some(0)).unwrap();
+                assert_eq!(
+                    raw[..13],
+                    [9, 2, 5, first, 130, 0, 50, 0, second, 14, 1, 50, 0]
+                );
+            }
+            assert!(ends((1, 1), 2).is_err());
         }
         #[test]
         fn landscape_uses_native_panel_axes() {

@@ -102,6 +102,13 @@ enum Action {
         end_x: u16,
         end_y: u16,
     },
+    /// Pinch horizontally around X Y, using start and end radii in pixels.
+    Pinch {
+        x: u16,
+        y: u16,
+        from: u16,
+        to: u16,
+    },
     /// Type US keyboard characters.
     Type {
         text: String,
@@ -206,6 +213,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         }
         Action::Tap { x, y } => Input::Tap(x, y),
         Action::Swipe { x, y, end_x, end_y } => Input::Swipe((x, y), (end_x, end_y)),
+        Action::Pinch { x, y, from, to } => Input::Pinch((x, y), from, to),
         Action::Type { text } => Input::Type(text),
         Action::Button { button } => Input::Button(
             12,
@@ -426,6 +434,7 @@ mod tests {
             "reduce-transparency false",
             "show-borders true",
             "tap 3 4",
+            "pinch 300 450 150 50",
             "swipe 1 2 3 4",
             "type abc",
             "key 4",
