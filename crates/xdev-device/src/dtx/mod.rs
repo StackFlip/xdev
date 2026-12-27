@@ -243,7 +243,8 @@ impl Client {
     /// Unlike a request, a subscription has no deadline until a frame starts.
     pub(crate) async fn notification(&mut self) -> Result<Event> {
         let channel = self.channel;
-        self.matching(|e| e.channel == channel && !e.reply).await
+        self.matching(|e| (e.channel == channel || e.channel == 0) && !e.reply)
+            .await
     }
     async fn matching(&mut self, matches: impl Fn(&Event) -> bool) -> Result<Event> {
         if let Some(i) = self.pending.iter().position(&matches) {
@@ -745,6 +746,23 @@ mod tests {
         bytes
     }
 
+    #[tokio::test]
+    async fn global_application_push_reaches_selected_monitor() {
+        let (mut c, mut peer) = pair();
+        c.select(1);
+        let push = Message::new(
+            MessageHeader::new(0, 1, 4, 0, 0, false),
+            PayloadHeader::method_invocation(),
+            None,
+            Some("applicationStateNotification:".into()),
+        );
+        peer.write_all(&push.serialize()).await.unwrap();
+        drop(peer);
+        assert_eq!(
+            c.notification().await.unwrap().name.as_string(),
+            Some("applicationStateNotification:")
+        );
+    }
     #[tokio::test]
     async fn interleaved_notifications_survive_a_call() {
         let (mut c, mut peer) = pair();
