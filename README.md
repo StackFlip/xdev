@@ -71,8 +71,11 @@ the launch request. Check the destination screen in the app to confirm routing.
 
 An ordinary launch can work even when the CoreDevice app service needed for links is missing.
 Unlock the device and run `xdev device-ready`. This checks for the service and can mount a
-local Developer Disk Image. Use `--image /path/to/iOS_DDI/Restore` to select files from your
-own Xcode. On iOS 17 or later, add `--personalize` only if you agree to send device identifiers
+local Developer Disk Image. Start with `xdev-device image status` for a read-only check.
+Through iOS 16, use `xdev device-ready --image /path/to/DeviceSupport` with the matching
+legacy image and signature. On Linux with iOS 17 or newer, pass `--image /path/to/Xcode.xip`,
+an Xcode.app directory, iOS_DDI.dmg or the extracted Restore directory. Archives require
+a current 7-Zip (`7zz` or `7z` on PATH). Add `--personalize` only if you agree to send device identifiers
 (ECID, chip and board) and a nonce to Apple for signing. Builds and launches never mount
 images automatically. See [developer images](docs/device/developer-images.md) for details.
 
