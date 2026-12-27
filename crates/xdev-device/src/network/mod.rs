@@ -79,7 +79,34 @@ mod capture {
         body.extend([0; 4]);
         block(6, &body)
     }
-    fn packet(data: &[u8], filter: &Filter) -> Result<Option<Vec<u8>>> {
+    /// Classic pcap uses a single Ethernet link type and microsecond timestamps.
+    #[must_use]
+    pub fn pcap_header() -> Vec<u8> {
+        [0xa1b2_c3d4_u32, 0x0004_0002, 0, 0, 262_144, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect()
+    }
+    fn classic(raw: bool, sec: u32, micros: u32, frame: &[u8]) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if raw {
+            bytes.extend([0; 12]);
+            bytes.extend(if frame.first().is_some_and(|b| b >> 4 == 6) {
+                [0x86, 0xdd]
+            } else {
+                [8, 0]
+            });
+        }
+        bytes.extend_from_slice(frame);
+        let size = u32::try_from(bytes.len()).map_err(|_| invalid())?;
+        let mut out: Vec<_> = [sec, micros, size.min(262_144), size]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        out.extend(bytes.into_iter().take(262_144));
+        Ok(out)
+    }
+    fn packet(data: &[u8], filter: &Filter, pcap: bool) -> Result<Option<Vec<u8>>> {
         let offset = word(data, 0)? as usize;
         if offset < 95 {
             return Err(invalid());
@@ -114,7 +141,7 @@ mod capture {
             return Ok(None);
         }
         let pre = word(data, 17)?;
-        let raw = pre == 0 || interface.starts_with("pdp_ip") || pre == 4;
+        let raw = matches!(pre, 0 | 4);
         if raw && pre != 0 {
             frame = frame.get(4..).ok_or_else(invalid)?;
         }
@@ -128,20 +155,43 @@ mod capture {
         if micros >= 1_000_000 {
             return Err(invalid());
         }
-        let time = u64::from(word(data, 87)?) * 1_000_000 + u64::from(micros);
+        let seconds = word(data, 87)?;
+        if pcap {
+            return classic(raw, seconds, micros, frame).map(Some);
+        }
+        let time = u64::from(seconds) * 1_000_000 + u64::from(micros);
         let comment = format!("{full} {process} pid={pid} effective={effective} epid={epid}");
         enhanced(raw, time, frame, &comment).map(Some)
     }
     /// Read a pcapd data plist and encode one matching packet.
     /// # Errors
-    /// Rejects unsupported link headers and truncated frames.
+    /// Fails if the relay disconnects or framing is lost.
     pub async fn capture(device: &mut Idevice, filter: &Filter) -> Result<Option<Vec<u8>>> {
-        let data = wire::receive(device).await?;
-        packet(data.as_data().ok_or_else(invalid)?, filter)
+        capture_format(device, filter, false).await
+    }
+    /// Skip malformed packets only when the outer frame was consumed.
+    /// # Errors
+    /// Fails on a lost connection or an excessive frame length.
+    pub async fn capture_format(
+        device: &mut Idevice,
+        filter: &Filter,
+        pcap: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let size = u32::from_be_bytes(wire::bytes(device).await?) as usize;
+        if size == 0 {
+            return Ok(None);
+        }
+        let bytes = wire::body(device, size).await?;
+        let Ok(data) = wire::decode(&bytes) else {
+            return Ok(None);
+        };
+        Ok(data
+            .as_data()
+            .and_then(|d| packet(d, filter, pcap).ok().flatten()))
     }
     /// Strip the transport length and validate one `PacketLogger` record.
     /// # Errors
-    /// Rejects invalid lengths or timestamps.
+    /// Fails if the relay disconnects mid-record.
     pub async fn bluetooth(device: &mut Idevice) -> Result<Option<Vec<u8>>> {
         let size = usize::from(u16::from_le_bytes(wire::bytes(device).await?));
         if size == 0 {
@@ -152,7 +202,7 @@ mod capture {
             || word(&record, 0)? as usize != size.saturating_sub(4)
             || word(&record, 8)? >= 1_000_000
         {
-            return Err(invalid());
+            return Ok(None);
         }
         Ok(Some(record))
     }
@@ -163,7 +213,7 @@ use crate::{
     session::{Session, within},
     version::OsVersion,
 };
-pub use capture::{Filter, bluetooth, capture, header};
+pub use capture::{Filter, bluetooth, capture, capture_format, header, pcap_header};
 use idevice::{
     ReadWrite,
     dvt::message::{AuxValue, Message},
@@ -532,6 +582,13 @@ mod tests {
     async fn raw_ip_and_ethernet_have_distinct_interfaces() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let mut client = Idevice::new(Box::new(stream), "test");
+        write_plist(&mut peer, &plist::Value::Data(vec![0; 4])).await;
+        assert!(
+            capture(&mut client, &Filter::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
         let mut expected = vec![
             10, 13, 13, 10, 28, 0, 0, 0, 77, 60, 43, 26, 1, 0, 0, 0, 255, 255, 255, 255, 255, 255,
             255, 255, 28, 0, 0, 0,
@@ -582,6 +639,39 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn classic_ipv6_uses_ethernet_and_effective_pid() {
+        // go-ios IOSPacketHeader followed by extended metadata and a raw IPv6 packet.
+        let mut data = vec![0, 0, 0, 99, 2, 0, 0, 0, 40, 1, 0, 3, 1, 0, 0, 0, 30];
+        data.resize(66, 0);
+        data.extend(0x1234_u32.to_le_bytes());
+        data.resize(87, 0);
+        data.extend(123_u32.to_be_bytes());
+        data.extend(456_u32.to_be_bytes());
+        data.resize(99, 0);
+        data.push(0x60);
+        data.resize(139, 0);
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        write_plist(&mut peer, &plist::Value::Data(data)).await;
+        let mut client = Idevice::new(Box::new(stream), "test");
+        let record = capture_format(
+            &mut client,
+            &Filter {
+                pid: Some(0x1234),
+                ..Filter::default()
+            },
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&pcap_header()[..8], &[212, 195, 178, 161, 2, 0, 4, 0]);
+        assert_eq!(
+            &record[..16],
+            &[123, 0, 0, 0, 200, 1, 0, 0, 54, 0, 0, 0, 54, 0, 0, 0]
+        );
+        assert_eq!(&record[28..31], &[134, 221, 96]);
+    }
+    #[tokio::test]
     async fn packetlogger_keeps_the_big_endian_record() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let mut client = Idevice::new(Box::new(stream), "test");
@@ -590,7 +680,7 @@ mod tests {
         peer.write_all(&record).await.unwrap();
         assert_eq!(bluetooth(&mut client).await.unwrap().unwrap(), record);
         peer.write_all(&[1, 0, 0]).await.unwrap();
-        assert!(bluetooth(&mut client).await.is_err());
+        assert!(bluetooth(&mut client).await.unwrap().is_none());
     }
     async fn dtx(peer: &mut UnixStream, selector: &str, reply: bool) {
         let mut header = [0; 32];
