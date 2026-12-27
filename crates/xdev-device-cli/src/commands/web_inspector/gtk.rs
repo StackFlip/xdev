@@ -539,6 +539,8 @@ impl Cdp {
         );
         self.call("Page.setLifecycleEventsEnabled", json!({"enabled":true}));
         self.call("Overlay.enable", json!({}));
+        self.call("Overlay.setShowFPSCounter", json!({"show":false}));
+        self.call("Overlay.setShowPaintRects", json!({"result":false}));
         self.call("DOM.enable", json!({}));
         self.call("Emulation.clearDeviceMetricsOverride", json!({}));
         self.call("Log.enable", json!({}));
@@ -558,6 +560,8 @@ impl Cdp {
         self.call("Runtime.enable", json!({}));
         let ctx = self.event("Runtime.executionContextCreated");
         required(&ctx["context"], "id origin name uniqueId");
+        let resources = self.call("Page.getResourceTree", json!({}));
+        required(&resources["frameTree"], "frame resources");
         let tree = self.call("Page.getFrameTree", json!({}));
         required(
             &tree["frameTree"]["frame"],
@@ -601,7 +605,10 @@ impl Cdp {
         required(&rule["style"], "cssProperties shorthandEntries");
     }
     fn debugger(&mut self, site: u16) {
-        self.call("Debugger.enable", json!({}));
+        let reply = self.call("Debugger.enable", json!({"maxScriptsCacheSize":10000000}));
+        required(&reply, "debuggerId");
+        self.call("Debugger.setPauseOnExceptions", json!({"state":"none"}));
+        self.call("Debugger.setAsyncCallStackDepth", json!({"maxDepth":32}));
         self.call("Debugger.setBreakpointsActive", json!({"active":true}));
         let script = self.event("Debugger.scriptParsed");
         required(
@@ -654,7 +661,8 @@ impl Cdp {
         self.event("Debugger.resumed");
     }
     fn network(&mut self) {
-        self.call("Network.enable", json!({}));
+        self.call("Network.enable", json!({"maxPostDataSize":65536}));
+        self.call("Network.setCacheDisabled", json!({"cacheDisabled":false}));
         self.call("Runtime.evaluate",json!({"expression":"fetch('/body').then(r=>r.text())","awaitPromise":true,"returnByValue":true}));
         let req = self.event("Network.requestWillBeSent");
         required(

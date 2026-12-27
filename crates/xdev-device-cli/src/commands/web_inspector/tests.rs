@@ -199,12 +199,14 @@ fn debugger(address: SocketAddr, raw: bool) {
         serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
     };
     for (id, method) in [
+        (18, "Overlay.setShowFPSCounter"),
+        (19, "Overlay.setShowPaintRects"),
         (20, "Unknown.enable"),
         (21, "Runtime.evaluate"),
         (22, "Page.navigate"),
         (23, "DOM.getDocument"),
     ] {
-        if raw && id == 20 {
+        if raw && id <= 20 {
             continue;
         }
         let method = if raw && id == 22 {
@@ -212,7 +214,11 @@ fn debugger(address: SocketAddr, raw: bool) {
         } else {
             method
         };
-        let params = if raw && id == 22 {
+        let params = if id == 18 {
+            json!({"show":false})
+        } else if id == 19 {
+            json!({"result":false})
+        } else if raw && id == 22 {
             super::navigation("about:blank")
         } else {
             json!({"expression":"6*7","url":"about:blank"})
@@ -224,6 +230,7 @@ fn debugger(address: SocketAddr, raw: bool) {
         let reply = read(&mut ws);
         assert_eq!(reply["id"], id);
         match id {
+            18 | 19 => assert_eq!(reply["result"], json!({})),
             20 => assert_eq!(reply["error"]["code"], -32601),
             21 => {
                 assert_eq!(reply["result"]["result"]["value"], 42);
