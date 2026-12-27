@@ -129,6 +129,21 @@ negative_feature_names = "warn"
 redundant_feature_names = "warn"
 
 [workspace.dependencies]
+aes = "=0.8.4"
+der = { version = "=0.7.10", features = ["derive", "oid", "alloc"] }
+ring = "=0.17.14"
+rsa = { version = "=0.9.10", features = ["sha2"] }
+x509-cert = { version = "=0.2.5", default-features = false, features = ["builder"] }
+cbc = "=0.1.2"
+hmac = "=0.12.1"
+subtle = "=2.6.1"
+zeroize = "=1.9.2"
+getrandom = "=0.3.4"
+hkdf = "=0.12.4"
+chacha20poly1305 = "=0.10.1"
+x25519-dalek = "=3.0.0"
+ed25519-dalek = "=3.0.0"
+idevice-srp = "=0.6.0"
 clap = { version = "=4.6.10", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 idevice = { version = "=0.1.69", default-features = false, features = ["full", "ring"] }

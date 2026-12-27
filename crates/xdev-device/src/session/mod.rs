@@ -4,6 +4,8 @@
 //! iOS version. Services of iOS 17 and newer are listed by the remote service directory of the
 //! developer tunnel, whose TCP stack runs inside this process and needs no elevated rights.
 
+pub(crate) mod driver;
+mod ports;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,11 +80,22 @@ pub struct AttachedDevice {
     pub link: Link,
 }
 
+/// Select the network transport independently of the target identifier.
+#[derive(Debug, Clone, Copy)]
+pub enum Network {
+    /// Lockdown over Wi-Fi sync.
+    Sync(std::net::SocketAddr),
+    /// Open a paired developer tunnel. Discover the endpoint when omitted.
+    Wireless(Option<std::net::SocketAddr>),
+    /// Initial untrusted RSD address on an already configured USB network interface.
+    UsbDirectory(std::net::SocketAddr),
+}
+
 /// Which device to connect to, and how.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// Wi-Fi sync address, including a numeric scope for link-local IPv6.
-    pub address: Option<std::net::SocketAddr>,
+    /// Network transport, including a numeric scope for link-local IPv6.
+    pub address: Option<Network>,
     /// Existing tunnel service directory.
     pub rsd: Option<std::net::SocketAddr>,
     /// Private remote records folder.
@@ -114,7 +127,6 @@ impl ConnectOptions {
 }
 
 /// Developer tunnel and the services found behind it.
-#[derive(Debug)]
 pub struct Tunnel {
     /// TCP connections through the tunnel.
     pub connections: Connections,
@@ -124,6 +136,7 @@ pub struct Tunnel {
 
 /// Connection to one device.
 pub struct Session {
+    ports: Option<Arc<dyn IdeviceProvider>>,
     provider: Option<Arc<dyn IdeviceProvider>>,
     udid: String,
     version: OsVersion,
@@ -260,6 +273,7 @@ impl Session {
             .and_then(OsVersion::parse)
             .ok_or_else(|| DeviceError::protocol("the device did not report its iOS version"))?;
         Ok(Self {
+            ports: None,
             provider: Some(provider),
             udid,
             version,
@@ -285,6 +299,7 @@ impl Session {
         let version = property("OSVersion").and_then(OsVersion::parse);
         match (udid, version) {
             (Some(udid), Some(version)) => Ok(Self {
+                ports: Some(Arc::new(tunnel.connections.clone())),
                 provider: None,
                 udid,
                 version,
@@ -315,10 +330,17 @@ impl Session {
         self.timeout
     }
 
-    /// Returns the connection that carries lockdown services, if there is one.
+    /// Opens raw device ports, including through an authenticated tunnel. A tunnel
+    /// provider never supplies a lockdown pairing record.
     #[must_use]
     pub fn provider(&self) -> Option<&Arc<dyn IdeviceProvider>> {
-        self.provider.as_ref()
+        self.provider.as_ref().or(self.ports.as_ref())
+    }
+
+    /// Whether services can be opened through local lockdown.
+    #[must_use]
+    pub const fn has_lockdown_provider(&self) -> bool {
+        self.provider.is_some()
     }
 
     /// Fails if the device runs a version older than `min`.
@@ -465,19 +487,35 @@ impl Session {
         let provider = self.provider.clone().ok_or_else(|| {
             DeviceError::new(ErrorCode::ConnectionLost, "the developer tunnel is closed")
         })?;
-        within(self.timeout, async {
-            let proxy = CoreDeviceProxy::connect(&*provider).await?;
-            let port = proxy.tunnel_info().server_rsd_port;
-            if proxy.tunnel_info().mtu < 1280 || port == 0 {
-                return Err(IdeviceError::UnexpectedResponse(
-                    "invalid tunnel parameters".into(),
-                ));
-            }
-            let connections = proxy
-                .create_software_tunnel()
-                .map(Adapter::to_async_handle)?;
-            Box::pin(open_directory(connections, port)).await
-        })
+        within(
+            self.timeout,
+            driver::drive(move |lease| async move {
+                let proxy = CoreDeviceProxy::connect(&*provider).await?;
+                let port = proxy.tunnel_info().server_rsd_port;
+                if proxy.tunnel_info().mtu < 1280 || port == 0 {
+                    return Err(DeviceError::protocol("invalid tunnel parameters"));
+                }
+                let link = proxy.into_tunnel();
+                let client = link
+                    .info
+                    .client_address
+                    .parse()
+                    .map_err(|_| DeviceError::protocol("Invalid client address."))?;
+                let server = link
+                    .info
+                    .server_address
+                    .parse()
+                    .map_err(|_| DeviceError::protocol("Invalid device address."))?;
+                let stream = driver::Transport {
+                    stream: link.into_inner(),
+                    _lease: lease,
+                };
+                let connections = Adapter::new(Box::new(stream), client, server).to_async_handle();
+                Box::pin(open_directory(connections, port))
+                    .await
+                    .map_err(Into::into)
+            }),
+        )
         .await
     }
 }
