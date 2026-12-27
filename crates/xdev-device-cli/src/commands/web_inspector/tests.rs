@@ -497,5 +497,5 @@ async fn inspect_requires_a_choice_when_multiple_pages_are_open() {
     assert!(super::choose(&ctx, &inspector, Some("PID:1.9")).is_err());
     let choices = String::from_utf8(err).unwrap();
     assert!(choices.contains("PID:1.7") && choices.contains("PID:1.8"));
-    assert!(out.is_empty());
+    assert_eq!(out, [] as [u8; 0]);
 }

@@ -70,7 +70,7 @@ enum Action {
     Highlight { page: String },
     /// Open a Safari automation tab. Enable Remote Automation first.
     Launch { url: String },
-    /// Print the Chrome DevTools address for a page. Omit PAGE if only one is open.
+    /// Print the Chrome `DevTools` address for a page. Omit PAGE if only one is open.
     Inspect {
         page: Option<String>,
         #[arg(long, default_value_t = 0)]

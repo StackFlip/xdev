@@ -61,7 +61,7 @@ fn device_and_web_use_the_same_socket_and_selection() {
     ] {
         let output = scripted(args);
         assert_eq!(output.status.code(), Some(1));
-        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.stderr, [] as [u8; 0], "{output:?}");
         let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["ok"], false);
         assert_eq!(result["code"], "device_selection");
@@ -95,10 +95,9 @@ fn help_and_usage_match_the_host() {
     assert_eq!(bad.status.code(), Some(1));
     let result: serde_json::Value = serde_json::from_slice(&bad.stdout).unwrap();
     assert_eq!(result["code"], "invalid_argument");
-    assert!(
-        invoke(&["web", "--json", "--help"], dir.path())
-            .stdout
-            .is_empty()
+    assert_eq!(
+        invoke(&["web", "--json", "--help"], dir.path()).stdout,
+        [] as [u8; 0]
     );
 }
 

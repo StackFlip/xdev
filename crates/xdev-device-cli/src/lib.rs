@@ -300,7 +300,10 @@ mod embedded_tests {
             let mut out = vec![];
             run_embedded(&args, PathBuf::new(), &mut out, &mut vec![]).unwrap();
             let help = String::from_utf8(out).unwrap();
-            assert!(help.contains(usage) && help.contains("xdev debug"), "{help}");
+            assert!(
+                help.contains(usage) && help.contains("xdev debug"),
+                "{help}"
+            );
             assert!(!help.contains("xdev-device"));
         }
     }
