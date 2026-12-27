@@ -362,6 +362,7 @@ async fn scenario(version: u32, outcome: Outcome) {
         pid: None,
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let mut cancel = Some(tx);
     let server = async {
         handshake(&mut control, &mut driver, &mut proc, version, outcome).await;
         match outcome {
@@ -377,7 +378,7 @@ async fn scenario(version: u32, outcome: Outcome) {
             }
             Outcome::Disconnect => driver.io.shutdown().await.unwrap(),
             Outcome::Hang | Outcome::Refuse => (),
-            Outcome::Cancel => tx.send(()).unwrap(),
+            Outcome::Cancel => cancel.take().unwrap().send(()).unwrap(),
             _ => events(&mut driver, outcome, version).await,
         }
         if outcome == Outcome::Crash {
