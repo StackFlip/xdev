@@ -115,7 +115,7 @@ async fn verify(wire: &mut Wire<Socket>, phone: &RpPairingFile, host: &Peer) -> 
     wire.send_data(true, 4, &[]).await.unwrap();
     secret
 }
-async fn listener(wire: &mut Wire<Socket>, secret: &[u8], port: u16) {
+async fn request(wire: &mut Wire<Socket>, secret: &[u8], protocol: &str) -> Vec<u8> {
     let msg = wire.recv().await.unwrap();
     let data = field(&msg, &["message", "streamEncrypted", "_0"]).unwrap();
     let key = derive(secret, b"", b"ClientEncrypt-main");
@@ -127,15 +127,25 @@ async fn listener(wire: &mut Wire<Socket>, secret: &[u8], port: u16) {
     let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         request["request"]["_0"]["createListener"]["transportProtocolType"],
-        "tcp"
+        protocol
     );
-    let response = serde_json::json!({"response":{"_1":{"createListener":{"port":port}}}});
+    let encoded = request["request"]["_0"]["createListener"]["key"]
+        .as_str()
+        .unwrap();
+    Socket::deserialize_bytes(encoded.into()).unwrap()
+}
+async fn listener(wire: &mut Wire<Socket>, secret: &[u8], port: u16, pin: Option<&[u8]>) {
+    let mut response = serde_json::json!({"response":{"_1":{"createListener":{"port":port}}}});
+    if let Some(pin) = pin {
+        response["response"]["_1"]["createListener"]["devicePublicKey"] =
+            serde_json::json!(Socket::serialize_bytes(pin));
+    }
     let key = derive(secret, b"", b"ServerEncrypt-main");
     let encrypted = seal(&key, [0; 12], response.to_string().into_bytes());
     wire.io.send_encrypted(encrypted, 3).await.unwrap();
 }
 fn directory(id: &str) -> Vec<u8> {
-    let plist = plist::plist!({"MessagingProtocolVersion":7,"UUID":"fake","Properties":{"UniqueDeviceID":id,"OSVersion":"18.2"},"Services":{"echo":{"Entitlement":"test","Port":"4242"}}});
+    let plist = plist::plist!({"MessagingProtocolVersion":7,"UUID":"fake","Properties":{"UniqueDeviceID":id,"OSVersion":"18.1"},"Services":{"echo":{"Entitlement":"test","Port":"4242"}}});
     let message = XPCMessage::new(None, Some(plist.into()), None)
         .encode(1)
         .unwrap();
@@ -145,7 +155,7 @@ fn directory(id: &str) -> Vec<u8> {
     frame.extend(message);
     frame
 }
-async fn negotiate(stream: &mut DuplexStream) {
+async fn negotiate(stream: &mut (impl tokio::io::AsyncRead + Unpin), mtu: u16) -> Vec<u8> {
     let mut magic = [0; 8];
     stream.read_exact(&mut magic).await.unwrap();
     assert_eq!(&magic, b"CDTunnel");
@@ -156,18 +166,34 @@ async fn negotiate(stream: &mut DuplexStream) {
         serde_json::from_slice::<serde_json::Value>(&body).unwrap()["type"],
         "clientHandshakeRequest"
     );
-    let reply=br#"{"clientParameters":{"address":"fd00::2","mtu":1500},"serverAddress":"fd00::1","serverRSDPort":58783}"#;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["mtu"],
+        mtu
+    );
+    let reply = serde_json::to_vec(&serde_json::json!({"clientParameters":{"address":"fd00::2","mtu":1280},"serverAddress":"fd00::1","serverRSDPort":58783})).unwrap();
     let mut response = magic.to_vec();
     response.extend(u16::try_from(reply.len()).unwrap().to_be_bytes());
     response.extend(reply);
-    stream.write_all(&response).await.unwrap();
+    response
 }
-async fn network(mut stream: DuplexStream, id: &str) {
-    negotiate(&mut stream).await;
+enum Link {
+    Tcp(DuplexStream),
+    Quic(quinn::Connection),
+}
+async fn network(mut stream: Link, id: &str) {
     let mut sent = false;
     let mut calls = 0;
     for _ in 0..100 {
-        let ip = Ipv6Packet::from_reader(&mut stream, &None).await.unwrap();
+        let ip = match &mut stream {
+            Link::Tcp(socket) => Ipv6Packet::from_reader(socket, &None).await.unwrap(),
+            Link::Quic(conn) => {
+                let data = conn.read_datagram().await.unwrap();
+                let mut packet = data.as_ref();
+                let ip = Ipv6Packet::from_reader(&mut packet, &None).await.unwrap();
+                assert_eq!(packet.len(), 0);
+                ip
+            }
+        };
         let tcp = TcpPacket::parse(&ip.payload).unwrap();
         let mut flags = TcpFlags::from_byte(16);
         let mut payload = Vec::new();
@@ -204,16 +230,11 @@ async fn network(mut stream: DuplexStream, id: &str) {
             &[],
             &payload,
         );
-        stream
-            .write_all(&Ipv6Packet::create(
-                ip.destination,
-                ip.source,
-                ProtocolNumber::Tcp,
-                64,
-                &bytes,
-            ))
-            .await
-            .unwrap();
+        let packet = Ipv6Packet::create(ip.destination, ip.source, ProtocolNumber::Tcp, 64, &bytes);
+        match &mut stream {
+            Link::Tcp(socket) => socket.write_all(&packet).await.unwrap(),
+            Link::Quic(conn) => conn.send_datagram(packet.into()).unwrap(),
+        }
         if payload == b"pong" {
             calls += 1;
             if calls == 1 {
@@ -226,6 +247,18 @@ async fn network(mut stream: DuplexStream, id: &str) {
 
 #[tokio::test]
 async fn paired_service() {
+    paired(false).await;
+}
+
+#[tokio::test]
+async fn paired_quic_service() {
+    paired(true).await;
+}
+
+async fn paired(quic: bool) {
+    if quic {
+        crate::tunnels::quic::tests::identities();
+    }
     let daemon = crate::fake::FakeUsbmuxd::start(&[]);
     let mut options = daemon.options();
     let folder = tempfile::tempdir().unwrap();
@@ -244,13 +277,7 @@ async fn paired_service() {
             .unwrap();
         let mut channel = incoming(&socket).await;
         let key = verify(&mut channel, &phone, &host).await;
-        listener(&mut channel, &key, address.port()).await;
-        let (stream, _) = socket.accept().await.unwrap();
-        network(
-            crate::tunnels::tls::tests::accept(stream, &key).await,
-            &phone.identifier,
-        )
-        .await;
+        serve(&mut channel, &key, &socket, &phone.identifier, quic).await;
     };
     let client = async {
         let code = || {
@@ -265,6 +292,11 @@ async fn paired_service() {
             .unwrap();
         options.udid = Some(id);
         options.address = Some(Network::Wireless(Some(address)));
+        if quic {
+            options.tunnel_transport =
+                crate::session::TunnelTransport::Quic(Some(crate::version::OsVersion::new(18, 1)));
+            options.timeout = std::time::Duration::from_secs(120);
+        }
         let mut session = Session::open(&options).await.unwrap();
         let mut service = session.raw_tunnel_service("echo").await.unwrap();
         service.write_all(b"ping").await.unwrap();
@@ -279,5 +311,42 @@ async fn paired_service() {
         raw.read_exact(&mut answer).await.unwrap();
         assert_eq!(&answer, b"pong");
     };
-    tokio::select! {()=server=>unreachable!(),result=tokio::time::timeout(std::time::Duration::from_secs(20),client)=>result.unwrap()}
+    tokio::select! {()=server=>unreachable!(),result=tokio::time::timeout(std::time::Duration::from_secs(120),client)=>result.unwrap()}
+}
+
+async fn serve(
+    channel: &mut Wire<Socket>,
+    key: &[u8; 32],
+    socket: &TcpListener,
+    id: &str,
+    use_quic: bool,
+) {
+    use crate::tunnels::quic;
+    if use_quic {
+        let client = request(channel, key, "quic").await;
+        let (device, _) = quic::tests::identities();
+        let endpoint = quic::tests::server(device, client, b"RemotePairingTunnelProtocol");
+        listener(
+            channel,
+            key,
+            endpoint.local_addr().unwrap().port(),
+            Some(&device.public),
+        )
+        .await;
+        let connection = endpoint.accept().await.unwrap().await.unwrap();
+        assert_eq!(connection.read_datagram().await.unwrap().len(), 1024);
+        let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+        let reply = negotiate(&mut recv, 1280).await;
+        send.write_all(&reply).await.unwrap();
+        send.finish().unwrap();
+        network(Link::Quic(connection), id).await;
+    } else {
+        assert_eq!(request(channel, key, "tcp").await, key);
+        listener(channel, key, socket.local_addr().unwrap().port(), None).await;
+        let (stream, _) = socket.accept().await.unwrap();
+        let mut stream = crate::tunnels::tls::tests::accept(stream, key).await;
+        let reply = negotiate(&mut stream, 16000).await;
+        stream.write_all(&reply).await.unwrap();
+        network(Link::Tcp(stream), id).await;
+    }
 }

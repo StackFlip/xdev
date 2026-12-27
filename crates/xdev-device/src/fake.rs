@@ -51,6 +51,7 @@ impl FakeUsbmuxd {
 
     pub(crate) fn options(&self) -> ConnectOptions {
         ConnectOptions {
+            tunnel_transport: crate::session::TunnelTransport::Tcp,
             address: None,
             rsd: None,
             pairing_dir: None,

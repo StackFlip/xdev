@@ -5,22 +5,22 @@ use idevice::tcp::adapter::Adapter;
 use std::net::Ipv6Addr;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Response {
-    client_parameters: Client,
-    server_address: Ipv6Addr,
+pub(super) struct Response {
+    pub(super) client_parameters: Client,
+    pub(super) server_address: Ipv6Addr,
     #[serde(rename = "serverRSDPort")]
-    port: u16,
+    pub(super) port: u16,
 }
-#[derive(serde::Deserialize)]
-struct Client {
-    address: Ipv6Addr,
-    mtu: u16,
+#[derive(Clone, Copy, serde::Deserialize)]
+pub(super) struct Client {
+    pub(super) address: Ipv6Addr,
+    pub(super) mtu: u16,
 }
 fn invalid() -> DeviceError {
     DeviceError::protocol(
-        "The device did not establish a TCP developer tunnel. Check Developer Mode and the pairing record.",
+        "The device did not establish a developer tunnel. Check Developer Mode and the pairing record.",
     )
 }
 pub(crate) async fn wireless(
@@ -41,7 +41,18 @@ async fn open(
     lease: tokio::sync::oneshot::Sender<()>,
 ) -> Result<Tunnel> {
     let mut socket = tls::connect(stream, key).await.map_err(|_| invalid())?;
-    let request = br#"{"type":"clientHandshakeRequest","mtu":16000}"#;
+    request(&mut socket, 16000).await?;
+    let reply = response(&mut socket, 16000).await?;
+    directory(socket, lease, reply).await
+}
+
+pub(super) async fn request(
+    socket: &mut (impl tokio::io::AsyncWrite + Unpin),
+    mtu: u16,
+) -> Result<()> {
+    let request =
+        serde_json::to_vec(&serde_json::json!({"type":"clientHandshakeRequest","mtu":mtu}))
+            .map_err(|_| invalid())?;
     let mut frame = b"CDTunnel".to_vec();
     frame.extend(
         u16::try_from(request.len())
@@ -49,7 +60,13 @@ async fn open(
             .to_be_bytes(),
     );
     frame.extend(request);
-    socket.write_all(&frame).await.map_err(|_| invalid())?;
+    socket.write_all(&frame).await.map_err(|_| invalid())
+}
+
+pub(super) async fn response(
+    socket: &mut (impl tokio::io::AsyncRead + Unpin),
+    mtu: u16,
+) -> Result<Response> {
     let mut magic = [0; 8];
     socket.read_exact(&mut magic).await.map_err(|_| invalid())?;
     let n = socket.read_u16().await.map_err(|_| invalid())?;
@@ -59,13 +76,28 @@ async fn open(
     let mut bytes = vec![0; usize::from(n)];
     socket.read_exact(&mut bytes).await.map_err(|_| invalid())?;
     let response: Response = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-    let client = response.client_parameters;
-    if !(1280..=16000).contains(&client.mtu)
+    let client = &response.client_parameters;
+    if !(1280..=mtu).contains(&client.mtu)
         || response.port == 0
+        || [client.address, response.server_address].iter().any(|ip| {
+            ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_loopback()
+                || ip.to_ipv4_mapped().is_some()
+        })
         || client.address == response.server_address
     {
         return Err(invalid());
     }
+    Ok(response)
+}
+
+pub(super) async fn directory(
+    socket: impl idevice::ReadWrite + 'static,
+    lease: tokio::sync::oneshot::Sender<()>,
+    response: Response,
+) -> Result<Tunnel> {
+    let client = response.client_parameters;
     // The default 1220-byte MSS fits even the minimum negotiated IPv6 MTU.
     let handle = Adapter::new(
         Box::new(crate::session::driver::Transport {

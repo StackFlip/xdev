@@ -267,6 +267,7 @@ mod tests {
         let fake = tempfile::tempdir().unwrap();
         let dir = fake.path().join("private");
         let mut options = ConnectOptions {
+            tunnel_transport: crate::session::TunnelTransport::Tcp,
             address: None,
             rsd: None,
             pairing_dir: Some(dir.clone()),

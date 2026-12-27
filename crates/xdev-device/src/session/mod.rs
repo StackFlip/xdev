@@ -91,9 +91,21 @@ pub enum Network {
     UsbDirectory(std::net::SocketAddr),
 }
 
+/// Listener requested after remote pair verification.
+#[derive(Debug, Default, Clone, Copy)]
+pub enum TunnelTransport {
+    /// Authenticated TLS-PSK over TCP.
+    #[default]
+    Tcp,
+    /// QUIC on iOS 17.0 through 18.1. Wireless needs the version up front.
+    Quic(Option<OsVersion>),
+}
+
 /// Which device to connect to, and how.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
+    /// Listener for wireless and USB network tunnels.
+    pub tunnel_transport: TunnelTransport,
     /// Network transport, including a numeric scope for link-local IPv6.
     pub address: Option<Network>,
     /// Existing tunnel service directory.
@@ -115,6 +127,7 @@ impl ConnectOptions {
     #[must_use]
     pub fn usb(usbmuxd_socket: PathBuf, udid: &str, label: &str, timeout: Duration) -> Self {
         Self {
+            tunnel_transport: TunnelTransport::Tcp,
             address: None,
             rsd: None,
             pairing_dir: None,

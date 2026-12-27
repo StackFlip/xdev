@@ -46,6 +46,9 @@ struct Cli {
     /// Open a paired tunnel through the initial USB network directory (IPv6:PORT)
     #[arg(long,global=true,requires_all=["udid","pairing_dir"],conflicts_with_all=["wireless","address","rsd"])]
     usb_network: Option<std::net::SocketAddr>,
+    /// Request QUIC on iOS 17.0–18.1. Use --quic=17.4 with --wireless or --quic with --usb-network
+    #[arg(long, global=true, num_args=0..=1, require_equals=true, default_missing_value="auto", value_name="IOS_VERSION", value_parser=quic)]
+    quic: Option<xdev_device::session::TunnelTransport>,
     /// Private folder for wireless pairing records
     #[arg(long, global = true)]
     pairing_dir: Option<PathBuf>,
@@ -164,7 +167,22 @@ fn execute(
     err: &mut dyn Write,
 ) -> Result<(), DeviceError> {
     let format = if cli.json { Format::Json } else { Format::Text };
+    if matches!(
+        cli.quic,
+        Some(xdev_device::session::TunnelTransport::Quic(Some(_)))
+    ) && cli.usb_network.is_some()
+    {
+        return Err(DeviceError::invalid(
+            "With --usb-network use --quic without a version. The device reports it.",
+        ));
+    }
+    if cli.quic.is_some() && cli.wireless.is_none() && cli.usb_network.is_none() {
+        return Err(DeviceError::invalid(
+            "Use --quic with --wireless or --usb-network.",
+        ));
+    }
     let options = ConnectOptions {
+        tunnel_transport: cli.quic.unwrap_or_default(),
         address: cli
             .address
             .map(xdev_device::session::Network::Sync)
@@ -213,6 +231,16 @@ fn block_on(work: impl Future<Output = Result<(), DeviceError>>) -> Result<(), D
             )
         })?
         .block_on(Box::pin(work))
+}
+
+fn quic(text: &str) -> Result<xdev_device::session::TunnelTransport, String> {
+    use xdev_device::{session::TunnelTransport, version::OsVersion};
+    if text == "auto" {
+        return Ok(TunnelTransport::Quic(None));
+    }
+    OsVersion::parse(text)
+        .map(|v| TunnelTransport::Quic(Some(v)))
+        .ok_or_else(|| "Use an iOS version such as --quic=17.4.".to_owned())
 }
 
 fn wireless(text: &str) -> Result<xdev_device::session::Network, String> {
@@ -294,6 +322,32 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    #[test]
+    fn quic_is_explicit_and_scoped_to_paired_routes() {
+        use xdev_device::session::TunnelTransport;
+        let parse = |addr: &str, transport: &str| {
+            Cli::try_parse_from([
+                "xdev-device",
+                "--udid",
+                "A",
+                "--pairing-dir",
+                "unused",
+                addr,
+                transport,
+                "tunnel",
+                "info",
+            ])
+        };
+        let wifi = parse("--wireless", "--quic=17.4").unwrap();
+        assert!(
+            matches!(wifi.quic, Some(TunnelTransport::Quic(Some(version))) if version.to_string() == "17.4")
+        );
+        let usb = parse("--usb-network=[fe80::1%3]:58783", "--quic").unwrap();
+        assert!(matches!(usb.quic, Some(TunnelTransport::Quic(None))));
+        assert!(parse("--wireless", "--quic=unknown").is_err());
+        assert_ne!(invoke(&["--quic", "tunnel", "info"], "unused").0, EXIT_OK);
     }
 
     #[test]
