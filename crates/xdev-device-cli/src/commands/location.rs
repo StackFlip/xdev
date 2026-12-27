@@ -1,18 +1,112 @@
-//! Simulate a location.
-
-use clap::Args;
-use xdev_device::error::{DeviceError, ErrorCode, Result};
-
+//! Hold or replay simulated locations.
 use crate::context::Context;
+use clap::{Args, Subcommand};
+use std::path::PathBuf;
+use xdev_device::{
+    error::{DeviceError, Result},
+    location::{self, Point},
+};
 
-/// Arguments of `location`.
 #[derive(Debug, Args)]
-pub(crate) struct Command {}
+pub(crate) struct Command {
+    #[command(subcommand)]
+    action: Action,
+}
+#[derive(Debug, Subcommand)]
+enum Action {
+    /// Hold a fixed location until Ctrl-C
+    Set {
+        #[arg(allow_negative_numbers = true)]
+        lat: f64,
+        #[arg(allow_negative_numbers = true)]
+        lon: f64,
+    },
+    Clear,
+    /// Follow GPX times, using --interval seconds where timestamps are absent
+    Play {
+        gpx: PathBuf,
+        #[arg(long, default_value = "1")]
+        speed: f64,
+        #[arg(long, default_value = "1")]
+        interval: f64,
+    },
+    /// Move from one coordinate to another over --duration seconds
+    Route {
+        #[arg(allow_negative_numbers = true)]
+        lat: f64,
+        #[arg(allow_negative_numbers = true)]
+        lon: f64,
+        #[arg(allow_negative_numbers = true)]
+        end_lat: f64,
+        #[arg(allow_negative_numbers = true)]
+        end_lon: f64,
+        #[arg(long, default_value = "60")]
+        duration: f64,
+        #[arg(long, default_value = "60")]
+        steps: u32,
+    },
+    Scenarios,
+}
+pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
+    let hold = matches!(command.action, Action::Set { .. });
+    let steps = match command.action {
+        Action::Set { lat, lon } => vec![Point::new(lat, lon)?.now()],
+        Action::Clear => Vec::new(),
+        Action::Play {
+            gpx,
+            speed,
+            interval,
+        } => location::load(&gpx, speed, interval)?,
+        Action::Route {
+            lat,
+            lon,
+            end_lat,
+            end_lon,
+            duration,
+            steps,
+        } => location::route(
+            Point::new(lat, lon)?,
+            Point::new(end_lat, end_lon)?,
+            steps,
+            duration,
+        )?,
+        Action::Scenarios => {
+            let mut session = ctx.session().await?;
+            let names = location::scenarios(&mut session).await?;
+            return ctx.emit(&names, || names.join("\n"));
+        }
+    };
+    let mut session = ctx.session().await?;
+    if !steps.is_empty() {
+        ctx.note("Keep this connection open. Completion or Ctrl-C restores the real location.")?;
+    }
+    let stop = async {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|_| DeviceError::protocol("could not listen for Ctrl-C"))
+    };
+    Box::pin(location::simulate(&mut session, &steps, hold, stop)).await?;
+    ctx.emit(&serde_json::json!({"simulated":false}), || {
+        "Restored real location.".into()
+    })
+}
 
-pub(crate) async fn run(ctx: &Context<'_>, _command: Command) -> Result<()> {
-    ctx.session().await?;
-    Err(DeviceError::new(
-        ErrorCode::Unimplemented,
-        "`location` is not implemented",
-    ))
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+    #[test]
+    fn actions_parse() {
+        for example in [
+            "set -1.5 -23",
+            "clear",
+            "route -10 20 20 -40 --duration 5 --steps 2",
+            "play a.gpx --speed 4 --interval 2",
+            "scenarios",
+        ] {
+            let args = ["xdev-device", "location"]
+                .into_iter()
+                .chain(example.split_whitespace());
+            crate::Cli::try_parse_from(args).unwrap();
+        }
+    }
 }
