@@ -83,8 +83,24 @@ fn host() -> Result<Host> {
         directory: std::env::current_dir()?,
         env: std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .filter(|(key, _)| !added_by_cargo(key))
             .collect(),
     })
+}
+
+/// `cargo run` describes this crate and its toolchain in the environment. The builds that a task
+/// starts belong to other projects, which choose their own toolchain.
+fn added_by_cargo(key: &str) -> bool {
+    matches!(
+        key,
+        "CARGO"
+            | "CARGO_BIN_NAME"
+            | "CARGO_CRATE_NAME"
+            | "CARGO_PRIMARY_PACKAGE"
+            | "RUSTUP_TOOLCHAIN"
+            | "RUST_RECURSION_COUNT"
+    ) || key.starts_with("CARGO_MANIFEST_")
+        || key.starts_with("CARGO_PKG_")
 }
 
 /// Runs the task. `false` means that it finished, but its checks did not pass.
@@ -104,6 +120,21 @@ fn main() -> ExitCode {
             // Nothing is left to report to if stderr is closed.
             writeln!(io::stderr(), "xdev-tasks: {error}").ok();
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::added_by_cargo;
+
+    #[test]
+    fn keeps_the_settings_of_the_caller() {
+        for key in ["RUSTUP_TOOLCHAIN", "CARGO_MANIFEST_DIR", "CARGO_PKG_NAME"] {
+            assert!(added_by_cargo(key), "{key}");
+        }
+        for key in ["PATH", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_BUILD_JOBS"] {
+            assert!(!added_by_cargo(key), "{key}");
         }
     }
 }

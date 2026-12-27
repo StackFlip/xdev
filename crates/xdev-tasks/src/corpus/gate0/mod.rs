@@ -89,14 +89,13 @@ impl<'a> Row<'a> {
                 let before = dir.join(".xdev").exists();
                 if let Err(e) = checks::run(app, &dir, xdev, aux, &mut row) {
                     row.error = Some(e.to_string());
+                } else if !before && dir.join(".xdev").exists() {
+                    row.error = Some(format!(
+                        "read-only Gate 0 violation: .xdev created inside {}",
+                        row.path
+                    ));
                 } else {
                     row.status = "PASS";
-                    if !before && dir.join(".xdev").exists() {
-                        row.error = Some(format!(
-                            "read-only Gate 0 violation: .xdev created inside {}",
-                            row.path
-                        ));
-                    }
                 }
                 row.elapsed_ms = start.elapsed().as_micros().saturating_add(500) / 1000;
             }

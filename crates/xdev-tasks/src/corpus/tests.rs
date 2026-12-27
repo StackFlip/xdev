@@ -230,12 +230,11 @@ fn synthetic_no_xcode_needs_no_checkout() {
 }
 
 #[test]
-fn isolation_violation_preserves_each_gates_status_convention() {
+fn writing_into_a_checkout_fails_both_gates() {
     let mut f = Fixture::new();
     f.host.env.insert("MUTATE".into(), "yes".into());
     let zero = f.run("corpus-gate0", &["C01"], &[]);
-    // Gate 0 sets PASS before its final read-only check, but records the error.
-    assert_eq!(zero["results"][0]["status"], "PASS");
+    assert_eq!(zero["results"][0]["status"], "FAIL");
     assert!(
         zero["results"][0]["error"]
             .as_str()

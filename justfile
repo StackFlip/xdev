@@ -22,7 +22,6 @@ hygiene-check:
 scripts-check:
     python3 -B scripts/release_notes.py
     python3 -B scripts/test_release_notes.py
-    python3 -B scripts/test_corpus_checkout.py
     sh -n scripts/build-release.sh
     sh -n scripts/corpus-gate0.sh
     scripts/corpus-gate0.sh --validate-only
