@@ -111,12 +111,12 @@ impl Disk {
         check(count > 0)?;
         self.sector += count;
         let len = count * 512;
+        if matches!(kind, 0 | 2) {
+            check(packed == 0)?;
+            return self.zeros(out, len, kind == 0);
+        }
         check(len <= RUN)?;
         let data = match kind {
-            0 | 2 => {
-                check(packed == 0)?;
-                vec![0; usize::try_from(len).map_err(|_| bad())?]
-            }
             1 | 0x8000_0005 => {
                 check(long(run, 24)? == self.offset)?;
                 let input = read(file, self.offset, packed, RUN)?;
@@ -131,10 +131,50 @@ impl Disk {
             }
             _ => return Err(io::Error::other("unsupported UDIF compression")),
         };
-        // Ignore runs reserve sectors but contribute nothing to the partition CRC.
-        if kind != 2 {
-            self.unpacked.update(&data);
-        }
+        self.unpacked.update(&data);
         out.write_all(&data)
+    }
+
+    /// Empty areas take no space in the image, so one run can cover most of the volume.
+    /// Ignored runs contribute nothing to the partition checksum.
+    fn zeros(&mut self, out: &mut File, len: u64, counted: bool) -> io::Result<()> {
+        let zeros = vec![0; usize::try_from(len.min(MIB)).map_err(|_| bad())?];
+        let mut left = len;
+        while left > 0 {
+            let n = usize::try_from(left.min(MIB)).map_err(|_| bad())?;
+            let part = zeros.get(..n).ok_or_else(bad)?;
+            if counted {
+                self.unpacked.update(part);
+            }
+            out.write_all(part)?;
+            left -= n as u64;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_empty_run_can_exceed_the_limit_for_packed_runs() {
+        let sectors = RUN / 512 + 3;
+        for kind in [0_u32, 2] {
+            let mut run = [0; 40];
+            run[..4].copy_from_slice(&kind.to_be_bytes());
+            run[16..24].copy_from_slice(&sectors.to_be_bytes());
+            let file = tempfile::tempfile().unwrap();
+            let mut out = tempfile::tempfile().unwrap();
+            let mut disk = Disk::default();
+            disk.append(&file, &mut out, &run, sectors, 0).unwrap();
+            assert_eq!(out.metadata().unwrap().len(), sectors * 512);
+            assert_eq!(disk.unpacked.sum() != 0, kind == 0);
+            assert!(
+                Disk::default()
+                    .append(&file, &mut out, &run, sectors - 1, 0)
+                    .is_err()
+            );
+        }
     }
 }
