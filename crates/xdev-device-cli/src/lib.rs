@@ -35,11 +35,17 @@ const TIMEOUT_SECONDS_MAX: u64 = 600;
 #[command(name = "xdev-device", version, about, arg_required_else_help = true)]
 struct Cli {
     /// Wi-Fi sync IP and port (62078). Requires --udid
-    #[arg(long, global = true, conflicts_with = "rsd")]
+    #[arg(long, global = true, conflicts_with_all = ["rsd","wireless"],requires="udid")]
     address: Option<std::net::SocketAddr>,
     /// Existing tunnel service directory (IP:PORT). Requires --udid
-    #[arg(long, global = true)]
+    #[arg(long, global = true, requires = "udid")]
     rsd: Option<std::net::SocketAddr>,
+    /// Open a paired developer tunnel via Bonjour or --wireless=IP:PORT
+    #[arg(long,global=true,requires_all=["udid","pairing_dir"],conflicts_with="rsd",num_args=0..=1,require_equals=true,default_missing_value="auto",value_parser=wireless)]
+    wireless: Option<xdev_device::session::Network>,
+    /// Open a paired tunnel through the initial USB network directory (IPv6:PORT)
+    #[arg(long,global=true,requires_all=["udid","pairing_dir"],conflicts_with_all=["wireless","address","rsd"])]
+    usb_network: Option<std::net::SocketAddr>,
     /// Private folder for wireless pairing records
     #[arg(long, global = true)]
     pairing_dir: Option<PathBuf>,
@@ -138,7 +144,14 @@ fn execute(
 ) -> Result<(), DeviceError> {
     let format = if cli.json { Format::Json } else { Format::Text };
     let options = ConnectOptions {
-        address: cli.address,
+        address: cli
+            .address
+            .map(xdev_device::session::Network::Sync)
+            .or(cli.wireless)
+            .or_else(|| {
+                cli.usb_network
+                    .map(xdev_device::session::Network::UsbDirectory)
+            }),
         rsd: cli.rsd,
         pairing_dir: cli.pairing_dir,
         usbmuxd_socket,
@@ -161,6 +174,18 @@ fn block_on(work: impl Future<Output = Result<(), DeviceError>>) -> Result<(), D
             )
         })?
         .block_on(Box::pin(work))
+}
+
+fn wireless(text: &str) -> Result<xdev_device::session::Network, String> {
+    let endpoint = if text == "auto" {
+        None
+    } else {
+        Some(
+            text.parse()
+                .map_err(|_| "Use --wireless or --wireless=IP:PORT.".to_owned())?,
+        )
+    };
+    Ok(xdev_device::session::Network::Wireless(endpoint))
 }
 
 fn usbmuxd_socket(address: Option<&str>) -> PathBuf {

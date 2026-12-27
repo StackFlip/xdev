@@ -2,19 +2,18 @@
 //! Offline peers exercise requests and refusals. Signing and device policy need hardware.
 use crate::{
     error::{DeviceError, ErrorCode, Result},
-    files::{Files, Root, TRANSFER_MAX, receive, send},
+    files::{Files, Kind, Root, TRANSFER_MAX, receive, send},
     session::{Session, within},
 };
 use idevice::Idevice;
 use plist::{Dictionary, Value};
+
 pub use process::{
-    InstallRecord, Launch, Process, install_record, launch, open_url, running, signal,
+    InstallRecord, Launch, Process, install_record, launch, list_core, list_instruments, open_url,
+    remove_core, running, signal, wait,
 };
 use serde::Serialize;
-use std::{
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::Path, time::Duration};
 
 const PROXY: &str = "com.apple.mobile.installation_proxy";
 
@@ -72,8 +71,9 @@ fn parse_app((bundle_id, value): (String, Value)) -> Result<App> {
 async fn lookup(
     device: &mut Idevice,
     kind: &str,
-    bundle: Option<&str>,
+    bundles: &[&str],
     sizes: bool,
+    placeholders: bool,
 ) -> Result<Vec<App>> {
     let mut fields = vec![
         "CFBundleIdentifier",
@@ -90,8 +90,14 @@ async fn lookup(
     }
     let attributes = Value::Array(fields.into_iter().map(Value::from).collect());
     let mut options = plist::plist_dict! {"ApplicationType":kind,"ReturnAttributes":attributes};
-    if let Some(id) = bundle {
-        options.insert("BundleIDs".into(), Value::Array(vec![id.into()]));
+    if placeholders {
+        options.insert("ShowPlaceholders".into(), true.into());
+    }
+    if !bundles.is_empty() {
+        options.insert(
+            "BundleIDs".into(),
+            Value::Array(bundles.iter().copied().map(Value::from).collect()),
+        );
     }
     send(
         device,
@@ -99,7 +105,7 @@ async fn lookup(
     )
     .await?;
     let mut reply = receive(device).await?;
-    if reply.contains_key("Error") {
+    if proxy_error(&reply) {
         return Err(denied());
     }
     let entries = reply
@@ -111,12 +117,12 @@ async fn lookup(
         .into_iter()
         .map(parse_app)
         .collect::<Result<Vec<_>>>()?;
-    if let Some(id) = bundle {
-        apps.retain(|a| a.bundle_id == id);
-        if apps.is_empty() {
+    if !bundles.is_empty() {
+        apps.retain(|a| bundles.contains(&a.bundle_id.as_str()));
+        if apps.len() != bundles.len() {
             return Err(DeviceError::new(
                 ErrorCode::Rejected,
-                "This bundle ID is not installed",
+                "One or more bundle IDs are not installed",
             ));
         }
     }
@@ -132,14 +138,49 @@ pub async fn list(
     bundle: Option<&str>,
     sizes: bool,
 ) -> Result<Vec<App>> {
+    query(session, kind, bundle.as_slice(), sizes, false).await
+}
+/// Query a bounded set of unique bundle IDs. An empty list means all apps of the requested kind.
+/// # Errors
+/// Rejects invalid selectors, a missing requested app or a refused lookup.
+pub async fn query(
+    session: &mut Session,
+    kind: &str,
+    bundles: &[&str],
+    sizes: bool,
+    placeholders: bool,
+) -> Result<Vec<App>> {
+    if bundles.len() > 256
+        || bundles.iter().any(|s| s.is_empty() || !clean(s))
+        || bundles
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+            != bundles.len()
+    {
+        return Err(DeviceError::invalid("Use up to 256 distinct bundle IDs"));
+    }
     let mut device = session.raw_service(PROXY).await?;
-    within(session.timeout(), lookup(&mut device, kind, bundle, sizes)).await
+    within(
+        session.timeout(),
+        lookup(&mut device, kind, bundles, sizes, placeholders),
+    )
+    .await
 }
 
 #[derive(Debug)]
 pub enum Progress {
     Bytes(u64),
     Percent(u64),
+}
+fn proxy_error(reply: &Dictionary) -> bool {
+    ["Error", "ErrorDescription", "ErrorDetail", "ErrorCode"]
+        .iter()
+        .any(|key| reply.contains_key(key))
+        || matches!(
+            reply.get("Status").and_then(Value::as_string),
+            Some("Failed" | "Error")
+        )
 }
 async fn change(
     device: &mut Idevice,
@@ -150,7 +191,7 @@ async fn change(
     within(timeout, send(device, request)).await?;
     for _ in 0..1024 {
         let reply = within(timeout, receive(device)).await?;
-        if reply.contains_key("Error") || reply.contains_key("ErrorDescription") {
+        if proxy_error(&reply) {
             return Err(denied());
         }
         let status = reply
@@ -192,39 +233,22 @@ pub async fn install(
     upgrade: bool,
     mut progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<()> {
-    let mut archive = match package.extension().and_then(|s| s.to_str()) {
-        Some("app") => Some(archive::Archive::build(package)?),
-        Some("ipa") if package.is_file() => None,
-        _ => {
-            return Err(DeviceError::invalid(
-                "Provide a signed .ipa file or .app folder",
-            ));
-        }
-    };
+    let local = package.to_owned();
+    let (reader, len) = tokio::task::spawn_blocking(move || prepare(&local))
+        .await
+        .map_err(|_| DeviceError::invalid("Cannot prepare the signed package"))??;
     let mut files = Box::pin(Files::connect(session, Root::Media)).await?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| DeviceError::invalid("Check the host clock"))?
-        .as_nanos();
-    let dir = format!("/PublicStaging/xdev-{stamp}");
-    if files.stat("/PublicStaging").await.is_err() {
-        files.mkdir("/PublicStaging").await?;
+    match files.stat("/PublicStaging").await {
+        Ok(e) if e.kind == Kind::Directory => {}
+        Ok(_) => return Err(DeviceError::protocol("PublicStaging is not a directory")),
+        Err(e) if crate::files::missing(&e) => files.mkdir("/PublicStaging").await?,
+        Err(e) => return Err(e),
     }
-    files.mkdir(&dir).await?;
-    let staged = format!("{dir}/app.ipa");
+    let staged = format!("/PublicStaging/xdev-{}.ipa", process::identifier());
     let done = Box::pin(async {
-        if let Some(reader) = archive.as_mut() {
-            let len = u64::from(reader.len);
-            files
-                .stage(&staged, reader, len, |n| progress(Progress::Bytes(n)))
-                .await?;
-        } else {
-            files
-                .push(package, &staged, TRANSFER_MAX, |bytes| {
-                    progress(Progress::Bytes(bytes))
-                })
-                .await?;
-        }
+        files
+            .stage(&staged, reader, len, |n| progress(Progress::Bytes(n)))
+            .await?;
         let mut device = session.raw_service(PROXY).await?;
         let command = if upgrade { "Upgrade" } else { "Install" };
         let request =
@@ -232,8 +256,35 @@ pub async fn install(
         change(&mut device, request, session.timeout(), progress).await
     })
     .await;
-    let cleanup = Box::pin(files.remove(&dir, true)).await;
+    let cleanup = match files.remove(&staged, false).await {
+        Err(e) if crate::files::missing(&e) => Ok(()),
+        other => other,
+    };
     done.and(cleanup)
+}
+
+fn prepare(package: &Path) -> Result<(Box<dyn std::io::Read + Send>, u64)> {
+    match package.extension().and_then(|s| s.to_str()) {
+        Some("app") => {
+            let archive = archive::Archive::build(package)?;
+            let len = u64::from(archive.len);
+            Ok((Box::new(archive), len))
+        }
+        Some("ipa") if package.symlink_metadata().is_ok_and(|m| m.is_file()) => {
+            let file = crate::files::open_regular(package)?;
+            let len = file
+                .metadata()
+                .map_err(|_| DeviceError::invalid("Cannot measure the IPA"))?
+                .len();
+            if !(1..=TRANSFER_MAX).contains(&len) {
+                return Err(DeviceError::invalid("Provide a nonempty IPA up to 16 GiB"));
+            }
+            Ok((Box::new(file), len))
+        }
+        _ => Err(DeviceError::invalid(
+            "Provide a signed .ipa file or .app folder",
+        )),
+    }
 }
 
 /// # Errors
@@ -266,10 +317,7 @@ mod process {
     };
     use idevice::{
         ReadWrite,
-        core_device::CoreDeviceServiceClient,
-        dvt::{
-            device_info::DeviceInfoClient, message::AuxValue, remote_server::RemoteServerClient,
-        },
+        dvt::message::AuxValue,
         xpc::{self, XPCObject},
     };
     use plist::{Dictionary, Value};
@@ -282,7 +330,7 @@ mod process {
     const METHOD: &str =
         "launchSuspendedProcessWithDevicePath:bundleIdentifier:environment:arguments:options:";
     type Stream = Box<dyn ReadWrite>;
-    type Instruments = RemoteServerClient<Stream>;
+    use crate::dtx::{Reply, Server as Instruments, instruments};
 
     #[derive(Default)]
     pub struct Launch {
@@ -314,7 +362,7 @@ mod process {
                 .map_err(|_| DeviceError::invalid("Cannot encode launch options"))?;
             let mut options = plist::plist_dict! {
             "arguments":self.arguments(),"environmentVariables":self.env(),
-            "standardIOUsesPseudoterminals":false,"startStopped":self.wait_for_debugger,
+            "standardIOUsesPseudoterminals":stdio.is_some(),"startStopped":self.wait_for_debugger,
             "terminateExisting":self.kill_existing,"user":{"active":true},
             "platformSpecificOptions":Value::Data(platform)};
             if let Some(url) = url {
@@ -344,7 +392,7 @@ mod process {
         value
             .as_unsigned_integer()
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n != 0)
+            .filter(|n| (1..=i32::MAX as u32).contains(n))
             .ok_or_else(denied)
     }
     fn confirm(output: &Value) -> Result<u32> {
@@ -362,14 +410,6 @@ mod process {
         } else {
             err
         }
-    }
-    async fn instruments(session: &mut Session) -> Result<Instruments> {
-        if session.version().major() >= 17 {
-            session.tunnel_service().await
-        } else {
-            session.service().await
-        }
-        .map_err(developer)
     }
     async fn start_process(client: &mut Instruments, launch: &Launch) -> Result<u32> {
         let options = plist::plist_dict! {
@@ -392,16 +432,42 @@ mod process {
             )
             .await
             .map_err(|_| denied())?;
-        // An output notification can precede the reply. The helper also loses archived NSError replies.
-        for _ in 0..64 {
-            let reply = channel.read_message().await.map_err(|_| denied())?;
-            match reply.data {
-                Some(Value::String(_)) => {}
-                Some(value) => return pid(&value),
-                None => return Err(denied()),
-            }
+        match channel.read_reply().await.map_err(|_| denied())? {
+            Reply::Accepted(frame) => pid(&frame.data.ok_or_else(denied)?),
+            Reply::Refused(raw) => Err(launch_refusal(&raw)),
         }
-        Err(denied())
+    }
+
+    // Only return known categories. An archived NSError may contain the full command line.
+    fn launch_refusal(raw: &[u8]) -> DeviceError {
+        if raw.len() > 1024 * 1024 || crate::diagnostics::wire::preflight(raw).is_none() {
+            return denied();
+        }
+        let Ok(archive) = plist::from_bytes::<Dictionary>(raw) else {
+            return denied();
+        };
+        for text in archive
+            .get("$objects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_string)
+        {
+            let lower = text.to_ascii_lowercase();
+            let reason = if lower.contains("locked") {
+                "Unlock the device before launching the app"
+            } else if lower.contains("not installed") {
+                "Install the app before launching it"
+            } else if lower.contains("signature") || lower.contains("provision") {
+                "iOS rejected the app signature or provisioning profile"
+            } else if lower.contains("not trusted") || lower.contains("untrusted") {
+                "iOS does not trust the app developer"
+            } else {
+                continue;
+            };
+            return DeviceError::new(ErrorCode::Rejected, reason);
+        }
+        denied()
     }
 
     fn bounded(stream: Stream) -> Stream {
@@ -472,14 +538,216 @@ mod process {
         })
         .await
     }
+    const STREAM: &str = "com.apple.coredevice.feature.streamapplist";
+    const LIST: &str = "com.apple.coredevice.feature.listapps";
+    const STATUS: &str = "CoreDevice.XPCMessageKey.sideChannelStatus";
+    type Peer = idevice::RemoteXpcClient<Stream>;
+
+    // Per-invocation correlation IDs, not credentials.
+    pub(super) fn identifier() -> String {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        let a = state.hash_one(0_u8);
+        let b = state.hash_one(1_u8);
+        let mut raw = (u128::from(a) << 64) | u128::from(b);
+        raw = (raw & !0x0000_0000_0000_f000_c000_0000_0000_0000_u128)
+            | 0x0000_0000_0000_4000_8000_0000_0000_0000;
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            raw >> 96,
+            (raw >> 80) & 65535,
+            (raw >> 64) & 65535,
+            (raw >> 48) & 65535,
+            raw & 0xffff_ffff_ffff
+        )
+    }
+    async fn request(stream: Stream, feature: &str, input: XPCObject) -> Result<Peer> {
+        let mut peer = idevice::RemoteXpcClient::new(bounded(stream))
+            .await
+            .map_err(|_| denied())?;
+        Box::pin(peer.do_handshake()).await.map_err(|_| denied())?;
+        let req = idevice::xpc!({
+            "CoreDevice.CoreDeviceDDIProtocolVersion":2_i64,
+            "CoreDevice.action":XPCObject::Dictionary(xpc::Dictionary::new()),
+            "CoreDevice.coreDeviceVersion":{"components":[629_u64,3_u64],"originalComponentsCount":2_i64,"stringValue":"629.3"},
+            "CoreDevice.deviceIdentifier":identifier(),
+            "CoreDevice.invocationIdentifier":identifier(),
+            "CoreDevice.featureIdentifier":feature,
+            "CoreDevice.input":input
+        });
+        Box::pin(peer.send_object(req, true))
+            .await
+            .map_err(|_| denied())?;
+        Ok(peer)
+    }
+    async fn response(client: &mut Peer) -> Result<Dictionary> {
+        let reply = Box::pin(client.recv_any())
+            .await
+            .map_err(|_| denied())?
+            .into_dictionary()
+            .ok_or_else(denied)?;
+        if let Some(error) = reply.get("CoreDevice.error") {
+            if let Some(code) = error
+                .as_dictionary()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_signed_integer)
+            {
+                return Err(DeviceError::new(
+                    ErrorCode::Rejected,
+                    format!("iOS refused the app request (CoreDevice error {code})"),
+                )
+                .with_hint("Unlock the device and check the app's signing and bundle ID."));
+            }
+            return Err(denied());
+        }
+        Ok(reply)
+    }
+    async fn output(stream: Stream, feature: &str, input: XPCObject) -> Result<Value> {
+        let mut peer = Box::pin(request(stream, feature, input)).await?;
+        response(&mut peer)
+            .await?
+            .remove("CoreDevice.output")
+            .ok_or_else(denied)
+    }
     async fn invoke(stream: Stream, input: xpc::Dictionary) -> Result<u32> {
-        let mut client = Box::pin(CoreDeviceServiceClient::new(bounded(stream)))
-            .await
-            .map_err(|_| denied())?;
-        let output = Box::pin(client.invoke(FEATURE, Some(input)))
-            .await
-            .map_err(|_| denied())?;
-        confirm(&output)
+        confirm(&output(stream, FEATURE, input.into()).await?)
+    }
+
+    fn list_input(side: Option<&str>) -> Result<XPCObject> {
+        let params = idevice::xpc!({
+            "includeAppClips":true,"includeRemovableApps":true,"includeHiddenApps":true,
+            "includeInternalApps":true,"includeDefaultApps":true,"requireContainerAccess":false,
+            "includeAppGroupIdentifiers":false,"includeContainerPaths":false
+        });
+        let Some(id) = side else { return Ok(params) };
+        let uuid = XPCObject::Uuid(id.parse().map_err(|_| denied())?);
+        Ok(idevice::xpc!({"actualInput":params,"streamProxy":{"sideChannel":uuid}}))
+    }
+    fn batch(mut reply: Dictionary, side: Option<&str>) -> Result<Option<Vec<Value>>> {
+        let Some(id) = side else {
+            return reply
+                .remove("CoreDevice.output")
+                .and_then(Value::into_array)
+                .map(Some)
+                .ok_or_else(denied);
+        };
+        if reply
+            .get("XPCSideChannel.uniqueIdentifier")
+            .and_then(Value::as_string)
+            != Some(id)
+        {
+            return Err(denied());
+        }
+        let mut status = reply
+            .remove(STATUS)
+            .and_then(Value::into_dictionary)
+            .filter(|d| d.len() == 1)
+            .ok_or_else(denied)?;
+        if status.contains_key("finishStreaming") {
+            return Ok(None);
+        }
+        status
+            .remove("pushing")
+            .and_then(Value::into_dictionary)
+            .and_then(|mut p| p.remove("elements"))
+            .and_then(Value::into_array)
+            .map(Some)
+            .ok_or_else(denied)
+    }
+    fn core_app(value: Value) -> Result<super::App> {
+        let mut d = value.into_dictionary().ok_or_else(denied)?;
+        let id = d
+            .remove("bundleIdentifier")
+            .and_then(Value::into_string)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(denied)?;
+        let mut attrs = Dictionary::new();
+        for (src, dest) in [
+            ("name", "CFBundleName"),
+            ("version", "CFBundleShortVersionString"),
+            ("bundleVersion", "CFBundleVersion"),
+        ] {
+            if let Some(v) = d.remove(src) {
+                attrs.insert(dest.into(), v);
+            }
+        }
+        super::parse_app((id, attrs.into()))
+    }
+    async fn inventory(stream: Stream, streaming: bool) -> Result<Vec<super::App>> {
+        let side = streaming.then(identifier);
+        let feature = if streaming { STREAM } else { LIST };
+        let mut client = Box::pin(request(stream, feature, list_input(side.as_deref())?)).await?;
+        let mut result = Vec::new();
+        for _ in 0..=16_384 {
+            let Some(items) = batch(response(&mut client).await?, side.as_deref())? else {
+                return Ok(result);
+            };
+            if result.len().saturating_add(items.len()) > 16_384 {
+                return Err(super::malformed());
+            }
+            for item in items {
+                result.push(core_app(item)?);
+            }
+            if !streaming {
+                return Ok(result);
+            }
+        }
+        Err(super::malformed())
+    }
+    /// Choose the inventory protocol advertised by the developer image.
+    /// # Errors
+    /// Fails when unsupported or the side channel terminates without a finish marker.
+    pub async fn list_core(session: &mut Session) -> Result<Vec<super::App>> {
+        session.require_version(OsVersion::new(17, 0), "CoreDevice app list")?;
+        let modern = session.version().major() >= 26;
+        let services = &session.tunnel().await?.directory.services;
+        let features = services
+            .get(APP)
+            .and_then(|s| s.features.as_deref())
+            .unwrap_or_default();
+        let streaming = features.iter().any(|s| s == STREAM);
+        if !streaming && (modern || !features.is_empty()) && !features.iter().any(|s| s == LIST) {
+            return Err(developer(DeviceError::new(
+                ErrorCode::ServiceUnavailable,
+                "The developer image advertises no supported app list service",
+            )));
+        }
+        let stream = session.raw_tunnel_service(APP).await.map_err(developer)?;
+        within(session.timeout(), inventory(stream, streaming)).await
+    }
+
+    /// # Errors
+    /// Fails if the app service does not confirm removal.
+    pub async fn remove_core(session: &mut Session, bundle: &str) -> Result<()> {
+        session.require_version(OsVersion::new(17, 0), "CoreDevice uninstall")?;
+        let stream = session.raw_tunnel_service(APP).await.map_err(developer)?;
+        let input = idevice::xpc!({"bundleIdentifier":bundle});
+        within(
+            session.timeout(),
+            output(stream, "com.apple.coredevice.feature.uninstallapp", input),
+        )
+        .await?;
+        Ok(())
+    }
+    /// # Errors
+    /// Fails when the process is unavailable or monitoring times out.
+    pub async fn wait(session: &mut Session, id: u32) -> Result<()> {
+        session.require_version(OsVersion::new(17, 0), "Process monitoring")?;
+        if id == 0 || id > i32::MAX as u32 {
+            return Err(DeviceError::invalid("Use a positive process ID"));
+        }
+        let stream = session.raw_tunnel_service(APP).await.map_err(developer)?;
+        let input = idevice::xpc!({"processToken":{"processIdentifier":i64::from(id)}});
+        within(
+            std::time::Duration::from_hours(24),
+            output(
+                stream,
+                "com.apple.coredevice.feature.monitorprocesstermination",
+                input,
+            ),
+        )
+        .await?;
+        Ok(())
     }
     async fn core(
         session: &mut Session,
@@ -506,7 +774,13 @@ mod process {
     /// # Errors
     /// Fails when `CoreDevice` cannot confirm delivery. Never retries as a normal launch.
     pub async fn open_url(session: &mut Session, bundle: &str, url: &str) -> Result<u32> {
-        if !url.contains(':') || url.chars().any(char::is_control) {
+        if !url.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }) || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err(DeviceError::invalid("Provide an absolute URL"));
         }
         let launch = Launch {
@@ -550,38 +824,109 @@ mod process {
         pub name: String,
         pub is_application: bool,
     }
+    fn processes(value: Value) -> Result<Vec<Process>> {
+        let items = value
+            .into_array()
+            .filter(|a| a.len() <= 16_384)
+            .ok_or_else(denied)?;
+        let mut result = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for item in items {
+            let d = item.as_dictionary().ok_or_else(denied)?;
+            let raw = d.get("pid").ok_or_else(denied)?;
+            if raw.as_unsigned_integer() == Some(0) {
+                continue;
+            }
+            let id = pid(raw)?;
+            if !seen.insert(id) {
+                return Err(DeviceError::protocol("Duplicate process ID"));
+            }
+            if let Some(name) = d
+                .get("name")
+                .and_then(Value::as_string)
+                .filter(|s| !s.is_empty() && clean(s))
+            {
+                result.push(Process {
+                    pid: id,
+                    name: name.to_owned(),
+                    is_application: d.get("isApplication").and_then(Value::as_boolean)
+                        == Some(true),
+                });
+            }
+        }
+        Ok(result)
+    }
     /// # Errors
     /// Returns an error if Instruments cannot enumerate processes.
     pub async fn running(session: &mut Session) -> Result<Vec<Process>> {
         let mut client = Box::pin(instruments(session)).await?;
         within(session.timeout(), async {
-            let processes = DeviceInfoClient::new(&mut client)
-                .await
-                .map_err(|_| denied())?
-                .running_processes()
+            let mut channel = client
+                .make_channel("com.apple.instruments.server.services.deviceinfo")
                 .await
                 .map_err(|_| denied())?;
-            if processes.len() > 16384 {
-                return Err(DeviceError::protocol("Too many processes"));
-            }
-            Ok::<_, DeviceError>(
-                processes
-                    .into_iter()
-                    .filter(|p| p.pid > 0 && clean(&p.name))
-                    .map(|p| Process {
-                        pid: p.pid,
-                        name: p.name,
-                        is_application: p.is_application,
-                    })
-                    .collect(),
+            channel
+                .call_method(Some("runningProcesses"), None, true)
+                .await
+                .map_err(|_| denied())?;
+            processes(
+                channel
+                    .read_message()
+                    .await
+                    .map_err(|_| denied())?
+                    .data
+                    .ok_or_else(denied)?,
             )
+        })
+        .await
+    }
+
+    /// # Errors
+    /// Fails if Instruments denies or returns an invalid app list.
+    pub async fn list_instruments(session: &mut Session) -> Result<Vec<super::App>> {
+        let mut client = Box::pin(instruments(session)).await?;
+        within(session.timeout(), async {
+            let mut listing = client
+                .make_channel("com.apple.instruments.server.services.device.applictionListing")
+                .await?;
+            let args = vec![
+                AuxValue::archived_value(Value::Dictionary(Dictionary::new())),
+                AuxValue::archived_value(Value::String(String::new())),
+            ];
+            listing
+                .call_method(
+                    Some("installedApplicationsMatching:registerUpdateToken:"),
+                    Some(args),
+                    true,
+                )
+                .await?;
+            let apps = listing
+                .read_message()
+                .await?
+                .data
+                .and_then(Value::into_array)
+                .ok_or_else(super::malformed)?;
+            if apps.len() > 16_384 {
+                return Err(super::malformed());
+            }
+            apps.into_iter()
+                .map(|value| {
+                    let d = value.into_dictionary().ok_or_else(super::malformed)?;
+                    let id = d
+                        .get("CFBundleIdentifier")
+                        .or_else(|| d.get("bundleIdentifier"))
+                        .and_then(Value::as_string)
+                        .ok_or_else(super::malformed)?;
+                    super::parse_app((id.into(), d.into()))
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .await
     }
     /// # Errors
     /// Rejects invalid PIDs and signals or a refusal by Instruments.
     pub async fn signal(session: &mut Session, id: u32, number: u32) -> Result<()> {
-        if !(1..=31).contains(&number) || id == 0 {
+        if !(1..=31).contains(&number) || id == 0 || id > i32::MAX as u32 {
             return Err(DeviceError::invalid(
                 "Use a positive PID and a Darwin signal from 1 to 31",
             ));
@@ -602,8 +947,7 @@ mod process {
                 .map_err(|_| denied())?;
             let reply = channel.read_message().await.map_err(|_| denied())?;
             match reply.data {
-                Some(Value::Integer(_) | Value::Boolean(true)) => Ok(()),
-                None if reply.raw_data.is_none() => Ok(()),
+                Some(Value::Integer(_) | Value::Boolean(true)) | None => Ok(()),
                 _ => Err(denied()),
             }
         })
@@ -617,6 +961,23 @@ mod process {
         use std::time::Duration;
         use tokio::{io::AsyncWriteExt, net::UnixStream};
 
+        #[test]
+        fn rejects_truncated_and_duplicate_process_ids() {
+            for id in [2_147_483_648_u64, 4_294_967_297] {
+                assert!(processes(plist::plist!([{"pid":id,"name":"Demo"}])).is_err());
+            }
+            assert!(
+                processes(plist::plist!([{"pid":3,"name":"Demo"},{"pid":3,"name":"Other"}]))
+                    .is_err()
+            );
+            let mut bytes = Vec::new();
+            plist::plist!({"$objects":["device locked demo://secret"]})
+                .to_writer_binary(&mut bytes)
+                .unwrap();
+            let error = launch_refusal(&bytes);
+            assert!(error.message().contains("Unlock"));
+            assert!(!error.message().contains("secret"));
+        }
         #[test]
         fn url_stays_in_the_payload_and_requires_a_process_token() {
             let launch = Launch {
@@ -650,10 +1011,43 @@ mod process {
                 .clone()
                 .to_dictionary()
                 .unwrap();
-            assert!(matches!(ids["standardOutput"], XPCObject::Uuid(_)));
+            for key in ["standardInput", "standardError", "standardOutput"] {
+                assert!(matches!(&ids[key], XPCObject::Uuid(id) if id.as_bytes()==&[1;16]));
+            }
+            assert_eq!(
+                input["options"].as_dictionary().unwrap()["standardIOUsesPseudoterminals"],
+                XPCObject::Bool(true)
+            );
         }
 
-        async fn xpc_peer(mut peer: UnixStream, reply: XPCObject) -> UnixStream {
+        #[test]
+        fn inventory_requires_the_matching_stream_and_explicit_finish() {
+            let id = "12345678-1234-4321-8000-000000000001";
+            let request = list_input(Some(id)).unwrap().to_plist();
+            let d = request.as_dictionary().unwrap();
+            assert_eq!(d["actualInput"], list_input(None).unwrap().to_plist());
+            assert_eq!(d["streamProxy"], plist::plist!({"sideChannel":id}));
+            assert_eq!(
+                d["actualInput"].as_dictionary().unwrap()["requireContainerAccess"],
+                false.into()
+            );
+            let mut reply = plist::plist_dict! {"XPCSideChannel.uniqueIdentifier":id,
+            "CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[{"bundleIdentifier":"com.demo","name":"Demo","path":"secret"}]}}};
+            assert!(batch(reply.clone(), Some("wrong")).is_err());
+            let item = batch(reply.clone(), Some(id))
+                .unwrap()
+                .unwrap()
+                .pop()
+                .unwrap();
+            let app = core_app(item).unwrap();
+            assert_eq!(app.bundle_id, "com.demo");
+            assert!(!format!("{app:?}").contains("secret"));
+            reply.insert(STATUS.into(), plist::plist!({"receivedError":{}}));
+            assert!(batch(reply.clone(), Some(id)).is_err());
+            reply.insert(STATUS.into(), plist::plist!({"finishStreaming":{}}));
+            assert!(batch(reply, Some(id)).unwrap().is_none());
+        }
+        async fn read_request(peer: &mut UnixStream) -> xpc::Dictionary {
             let mut magic = [0; 24];
             peer.read_exact(&mut magic).await.unwrap();
             assert_eq!(&magic, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
@@ -674,26 +1068,77 @@ mod process {
                     continue;
                 }
                 assert_eq!(
-                    req["CoreDevice.featureIdentifier"],
-                    XPCObject::String(FEATURE.into())
+                    req["CoreDevice.CoreDeviceDDIProtocolVersion"],
+                    XPCObject::Int64(2)
                 );
-                assert!(
-                    req["CoreDevice.input"].as_dictionary().unwrap()["options"]
-                        .as_dictionary()
-                        .unwrap()
-                        .contains_key("payloadURL")
-                );
-                let bytes = xpc::XPCMessage::new(None, Some(reply), Some(1))
-                    .encode(1)
-                    .unwrap();
-                let n = u32::try_from(bytes.len()).unwrap().to_be_bytes();
-                peer.write_all(&[n[1], n[2], n[3], 0, 0, 0, 0, 0, 3])
-                    .await
-                    .unwrap();
-                peer.write_all(&bytes).await.unwrap();
-                return peer;
+                return req;
             }
-            panic!("No launch request")
+            panic!("No app request")
+        }
+        async fn send_reply(peer: &mut UnixStream, reply: XPCObject, channel: u8) {
+            let bytes = xpc::XPCMessage::new(None, Some(reply), Some(1))
+                .encode(1)
+                .unwrap();
+            let n = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+            peer.write_all(&[n[1], n[2], n[3], 0, 0, 0, 0, 0, channel])
+                .await
+                .unwrap();
+            peer.write_all(&bytes).await.unwrap();
+        }
+        async fn xpc_peer(mut peer: UnixStream, reply: XPCObject) -> UnixStream {
+            let req = read_request(&mut peer).await;
+            assert_eq!(
+                req["CoreDevice.featureIdentifier"].as_string(),
+                Some("com.apple.coredevice.feature.launchapplication")
+            );
+            let opts = req["CoreDevice.input"].as_dictionary().unwrap()["options"]
+                .as_dictionary()
+                .unwrap();
+            assert!(opts.contains_key("payloadURL"));
+            assert_eq!(opts["terminateExisting"], XPCObject::Bool(false));
+            send_reply(&mut peer, reply, 3).await;
+            peer
+        }
+        async fn stream_peer(mut peer: UnixStream, finish: bool) -> Option<UnixStream> {
+            let req = read_request(&mut peer).await;
+            assert_eq!(
+                req["CoreDevice.featureIdentifier"].as_string(),
+                Some("com.apple.coredevice.feature.streamapplist")
+            );
+            let input = req["CoreDevice.input"].as_dictionary().unwrap();
+            let side = input["streamProxy"].as_dictionary().unwrap()["sideChannel"].clone();
+            assert!(matches!(side, XPCObject::Uuid(_)));
+            let app = idevice::xpc!({"bundleIdentifier":"org.example","name":"Demo"});
+            send_reply(&mut peer,idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side.clone(),
+                        "CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[app]}}}),1).await;
+            if finish {
+                let end = XPCObject::Dictionary(xpc::Dictionary::new());
+                send_reply(
+                    &mut peer,
+                    idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side,
+                            "CoreDevice.XPCMessageKey.sideChannelStatus":{"finishStreaming":end}}),
+                    1,
+                )
+                .await;
+            }
+            finish.then_some(peer)
+        }
+        #[tokio::test]
+        async fn app_list_waits_for_finish_and_rejects_partial_streams() {
+            inventory_reply(true).await;
+            inventory_reply(false).await;
+        }
+        async fn inventory_reply(finish: bool) {
+            let (host, peer) = UnixStream::pair().unwrap();
+            let server = stream_peer(peer, finish);
+            let (_connection, result) = tokio::join!(
+                server,
+                within(Duration::from_secs(2), inventory(Box::new(host), true))
+            );
+            assert_eq!(result.is_ok(), finish, "{result:?}");
+            if finish {
+                assert_eq!(result.unwrap()[0].bundle_id, "org.example");
+            }
         }
         #[tokio::test]
         async fn core_reply_is_confirmed_or_redacted() {
@@ -722,11 +1167,11 @@ mod process {
                 assert_eq!(result, expected);
             }
         }
-        fn reply(id: u32, channel: i32, data: &[u8]) -> Vec<u8> {
+        fn reply(id: u32, channel: i32, kind: u32, data: &[u8]) -> Vec<u8> {
             let len = u32::try_from(data.len()).unwrap();
             let mut bytes = MessageHeader::new(0, 1, id, 1, channel, false).serialize();
             bytes[12..16].copy_from_slice(&(len + 16).to_le_bytes());
-            for n in [3, 0, len, 0] {
+            for n in [kind, 0, len, 0] {
                 bytes.extend_from_slice(&n.to_le_bytes());
             }
             bytes.extend_from_slice(data);
@@ -734,7 +1179,7 @@ mod process {
         }
         async fn answer(peer: &mut UnixStream, ok: bool) {
             Message::from_reader(peer).await.unwrap();
-            peer.write_all(&reply(1, 0, &[])).await.unwrap();
+            peer.write_all(&reply(1, 0, 3, &[])).await.unwrap();
             let msg = Message::from_reader(peer).await.unwrap();
             assert_eq!(msg.data.unwrap().as_string(), Some(METHOD));
             assert_eq!(msg.aux.unwrap().values.len(), 5);
@@ -748,12 +1193,14 @@ mod process {
             let response = if ok {
                 Value::from(99)
             } else {
-                plist::plist!({"NSLocalizedDescription":"secret"})
+                plist::plist!({"NSLocalizedDescription":"The device is locked demo://secret"})
             };
             let AuxValue::Array(data) = AuxValue::archived_value(response) else {
                 panic!()
             };
-            peer.write_all(&reply(2, 1, &data)).await.unwrap();
+            peer.write_all(&reply(2, 1, if ok { 3 } else { 4 }, &data))
+                .await
+                .unwrap();
         }
         #[tokio::test]
         async fn instruments_output_precedes_success_or_refusal() {
@@ -762,7 +1209,7 @@ mod process {
         }
         async fn launch_reply(ok: bool) {
             let (host, mut peer) = UnixStream::pair().unwrap();
-            let mut client = RemoteServerClient::new(host);
+            let mut client = Instruments::new(host);
             let server = answer(&mut peer, ok);
 
             let launch = Launch {
@@ -777,7 +1224,9 @@ mod process {
             if ok {
                 assert_eq!(result.unwrap(), 99);
             } else {
-                assert_eq!(result.unwrap_err(), denied());
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("Unlock"), "{error}");
+                assert!(!error.contains("secret"), "{error}");
             }
         }
     }
@@ -800,6 +1249,8 @@ mod tests {
             let req = read_plist(&mut peer).await.unwrap();
             assert_eq!(req["Command"].as_string(), Some("Lookup"));
             let opts = req["ClientOptions"].as_dictionary().unwrap();
+            assert_eq!(opts["BundleIDs"], plist::plist!(["id", "other"]));
+            assert_eq!(opts["ShowPlaceholders"], true.into());
             assert_eq!(opts["ApplicationType"].as_string(), Some("Hidden"));
             assert!(
                 opts["ReturnAttributes"]
@@ -807,33 +1258,53 @@ mod tests {
                     .unwrap()
                     .contains(&"StaticDiskUsage".into())
             );
-            write_plist(&mut peer,&plist::plist!({"LookupResult":{"id":{"CFBundleName":"Demo","StaticDiskUsage":34,"Secret":"discard"}}})).await;
+            write_plist(&mut peer,&plist::plist!({"LookupResult":{"other":{},"extra":{},"id":{"CFBundleName":"Demo","StaticDiskUsage":34,"Secret":"discard"}}})).await;
         };
-        let ((), result) = tokio::join!(server, lookup(&mut device, "Hidden", Some("id"), true));
+        let ((), result) = tokio::join!(
+            server,
+            lookup(&mut device, "Hidden", &["id", "other"], true, true)
+        );
         let apps = result.unwrap();
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[1].bundle_id, "other");
         assert_eq!(apps[0].static_bytes, Some(34));
         assert!(!serde_json::to_string(&apps).unwrap().contains("discard"));
     }
-    #[tokio::test]
-    async fn installation_progress_and_failures() {
-        for case in 0..5 {
-            let (mut device, mut peer) = pair();
-            let server = async move {
-                let req = read_plist(&mut peer).await.unwrap();
-                assert_eq!(req["PackagePath"].as_string(), Some("/PublicStaging/a.ipa"));
+    async fn install_peer(mut peer: UnixStream, case: u8) {
+        let req = read_plist(&mut peer).await.unwrap();
+        assert_eq!(req["PackagePath"].as_string(), Some("/PublicStaging/a.ipa"));
+        write_plist(
+            &mut peer,
+            &plist::plist!({"Status":"Installing","PercentComplete":50}),
+        )
+        .await;
+        match case {
+            0 => write_plist(&mut peer, &plist::plist!({"Status":"Complete"})).await,
+            1 => write_plist(&mut peer, &plist::plist!({"Error":"private"})).await,
+            2 => peer.write_u32(u32::MAX).await.unwrap(),
+            3 => write_plist(&mut peer, &plist::plist!({"Status":42})).await,
+            4 => {
                 write_plist(
                     &mut peer,
-                    &plist::plist!({"Status":"Installing","PercentComplete":50}),
+                    &plist::plist!({"Status":"Complete","ErrorDetail":42}),
                 )
                 .await;
-                match case {
-                    0 => write_plist(&mut peer, &plist::plist!({"Status":"Complete"})).await,
-                    1 => write_plist(&mut peer, &plist::plist!({"Error":"private"})).await,
-                    2 => peer.write_u32(u32::MAX).await.unwrap(),
-                    3 => write_plist(&mut peer, &plist::plist!({"Status":42})).await,
-                    _ => (),
-                }
-            };
+            }
+            5 => {
+                write_plist(
+                    &mut peer,
+                    &plist::plist!({"Status":"Complete","ErrorCode":42}),
+                )
+                .await;
+            }
+            _ => (),
+        }
+    }
+    #[tokio::test]
+    async fn installation_progress_and_failures() {
+        for case in 0..7 {
+            let (mut device, peer) = pair();
+            let server = install_peer(peer, case);
             let mut progress = Vec::new();
             let req = plist::plist_dict! {"Command":"Install","PackagePath":"/PublicStaging/a.ipa"};
             let ((), result) = tokio::join!(
@@ -863,11 +1334,11 @@ mod archive {
         path::{Path, PathBuf},
     };
 
-    const ENTRY_MAX: usize = 16384;
+    const ENTRY_MAX: usize = 65_534;
     const HEADER_MAX: usize = 16 * 1024 * 1024;
     fn invalid() -> DeviceError {
         DeviceError::invalid(
-            "Cannot package this app safely. Use a signed IPA for bundles exceeding ZIP32 limits, special files or links outside the bundle.",
+            "Cannot package this app. ZIP32 requires less than 4 GiB, at most 65,534 entries and 16 MiB of headers. Use a signed IPA for larger apps. Check for special files and escaping links.",
         )
     }
     fn bytes16(bytes: &mut Vec<u8>, n: u16) {
@@ -897,7 +1368,11 @@ mod archive {
             if !path.symlink_metadata()?.is_file() {
                 return Err(io::Error::other("Bundle changed during upload"));
             }
-            *part = Part::Open(File::open(path)?.take(*n));
+            *part = Part::Open(
+                crate::files::open_regular(path)
+                    .map_err(|_| io::Error::other("Bundle changed during upload"))?
+                    .take(*n),
+            );
         }
         Ok(match part {
             Part::Bytes(bytes) => bytes.read(buf)?,
@@ -961,8 +1436,11 @@ mod archive {
     }
     fn content(root: &Path, path: &Path, meta: &fs::Metadata) -> Result<(Part, u32, u32)> {
         if meta.is_file() {
-            let len = u32::try_from(meta.len()).map_err(|_| invalid())?;
-            let mut file = File::open(path).map_err(|e| DeviceError::local_io(path, &e))?;
+            let len = u32::try_from(meta.len())
+                .ok()
+                .filter(|n| *n < u32::MAX)
+                .ok_or_else(invalid)?;
+            let mut file = crate::files::open_regular(path)?;
             return Ok((
                 Part::Disk(path.to_owned(), meta.len()),
                 len,
@@ -1089,6 +1567,32 @@ mod archive {
     mod tests {
         use super::*;
         use std::os::unix::fs::{PermissionsExt, symlink};
+        #[test]
+        fn refuses_zip64_before_upload() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("Demo.app");
+            fs::create_dir(&root).unwrap();
+            let file = File::create(root.join("large")).unwrap();
+            file.set_len(1_u64 << 32).unwrap();
+            assert!(
+                Archive::build(&root)
+                    .err()
+                    .unwrap()
+                    .message()
+                    .contains("4 GiB")
+            );
+            assert!(
+                children(&root, &mut Vec::new(), 65_534)
+                    .unwrap_err()
+                    .message()
+                    .contains("65,534")
+            );
+            let mut archive = Archive {
+                len: u32::MAX - 10,
+                ..Archive::default()
+            };
+            assert!(archive.finish().is_err());
+        }
         #[test]
         fn preserves_executable_mode_links_and_crc() {
             let temp = tempfile::tempdir().unwrap();

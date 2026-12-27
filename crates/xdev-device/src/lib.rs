@@ -13,6 +13,7 @@ mod datagrams;
 pub mod debugger;
 pub mod diagnostics;
 pub mod display;
+mod dtx;
 pub mod error;
 #[cfg(test)]
 mod fake;

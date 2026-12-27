@@ -93,9 +93,19 @@ enum Action {
     #[command(alias = "fps")]
     Graphics(Live),
     Network(Live),
-    Notifications(Live),
+    /// Watch app state changes or observe output activity and termination for a PID.
+    Notifications {
+        #[arg(long)]
+        pid: Option<u32>,
+        #[command(flatten)]
+        live: Live,
+    },
     /// Enable HTTP instrumentation without printing request contents.
     Har(Live),
+    /// Sample running threads every millisecond. Show addresses grouped by thread.
+    Time(Live),
+    /// Report the initial task and thread snapshot and user return addresses.
+    Stackshot,
     /// Save raw kdebug data and count recognized event names.
     Trace {
         #[arg(short, long)]
@@ -149,39 +159,49 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         Action::NameForGid { gid } => Query::Group(gid),
         Action::TraceCodes => Query::Codes,
         Action::MemoryLimit(Limit::Off { pid }) => Query::MemoryLimitOff(pid),
+        action => return live_action(ctx, &mut s, action).await,
+    };
+    show(ctx, &public_data(&query(&mut s, q).await?))
+}
+async fn live_action(ctx: &Context<'_>, s: &mut Session, action: Action) -> Result<()> {
+    let (source, live) = match action {
         Action::System {
             live,
             pid,
             sort,
             minimum_cpu,
-        } => {
-            return sample(
-                ctx,
-                &mut s,
-                Source::System {
-                    pid,
-                    sort,
-                    minimum_cpu,
-                },
-                live,
-                None,
-            )
-            .await;
+        } => (
+            Source::System {
+                pid,
+                sort,
+                minimum_cpu,
+            },
+            live,
+        ),
+        Action::Energy { pid, live } => (Source::Energy(pid), live),
+        Action::Graphics(live) => (Source::Graphics, live),
+        Action::Network(live) => (Source::Network, live),
+        Action::Notifications { live, pid } => {
+            (pid.map_or(Source::Notifications, Source::Observe), live)
         }
-        Action::Energy { pid, live } => {
-            return sample(ctx, &mut s, Source::Energy(pid), live, None).await;
+        Action::Har(live) => {
+            ctx.note("This enables HTTP logging. A separate archive consumer is required to write a HAR file.")?;
+            (Source::Har, live)
         }
-        Action::Graphics(live) => return sample(ctx, &mut s, Source::Graphics, live, None).await,
-        Action::Network(live) => return sample(ctx, &mut s, Source::Network, live, None).await,
-        Action::Notifications(live) => {
-            return sample(ctx, &mut s, Source::Notifications, live, None).await;
-        }
-        Action::Har(live) => return sample(ctx, &mut s, Source::Har, live, None).await,
+        Action::Time(live) => (Source::Time, live),
+        Action::Stackshot => (
+            Source::Stackshot,
+            Live {
+                interval: 100,
+                count: Some(1),
+            },
+        ),
         Action::Trace { output, live } => {
-            return sample(ctx, &mut s, Source::Trace, live, Some(output)).await;
+            return sample(ctx, s, Source::Trace, live, Some(output)).await;
         }
+        _ => return Err(DeviceError::invalid("Choose a live profile.")),
     };
-    show(ctx, &public_data(&query(&mut s, q).await?))
+    sample(ctx, s, source, live, None).await
 }
 async fn poll_processes(
     ctx: &Context<'_>,
@@ -212,10 +232,7 @@ async fn sample(
     path: Option<PathBuf>,
 ) -> Result<()> {
     let mut file = path.as_deref().map(create).transpose()?;
-    let paced = matches!(
-        source,
-        Source::Energy(_) | Source::Network | Source::Notifications
-    );
+    let paced = matches!(source, Source::Energy(_));
     let mut monitor = Box::pin(Monitor::start(s, source, live.interval)).await?;
     let work = async {
         for _ in 0..live.count.unwrap_or(u32::MAX) {
@@ -228,6 +245,9 @@ async fn sample(
                     .map_err(|e| DeviceError::local_io(p, &e))?;
             }
             show(ctx, &sample)?;
+            if sample.get("event").and_then(serde_json::Value::as_str) == Some("terminated") {
+                break;
+            }
         }
         Ok(())
     };
@@ -283,7 +303,10 @@ mod tests {
             "graphics",
             "network",
             "notifications",
+            "notifications --pid 42 --count 1",
             "har",
+            "time --count 2",
+            "stackshot",
             "trace -o raw",
             "symbols list",
             "symbols fetch -o folder",

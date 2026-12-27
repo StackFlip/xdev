@@ -1,6 +1,6 @@
 //! Installed test runners. Only offline protocol peers have been exercised.
 mod container;
-mod dtx;
+use crate::dtx;
 mod plan;
 mod report;
 #[cfg(test)]
@@ -14,14 +14,15 @@ use idevice::dvt::xctest::dtx_services as wire;
 use plist::Value;
 
 async fn instruments(session: &mut Session) -> Result<Peer> {
-    debugger::service(
+    session.require_version(OsVersion::new(11, 0), "developer services")?;
+    dtx::service(
         session,
         wire::DVT_LEGACY_SERVICE,
         wire::DVT_SERVICE,
         "com.apple.instruments.dtservicehub",
     )
     .await
-    .map(Peer::new)
+    .map(|socket| Peer::with_timeout(socket, session.timeout()))
 }
 pub(crate) async fn process(
     session: &mut Session,
@@ -85,14 +86,15 @@ const LAUNCH: &str =
     "launchSuspendedProcessWithDevicePath:bundleIdentifier:environment:arguments:options:";
 
 async fn manager(session: &mut Session) -> Result<Peer> {
-    debugger::service(
+    session.require_version(OsVersion::new(11, 0), "developer services")?;
+    dtx::service(
         session,
         wire::TESTMANAGERD_SERVICE,
         wire::TESTMANAGERD_SECURE_SERVICE,
         wire::TESTMANAGERD_RSD_SERVICE,
     )
     .await
-    .map(Peer::new)
+    .map(|socket| Peer::with_timeout(socket, session.timeout()))
 }
 
 struct Connections {

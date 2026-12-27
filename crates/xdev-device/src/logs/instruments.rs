@@ -1,20 +1,14 @@
 //! Instruments application and memory state, plus binary activity trace tables.
-use super::{DeviceError, Json, Result, Session, Value, display, json, wire, within};
-use crate::network::{Service, instruments};
+use super::{DeviceError, Json, Result, Session, Value, display, json, wire};
+use crate::dtx::Client;
 use idevice::dvt::message::AuxValue;
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Source {
     State,
     Activity,
 }
-async fn configure(
-    channel: &mut Service<'_>,
-    source: Source,
-    enable: bool,
-    timeout: Duration,
-) -> Result<()> {
+async fn configure(channel: &mut Client, source: Source, enable: bool) -> Result<()> {
     let mut outcome = Ok(());
     match source {
         Source::State => {
@@ -23,8 +17,7 @@ async fn configure(
                 "setMemoryNotificationsEnabled:",
             ] {
                 let args = vec![AuxValue::archived_value(enable)];
-                let sent =
-                    within(timeout, channel.call_method(Some(name), Some(args), false)).await;
+                let sent = channel.send(name, args).await;
                 outcome = outcome.and(sent);
             }
         }
@@ -32,14 +25,10 @@ async fn configure(
             if enable {
                 let config = plist::plist!({"bm":0,"combineDataScope":0,"onlySignposts":0,"signpostsAndLogs":1,"targetPID":-3,"trackPidToExecNameMapping":true,"trackExpiredPIDs":1,"ur":500,"enableHTTPArchiveLogging":false});
                 let args = vec![AuxValue::archived_value(config)];
-                within(
-                    timeout,
-                    channel.call_method(Some("setConfig:"), Some(args), false),
-                )
-                .await?;
+                channel.send("setConfig:", args).await?;
             }
             let selector = if enable { "start" } else { "stop" };
-            outcome = within(timeout, channel.call_method(Some(selector), None, false)).await;
+            outcome = channel.send(selector, vec![]).await;
         }
     }
     outcome
@@ -53,36 +42,34 @@ pub async fn events(
     mut emit: impl FnMut(&Json) -> Result<()>,
     stop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
-    let timeout = session.timeout();
-    let mut server = instruments(session).await?;
     let name = match source {
         Source::State => "com.apple.instruments.server.services.mobilenotifications",
         Source::Activity => "com.apple.instruments.server.services.activitytracetap",
     };
-    let mut service = within(timeout, server.make_channel(name)).await?;
+    let mut service = Client::instruments(session, name).await?;
     let mut decoder = Decoder::default();
     let result = async {
-        configure(&mut service, source, true, timeout).await?;
+        configure(&mut service, source, true).await?;
         tokio::pin!(stop);
         for _ in 0..u64::MAX {
             let event = tokio::select! {
                 done = &mut stop => return done,
-                msg = service.read_message() => msg?,
+                msg = service.notification() => msg?,
             };
-            match (source, event.data) {
-                (Source::State, Some(data)) => {
+            match (source, event.name) {
+                (Source::State, data) => {
                     let label = display(&data, false);
                     let arguments = display(&Value::Array(event.args), false);
                     emit(&json!({"event": label, "arguments": arguments}))?;
                 }
-                (Source::Activity, Some(Value::Data(bytes))) => decoder.feed(&bytes, &mut emit)?,
+                (Source::Activity, Value::Data(bytes)) => decoder.feed(&bytes, &mut emit)?,
                 _ => {}
             }
         }
         Ok(())
     }
     .await;
-    result.and(configure(&mut service, source, false, timeout).await)
+    result.and(configure(&mut service, source, false).await)
 }
 
 fn invalid() -> DeviceError {

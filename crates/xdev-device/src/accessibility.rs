@@ -1,7 +1,7 @@
 //! Accessibility audit daemon control channel. Tested against scripted DTX only.
 use crate::{
+    dtx::{Client, arg, legacy, unavailable},
     error::{DeviceError, Result},
-    profiling::dtx::{Client, arg, legacy, unavailable},
     session::{Session, within},
 };
 use idevice::Idevice;
@@ -48,6 +48,7 @@ pub async fn preference(session: &mut Session, preference: Preference) -> Result
 pub struct Inspector {
     client: Client,
     modern: bool,
+    focused: Option<Value>,
 }
 impl std::fmt::Debug for Inspector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -103,7 +104,24 @@ fn field<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 fn payload(mut args: Vec<Value>) -> Result<Value> {
     if args.len() == 1 {
-        return args.pop().ok_or_else(bad);
+        let mut value = args.pop().ok_or_else(bad)?;
+        if let Some(items) = value.as_array_mut()
+            && !items.is_empty()
+            && items
+                .iter()
+                .all(|v| v.as_dictionary().is_some_and(|d| d.contains_key("value")))
+        {
+            for item in items.iter_mut() {
+                *item = item
+                    .as_dictionary_mut()
+                    .and_then(|d| d.remove("value"))
+                    .ok_or_else(bad)?;
+            }
+            if items.len() == 1 && items.first().is_some_and(|v| v.as_array().is_some()) {
+                return items.pop().ok_or_else(bad);
+            }
+        }
+        return Ok(value);
     }
     if args.is_empty() {
         return Err(bad());
@@ -136,7 +154,14 @@ impl Inspector {
         Ok(Self {
             client: Client::new(socket, session.timeout()),
             modern: session.version().major() >= 15,
+            focused: None,
         })
+    }
+    /// Stable, opaque identity for detecting wraparound during a focus walk.
+    /// Never display this platform element.
+    #[must_use]
+    pub fn focus_identity(&self) -> Option<&Value> {
+        self.focused.as_ref()
     }
     /// Enables or disables foreground app monitoring.
     ///
@@ -196,7 +221,7 @@ impl Inspector {
             Request::Set(name, v) => self.setting(&name, Some(v)).await,
             Request::Move(direction, attrs) => self.move_focus(direction, &attrs).await,
             Request::Notification => {
-                let event = c.next().await?;
+                let event = c.notification().await?;
                 Ok(Dictionary::from_iter([
                     ("event", event.name),
                     ("data", Value::Array(event.args)),
@@ -246,17 +271,19 @@ impl Inspector {
                 .wait_for("hostInspectorCurrentElementChanged:")
                 .await?,
         )?;
-        if attrs.is_empty() {
-            return Ok(focus);
-        }
+
         let current = inner(&focus)
             .as_array()
             .and_then(|v| v.first())
             .unwrap_or(&focus);
-        let element = field(current, "ElementValue_v1")
+        let platform = field(current, "ElementValue_v1")
             .or_else(|| field(current, "AuditElementValue_v1"))
-            .ok_or_else(bad)?;
-        let platform = field(element, "PlatformElementValue_v1").ok_or_else(bad)?;
+            .and_then(|element| field(element, "PlatformElementValue_v1"));
+        self.focused = platform.cloned();
+        if attrs.is_empty() {
+            return Ok(focus);
+        }
+        let platform = platform.ok_or_else(bad)?;
         let element = wrap(
             "AXAuditElement_v1",
             fields([("PlatformElementValue_v1", pass(platform.clone()))]),
@@ -285,12 +312,23 @@ mod tests {
     use super::*;
     use idevice::dvt::message::{Aux, Message, MessageHeader, PayloadHeader};
     use tokio::io::AsyncWriteExt;
+    #[test]
+    fn legacy_event_envelopes_preserve_empty_audits_and_focus() {
+        let issues = plist::plist!([{"type":2,"value":[]}]);
+        assert_eq!(payload(vec![issues]).unwrap(), Value::Array(vec![]));
+        let focus = plist::plist!([{"type":2,"value":{"ElementValue_v1":"demo"}}]);
+        assert_eq!(
+            payload(vec![focus]).unwrap(),
+            plist::plist!([{"ElementValue_v1":"demo"}])
+        );
+    }
     #[tokio::test]
     async fn run_audit_waits_for_completion() {
         let (host, mut peer) = tokio::io::duplex(8192);
         let mut inspector = Inspector {
             client: Client::new(Box::new(host), std::time::Duration::from_secs(2)),
             modern: true,
+            focused: None,
         };
         let server = async {
             let msg = Message::from_reader(&mut peer).await.unwrap();

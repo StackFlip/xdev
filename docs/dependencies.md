@@ -8,6 +8,10 @@ replaced by `std` without undue risk or complexity.
 
 | Crate | Version | Scope | Why it is needed |
 | :--- | :--- | :--- | :--- |
+| `der` | `=0.7.10` | `xdev-device` | Encode attached CMS supervision signatures. |
+| `ring` | `=0.17.14` | `xdev-device` | Derive backup keys with PBKDF2. |
+| `rsa` | `=0.9.10` | `xdev-device` | Generate and sign with a dedicated supervision key. The crate has an open timing advisory (RUSTSEC-2023-0071). Signing here is blinded, local and started by the owner, and private keys never decrypt data from others. |
+| `x509-cert` | `=0.2.5` | `xdev-device` | Issue and parse supervision certificates. |
 | `clap` | `=4.6.10` | `xdev-device-cli` (no default features; `derive`, `error-context`, `help`, `std`, `suggestions`, `usage`) | Parses and documents the many commands of the device command line (ADR-0005). `xdev` itself keeps its own parser. |
 | `flate2` | `=1.1.11` | Workspace (`rust_backend`) | Pure-Rust streaming gzip decompression and raw deflate compression for Maven XCFrameworks, Expo prebuild `.tar.gz` archives, and Stage 5.3 `.ipa` ZIP packaging without system C zlib coupling. |
 | `idevice` | `=0.1.69` | `xdev-runtime`, `xdev-device`, `xdev-device-cli` (no default features; `full`, `ring`) | Clients for the services of iPhones and iPads: lockdown, `usbmuxd`, pairing, developer tunnels with an in-process TCP stack (no root), service discovery, and the individual developer services. Reimplementing these protocols would be a project of its own. `full` enables every service, because `xdev-device` covers them all; the linker drops what `xdev` does not call. `ring` selects the TLS backend that `ureq` already uses, instead of the default `aws-lc`. 0.1.69 corrects the lifetime of pairing certificates and moves to `curve25519-dalek` 5 (RUSTSEC-2026-0620). |
@@ -16,6 +20,17 @@ replaced by `std` without undue risk or complexity.
 | `semver` | `=1.0.28` | Workspace | Exact version comparison for toolchain floor checks (`xtool >= 1.24.0`), React Native minor parsing, and Swift versions. |
 | `serde` | `=1.0.229` | Workspace (`derive`) | Typed serialization for `--json` CLI output and deserialization of `package.json`, `spm.config.json`, autolinking JSON, and `Pod::Spec` JSON. |
 | `serde_json` | `=1.0.154` | Workspace | Standards-compliant JSON parser/emitter for manifests, autolinking outputs, and clean `--json` stdout formatting. |
+| `aes` | `=0.8.4` | `xdev-device` | AES-256 for TLS records of the wireless tunnel and for wrapped keys (RFC 3394) and files of encrypted backups. |
+| `cbc` | `=0.1.2` | `xdev-device` | CBC mode for the same TLS records and backup files. |
+| `hmac` | `=0.12.1` | `xdev-device` | TLS authentication and key derivation. |
+| `subtle` | `=2.6.1` | `xdev-device` | Constant-time authentication checks. |
+| `zeroize` | `=1.9.2` | `xdev-device` | Clear session, backup and signing keys on drop. |
+| `getrandom` | `=0.3.4` | `xdev-device` | Operating system entropy for handshakes and IVs. |
+| `hkdf` | `=0.12.4` | `xdev-device` | Pairing key separation. |
+| `chacha20poly1305` | `=0.10.1` | `xdev-device` | Authenticated pairing messages. |
+| `x25519-dalek` | `=3.0.0` | `xdev-device` | Pair verification key agreement. |
+| `ed25519-dalek` | `=3.0.0` | `xdev-device` | Pairing identity signatures. |
+| `idevice-srp` | `=0.6.0` | `xdev-device` | Pairing code proof. |
 | `sha2` | `=0.10.9` | Workspace | Streaming SHA-256 verification of downloaded archives and deterministic Stage 3 Native Fingerprint hashing. |
 | `tar` | `=0.4.46` | `xdev-runtime` | Streaming `.tar` archive extraction with explicit path-traversal and symlink containment validation. |
 | `tempfile` | `=3.27.0` | Dev-only (`[dev-dependencies]`) | Hermetic temporary directories with guaranteed cleanup for offline unit and CLI integration tests. |

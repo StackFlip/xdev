@@ -12,6 +12,12 @@ pub(crate) struct Command {
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Discover remote pairing and initial service directory endpoints
+    Browse {
+        /// Use IPv6 on this numeric interface index
+        #[arg(long)]
+        interface: Option<u32>,
+    },
     /// Show remote service names and ports
     Services,
     /// Show the device identifier, iOS version, directory protocol and services
@@ -63,6 +69,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
                 Forward::usb(&options, local, remote).await?,
             ));
         }
+        Action::Browse { interface } => return browse(ctx, interface).await,
         Action::Info => return info(ctx).await,
         Action::Services => {
             let list = services(&mut ctx.session().await?).await?;
@@ -79,7 +86,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         } => {
             let mut session = ctx.session().await?;
             let list = services(&mut session).await?;
-            if session.provider().is_some()
+            if session.has_lockdown_provider()
                 || list
                     .iter()
                     .any(|s| s.name == "com.apple.mobile.heartbeat.shim.remote")
@@ -139,6 +146,23 @@ fn resolve<'a>(
     Ok((local, name, remote))
 }
 
+async fn browse(ctx: &Context<'_>, interface: Option<u32>) -> Result<()> {
+    let mut endpoints = xdev_device::pairing::browse(interface, ctx.options().timeout).await?;
+    endpoints.retain(|entry| {
+        matches!(
+            entry.service.as_str(),
+            "_remotepairing._tcp.local" | "_remoted._tcp.local"
+        )
+    });
+    ctx.emit(&endpoints, || {
+        endpoints
+            .iter()
+            .map(|e| format!("{}  {}", e.address, e.service))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
 async fn info(ctx: &Context<'_>) -> Result<()> {
     let mut session = ctx.session().await?;
     let list = services(&mut session).await?;
@@ -164,6 +188,8 @@ mod tests {
         for args in [
             &["services"][..],
             &["info"],
+            &["browse"],
+            &["browse", "--interface", "3"],
             &["serve", "8000:debug", "0:123", "--status-port", "8123"],
             &["forward", "0:62078", "--serial", "A"],
         ] {

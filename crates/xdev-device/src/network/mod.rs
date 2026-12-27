@@ -1,6 +1,5 @@
 //! Packet capture and Instruments conditions. Offline protocol tests only.
-mod archive;
-mod legacy;
+
 mod capture {
     //! pcapd uses network byte order except for process IDs. Emit Ethernet and raw IP on
     //! separate pcapng interfaces. `PacketLogger` records already carry their own file header.
@@ -208,17 +207,15 @@ mod capture {
         Ok(Some(record))
     }
 }
+use crate::dtx::Frame as Received;
+pub(crate) use crate::dtx::{Server, Service, instruments};
 use crate::{
     diagnostics::display,
     error::{DeviceError, ErrorCode, Result},
     session::{Session, within},
-    version::OsVersion,
 };
 pub use capture::{Filter, bluetooth, capture, capture_format, header, pcap_header};
-use idevice::{
-    ReadWrite,
-    dvt::message::{AuxValue, Message},
-};
+use idevice::dvt::message::AuxValue;
 use serde_json::{Value as Json, json};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -228,27 +225,6 @@ pub(crate) fn developer_error(e: DeviceError) -> DeviceError {
     } else {
         e
     }
-}
-pub(crate) async fn instruments(session: &mut Session) -> Result<Server> {
-    if session.version() >= OsVersion::new(17, 0) {
-        return session
-            .raw_tunnel_service("com.apple.instruments.dtservicehub")
-            .await
-            .map(Server::new)
-            .map_err(developer_error);
-    }
-    let device = if session.version() >= OsVersion::new(14, 0) {
-        session
-            .raw_service("com.apple.instruments.remoteserver.DVTSecureSocketProxy")
-            .await
-    } else {
-        Box::pin(legacy::open(session)).await
-    }
-    .map_err(developer_error)?;
-    Ok(Server {
-        device,
-        identifier: 0,
-    })
 }
 async fn disable(channel: &mut Service<'_>, timeout: Duration) -> Result<()> {
     within(
@@ -377,174 +353,6 @@ pub async fn connections(
     )
 }
 
-// One service per connection lets us read only on demand. The generic Instruments client
-// queues unsolicited events indefinitely and allocates from unchecked fragment lengths.
-#[derive(Debug)]
-pub(crate) struct Server {
-    device: idevice::Idevice,
-    identifier: u32,
-}
-#[derive(Debug)]
-pub(crate) struct Service<'a> {
-    server: &'a mut Server,
-    channel: i32,
-}
-fn bad_dtx() -> DeviceError {
-    DeviceError::protocol("invalid Instruments frame")
-}
-fn le(bytes: &[u8], offset: usize) -> Result<u32> {
-    Ok(u32::from_le_bytes(
-        *bytes
-            .get(offset..)
-            .and_then(<[u8]>::first_chunk)
-            .ok_or_else(bad_dtx)?,
-    ))
-}
-impl Server {
-    fn new(stream: impl ReadWrite + 'static) -> Self {
-        Self {
-            device: idevice::Idevice::new(Box::new(stream), "xdev-device"),
-            identifier: 0,
-        }
-    }
-    pub(crate) async fn make_channel(&mut self, name: &str) -> Result<Service<'_>> {
-        let mut service = Service {
-            server: self,
-            channel: 0,
-        };
-        let args = vec![AuxValue::U32(1), AuxValue::archived_value(name)];
-        service
-            .call_method(
-                Some("_requestChannelWithCode:identifier:"),
-                Some(args),
-                true,
-            )
-            .await?;
-        if service.read_message().await?.data.is_some() {
-            return Err(DeviceError::new(
-                ErrorCode::ServiceUnavailable,
-                "Instruments refused the channel",
-            )
-            .with_hint("enable Developer Mode and run xdev-device image ensure"));
-        }
-        service.channel = 1;
-        Ok(service)
-    }
-    async fn frame(&mut self) -> Result<([u8; 32], Vec<u8>)> {
-        use crate::diagnostics::wire;
-        let mut payload = Vec::new();
-        let mut total = None;
-        let mut first = None;
-        for index in 0..1024_u32 {
-            let header = wire::bytes::<32>(&mut self.device).await?;
-            let parts = le(&header, 8)?;
-            let count = parts >> 16;
-            let length = le(&header, 12)? as usize;
-            if le(&header, 0)? != 0x1f3d_5b79
-                || le(&header, 4)? != 32
-                || parts & 0xffff != index
-                || count <= index
-                || count > 1024
-                || length > wire::MAX_FRAME
-                || le(&header, 24)? == 0x8000_0000
-            {
-                return Err(bad_dtx());
-            }
-            let identity = (count, le(&header, 16)?, le(&header, 20)?, le(&header, 24)?);
-            if first.get_or_insert(identity) != &identity {
-                return Err(bad_dtx());
-            }
-            if index == 0 && count > 1 {
-                total = Some(length);
-                continue;
-            }
-            if payload.len().saturating_add(length) > wire::MAX_FRAME {
-                return Err(bad_dtx());
-            }
-            payload.extend(wire::body(&mut self.device, length).await?);
-            if count == index + 1 {
-                if total.is_some_and(|size| size != payload.len()) {
-                    return Err(bad_dtx());
-                }
-                return Ok((header, payload));
-            }
-        }
-        Err(bad_dtx())
-    }
-}
-pub(crate) struct Received {
-    pub(crate) data: Option<plist::Value>,
-    pub(crate) args: Vec<plist::Value>,
-}
-impl Service<'_> {
-    pub(crate) async fn call_method(
-        &mut self,
-        method: Option<&str>,
-        args: Option<Vec<AuxValue>>,
-        reply: bool,
-    ) -> Result<()> {
-        use idevice::dvt::message::{Aux, MessageHeader, PayloadHeader};
-        self.server.identifier = self.server.identifier.checked_add(1).ok_or_else(bad_dtx)?;
-        let header = MessageHeader::new(0, 1, self.server.identifier, 0, self.channel, reply);
-        let msg = Message::new(
-            header,
-            PayloadHeader::method_invocation(),
-            args.map(Aux::from_values),
-            method.map(plist::Value::from),
-        );
-        self.server.device.send_raw(&msg.serialize()).await?;
-        Ok(())
-    }
-    pub(crate) async fn read_message(&mut self) -> Result<Received> {
-        for _ in 0..32 {
-            let (header, body) = self.server.frame().await?;
-            let reply = le(&header, 20)? != 0;
-            let code = i32::from_le_bytes(le(&header, 24)?.to_le_bytes());
-            let channel = if reply {
-                code
-            } else {
-                code.checked_neg().ok_or_else(bad_dtx)?
-            };
-            if channel != self.channel
-                || (!reply && channel == 0)
-                || (reply && le(&header, 16)? != self.server.identifier)
-            {
-                continue;
-            }
-            let aux = le(&body, 4)? as usize;
-            let length = le(&body, 8)? as usize;
-            if aux > length || length != body.len().saturating_sub(16) || body.len() < 16 {
-                return Err(bad_dtx());
-            }
-            if body.first() == Some(&4) {
-                return Err(DeviceError::new(
-                    ErrorCode::Rejected,
-                    "Instruments rejected the request",
-                ));
-            }
-            let (args, data) = body
-                .get(16..)
-                .and_then(|s| s.split_at_checked(aux))
-                .ok_or_else(bad_dtx)?;
-            let data = match body.first() {
-                Some(1) => Some(plist::Value::Data(data.to_vec())),
-                _ if data.is_empty() => None,
-                _ => match archive::decode(data) {
-                    Ok(v) => Some(v),
-                    Err(_) if !reply => continue,
-                    Err(e) => return Err(e),
-                },
-            };
-            let args = if body.first() == Some(&2) {
-                archive::arguments(args)?
-            } else {
-                Vec::new()
-            };
-            return Ok(Received { data, args });
-        }
-        Err(bad_dtx())
-    }
-}
 /// Sample per-process network counters. The first response belongs to an earlier interval.
 /// # Errors
 /// Fails on an invalid PID list, a service error or an output failure.
@@ -623,7 +431,7 @@ fn endpoint(value: &plist::Value) -> Option<String> {
     };
     Some(SocketAddr::new(ip, port).to_string())
 }
-fn statistics(value: &plist::Value, pids: &mut BTreeMap<u64, u64>) -> Option<Json> {
+pub(crate) fn statistics(value: &plist::Value, pids: &mut BTreeMap<u64, u64>) -> Option<Json> {
     let event = value.as_array()?;
     let args = event.get(1)?.as_array()?;
     let n = |i: usize| args.get(i)?.as_unsigned_integer();
@@ -859,7 +667,7 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(10),
             &list,
-            |_| Err(bad_dtx()),
+            |_| Err(crate::dtx::invalid()),
             async { Ok(()) },
         );
         let ((), result) = tokio::join!(script, work);

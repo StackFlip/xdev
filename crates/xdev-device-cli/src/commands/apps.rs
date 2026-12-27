@@ -44,12 +44,17 @@ enum Action {
         kind: Kind,
         #[arg(long)]
         sizes: bool,
+        /// Include apps waiting for installation.
+        #[arg(long)]
+        placeholders: bool,
     },
     InstallRecord {
         bundle: String,
     },
+    /// Inspect one or more installed bundle IDs.
     Info {
-        bundle: String,
+        #[arg(required=true,num_args=1..=256)]
+        bundles: Vec<String>,
     },
     /// Install a signed IPA or .app folder.
     Install {
@@ -59,6 +64,8 @@ enum Action {
         package: PathBuf,
     },
     Remove {
+        #[arg(long)]
+        core: bool,
         bundle: String,
     },
     Launch {
@@ -82,7 +89,19 @@ enum Action {
         pid: u32,
         number: u32,
     },
+    /// List installed apps through Instruments.
+    ListInstruments,
+    /// List installed apps through `CoreDevice` on iOS 17 or later.
+    ListCore,
+    /// Send SIGTERM to exact process name matches. Multiple matches require --yes.
+    TerminateName {
+        name: String,
+    },
     Running,
+    /// Wait for a process to exit through `CoreDevice`. Ctrl-C stops monitoring.
+    Wait {
+        pid: u32,
+    },
     /// Deliver a URL to the app without a restart.
     OpenUrl {
         bundle: String,
@@ -170,15 +189,23 @@ async fn start(
     }
 }
 
-async fn lookup(ctx: &Context<'_>, kind: Kind, bundle: Option<&str>, sizes: bool) -> Result<()> {
-    let apps = Box::pin(apps::list(
+async fn lookup(
+    ctx: &Context<'_>,
+    kind: Kind,
+    bundles: &[String],
+    sizes: bool,
+    placeholders: bool,
+) -> Result<()> {
+    let ids: Vec<_> = bundles.iter().map(String::as_str).collect();
+    let apps = Box::pin(apps::query(
         &mut ctx.session().await?,
         kind.name(),
-        bundle,
+        &ids,
         sizes,
+        placeholders,
     ))
     .await?;
-    if bundle.is_some() {
+    if ids.len() == 1 {
         let app = apps
             .first()
             .ok_or_else(|| DeviceError::protocol("App not found"))?;
@@ -199,38 +226,99 @@ async fn running(ctx: &Context<'_>) -> Result<()> {
     })
 }
 
+fn matching(
+    processes: &[apps::Process],
+    name: &str,
+    confirm: impl FnOnce(&str) -> Result<()>,
+) -> Result<Vec<u32>> {
+    let ids: Vec<_> = processes
+        .iter()
+        .filter(|p| p.name == name)
+        .map(|p| p.pid)
+        .collect();
+    if ids.is_empty() {
+        return Err(DeviceError::invalid("No process has this exact name"));
+    }
+    if ids.len() > 1 {
+        confirm(&format!(
+            "This will terminate all {} matching processes.",
+            ids.len()
+        ))?;
+    }
+    Ok(ids)
+}
+async fn terminate_name(ctx: &Context<'_>, name: &str) -> Result<()> {
+    let mut session = ctx.session().await?;
+    let processes = Box::pin(apps::running(&mut session)).await?;
+    let ids = matching(&processes, name, |message| ctx.confirm(message))?;
+    for &pid in &ids {
+        Box::pin(apps::signal(&mut session, pid, 15)).await?;
+    }
+    ctx.emit(&serde_json::json!({"signalled":ids}), || {
+        format!("Sent SIGTERM to {ids:?}")
+    })
+}
+async fn inventory(ctx: &Context<'_>, core: bool) -> Result<()> {
+    let mut session = ctx.session().await?;
+    let apps = if core {
+        Box::pin(apps::list_core(&mut session)).await?
+    } else {
+        Box::pin(apps::list_instruments(&mut session)).await?
+    };
+    ctx.emit(&apps, || {
+        apps.iter().map(describe).collect::<Vec<_>>().join("\n")
+    })
+}
+
+async fn install(ctx: &Context<'_>, package: PathBuf, upgrade: bool) -> Result<()> {
+    let mut bytes = super::files::progress(ctx);
+    Box::pin(apps::install(
+        &mut ctx.session().await?,
+        &package,
+        upgrade,
+        |event| match event {
+            Progress::Bytes(n) => bytes(n),
+            Progress::Percent(n) => ctx.note(&format!("Installation {n}%")),
+        },
+    ))
+    .await?;
+
+    Ok(())
+}
+
+async fn record(ctx: &Context<'_>, bundle: &str) -> Result<()> {
+    let record = Box::pin(apps::install_record(&mut ctx.session().await?, bundle)).await?;
+    ctx.emit(&record, || {
+        format!(
+            "{}  {}  {}",
+            record.database_uuid,
+            record.sequence,
+            record.path.as_deref().unwrap_or("-")
+        )
+    })
+}
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let upgrade = matches!(command.action, Action::Upgrade { .. });
     match command.action {
-        Action::List { kind, sizes } => return lookup(ctx, kind, None, sizes).await,
+        Action::List {
+            kind,
+            sizes,
+            placeholders,
+        } => return lookup(ctx, kind, &[], sizes, placeholders).await,
         Action::InstallRecord { bundle } => {
-            let record = Box::pin(apps::install_record(&mut ctx.session().await?, &bundle)).await?;
-            return ctx.emit(&record, || {
-                format!(
-                    "{}  {}  {}",
-                    record.database_uuid,
-                    record.sequence,
-                    record.path.as_deref().unwrap_or("-")
-                )
-            });
+            return record(ctx, &bundle).await;
         }
-        Action::Info { bundle } => return lookup(ctx, Kind::Any, Some(&bundle), true).await,
-        Action::Remove { bundle } => {
+        Action::Info { bundles } => return lookup(ctx, Kind::Any, &bundles, true, false).await,
+        Action::Remove { bundle, core } => {
             ctx.confirm("Removing this app also deletes its local data.")?;
-            Box::pin(apps::remove(&mut ctx.session().await?, &bundle)).await?;
+            if core {
+                Box::pin(apps::remove_core(&mut ctx.session().await?, &bundle)).await?;
+            } else {
+                Box::pin(apps::remove(&mut ctx.session().await?, &bundle)).await?;
+            }
         }
         Action::Install { package } | Action::Upgrade { package } => {
-            let mut bytes = super::files::progress(ctx);
-            Box::pin(apps::install(
-                &mut ctx.session().await?,
-                &package,
-                upgrade,
-                |event| match event {
-                    Progress::Bytes(n) => bytes(n),
-                    Progress::Percent(n) => ctx.note(&format!("Installation {n}%")),
-                },
-            ))
-            .await?;
+            install(ctx, package, upgrade).await?;
         }
         Action::OpenUrl { bundle, url } => {
             let pid = Box::pin(apps::open_url(&mut ctx.session().await?, &bundle, &url)).await?;
@@ -259,9 +347,15 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         Action::Signal { pid, number } => {
             Box::pin(apps::signal(&mut ctx.session().await?, pid, number)).await?;
         }
-        Action::Running => {
-            return running(ctx).await;
+        Action::ListInstruments => return inventory(ctx, false).await,
+        Action::ListCore => return inventory(ctx, true).await,
+        Action::TerminateName { name } => return terminate_name(ctx, &name).await,
+        Action::Wait { pid } => {
+            let mut session = ctx.session().await?;
+            tokio::select! {r=Box::pin(apps::wait(&mut session,pid))=>r?,_=tokio::signal::ctrl_c()=>return Ok(())}
         }
+
+        Action::Running => return running(ctx).await,
         Action::Icon { bundle, output } => {
             let png = Box::pin(apps::icon(&mut ctx.session().await?, &bundle)).await?;
             save(&output, &png)?;
@@ -274,18 +368,38 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
 mod tests {
     use clap::Parser;
     #[test]
+    fn exact_names_require_confirmation_before_multiple_signals() {
+        let rows =
+            [(1, "Demo"), (2, "demo"), (3, "Demo")].map(|(pid, name)| xdev_device::apps::Process {
+                pid,
+                name: name.into(),
+                is_application: true,
+            });
+        let deny = |_: &str| Err(xdev_device::error::DeviceError::invalid("unconfirmed"));
+        assert!(super::matching(&rows, "Dem", deny).is_err());
+        assert_eq!(super::matching(&rows, "demo", deny).unwrap(), [2]);
+        assert!(super::matching(&rows, "Demo", deny).is_err());
+        assert_eq!(super::matching(&rows, "Demo", |_| Ok(())).unwrap(), [1, 3]);
+    }
+    #[test]
     fn arguments() {
         for args in [
-            "list --kind hidden --sizes",
+            "list --kind hidden --sizes --placeholders",
+            "info id other",
             "info id",
             "install-record id",
             "install x.ipa",
             "upgrade x.ipa",
             "remove id",
+            "remove id --core",
+            "wait 123",
             "launch id --wait-for-debugger --kill-existing --env X=1 --console -- --arg",
             "open-url id demo://private",
             "signal 123 9",
             "terminate 123",
+            "terminate-name Demo",
+            "list-instruments",
+            "list-core",
             "running",
             "icon id --output out.png",
         ] {
