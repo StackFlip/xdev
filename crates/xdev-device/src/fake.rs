@@ -51,10 +51,10 @@ impl FakeUsbmuxd {
 
     pub(crate) fn options(&self) -> ConnectOptions {
         ConnectOptions {
-            usbmuxd_socket: self.socket(),
             address: None,
-            remote: None,
+            rsd: None,
             pairing_dir: None,
+            usbmuxd_socket: self.socket(),
             udid: None,
             label: "test".to_owned(),
             timeout: Duration::from_secs(5),
