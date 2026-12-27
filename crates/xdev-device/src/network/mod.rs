@@ -1,4 +1,6 @@
 //! Packet capture and Instruments conditions. Offline protocol tests only.
+mod archive;
+mod legacy;
 mod capture {
     //! pcapd uses network byte order except for process IDs. Emit Ethernet and raw IP on
     //! separate pcapng interfaces. `PacketLogger` records already carry their own file header.
@@ -141,7 +143,7 @@ mod capture {
             return Ok(None);
         }
         let pre = word(data, 17)?;
-        let raw = matches!(pre, 0 | 4);
+        let raw = matches!(pre, 0 | 4) || interface.starts_with("pdp_ip");
         if raw && pre != 0 {
             frame = frame.get(4..).ok_or_else(invalid)?;
         }
@@ -236,15 +238,14 @@ pub(crate) async fn instruments(session: &mut Session) -> Result<Server> {
             .map(Server::new)
             .map_err(developer_error);
     }
-    let service = if session.version() >= OsVersion::new(14, 0) {
-        "com.apple.instruments.remoteserver.DVTSecureSocketProxy"
+    let device = if session.version() >= OsVersion::new(14, 0) {
+        session
+            .raw_service("com.apple.instruments.remoteserver.DVTSecureSocketProxy")
+            .await
     } else {
-        "com.apple.instruments.remoteserver"
-    };
-    let device = session
-        .raw_service(service)
-        .await
-        .map_err(developer_error)?;
+        Box::pin(legacy::open(session)).await
+    }
+    .map_err(developer_error)?;
     Ok(Server {
         device,
         identifier: 0,
@@ -434,6 +435,7 @@ impl Server {
         use crate::diagnostics::wire;
         let mut payload = Vec::new();
         let mut total = None;
+        let mut first = None;
         for index in 0..1024_u32 {
             let header = wire::bytes::<32>(&mut self.device).await?;
             let parts = le(&header, 8)?;
@@ -447,6 +449,10 @@ impl Server {
                 || length > wire::MAX_FRAME
                 || le(&header, 24)? == 0x8000_0000
             {
+                return Err(bad_dtx());
+            }
+            let identity = (count, le(&header, 16)?, le(&header, 20)?, le(&header, 24)?);
+            if first.get_or_insert(identity) != &identity {
                 return Err(bad_dtx());
             }
             if index == 0 && count > 1 {
@@ -467,6 +473,10 @@ impl Server {
         Err(bad_dtx())
     }
 }
+pub(crate) struct Received {
+    pub(crate) data: Option<plist::Value>,
+    pub(crate) args: Vec<plist::Value>,
+}
 impl Service<'_> {
     pub(crate) async fn call_method(
         &mut self,
@@ -486,7 +496,7 @@ impl Service<'_> {
         self.server.device.send_raw(&msg.serialize()).await?;
         Ok(())
     }
-    pub(crate) async fn read_message(&mut self) -> Result<Message> {
+    pub(crate) async fn read_message(&mut self) -> Result<Received> {
         for _ in 0..32 {
             let (header, body) = self.server.frame().await?;
             let reply = le(&header, 20)? != 0;
@@ -513,45 +523,115 @@ impl Service<'_> {
                     "Instruments rejected the request",
                 ));
             }
-            // Only the returned object is needed. Do not pass device-supplied auxiliary
-            // dictionaries or fragment metadata to the dependency's unchecked decoder.
-            let data = body
-                .get(16_usize.saturating_add(aux)..)
+            let (args, data) = body
+                .get(16..)
+                .and_then(|s| s.split_at_checked(aux))
                 .ok_or_else(bad_dtx)?;
-            if !data.is_empty() {
-                crate::diagnostics::wire::preflight(data).ok_or_else(bad_dtx)?;
-            }
-            let size = u32::try_from(data.len()).map_err(|_| bad_dtx())?;
-            let mut frame = Vec::with_capacity(body.len().saturating_add(32));
-            for word in [
-                0x1f3d_5b79_u32,
-                32,
-                1 << 16,
-                size.saturating_add(16),
-                1,
-                1,
-                1,
-                0,
-                3,
-                0,
-                size,
-                0,
-            ] {
-                frame.extend(word.to_le_bytes());
-            }
-            frame.extend_from_slice(data);
-            return Message::from_reader(&mut frame.as_slice())
-                .await
-                .map_err(|_| bad_dtx());
+            let data = match body.first() {
+                Some(1) => Some(plist::Value::Data(data.to_vec())),
+                _ if data.is_empty() => None,
+                _ => match archive::decode(data) {
+                    Ok(v) => Some(v),
+                    Err(_) if !reply => continue,
+                    Err(e) => return Err(e),
+                },
+            };
+            let args = if body.first() == Some(&2) {
+                archive::arguments(args)?
+            } else {
+                Vec::new()
+            };
+            return Ok(Received { data, args });
         }
         Err(bad_dtx())
     }
+}
+/// Sample per-process network counters. The first response belongs to an earlier interval.
+/// # Errors
+/// Fails on an invalid PID list, a service error or an output failure.
+pub async fn sample(
+    session: &mut Session,
+    pids: &[u32],
+    interval: Duration,
+    emit: impl FnMut(&Json) -> Result<()>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    if pids.is_empty()
+        || pids.len() > 256
+        || interval < Duration::from_millis(10)
+        || interval > Duration::from_secs(3600)
+    {
+        return Err(DeviceError::invalid(
+            "choose 1 to 256 processes and an interval of 10 to 3600000 ms",
+        ));
+    }
+    let timeout = session.timeout();
+    let mut server = instruments(session).await?;
+    let mut channel = within(
+        timeout,
+        server.make_channel("com.apple.xcode.debug-gauge-data-providers.NetworkStatistics"),
+    )
+    .await?;
+    let list = plist::Value::Array(pids.iter().copied().map(plist::Value::from).collect());
+    sampling(&mut channel, timeout, interval, &list, emit, stop).await
+}
+async fn sampling(
+    channel: &mut Service<'_>,
+    timeout: Duration,
+    interval: Duration,
+    list: &plist::Value,
+    mut emit: impl FnMut(&Json) -> Result<()>,
+    stop: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let args = || vec![AuxValue::archived_value(list.clone())];
+    let result = async {
+        within(timeout, channel.invoke("startSamplingForPIDs:", args())).await?;
+        tokio::pin!(stop);
+        for index in 0..u64::MAX {
+            let mut params = vec![AuxValue::archived_value(plist::Dictionary::new())];
+            params.extend(args());
+            let row = within(timeout, channel.invoke("sampleAttributes:forPIDs:", params)).await?;
+            if index > 0
+                && let Some(value) = row.data
+            {
+                emit(&display(&value, false))?;
+            }
+            tokio::select! {done=&mut stop=>return done,()=tokio::time::sleep(interval)=>{}}
+        }
+        Ok(())
+    }
+    .await;
+    result.and(
+        within(timeout, channel.invoke("stopSamplingForPIDs:", args()))
+            .await
+            .map(drop),
+    )
+}
+impl Service<'_> {
+    async fn invoke(&mut self, method: &str, args: Vec<AuxValue>) -> Result<Received> {
+        self.call_method(Some(method), Some(args), true).await?;
+        self.read_message().await
+    }
+}
+fn endpoint(value: &plist::Value) -> Option<String> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    let data = value.as_data()?;
+    let port = u16::from_be_bytes(*data.get(2..)?.first_chunk()?);
+    let ip = match (data.first()?, data.get(1)?) {
+        (16, 2) => Ipv4Addr::from(*data.get(4..)?.first_chunk::<4>()?).into(),
+        (28, 30) => Ipv6Addr::from(*data.get(8..)?.first_chunk::<16>()?).into(),
+        _ => return None,
+    };
+    Some(SocketAddr::new(ip, port).to_string())
 }
 fn statistics(value: &plist::Value, pids: &mut BTreeMap<u64, u64>) -> Option<Json> {
     let event = value.as_array()?;
     let args = event.get(1)?.as_array()?;
     let n = |i: usize| args.get(i)?.as_unsigned_integer();
     match event.first()?.as_unsigned_integer()? {
+        0 => Some(
+            json!({"interface":n(0)?,"name":crate::diagnostics::wire::text(args.get(1)?.as_string()?)}),
+        ),
         1 => {
             let pid = n(3)?;
             let serial = n(6)?;
@@ -559,7 +639,9 @@ fn statistics(value: &plist::Value, pids: &mut BTreeMap<u64, u64>) -> Option<Jso
                 pids.pop_first();
             }
             pids.insert(serial, pid);
-            Some(json!({"pid":pid,"connection":serial,"interface":n(2)?}))
+            Some(
+                json!({"pid":pid,"connection":serial,"interface":n(2)?,"kind":n(7)?,"local":endpoint(args.first()?),"remote":endpoint(args.get(1)?)}),
+            )
         }
         2 => Some(
             json!({"pid":pids.get(&n(9)?),"connection":n(9)?,"rx_packets":n(0)?,"rx_bytes":n(1)?,"tx_packets":n(2)?,"tx_bytes":n(3)?}),
@@ -702,6 +784,89 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn state_dispatch_retains_archived_arguments() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut server = Server::new(stream);
+        let mut service = Service {
+            server: &mut server,
+            channel: 1,
+        };
+        let archive = |value: plist::Value| {
+            let mut bytes = Vec::new();
+            let root = plist::Value::Uid(plist::Uid::new(1));
+            plist::plist!({"$archiver":"NSKeyedArchiver","$version":100_000,"$objects":["$null",value],"$top":{"root":root}}).to_writer_binary(&mut bytes).unwrap();
+            bytes
+        };
+        let selector = archive(plist::Value::from("applicationStateChanged:"));
+        let argument = archive(plist::plist!({"pid":42,"state_description":"running"}));
+        let len = u32::try_from(argument.len()).unwrap();
+        let aux_size = 28 + len;
+        let payload = aux_size + u32::try_from(selector.len()).unwrap();
+        for word in [
+            0x1f3d_5b79,
+            32,
+            1 << 16,
+            16 + payload,
+            8,
+            0,
+            u32::MAX,
+            0,
+            2,
+            aux_size,
+            payload,
+            0,
+            0x1f0,
+            0,
+            len + 12,
+            0,
+            10,
+            2,
+            len,
+        ] {
+            peer.write_u32_le(word).await.unwrap();
+        }
+        peer.write_all(&argument).await.unwrap();
+        peer.write_all(&selector).await.unwrap();
+        let message = service.read_message().await.unwrap();
+        assert_eq!(
+            message.data.unwrap().as_string(),
+            Some("applicationStateChanged:")
+        );
+        assert_eq!(
+            message.args[0].as_dictionary().unwrap()["pid"].as_unsigned_integer(),
+            Some(42)
+        );
+    }
+    #[tokio::test]
+    async fn sampling_primes_before_wait_and_stops() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut server = Server::new(stream);
+        let mut service = Service {
+            server: &mut server,
+            channel: 1,
+        };
+        let script = async {
+            for selector in [
+                "startSamplingForPIDs:",
+                "sampleAttributes:forPIDs:",
+                "stopSamplingForPIDs:",
+            ] {
+                dtx(&mut peer, selector, true).await;
+            }
+        };
+        let list = plist::plist!([42]);
+        let work = sampling(
+            &mut service,
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+            &list,
+            |_| Err(bad_dtx()),
+            async { Ok(()) },
+        );
+        let ((), result) = tokio::join!(script, work);
+        result.unwrap();
+    }
+    #[tokio::test]
     async fn condition_clears_on_interrupt_and_reports_lost_peer() {
         condition_case(false).await;
         condition_case(true).await;
@@ -799,6 +964,8 @@ mod tests {
     }
     #[test]
     fn associates_updates_with_the_announced_pid() {
+        let socket = plist::Value::Data(vec![16, 2, 1, 187, 192, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(endpoint(&socket).as_deref(), Some("192.0.2.1:443"));
         let mut pids = BTreeMap::new();
         let start = plist::plist!([1, [0, 0, 7, 42, 0, 0, 9, 1]]);
         let update = plist::plist!([2, [5, 60, 7, 80, 0, 0, 0, 0, 0, 9, 10]]);

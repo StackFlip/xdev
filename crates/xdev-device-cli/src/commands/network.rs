@@ -31,6 +31,7 @@ enum Action {
         #[arg(long)]
         pid: Option<u32>,
         #[arg(long)]
+        /// Match the process or effective process. Quote * wildcards
         process: Option<String>,
     },
     /// Save a Bluetooth `PacketLogger` file
@@ -39,6 +40,15 @@ enum Action {
         #[command(subcommand)]
         action: Profile,
     },
+    /// Sample network counters for up to 256 PIDs
+    Statistics {
+        #[arg(required = true)]
+        pids: Vec<u32>,
+        /// Milliseconds between samples
+        #[arg(long,default_value_t=1000,value_parser=clap::value_parser!(u64).range(10..=3_600_000))]
+        interval_ms: u64,
+    },
+    /// Stream process IDs, connection endpoints and byte counters until Ctrl-C
     Connections,
 }
 #[derive(Debug, Args)]
@@ -54,7 +64,18 @@ struct Sink {
 enum Profile {
     List,
     Clear,
-    Set { group: String, profile: String },
+    /// Hold a network or thermal profile until Ctrl-C or the time limit
+    Set {
+        group: String,
+        profile: String,
+        /// Seconds to hold the profile. Omit to wait for Ctrl-C
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=86400))]
+        duration: Option<u64>,
+    },
+}
+fn interrupt() -> Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|_| DeviceError::protocol("could not listen for Ctrl-C"))
 }
 async fn stop() -> Result<()> {
     tokio::signal::ctrl_c()
@@ -83,25 +104,23 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             .await
         }
         Action::Bluetooth(sink) => save(ctx, sink, false, None).await,
-        Action::Condition { action } => {
+        Action::Condition { action } => condition(ctx, action).await,
+        Action::Statistics { pids, interval_ms } => {
             let mut session = ctx.session().await?;
-            let mode = match &action {
-                Profile::List => Condition::List,
-                Profile::Clear => Condition::Clear,
-                Profile::Set { group, profile } => Condition::Set(group, profile),
-            };
-            let mut signal =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .map_err(|_| DeviceError::protocol("could not listen for Ctrl-C"))?;
-            let wait = async {
-                ctx.note("Press Ctrl-C to clear the condition.")?;
-                signal
-                    .recv()
-                    .await
-                    .ok_or_else(|| DeviceError::protocol("interrupt listener closed"))
-            };
-            let value = Box::pin(network::condition(&mut session, mode, wait)).await?;
-            ctx.emit(&value, || format!("{value:#}"))
+            let mut signal = interrupt()?;
+            Box::pin(network::sample(
+                &mut session,
+                &pids,
+                std::time::Duration::from_millis(interval_ms),
+                |v| ctx.emit(v, || v.to_string()),
+                async {
+                    signal
+                        .recv()
+                        .await
+                        .ok_or_else(|| DeviceError::protocol("interrupt listener closed"))
+                },
+            ))
+            .await
         }
         Action::Connections => {
             let mut session = ctx.session().await?;
@@ -113,6 +132,34 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             .await
         }
     }
+}
+async fn condition(ctx: &Context<'_>, action: Profile) -> Result<()> {
+    let mut session = ctx.session().await?;
+    let mode = match &action {
+        Profile::List => Condition::List,
+        Profile::Clear => Condition::Clear,
+        Profile::Set { group, profile, .. } => Condition::Set(group, profile),
+    };
+    let mut signal = interrupt()?;
+    let wait = async {
+        ctx.note("Press Ctrl-C to clear the condition.")?;
+        if let Profile::Set {
+            duration: Some(seconds),
+            ..
+        } = &action
+        {
+            tokio::select! {
+                ()=tokio::time::sleep(std::time::Duration::from_secs(*seconds))=>return Ok(()),
+                signal=signal.recv()=>return signal.ok_or_else(||DeviceError::protocol("interrupt listener closed")),
+            }
+        }
+        signal
+            .recv()
+            .await
+            .ok_or_else(|| DeviceError::protocol("interrupt listener closed"))
+    };
+    let value = Box::pin(network::condition(&mut session, mode, wait)).await?;
+    ctx.emit(&value, || format!("{value:#}"))
 }
 async fn save(ctx: &Context<'_>, sink: Sink, pcap: bool, filter: Option<Filter>) -> Result<()> {
     let stdout = sink.output == Path::new("-");
@@ -219,8 +266,9 @@ mod tests {
             "capture --output - --count 1 --interface en0 --process App --pid 12",
             "bluetooth --output x.pklg",
             "connections",
+            "statistics 42 43 --interval-ms 500",
             "condition list",
-            "condition set group profile",
+            "condition set group profile --duration 30",
             "condition clear",
         ] {
             let args = ["xdev-device", "network"]
