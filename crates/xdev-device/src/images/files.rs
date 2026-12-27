@@ -41,7 +41,7 @@ impl Payload {
         if !(1..=max).contains(&size) {
             return Err(invalid());
         }
-        Ok(Self { file, size, stamp })
+        Ok(Self { file, stamp, size })
     }
 
     fn unchanged(&self) -> Result<()> {

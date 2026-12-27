@@ -191,10 +191,10 @@ impl Sender {
                     return Err(failed());
                 }
                 if id == 0 {
-                    self.connection += increment
+                    self.connection += increment;
                 }
                 if id == self.stream {
-                    self.window += increment
+                    self.window += increment;
                 }
                 if self.connection > i64::from(i32::MAX) || self.window > i64::from(i32::MAX) {
                     return Err(failed());

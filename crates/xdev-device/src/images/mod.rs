@@ -52,7 +52,7 @@ const SERVICES: [&str; 24] = [
     cryptex::SERVICE,
 ];
 const CRYPTEX_MIN: OsVersion = OsVersion::new(26, 4);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1800);
+const TRANSFER_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Inputs are local paths only. A signing request always requires separate consent.
 #[derive(Clone, Debug, Default)]

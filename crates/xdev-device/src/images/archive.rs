@@ -84,12 +84,12 @@ impl Archive {
             .create(&dir)
             .map_err(|_| failed())?;
         let mut archive = Self {
-            active,
             dir,
             tool: tool.to_owned(),
             disk,
             prefix: PathBuf::new(),
-            deadline: Instant::now() + Duration::from_secs(1200),
+            deadline: Instant::now() + Duration::from_mins(20),
+            active,
         };
         archive.prepare()?;
         Ok(archive)
@@ -113,7 +113,9 @@ impl Archive {
             let listing = std::str::from_utf8(&data).map_err(|_| failed())?;
             let (name, is_volume) = member(listing)?;
             if !is_volume {
-                self.prefix = name.parent().ok_or_else(failed)?.to_owned();
+                name.parent()
+                    .ok_or_else(failed)?
+                    .clone_into(&mut self.prefix);
                 return Ok(());
             }
             if layer != 0 {
@@ -165,6 +167,36 @@ impl Archive {
         })
     }
 
+    fn monitor(
+        &self,
+        rx: std::sync::mpsc::Receiver<bool>,
+        mut child: std::process::Child,
+        early: bool,
+    ) -> bool {
+        let stop = loop {
+            if self.active.strong_count() == 0 || Instant::now() >= self.deadline {
+                break true;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(stop) => break stop,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        };
+        if stop {
+            let _kill = child.kill();
+        }
+        for _ in 0..100 {
+            if let Ok(Some(status)) = child.try_wait() {
+                return status.success() || early && stop;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _kill = child.kill();
+        let _wait = child.wait();
+        false
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new(&self.tool);
         cmd.env_clear()
@@ -200,30 +232,7 @@ impl Archive {
         let stdin = child.stdin.take();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
-            let watcher = scope.spawn(move || {
-                let stop = loop {
-                    if self.active.strong_count() == 0 || Instant::now() >= self.deadline {
-                        break true;
-                    }
-                    match rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(stop) => break stop,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    }
-                };
-                if stop {
-                    let _kill = child.kill();
-                }
-                for _ in 0..100 {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        return status.success() || early && stop;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let _kill = child.kill();
-                let _wait = child.wait();
-                false
-            });
+            let watcher = scope.spawn(move || self.monitor(rx, child, early));
             let writer = scope.spawn(move || match (stdin, input) {
                 (Some(mut pipe), Some(data)) => pipe.write_all(data).is_ok(),
                 _ => true,
