@@ -320,3 +320,52 @@ async fn rejects_web_origin_during_upgrade() {
 fn terminal_controls() {
     assert_eq!(super::terminal("a\x1b[31m\tX\n\r"), "a�[31m\tX\n�");
 }
+#[tokio::test]
+async fn debugger_explains_a_competing_inspector() {
+    let (a, mut peer) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(async move {
+        read(&mut peer, "_rpc_reportIdentifier:").await;
+        read(&mut peer, "_rpc_getConnectedApplications:").await;
+        write(&mut peer, "_rpc_reportConnectedApplicationList:", json!({"WIRApplicationDictionaryKey":{"PID:1":{"WIRApplicationIdentifierKey":"PID:1"}}}), None).await;
+        read(&mut peer, "_rpc_forwardGetListing:").await;
+        write(&mut peer, "_rpc_applicationSentListing:", json!({"WIRApplicationIdentifierKey":"PID:1","WIRListingKey":{"7":{"WIRPageIdentifierKey":7,"WIRConnectionIdentifierKey":"other"}}}), None).await;
+    });
+    let mut inspector = Inspector::open(
+        Idevice::new(Box::new(a), "test"),
+        OsVersion::new(27, 2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    task.await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let browser = tokio::task::spawn_blocking(move || {
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (mut ws, _) = client(format!("ws://{address}/devtools/page/PID:1.7"), stream).unwrap();
+        let msg: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(msg["method"], "Inspector.detached");
+        assert!(
+            msg["params"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("another inspector")
+        );
+    });
+    let (tcp, _) = listener.accept().await.unwrap();
+    let (_, pages) = watch::channel(inspector.pages());
+    let (mut ws, id, raw) = bridge::handshake(tcp, &address.to_string(), &pages)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bridge::relay(&mut ws, &mut inspector, &id, raw)
+            .await
+            .is_err()
+    );
+    drop(ws);
+    browser.await.unwrap();
+}

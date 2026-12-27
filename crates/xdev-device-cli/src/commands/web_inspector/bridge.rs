@@ -77,7 +77,11 @@ pub(super) async fn serve(
                 inspector.next().await?;
                 tx.send_replace(inspector.list(full_urls));
             }
-            Some(_) = tasks.join_next() => {}
+            Some(done) = tasks.join_next() => {
+                if let Ok(Err(error)) = done {
+                    ctx.note(&format!("Debugger disconnected. {error}"))?;
+                }
+            }
             accepted = listener.accept(), if tasks.len() < 8 => {
                 let (tcp, _) = accepted.map_err(|_| failed())?;
                 tasks.spawn(connection(tcp, address.clone(), rx.clone(), Arc::clone(&session), stopping.clone()));
@@ -237,7 +241,12 @@ pub(super) async fn relay(
     page: &str,
     raw: bool,
 ) -> Result<()> {
-    client.attach(page).await?;
+    if let Err(error) = client.attach(page).await {
+        let message = json!({"method":"Inspector.detached","params":{"reason":error.to_string()}});
+        let _sent = timeout(WAIT, send(ws, &message)).await;
+        return Err(error);
+    }
+
     let mut state = cdp::Router::new(raw);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     for _ in 0..u32::MAX {
