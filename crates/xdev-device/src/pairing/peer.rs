@@ -107,7 +107,7 @@ fn directory(id: &str) -> Vec<u8> {
     frame.extend(message);
     frame
 }
-async fn network(mut stream: DuplexStream, id: &str) {
+async fn negotiate(stream: &mut DuplexStream) {
     let mut magic = [0; 8];
     stream.read_exact(&mut magic).await.unwrap();
     assert_eq!(&magic, b"CDTunnel");
@@ -123,7 +123,11 @@ async fn network(mut stream: DuplexStream, id: &str) {
     response.extend(u16::try_from(reply.len()).unwrap().to_be_bytes());
     response.extend(reply);
     stream.write_all(&response).await.unwrap();
+}
+async fn network(mut stream: DuplexStream, id: &str) {
+    negotiate(&mut stream).await;
     let mut sent = false;
+    let mut calls = 0;
     for _ in 0..100 {
         let ip = Ipv6Packet::from_reader(&mut stream, &None).await.unwrap();
         let tcp = TcpPacket::parse(&ip.payload).unwrap();
@@ -173,6 +177,10 @@ async fn network(mut stream: DuplexStream, id: &str) {
             .await
             .unwrap();
         if payload == b"pong" {
+            calls += 1;
+            if calls == 1 {
+                continue;
+            }
             std::future::pending::<()>().await;
         }
     }
@@ -222,6 +230,13 @@ async fn paired_service() {
         service.write_all(b"ping").await.unwrap();
         let mut answer = [0; 4];
         service.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"pong");
+        let provider = session.provider().unwrap();
+        assert!(!session.has_lockdown_provider());
+        assert!(provider.get_pairing_file().await.is_err());
+        let mut raw = provider.connect(4242).await.unwrap().get_socket().unwrap();
+        raw.write_all(b"ping").await.unwrap();
+        raw.read_exact(&mut answer).await.unwrap();
         assert_eq!(&answer, b"pong");
     };
     tokio::select! {()=server=>unreachable!(),result=tokio::time::timeout(std::time::Duration::from_secs(20),client)=>result.unwrap()}

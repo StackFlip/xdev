@@ -5,6 +5,7 @@
 //! developer tunnel, whose TCP stack runs inside this process and needs no elevated rights.
 
 pub(crate) mod driver;
+mod ports;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -110,7 +111,6 @@ pub struct ConnectOptions {
 }
 
 /// Developer tunnel and the services found behind it.
-#[derive(Debug)]
 pub struct Tunnel {
     /// TCP connections through the tunnel.
     pub connections: Connections,
@@ -120,6 +120,7 @@ pub struct Tunnel {
 
 /// Connection to one device.
 pub struct Session {
+    ports: Option<Arc<dyn IdeviceProvider>>,
     provider: Option<Arc<dyn IdeviceProvider>>,
     udid: String,
     version: OsVersion,
@@ -256,6 +257,7 @@ impl Session {
             .and_then(OsVersion::parse)
             .ok_or_else(|| DeviceError::protocol("the device did not report its iOS version"))?;
         Ok(Self {
+            ports: None,
             provider: Some(provider),
             udid,
             version,
@@ -281,6 +283,7 @@ impl Session {
         let version = property("OSVersion").and_then(OsVersion::parse);
         match (udid, version) {
             (Some(udid), Some(version)) => Ok(Self {
+                ports: Some(Arc::new(tunnel.connections.clone())),
                 provider: None,
                 udid,
                 version,
@@ -311,10 +314,17 @@ impl Session {
         self.timeout
     }
 
-    /// Returns the connection that carries lockdown services, if there is one.
+    /// Opens raw device ports, including through an authenticated tunnel. A tunnel
+    /// provider never supplies a lockdown pairing record.
     #[must_use]
     pub fn provider(&self) -> Option<&Arc<dyn IdeviceProvider>> {
-        self.provider.as_ref()
+        self.provider.as_ref().or(self.ports.as_ref())
+    }
+
+    /// Whether services can be opened through local lockdown.
+    #[must_use]
+    pub const fn has_lockdown_provider(&self) -> bool {
+        self.provider.is_some()
     }
 
     /// Fails if the device runs a version older than `min`.

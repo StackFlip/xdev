@@ -58,8 +58,8 @@ enum Action {
     },
     /// Pair through trusted USB or a manual pairing IP:PORT
     Remote { endpoint: Option<SocketAddr> },
-    /// Verify an existing remote pairing without creating one
-    VerifyRemote { endpoint: SocketAddr },
+    /// Verify pairing and read auxiliary metadata over USB or at IP:PORT
+    VerifyRemote { endpoint: Option<SocketAddr> },
     /// Delete the local remote pairing record
     DeleteRemote,
     /// Accept device-initiated pairing on iOS 27 or newer
@@ -139,7 +139,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     ctx.emit(&serde_json::json!({"ok":true}), || "Done.".to_owned())
 }
 
-async fn verify(ctx: &Context<'_>, endpoint: SocketAddr) -> Result<()> {
+async fn verify(ctx: &Context<'_>, endpoint: Option<SocketAddr>) -> Result<()> {
     let info = pairing::verify_remote(ctx.options(), endpoint).await?;
     ctx.emit(
         &serde_json::json!({"verified":true,"metadata":info}),
@@ -334,6 +334,7 @@ mod tests {
             "remote [fe80::1%2]:1234",
             "host --bind 127.0.0.1:0",
             "verify-remote 127.0.0.1:1234",
+            "verify-remote",
             "delete-remote --yes",
             "validate --rsd [fe80::1%3]:123 --udid u",
             "validate --address 127.0.0.1:62078 --udid u",

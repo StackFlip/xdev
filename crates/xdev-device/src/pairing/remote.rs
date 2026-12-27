@@ -151,13 +151,16 @@ fn metadata(handshake: &plist::Value) -> Metadata {
 ///
 /// # Errors
 /// Returns an error for an unreadable record or refused connection.
-pub async fn verify_remote(options: &ConnectOptions, address: SocketAddr) -> Result<Metadata> {
+pub async fn verify_remote(
+    options: &ConnectOptions,
+    address: impl Into<Option<SocketAddr>>,
+) -> Result<Metadata> {
     let id = options
         .udid
         .as_deref()
         .ok_or_else(|| DeviceError::invalid("Specify --udid."))?;
     let (file, peer) = records::load(options, id)?;
-    let stream = within(options.timeout, socket(options, Some(address))).await?;
+    let stream = within(options.timeout, socket(options, address.into())).await?;
     let mut client = Wire {
         io: Checked(RpPairingSocket::new(stream)),
         seq: 0,
