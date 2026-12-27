@@ -57,7 +57,7 @@ pub fn device_ready(
     let device = select_url_device(&devices, options.udid.as_deref())?;
     let connect = ConnectOptions::usb(socket, &device.udid, "xdev", LAUNCH_TIMEOUT);
     let (tx, rx) = tokio::sync::mpsc::channel(16);
-    let image = images::Options {
+    let mut image = images::Options {
         progress: matches!(options.output_format, xdev_core::model::OutputFormat::Human)
             .then_some(tx),
         staging: crate::build_common::resolve_cache_base(env)
@@ -78,6 +78,9 @@ pub fn device_ready(
     runtime
         .block_on(Box::pin(async {
             let mut session = Session::open(&connect).await?;
+            if image.image.is_none() {
+                image.fallback = crate::device_images::paths(env, session.version().major() < 17);
+            }
             let progress = images::report_progress(rx, |line| {
                 writeln!(stderr, "{line}").map_err(|_| {
                     xdev_device::error::DeviceError::invalid("Could not write archive progress.")
