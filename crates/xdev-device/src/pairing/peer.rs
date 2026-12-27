@@ -199,7 +199,9 @@ async fn paired_service() {
         let mut phone = RpPairingFile::generate("test-phone");
         let (_, host) = incoming(&socket)
             .await
-            .accept(&mut phone, |pin| async move { tx.send(Some(pin)).unwrap() })
+            .accept(&mut phone, [9; 16], |pin| async move {
+                tx.send(Some(pin)).unwrap()
+            })
             .await
             .unwrap();
         let mut channel = incoming(&socket).await;

@@ -198,7 +198,7 @@ pub async fn respond<G, F: Future<Output = ()>>(
         io: Checked(RpPairingSocket::new_device(stream)),
         seq: 0,
     };
-    let (id, peer) = Box::pin(host.accept(&mut file, display)).await?;
+    let (id, peer) = Box::pin(host.accept(&mut file, info.alt_irk, display)).await?;
     store(options, &dir, id, &peer, &file)
 }
 
@@ -236,7 +236,11 @@ mod tests {
                 seq: 0,
             };
             server
-                .accept(&mut other, |pin| async move { tx.send(pin).unwrap() })
+                .accept(
+                    &mut other,
+                    [7; 16],
+                    |pin| async move { tx.send(pin).unwrap() },
+                )
                 .await
         };
         let mut client = Wire {
@@ -256,6 +260,7 @@ mod tests {
         if valid {
             assert_eq!(outcome.unwrap().0, id);
             assert_eq!(accepted.unwrap().0, file.identifier);
+            assert_eq!(file.alt_irk, Some(vec![7; 16]));
         } else {
             assert!(outcome.is_err());
             assert!(accepted.is_err());

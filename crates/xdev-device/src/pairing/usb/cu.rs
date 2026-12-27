@@ -71,7 +71,7 @@ async fn setup<F: Future<Output = Result<String>>>(
     )?;
     let mut file = RpPairingFile::generate("xdev-device");
     file.identifier = buid.to_owned();
-    let mut host = identity::local(secret, false, &file)?;
+    let mut host = identity::local(secret, false, &file, random()?)?;
     host.extend(tlv(&[(18, &identity::permissions()?)])?);
     let data = crypt(&key, b"\0\0\0\0PS-Msg05", &host, true)?;
     let response = step(stream, 5, &[(5, &data)]).await?;

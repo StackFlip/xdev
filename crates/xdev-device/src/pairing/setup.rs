@@ -56,7 +56,12 @@ impl<R: RpPairingSocketProvider> Wire<R> {
             .map_err(|_| refused())?;
         let secret = proof.key();
         let cipher = key(secret)?;
-        let encrypted = crypt(&cipher, HOST, &identity::local(secret, false, file)?, true)?;
+        let encrypted = crypt(
+            &cipher,
+            HOST,
+            &identity::local(secret, false, file, random()?)?,
+            true,
+        )?;
         self.send_data(false, 5, &[(5, &encrypted)]).await?;
         let plain = crypt(&cipher, PHONE, self.data(6).await?.get(5)?, false)?;
         identity::remote(secret, true, file, &plain)
@@ -65,6 +70,7 @@ impl<R: RpPairingSocketProvider> Wire<R> {
     pub(super) async fn accept<F: Future<Output = ()>>(
         &mut self,
         file: &mut RpPairingFile,
+        advertised_irk: [u8; 16],
         display: impl FnOnce(String) -> F,
     ) -> Result<(String, Peer)> {
         let msg = self.recv().await?;
@@ -82,7 +88,7 @@ impl<R: RpPairingSocketProvider> Wire<R> {
         if options.as_boolean() != Some(false) {
             return Err(refused());
         }
-        let hello = serde_json::json!({"wireProtocolVersion":19,"minimumSupportedWireProtocolVersion":8,
+        let hello = serde_json::json!({"wireProtocolVersion":26,"minimumSupportedWireProtocolVersion":17,
             "deviceOptions":{"allowsPairSetup":true,"allowsPinlessPairing":false,"allowsIncomingTunnelConnections":false,"allowsUpgradeOfLockdownPairings":false,"allowsSharingSensitiveInfo":false},
             "peerDeviceInfo":{"identifier":file.identifier,"model":"Mac17,7","name":"xdev-device","udid":"","deviceKVSIncludesSensitiveInfo":false}});
         self.send(serde_json::json!({"response":{"forRequestIdentifier":0,"_1":{"handshake":{"_0":hello}}}})).await?;
@@ -111,7 +117,12 @@ impl<R: RpPairingSocketProvider> Wire<R> {
         let cipher = key(secret)?;
         let plain = crypt(&cipher, HOST, self.data(5).await?.get(5)?, false)?;
         let peer = identity::remote(secret, false, file, &plain)?;
-        let encrypted = crypt(&cipher, PHONE, &identity::local(secret, true, file)?, true)?;
+        let encrypted = crypt(
+            &cipher,
+            PHONE,
+            &identity::local(secret, true, file, advertised_irk)?,
+            true,
+        )?;
         self.send_data(false, 6, &[(5, &encrypted)]).await?;
         Ok(peer)
     }

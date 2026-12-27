@@ -2,7 +2,7 @@
 use super::{
     Result,
     remote::refused,
-    wire::{Fields, derive, random, tlv},
+    wire::{Fields, derive, tlv},
 };
 use ed25519_dalek::{Signature, Signer as _, VerifyingKey};
 use idevice::remote_pairing::RpPairingFile;
@@ -23,7 +23,7 @@ fn string(out: &mut Vec<u8>, value: &str) -> Result<()> {
     out.extend(value.as_bytes());
     Ok(())
 }
-fn info(id: &str) -> Result<Vec<u8>> {
+fn info(id: &str, irk: [u8; 16]) -> Result<Vec<u8>> {
     let mut bytes = vec![0xe5];
     for (k, v) in [
         ("accountID", id),
@@ -36,7 +36,7 @@ fn info(id: &str) -> Result<Vec<u8>> {
     }
     string(&mut bytes, "altIRK")?;
     bytes.push(0x80);
-    bytes.extend(random::<16>()?);
+    bytes.extend(irk);
     Ok(bytes)
 }
 
@@ -95,7 +95,12 @@ fn signed(secret: &[u8], accessory: bool, id: &[u8], public: &[u8]) -> Result<Ze
     let prefix = derive(secret, salt.as_bytes(), info.as_bytes())?;
     Ok(Zeroizing::new([prefix.as_slice(), id, public].concat()))
 }
-pub(super) fn local(secret: &[u8], accessory: bool, file: &RpPairingFile) -> Result<Vec<u8>> {
+pub(super) fn local(
+    secret: &[u8],
+    accessory: bool,
+    file: &RpPairingFile,
+    irk: [u8; 16],
+) -> Result<Vec<u8>> {
     let id = file.identifier.as_bytes();
     let key = file.e_public_key.as_bytes();
     let signature = file
@@ -105,7 +110,7 @@ pub(super) fn local(secret: &[u8], accessory: bool, file: &RpPairingFile) -> Res
         (1, id),
         (3, key),
         (10, &signature.to_bytes()),
-        (17, &info(&file.identifier)?),
+        (17, &info(&file.identifier, irk)?),
     ])
 }
 pub(super) fn verify(key: &VerifyingKey, msg: &[u8], fields: &Fields) -> Result<()> {
@@ -146,7 +151,7 @@ mod tests {
     #[test]
     fn signatures_bind_the_role_and_public_key() {
         let mut file = RpPairingFile::generate("phone");
-        let plain = local(b"session", true, &file).unwrap();
+        let plain = local(b"session", true, &file, [4; 16]).unwrap();
         assert!(remote(b"session", false, &mut file, &plain).is_err());
         assert!(remote(b"other", true, &mut file, &plain).is_err());
         let mut bad = plain.clone();
