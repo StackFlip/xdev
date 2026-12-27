@@ -43,11 +43,17 @@ pub(super) async fn installed(client: Client) -> Result<Option<&'static str>> {
         .map_err(rejected)?;
     let malformed =
         || DeviceError::protocol("The device did not identify its installed cryptexes.");
-    let list = reply
-        .as_ref()
-        .and_then(Value::as_dictionary)
-        .and_then(|d| d.get("remote-cryptex-array"))
-        .and_then(Value::as_array)
+    let Some(reply) = reply else { return Ok(None) };
+    let argv = reply.as_dictionary().ok_or_else(malformed)?;
+    let Some(entries) = argv.get("remote-cryptex-array") else {
+        return if argv.is_empty() {
+            Ok(None)
+        } else {
+            Err(malformed())
+        };
+    };
+    let list = entries
+        .as_array()
         .filter(|a| a.len() <= 256)
         .ok_or_else(malformed)?;
     for entry in list {
@@ -61,6 +67,27 @@ pub(super) async fn installed(client: Client) -> Result<Option<&'static str>> {
         }
     }
     Ok(None)
+}
+
+pub(super) async fn nonce(client: Client, handle: u64) -> Result<Vec<u8>> {
+    let blob = Box::pin(client.get_nonce(idevice::cryptexd::NonceDomain::Handle(handle)))
+        .await
+        .map_err(rejected)?;
+    // The length cannot include its own four-byte trailer (idevice 0.1.69 accepts this).
+    let (data, length) = blob
+        .split_at_checked(blob.len().checked_sub(4).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    let count = usize::try_from(u32::from_le_bytes(
+        length.try_into().map_err(|_| invalid())?,
+    ))
+    .map_err(|_| invalid())?;
+    if !(1..=128).contains(&count) {
+        return Err(DeviceError::protocol("Invalid cryptex nonce length."));
+    }
+    data.get(2..)
+        .and_then(|bytes| bytes.get(..count))
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| DeviceError::protocol("Truncated cryptex nonce."))
 }
 
 pub(super) async fn remove(session: &mut Session, identifier: &str) -> Result<()> {
@@ -103,12 +130,7 @@ pub(super) async fn install(
         .await
         .map_err(rejected)?;
     let client: Client = connect(session).await?;
-    let nonce = Box::pin(client.cryptex_nonce(domain))
-        .await
-        .map_err(rejected)?;
-    if !(1..=128).contains(&nonce.len()) {
-        return Err(invalid());
-    }
+    let nonce = nonce(client, domain).await?;
     let request = signing::cryptex(identity, &ids, &nonce)?;
     let ticket = signing::ticket(signing::APPLE, request, "Cryptex1,Ticket").await?;
     let socket = stream(session, SERVICE).await?;

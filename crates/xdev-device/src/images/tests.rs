@@ -871,3 +871,53 @@ async fn cryptex_disk_crosses_both_flow_control_windows() {
     let (result, ()) = tokio::join!(Box::pin(send), script);
     assert_eq!(result.unwrap_err().code(), ErrorCode::Rejected);
 }
+
+async fn cryptex_pair() -> (CryptexdClient<Box<dyn idevice::ReadWrite>>, UnixStream) {
+    let (socket, stream) = UnixStream::pair().unwrap();
+    (
+        Box::pin(CryptexdClient::new(
+            Box::new(socket) as Box<dyn idevice::ReadWrite>
+        ))
+        .await
+        .unwrap(),
+        stream,
+    )
+}
+
+#[tokio::test]
+async fn empty_cryptex_results_are_distinct_from_malformed_replies() {
+    for (reply, valid) in [
+        (plist!({"error":0}), true),
+        (plist!({"error":0,"argv":{}}), true),
+        (plist!({"argv":{"remote-cryptex-array":[]}}), true),
+        (plist!({"argv":{"remote-cryptex-array":false}}), false),
+        (plist!({"error":2}), false),
+    ] {
+        let (client, mut stream) = cryptex_pair().await;
+        let script = async {
+            assert!(routine(&mut stream, "copy-installed").await.is_empty());
+            respond(&mut stream, reply).await;
+        };
+        let (result, ()) = tokio::join!(Box::pin(cryptex::installed(client)), script);
+        assert_eq!(result.is_ok(), valid);
+        if valid {
+            assert_eq!(result.unwrap(), None);
+        }
+    }
+}
+
+#[tokio::test]
+async fn cryptex_nonce_cannot_overlap_its_length_field() {
+    for count in [3_u32, 4, 0, u32::MAX] {
+        let (client, mut stream) = cryptex_pair().await;
+        let script = async {
+            let args = routine(&mut stream, "get-nonce").await;
+            assert_eq!(args["nonce-domain-handle"].as_unsigned_integer(), Some(42));
+            let mut blob = vec![0, 0, 1, 2, 3];
+            blob.extend(count.to_le_bytes());
+            respond(&mut stream, plist!({"argv":{"nonce":Value::Data(blob)}})).await;
+        };
+        let (result, ()) = tokio::join!(Box::pin(cryptex::nonce(client, 42)), script);
+        assert_eq!(result.ok(), (count == 3).then_some(vec![1, 2, 3]));
+    }
+}
