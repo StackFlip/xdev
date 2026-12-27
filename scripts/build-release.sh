@@ -18,13 +18,11 @@ EXPECTED_VERSION=""
 
 TMP_SUMS=""
 TMP_SUMS_SORTED=""
-TMP_TARBALL=""
 FALLBACK_LOCK_DIR=""
 
 cleanup() {
     [ -n "${TMP_SUMS}" ] && rm -f "${TMP_SUMS}" 2>/dev/null || true
     [ -n "${TMP_SUMS_SORTED}" ] && rm -f "${TMP_SUMS_SORTED}" 2>/dev/null || true
-    [ -n "${TMP_TARBALL}" ] && rm -f "${TMP_TARBALL}" 2>/dev/null || true
     [ -n "${FALLBACK_LOCK_DIR}" ] && rmdir "${FALLBACK_LOCK_DIR}" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -154,114 +152,6 @@ verify_expected_version() {
     fi
 }
 
-package_and_verify_tarball() {
-    bin_path="$1"
-    tarball_path="$2"
-    repo_root="$3"
-    target="$4"
-    asset_key="$5"
-    expected_version="$6"
-    meta_json_path="$7"
-
-    command -v python3 >/dev/null 2>&1 || die "python3 is required to package deterministic release tarballs"
-
-    parent_dir=$(dirname -- "${tarball_path}")
-    TMP_TARBALL="${parent_dir}/.xdev-${asset_key}.tar.gz.tmp.$$"
-    rm -f "${TMP_TARBALL}"
-
-    python3 - "${bin_path}" "${TMP_TARBALL}" "${repo_root}" "${target}" "${asset_key}" "${expected_version}" "${meta_json_path}" "$(basename -- "${tarball_path}")" <<'PY'
-import gzip
-import hashlib
-import io
-import json
-import os
-import pathlib
-import sys
-import tarfile
-import tomllib
-
-bin_path = pathlib.Path(sys.argv[1])
-tmp_tar_path = pathlib.Path(sys.argv[2])
-repo_root = pathlib.Path(sys.argv[3])
-target = sys.argv[4]
-asset_key = sys.argv[5]
-expected_version = sys.argv[6]
-meta_json_path = pathlib.Path(sys.argv[7])
-archive_name = sys.argv[8]
-
-if bin_path.is_symlink() or not bin_path.is_file():
-    sys.exit(f"build-release.sh: binary must be a non-symlink regular file: {bin_path}")
-
-raw_bin = bin_path.read_bytes()
-if not raw_bin:
-    sys.exit(f"build-release.sh: binary is empty: {bin_path}")
-bin_sha = hashlib.sha256(raw_bin).hexdigest()
-bin_size = len(raw_bin)
-
-tar_buf = io.BytesIO()
-with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-    info = tarfile.TarInfo(name="bin/xdev")
-    info.size = bin_size
-    info.mode = 0o755
-    info.mtime = 0
-    info.uid = 0
-    info.gid = 0
-    info.uname = ""
-    info.gname = ""
-    tf.addfile(info, io.BytesIO(raw_bin))
-
-gz_buf = io.BytesIO()
-with gzip.GzipFile(filename="", mode="wb", fileobj=gz_buf, compresslevel=9, mtime=0) as gz:
-    gz.write(tar_buf.getvalue())
-
-compressed = gz_buf.getvalue()
-tmp_tar_path.write_bytes(compressed)
-
-with tarfile.open(tmp_tar_path, mode="r:gz") as vf:
-    members = vf.getmembers()
-    if len(members) != 1:
-        sys.exit(f"build-release.sh: expected 1 tar member, got {len(members)}")
-    m = members[0]
-    if m.name != "bin/xdev" or not m.isreg():
-        sys.exit(f"build-release.sh: unexpected tar member {m.name!r} (type={m.type!r})")
-    extracted = vf.extractfile(m).read()
-    if len(extracted) != bin_size or hashlib.sha256(extracted).hexdigest() != bin_sha:
-        sys.exit("build-release.sh: packaged bin/xdev payload mismatch during self-verification")
-
-version = expected_version
-if not version:
-    with open(repo_root / "Cargo.toml", "rb") as fh:
-        cargo_toml = tomllib.load(fh)
-    version = cargo_toml["workspace"]["package"]["version"]
-
-tar_sha = hashlib.sha256(compressed).hexdigest()
-tar_bytes = len(compressed)
-
-if meta_json_path.is_symlink():
-    sys.exit(f"build-release.sh: refusing symlinked metadata output {meta_json_path}")
-
-tmp_meta = meta_json_path.parent / f".{meta_json_path.name}.tmp.{os.getpid()}"
-tmp_meta.write_text(
-    json.dumps(
-        {
-            "target": target,
-            "asset_key": asset_key,
-            "version": version,
-            "archive": archive_name,
-            "sha256": tar_sha,
-            "bytes": tar_bytes,
-        },
-        indent=2,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-tmp_meta.replace(meta_json_path)
-PY
-
-    mv -f "${TMP_TARBALL}" "${tarball_path}"
-    TMP_TARBALL=""
-}
 
 compute_sha256() {
     file="$1"
@@ -391,7 +281,6 @@ main() {
     mkdir -p "${OUT_DIR}"
     abs_out_dir=$(CDPATH='' cd -- "${OUT_DIR}" && pwd)
     tarball_path="${abs_out_dir}/${archive_name}"
-    meta_json_path="${abs_out_dir}/xdev-${asset_key}.json"
 
     [ -L "${tarball_path}" ] && die "refusing symlinked output tarball '${tarball_path}'"
 
@@ -434,14 +323,14 @@ main() {
         verify_expected_version "${bin_path}" "${EXPECTED_VERSION}"
     fi
 
-    package_and_verify_tarball \
-        "${bin_path}" \
-        "${tarball_path}" \
-        "${REPO_ROOT}" \
-        "${TARGET}" \
-        "${asset_key}" \
-        "${EXPECTED_VERSION}" \
-        "${meta_json_path}"
+    # Keep the host tool independent of release flags and cross-compilation.
+    (
+        unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_TARGET CARGO_INCREMENTAL
+        set -- cargo run --locked --quiet -p xdev-tasks --manifest-path "${REPO_ROOT}/Cargo.toml"
+        if [ "${OFFLINE}" -eq 1 ]; then set -- "$@" --offline; fi
+        "$@" -- package-release --binary "${bin_path}" --out-dir "${abs_out_dir}" \
+            --target "${TARGET}" --asset-key "${asset_key}" --expected-version "${EXPECTED_VERSION}"
+    )
 
     digest=$(compute_sha256 "${tarball_path}")
     update_sha256sums "${abs_out_dir}" "${archive_name}" "${digest}"
