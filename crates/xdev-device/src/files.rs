@@ -1593,6 +1593,68 @@ mod tests {
             }
         }
     }
+    #[tokio::test]
+    async fn report_is_preserved_byte_for_byte_before_unlink() {
+        let original=b"{\"app_name\":\"Demo\"}\n{\"procName\":\"Demo\",\"usedImages\":[{\"uuid\":\"a-b-c\",\"base\":123}],\"private\":true}\n";
+        for changed in [false, true] {
+            let (mut files, mut peer) = pair();
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("nested/demo.ips");
+            let entry = Entry {
+                path: "/nested/demo.ips".into(),
+                kind: Kind::File,
+                size: original.len() as u64,
+                modified_ns: Some(123),
+                link_target: None,
+            };
+            let server = async {
+                for seq in 0..=9 {
+                    match seq {
+                        2 | 5 => {
+                            request(&mut peer, seq, Op::FileOpen).await;
+                            reply(&mut peer, seq, Op::FileOpenRes, &1_u64.to_le_bytes()).await;
+                        }
+                        3 | 6 => {
+                            request(&mut peer, seq, Op::Read).await;
+                            reply(&mut peer, seq, Op::Data, original).await;
+                        }
+                        4 | 7 => {
+                            request(&mut peer, seq, Op::FileClose).await;
+                            reply(&mut peer, seq, Op::Status, &0_u64.to_le_bytes()).await;
+                        }
+                        _ => {
+                            request(&mut peer, seq, Op::GetFileInfo).await;
+                            let stamp = if changed && seq == 9 { 124 } else { 123 };
+                            let meta = format!(
+                                "st_ifmt\0S_IFREG\0st_size\0{}\0st_mtime\0{stamp}\0",
+                                original.len()
+                            );
+                            reply(&mut peer, seq, Op::Data, meta.as_bytes()).await;
+                        }
+                    }
+                }
+                if !changed {
+                    let path = request(&mut peer, 10, Op::RemovePath).await;
+                    assert_eq!(path, b"/nested/demo.ips\0");
+                    assert_eq!(fs::read(&dest).unwrap(), original);
+                    reply(&mut peer, 10, Op::Status, &0_u64.to_le_bytes()).await;
+                }
+            };
+            let reports = [entry];
+            let ((), result) = tokio::join!(
+                server,
+                crate::crash::pull(&mut files, &reports, dir.path(), true, |_| Ok(()))
+            );
+            assert_eq!(result.is_err(), changed);
+            assert_eq!(fs::read(dest).unwrap(), original);
+            if changed {
+                assert_eq!(
+                    peer.try_read(&mut [0]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    }
     async fn chunks(mut peer: UnixStream, interrupt: bool) {
         request(&mut peer, 0, Op::GetFileInfo).await;
         reply(

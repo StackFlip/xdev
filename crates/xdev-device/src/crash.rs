@@ -211,19 +211,42 @@ pub async fn capture(
     }
     Err(DeviceError::protocol("Too many diagnostic archive chunks"))
 }
+const STOPPED: &str = "com.apple.sysdiagnose.sysdiagnoseStopped";
+async fn completion(proxy: &mut Idevice) -> Result<()> {
+    let event = crate::files::receive(proxy).await?;
+    if event.get("Command").and_then(plist::Value::as_string) != Some("RelayNotification")
+        || event.get("Name").and_then(plist::Value::as_string) != Some(STOPPED)
+    {
+        return Err(DeviceError::protocol(
+            "The diagnostic completion notification was missing",
+        ));
+    }
+    Ok(())
+}
 /// Waits for a manually triggered archive to appear with a stable size.
 /// # Errors
 /// Fails when the time limit expires or the transfer fails.
 pub async fn sysdiagnose(
-    files: &mut Files,
+    session: &mut Session,
     output: &Path,
     timeout: Duration,
     mut progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<u64> {
+    let mut reports = Box::pin(Files::connect(session, crate::files::Root::Reports)).await?;
+    let files = &mut reports;
+    let mut proxy = session
+        .raw_service("com.apple.mobile.notification_proxy")
+        .await?;
     let path = within(timeout, async {
+        crate::files::send(
+            &mut proxy,
+            plist::plist_dict! {"Command":"ObserveNotification","Name":STOPPED},
+        )
+        .await?;
         let initial = archives(files).await?;
         let prior = snapshot(&initial);
         progress(0)?;
+        completion(&mut proxy).await?;
         let mut previous = Vec::new();
         for _ in 0..POLLS_MAX {
             sleep(Duration::from_secs(3)).await;
@@ -259,6 +282,24 @@ mod tests {
         assert_eq!(archive_length(10, 6, 4).unwrap(), 10);
         for (size, got, n) in [(0, 0, 0), (11, 10, 2), (TRANSFER_MAX + 1, 0, 1), (10, 4, 0)] {
             assert!(archive_length(size, got, n).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn only_sysdiagnose_stop_confirms_completion() {
+        use crate::fake::write_plist;
+        for (cmd, name, ok) in [
+            (
+                "RelayNotification",
+                "com.apple.sysdiagnose.sysdiagnoseStopped",
+                true,
+            ),
+            ("RelayNotification", "other", false),
+            ("ProxyDeath", STOPPED, false),
+        ] {
+            let (host, mut peer) = UnixStream::pair().unwrap();
+            write_plist(&mut peer, &plist::plist!({"Command":cmd,"Name":name})).await;
+            let mut proxy = Idevice::new(Box::new(host), "test");
+            assert_eq!(completion(&mut proxy).await.is_ok(), ok);
         }
     }
     #[tokio::test]

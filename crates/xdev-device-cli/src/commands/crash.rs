@@ -117,8 +117,7 @@ async fn collect(
         ctx.note("Starting a sysdiagnose on the device. This can take several minutes.")?;
         Box::pin(crash::capture(session, output, timeout, progress)).await?
     } else {
-        let mut files = Box::pin(Files::connect(session, Root::Reports)).await?;
-        Box::pin(crash::sysdiagnose(&mut files, output, timeout, |n| {
+        Box::pin(crash::sysdiagnose(session, output, timeout, |n| {
             if n == 0 {
                 ctx.note("Start a sysdiagnose on the device now. Waiting for a new archive.")
             } else {
