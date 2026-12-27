@@ -44,6 +44,10 @@ fallbacks when it needs a local image.
   `~/.local/share/xtoolbox`. The index and `apple/blobs/sha256` remain read-only.
   A missing or malformed index is skipped. Use `--image` to override discovery.
 
+Use a release build to read an archive. An Xcode 26.6 XIP took 77 seconds with one and about
+12 minutes with a debug build. Without `--personalize`, a device on iOS 17 or later is refused
+before the archive is opened.
+
 Human-readable progress on stderr includes the selected archive path. `--json` suppresses
 progress. Local discovery does not grant signing consent.
 
