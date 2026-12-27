@@ -191,6 +191,14 @@ fn seven_zip() -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI process boundary for the folder of extracted files"
+)]
+fn staging() -> PathBuf {
+    std::env::temp_dir()
+}
+
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     confirm(ctx, &command.action)?;
     let mut session = ctx.session().await?;
@@ -234,6 +242,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             cryptex,
         } => Options {
             seven_zip: seven_zip(),
+            staging: Some(staging()),
             cryptex,
             image: Some(path),
             cache: None,
@@ -245,6 +254,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             personalize,
         } => Options {
             seven_zip: seven_zip(),
+            staging: Some(staging()),
             cryptex: false,
             image,
             cache,

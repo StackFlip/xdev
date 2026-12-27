@@ -70,7 +70,12 @@ impl Drop for Archive {
 }
 
 impl Archive {
-    pub fn open(path: &Path, tool: Option<&Path>, active: std::sync::Weak<()>) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        tool: Option<&Path>,
+        staging: &Path,
+        active: std::sync::Weak<()>,
+    ) -> Result<Self> {
         let tool = tool.filter(|t| t.is_absolute() && t.is_file()).ok_or_else(||DeviceError::invalid(
             "Reading an Xcode package, XIP or DMG needs 7zz or 7z on PATH. Install 7-Zip or pass a Restore folder."))?;
         let disk = path.canonicalize().map_err(|_| failed())?;
@@ -78,7 +83,7 @@ impl Archive {
             return Err(failed());
         }
         let token = RandomState::new().hash_one(&disk);
-        let dir = PathBuf::from(format!("/tmp/.ddi-{token:016x}"));
+        let dir = staging.join(format!(".ddi-{token:016x}"));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&dir)
@@ -362,10 +367,18 @@ esac
         let active = std::sync::Arc::new(());
         for source in [app, xip] {
             let path = locate(&source).unwrap().unwrap();
-            assert!(Archive::open(&path, None, std::sync::Arc::downgrade(&active)).is_err());
-            let reader =
-                Archive::open(&path, Some(&tool), std::sync::Arc::downgrade(&active)).unwrap();
+            assert!(
+                Archive::open(&path, None, dir.path(), std::sync::Arc::downgrade(&active)).is_err()
+            );
+            let reader = Archive::open(
+                &path,
+                Some(&tool),
+                dir.path(),
+                std::sync::Arc::downgrade(&active),
+            )
+            .unwrap();
             let root = reader.dir.clone();
+            assert!(root.starts_with(dir.path()));
             let manifest = root.join(reader.get(Path::new("BuildManifest.plist"), 6).unwrap());
             assert_eq!(fs::read(&manifest).unwrap(), b"sample");
             assert_eq!(

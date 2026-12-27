@@ -153,7 +153,15 @@ impl Bundle {
                 return Ok(bundle);
             }
             if !legacy && let Some(container) = archive::locate(path)? {
-                let archive = Archive::open(&container, options.seven_zip.as_deref(), active)?;
+                let archive = Archive::open(
+                    &container,
+                    options.seven_zip.as_deref(),
+                    options
+                        .staging
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("/tmp")),
+                    active,
+                )?;
                 let name = archive.get(Path::new(MANIFEST), METADATA_MAX)?;
                 return Ok(Self {
                     root: archive.dir.clone(),

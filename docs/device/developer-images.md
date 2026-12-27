@@ -42,7 +42,9 @@ and 1 GiB per selected package or DMG. It delegates XAR, XZ, UDIF and filesystem
 decoding to 7-Zip. Support for compression such as zlib, LZFSE or LZMA and for HFS+
 or APFS depends on that installation. The reader accepts one Restore tree or a single
 volume up to 2 GiB. It stages only selected files under a private temporary directory
-in `/tmp` and removes it when the operation ends. Allow up to 20 minutes for decoding.
+and removes it when the operation ends. An image can take several GiB. `xdev device-ready` puts
+them in the xdev cache folder. For `xdev-device`, set `TMPDIR` to a folder on disk if `/tmp` is
+kept in memory. Allow up to 20 minutes for decoding.
 Synthetic tests cover the stream and decoder interface. Apple archives remain untested.
 
 Without an explicit path, `image ensure` searches `--cache DIR` first, then

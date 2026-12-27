@@ -59,6 +59,8 @@ pub fn device_ready(
         seven_zip: ["7zz", "7z"]
             .into_iter()
             .find_map(|name| crate::toolchain::find_executable_in_env(env, name)),
+        staging: crate::build_common::resolve_cache_base(env)
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok()),
         image: options.image.clone(),
         cryptex: false,
         cache: None,

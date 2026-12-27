@@ -59,6 +59,8 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_mins(30);
 pub struct Options {
     /// Absolute path discovered by the caller for reading Xcode containers.
     pub seven_zip: Option<PathBuf>,
+    /// Existing folder with room for a few GiB of extracted files. Defaults to `/tmp`.
+    pub staging: Option<PathBuf>,
     pub image: Option<PathBuf>,
     pub cache: Option<PathBuf>,
     pub personalize: bool,
