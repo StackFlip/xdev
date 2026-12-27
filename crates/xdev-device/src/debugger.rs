@@ -764,3 +764,197 @@ mod tests {
         assert_eq!(diagnostic("token hidden"), "[redacted]");
     }
 }
+
+/// Legacy developer-image services. Tested against offline peers only.
+pub mod legacy {
+    use super::{DeviceError, Result, Session, Socket, Value, disconnected, safe};
+    use crate::session::within;
+    use idevice::ReadWrite;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    const LIMIT: usize = 4 * 1024 * 1024;
+    const SYMBOLS: &str = "com.apple.dt.fetchsymbols";
+    fn malformed() -> DeviceError {
+        DeviceError::protocol("invalid developer image response")
+    }
+    async fn open(session: &mut Session, name: &str) -> Result<Socket> {
+        session
+            .raw_service(name)
+            .await
+            .map_err(|e| {
+                e.with_hint("check that the service is available and run xdev-device image ensure")
+            })?
+            .get_socket()
+            .ok_or_else(malformed)
+    }
+    fn names(v: Value, apps: bool) -> Result<Vec<String>> {
+        let d = v.into_dictionary().ok_or_else(malformed)?;
+        let list: Vec<String> = if apps {
+            d.into_iter().map(|(k, _)| k).collect()
+        } else {
+            d.get("files")
+                .and_then(Value::as_array)
+                .ok_or_else(malformed)?
+                .iter()
+                .map(|v| v.as_string().map(str::to_owned).ok_or_else(malformed))
+                .collect::<Result<_>>()?
+        };
+        if list.len() > 32768
+            || list.iter().any(|s| {
+                !safe(s)
+                    || s.contains("://")
+                    || (apps
+                        && !s
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+            })
+        {
+            return Err(malformed());
+        }
+        Ok(list)
+    }
+    async fn applist(io: &mut dyn ReadWrite) -> Result<Vec<String>> {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        for _ in 0..LIMIT {
+            let n = io.read(&mut buf).await.map_err(disconnected)?;
+            if n == 0 || bytes.len().saturating_add(n) > LIMIT {
+                return Err(malformed());
+            }
+            let start = bytes.len().saturating_sub(7);
+            bytes.extend_from_slice(buf.get(..n).ok_or_else(malformed)?);
+            if bytes
+                .get(start..)
+                .ok_or_else(malformed)?
+                .windows(8)
+                .any(|b| b == b"</plist>")
+            {
+                return names(
+                    Value::from_reader_xml(bytes.as_slice()).map_err(|_| malformed())?,
+                    true,
+                );
+            }
+        }
+        Err(malformed())
+    }
+    /// Lists bundle IDs reported by debugserver.
+    ///
+    /// # Errors
+    /// Returns an error if the service is absent or its XML is invalid.
+    pub async fn bundles(session: &mut Session) -> Result<Vec<String>> {
+        let mut io = open(
+            session,
+            "com.apple.debugserver.DVTSecureSocketProxy.applist",
+        )
+        .await?;
+        within(session.timeout(), applist(&mut *io)).await
+    }
+
+    async fn command(io: &mut dyn ReadWrite, op: u32) -> Result<()> {
+        io.write_u32(op).await.map_err(disconnected)?;
+        if io.read_u32().await.map_err(disconnected)? != op {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+    async fn list(io: &mut dyn ReadWrite) -> Result<Vec<String>> {
+        command(io, 0x3030_3030).await?;
+        let len = io.read_u32().await.map_err(disconnected)? as usize;
+        if len > LIMIT {
+            return Err(malformed());
+        }
+        let mut data = vec![0; len];
+        io.read_exact(&mut data).await.map_err(disconnected)?;
+        names(
+            Value::from_reader(std::io::Cursor::new(data)).map_err(|_| malformed())?,
+            false,
+        )
+    }
+    /// Lists symbol paths in device index order.
+    ///
+    /// # Errors
+    /// Returns an error on refusal, timeout or an invalid list.
+    pub async fn symbols(session: &mut Session) -> Result<Vec<String>> {
+        let mut io = open(session, SYMBOLS).await?;
+        within(session.timeout(), list(&mut *io)).await
+    }
+    async fn fetch(
+        io: &mut dyn ReadWrite,
+        index: u32,
+        out: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<u64> {
+        command(io, 1).await?;
+        io.write_u32(index).await.map_err(disconnected)?;
+        let size = io.read_u64().await.map_err(disconnected)?;
+        if !(1..=16 * 1024 * 1024 * 1024u64).contains(&size) {
+            return Err(malformed());
+        }
+        let copied = tokio::io::copy(&mut io.take(size), out)
+            .await
+            .map_err(|_| DeviceError::protocol("symbol transfer failed"))?;
+        if copied != size {
+            return Err(malformed());
+        }
+        out.flush().await.map_err(|_| {
+            DeviceError::new(
+                crate::error::ErrorCode::LocalIo,
+                "could not write symbol file",
+            )
+        })?;
+        Ok(size)
+    }
+    /// Streams a selected symbol file. The caller owns the output destination.
+    ///
+    /// # Errors
+    /// Rejects a partial transfer or a file larger than 16 GiB.
+    pub async fn download(
+        session: &mut Session,
+        index: u32,
+        out: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<u64> {
+        let mut io = open(session, SYMBOLS).await?;
+        within(
+            std::time::Duration::from_secs(1800),
+            fetch(&mut *io, index, out),
+        )
+        .await
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use tokio::net::UnixStream;
+        #[tokio::test]
+        async fn developer_image_services() {
+            let (mut client, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(
+                br#"<plist version="1.0"><dict><key>org.example</key><dict/></dict></plist>"#,
+            )
+            .await
+            .unwrap();
+            assert_eq!(applist(&mut client).await.unwrap(), ["org.example"]);
+            let bytes=br#"<plist version="1.0"><dict><key>files</key><array><string>/cache</string></array></dict></plist>"#;
+            peer.write_all(b"0000").await.unwrap();
+            peer.write_u32(bytes.len() as u32).await.unwrap();
+            peer.write_all(bytes).await.unwrap();
+            assert_eq!(list(&mut client).await.unwrap(), ["/cache"]);
+            assert_eq!(peer.read_u32().await.unwrap(), 0x3030_3030);
+            peer.write_u32(1).await.unwrap();
+            peer.write_u64(4).await.unwrap();
+            peer.write_all(b"test").await.unwrap();
+            let mut output = Vec::new();
+            assert_eq!(fetch(&mut client, 5, &mut output).await.unwrap(), 4);
+            assert_eq!(output, b"test");
+            assert_eq!(peer.read_u64().await.unwrap(), 0x1_0000_0005);
+            peer.write_u32(0).await.unwrap();
+            assert!(list(&mut client).await.is_err());
+            for size in [u64::MAX, 100] {
+                peer.write_u32(1).await.unwrap();
+                peer.write_u64(size).await.unwrap();
+                if size == 100 {
+                    peer.shutdown().await.unwrap();
+                }
+                assert!(fetch(&mut client, 0, &mut output).await.is_err());
+            }
+        }
+    }
+}
