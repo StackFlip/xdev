@@ -249,8 +249,16 @@ mod input {
             Ok(())
         }
         .await;
-        let lift = send(TOUCHSCREEN_STATE_RELEASE, last).await;
+        let lift = release(async || send(TOUCHSCREEN_STATE_RELEASE, last).await).await;
         lift.and(result)
+    }
+    // A release is idempotent. Retry it once, with its own transport deadline,
+    // even if the original contact never received an acknowledgement.
+    async fn release(mut send: impl AsyncFnMut() -> Result<()>) -> Result<()> {
+        if send().await.is_err() {
+            send().await?;
+        }
+        Ok(())
     }
     type Key = (u16, bool);
     fn key(ch: u8) -> Result<Key> {
@@ -327,6 +335,13 @@ mod input {
             Ok(())
         }
         .await;
+        if result.is_err() {
+            let _neutral = Box::pin(keyboard_result(
+                t,
+                c.set_main_keyboard_usages(&mut keyboard, []),
+            ))
+            .await;
+        }
         let cleanup = Box::pin(keyboard_result(t, c.remove_main_keyboard(&mut keyboard))).await;
         result.and(cleanup)
     }
@@ -340,13 +355,19 @@ mod input {
             .await
             .map_err(unavailable)?;
         let t = session.timeout();
-        let mut send = async |state| {
+        let send = async |state| {
             if let Some(page) = page {
                 Box::pin(within(t, c.send_button(page.into(), code.into(), state))).await
             } else {
                 Box::pin(within(t, c.send_keyboard(code.into(), state))).await
             }
         };
+        button_sequence(cancel, send).await
+    }
+    async fn button_sequence(
+        cancel: impl Future<Output = ()>,
+        mut send: impl AsyncFnMut(ButtonState) -> Result<()>,
+    ) -> Result<()> {
         let down = send(ButtonState::Down).await;
         if down.is_ok() {
             tokio::select! {
@@ -354,12 +375,29 @@ mod input {
                 ()=tokio::time::sleep(Duration::from_millis(50))=>{}
             }
         }
-        let up = send(ButtonState::Up).await;
+        let up = release(async || send(ButtonState::Up).await).await;
         down.and(up)
     }
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test]
+        async fn timed_out_press_and_failed_first_release_still_send_up() {
+            let mut states = vec![];
+            let result = button_sequence(std::future::ready(()), async |state| {
+                states.push(matches!(state, ButtonState::Down));
+                if states.len() < 3 {
+                    return Err(DeviceError::new(
+                        crate::error::ErrorCode::Timeout,
+                        "Timeout.",
+                    ));
+                }
+                Ok(())
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(states, [true, false, false]);
+        }
         #[tokio::test]
         async fn cancellation_and_failed_contact_both_lift() {
             check_lift(false).await;
