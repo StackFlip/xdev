@@ -1,23 +1,21 @@
-//! Bounded lockdown exchange. OpenSSL handles local X.509 and CMS operations.
+//! Bounded lockdown exchange. Supervision uses an explicit CMS signer.
 //! The host private key never enters a lockdown request.
 
 use idevice::{IdeviceService, ReadWrite, lockdown::LockdownClient};
 use plist::{Dictionary, Value};
-use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-use super::{
-    ConnectOptions, DeviceError, ErrorCode, Result, selected, usbmuxd_address, within,
-};
+use super::{ConnectOptions, DeviceError, ErrorCode, Result, selected, usbmuxd_address, within};
 
 /// Organization-owned PEM files for a supervised device.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Supervisor {
+    /// Absolute path of the CMS signer.
+    pub openssl: PathBuf,
     /// Signing certificate.
     pub certificate: PathBuf,
     /// Private signing key.
@@ -31,14 +29,23 @@ fn crypto_error() -> DeviceError {
     )
 }
 
-fn openssl(args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
-    let mut child = Command::new("openssl")
+fn openssl(org: &Supervisor, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    if !org.openssl.is_absolute() {
+        return Err(DeviceError::invalid(
+            "Supply an absolute --openssl path for supervised pairing.",
+        ));
+    }
+    let mut child = Command::new(&org.openssl)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| crypto_error())?;
+        .map_err(|_| {
+            DeviceError::invalid(
+                "Cannot start OpenSSL. Supply --openssl with the path to OpenSSL 3.",
+            )
+        })?;
     let sent = child
         .stdin
         .take()
@@ -56,11 +63,10 @@ fn openssl(args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn host_id() -> Result<String> {
-    let mut random = [0u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut random))
-        .map_err(|_| crypto_error())?;
-    let number = u128::from_be_bytes(random);
+    let random = super::wire::random::<16>()?;
+    let number = (u128::from_be_bytes(random) & !((0xf000_u128 << 64) | (3_u128 << 62)))
+        | (4_u128 << 76)
+        | (2_u128 << 62);
     let hex = format!("{number:032X}");
     let mut id = String::new();
     for (index, ch) in hex.chars().enumerate() {
@@ -72,71 +78,28 @@ pub(super) fn host_id() -> Result<String> {
     Ok(id)
 }
 
-struct PublicKey(PathBuf);
-impl Drop for PublicKey {
-    fn drop(&mut self) {
-        drop(fs::remove_file(self.0.join("device.pem")));
-        drop(fs::remove_dir(&self.0));
-    }
-}
-
-fn certificates(public: &[u8], host: &str, buid: &str) -> Result<(Dictionary, Vec<u8>)> {
-    let path = PathBuf::from("/tmp").join(format!("pair-{host}"));
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&path)
-        .map_err(|_| crypto_error())?;
-    let scratch = PublicKey(path);
-    let file = scratch.0.join("device.pem");
-    File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&file)
-        .and_then(|mut f| f.write_all(public))
-        .map_err(|_| crypto_error())?;
-    let key = openssl(&["genrsa", "2048"], &[])?;
-    let root = openssl(
-        &[
-            "req",
-            "-new",
-            "-x509",
-            "-key",
-            "/dev/stdin",
-            "-days",
-            "3650",
-            "-subj",
-            "/",
-            "-addext",
-            "basicConstraints=critical,CA:TRUE",
-        ],
-        &key,
-    )?;
-    let device = openssl(
-        &[
-            "x509",
-            "-new",
-            "-key",
-            "/dev/stdin",
-            "-days",
-            "3650",
-            "-subj",
-            "/",
-            "-force_pubkey",
-            file.to_str().ok_or_else(crypto_error)?,
-        ],
-        &key,
-    )?;
-    let record = plist::plist_dict!({"DeviceCertificate":Value::Data(device),"HostCertificate":Value::Data(root.clone()),"RootCertificate":Value::Data(root),"HostID":host,"SystemBUID":buid});
-    Ok((record, key))
-}
-
+mod certificates;
 fn sign(org: &Supervisor, challenge: Option<&[u8]>) -> Result<Dictionary> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = org.key.symlink_metadata().map_err(|_| crypto_error())?;
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.nlink() != 1 || meta.len() > 65536 {
+        return Err(DeviceError::invalid(
+            "Use a private regular PEM key with mode 0600.",
+        ));
+    }
+    if !org
+        .certificate
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 65536)
+    {
+        return Err(crypto_error());
+    }
     let cert = org.certificate.to_str().ok_or_else(crypto_error)?;
     let mut options = plist::plist_dict!({"ExtendedPairingErrors":true});
     if let Some(data) = challenge {
         let key = org.key.to_str().ok_or_else(crypto_error)?;
         let signature = openssl(
+            org,
             &[
                 "cms",
                 "-sign",
@@ -157,7 +120,7 @@ fn sign(org: &Supervisor, challenge: Option<&[u8]>) -> Result<Dictionary> {
         )?;
         options.insert("ChallengeResponse".into(), Value::Data(signature));
     } else {
-        let der = openssl(&["x509", "-in", cert, "-outform", "DER"], &[])?;
+        let der = certificates::supervisor(&org.certificate)?;
         options.insert("SupervisorCertificate".into(), Value::Data(der));
     }
     Ok(options)
@@ -291,10 +254,12 @@ pub async fn pair_usb(options: &ConnectOptions, org: Option<&Supervisor>) -> Res
     let wifi = within(options.timeout, property(&mut *stream, "WiFiAddress"))
         .await?
         .into_string();
+    let host = match within(options.timeout, daemon.get_pair_record(&device.udid)).await {
+        Ok(existing) if existing.system_buid == buid => existing.host_id,
+        _ => host_id()?,
+    };
     let (mut record, key) =
-        tokio::task::spawn_blocking(move || certificates(&public, &host_id()?, &buid))
-            .await
-            .map_err(|_| crypto_error())??;
+        within(options.timeout, certificates::generate(public, host, buid)).await?;
     let reply = within(options.timeout, trust(&mut *stream, &record, org)).await?;
     record.insert("HostPrivateKey".into(), Value::Data(key.clone()));
     record.insert("RootPrivateKey".into(), Value::Data(key));
@@ -316,12 +281,30 @@ pub async fn pair_usb(options: &ConnectOptions, org: Option<&Supervisor>) -> Res
     Ok(device.udid)
 }
 
+impl std::fmt::Debug for Supervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Supervisor").finish_non_exhaustive()
+    }
+}
+mod cu;
+pub use cu::pair_wireless;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake::{read_plist, write_plist};
     use tokio::net::UnixStream;
 
+    #[test]
+    fn supervisor_paths_are_private_and_explicit() {
+        let org = Supervisor {
+            certificate: "cert".into(),
+            key: "private-secret".into(),
+            openssl: "openssl".into(),
+        };
+        assert!(openssl(&org, &[], &[]).is_err());
+        assert!(!format!("{org:?}").contains("private-secret"));
+    }
     #[tokio::test]
     async fn trust_states() {
         test_refusal("UserDeniedPairing", ErrorCode::Rejected).await;

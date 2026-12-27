@@ -131,6 +131,14 @@ pub(super) fn signed_peer(secret: &[u8], accessory: bool, fields: &Fields) -> Re
     verify(&key, &signed(secret, accessory, &id, public)?, fields)?;
     Ok(Peer { id, key })
 }
+pub(super) fn permissions() -> Result<Vec<u8>> {
+    let mut bytes = vec![0xe2];
+    for name in ["com.apple.ScreenCapture", "com.apple.developer"] {
+        string(&mut bytes, name)?;
+        bytes.push(1);
+    }
+    Ok(bytes)
+}
 
 #[cfg(test)]
 mod tests {

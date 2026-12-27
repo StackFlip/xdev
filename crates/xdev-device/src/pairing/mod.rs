@@ -4,7 +4,7 @@ pub use discovery::{Endpoint, browse};
 
 pub use records::delete;
 pub use remote::{Metadata, pair_remote, respond, verify_remote};
-pub use usb::{Supervisor, pair_usb};
+pub use usb::{Supervisor, pair_usb, pair_wireless};
 
 use crate::error::{DeviceError, ErrorCode, Result};
 use crate::session::{

@@ -34,7 +34,12 @@ enum Action {
         /// Organization's private PEM key
         #[arg(long, requires = "certificate")]
         key: Option<PathBuf>,
+        /// Absolute OpenSSL 3 executable for supervised CMS signing only
+        #[arg(long, requires = "certificate")]
+        openssl: Option<PathBuf>,
     },
+    /// Pair using the PIN on a device offering wireless lockdown (IP:62078)
+    Wireless { endpoint: SocketAddr },
     /// Check for a local usbmuxd pairing record
     Status,
     /// Open a trusted lockdown session
@@ -68,7 +73,15 @@ enum Action {
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let options = ctx.options();
     match command.action {
-        Action::Usb { certificate, key } => return usb(ctx, certificate, key).await,
+        Action::Usb {
+            certificate,
+            key,
+            openssl,
+        } => return usb(ctx, certificate, key, openssl).await,
+        Action::Wireless { endpoint } => {
+            let id = tokio::select! {result=Box::pin(pairing::pair_wireless(options,endpoint,read_pin))=>result?,_=tokio::signal::ctrl_c()=>return Ok(())};
+            return paired(ctx, &id);
+        }
         Action::Status => {
             let paired = pairing::status(options).await?;
             return ctx.emit(&serde_json::json!({"paired":paired}), || {
@@ -212,7 +225,7 @@ impl Drop for Echo {
 
 fn stty(tty: &File, mode: &str) -> Result<()> {
     let input = tty.try_clone().map_err(|_| terminal_error())?;
-    let status = Process::new("stty")
+    let status = Process::new("/bin/stty")
         .arg(mode)
         .stdin(input)
         .stdout(Stdio::null())
@@ -243,7 +256,7 @@ async fn read_pin() -> Result<String> {
     let mut bytes = [0u8; 8];
     loop {
         match tty.read(&mut bytes) {
-            Ok(7) if bytes.last() == Some(&0) => {
+            Ok(n @ (5 | 7)) if bytes.get(n.saturating_sub(1)) == Some(&b'\n') => {
                 writeln!(tty).map_err(|_| terminal_error())?;
                 return std::str::from_utf8(&bytes)
                     .map(|s| s.trim_end_matches(['\0', '\n']).to_owned())
@@ -257,10 +270,19 @@ async fn read_pin() -> Result<String> {
     }
 }
 
-async fn usb(ctx: &Context<'_>, certificate: Option<PathBuf>, key: Option<PathBuf>) -> Result<()> {
+async fn usb(
+    ctx: &Context<'_>,
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
+    openssl: Option<PathBuf>,
+) -> Result<()> {
     let org = certificate
         .zip(key)
-        .map(|(certificate, key)| pairing::Supervisor { certificate, key });
+        .map(|(certificate, key)| pairing::Supervisor {
+            certificate,
+            key,
+            openssl: openssl.unwrap_or_else(|| PathBuf::from("/usr/bin/openssl")),
+        });
     if org.is_some() {
         ctx.confirm("Authorize this computer with the organization's supervision identity.")?;
     }
@@ -294,6 +316,10 @@ mod tests {
         for args in [
             "usb",
             "usb --certificate c --key k",
+            "wireless 127.0.0.1:62078",
+            "usb --certificate c --key k --openssl /usr/bin/openssl",
+            "validate --wireless --udid A --pairing-dir local",
+            "validate --wireless=127.0.0.1:1234 --udid A --pairing-dir local",
             "status",
             "validate",
             "list",
@@ -316,6 +342,11 @@ mod tests {
         for args in [
             "remote --pin 123456",
             "usb --key k",
+            "usb --openssl /bin/openssl",
+            "validate --wireless",
+            "validate --address 127.0.0.1:62078",
+            "validate --rsd 127.0.0.1:23",
+            "validate --wireless --udid A --pairing-dir local --rsd 127.0.0.1:23",
             "validate --address 127.0.0.1:62078 --rsd 127.0.0.1:23",
         ] {
             assert!(
