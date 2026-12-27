@@ -401,7 +401,7 @@ fn le(bytes: &[u8], offset: usize) -> Result<u32> {
     ))
 }
 impl Server {
-    fn new(stream: impl ReadWrite + 'static) -> Self {
+    pub(crate) fn new(stream: impl ReadWrite + 'static) -> Self {
         Self {
             device: idevice::Idevice::new(Box::new(stream), "xdev-device"),
             identifier: 0,
@@ -474,7 +474,11 @@ impl Server {
 }
 pub(crate) struct Received {
     pub(crate) data: Option<plist::Value>,
+    /// Payload as sent, for replies whose error the caller explains.
+    pub(crate) raw_data: Option<Vec<u8>>,
     pub(crate) args: Vec<plist::Value>,
+    /// The device answered with an error.
+    pub(crate) rejected: bool,
 }
 impl Service<'_> {
     pub(crate) async fn call_method(
@@ -496,6 +500,17 @@ impl Service<'_> {
         Ok(())
     }
     pub(crate) async fn read_message(&mut self) -> Result<Received> {
+        let message = self.read_reply().await?;
+        if message.rejected {
+            return Err(DeviceError::new(
+                ErrorCode::Rejected,
+                "Instruments rejected the request",
+            ));
+        }
+        Ok(message)
+    }
+    /// Like `read_message`, but returns a refusal with its undecoded payload.
+    pub(crate) async fn read_reply(&mut self) -> Result<Received> {
         for _ in 0..32 {
             let (header, body) = self.server.frame().await?;
             let reply = le(&header, 20)? != 0;
@@ -516,17 +531,14 @@ impl Service<'_> {
             if aux > length || length != body.len().saturating_sub(16) || body.len() < 16 {
                 return Err(bad_dtx());
             }
-            if body.first() == Some(&4) {
-                return Err(DeviceError::new(
-                    ErrorCode::Rejected,
-                    "Instruments rejected the request",
-                ));
-            }
+            let rejected = body.first() == Some(&4);
             let (args, data) = body
                 .get(16..)
                 .and_then(|s| s.split_at_checked(aux))
                 .ok_or_else(bad_dtx)?;
+            let raw_data = (!data.is_empty()).then(|| data.to_vec());
             let data = match body.first() {
+                _ if rejected => None,
                 Some(1) => Some(plist::Value::Data(data.to_vec())),
                 _ if data.is_empty() => None,
                 _ => match archive::decode(data) {
@@ -540,7 +552,12 @@ impl Service<'_> {
             } else {
                 Vec::new()
             };
-            return Ok(Received { data, args });
+            return Ok(Received {
+                data,
+                raw_data,
+                args,
+                rejected,
+            });
         }
         Err(bad_dtx())
     }

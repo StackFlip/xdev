@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use tokio::sync::mpsc;
 use xdev_device::{
     error::{DeviceError, Result},
-    files::{Entry, Files, Root, TRANSFER_MAX},
+    files::{Domain, Entry, Files, Root, TRANSFER_MAX},
 };
 
 #[derive(Debug, Args)]
@@ -17,12 +17,24 @@ pub(crate) struct Command {
     app_container: Option<String>,
     #[arg(long, group = "root", global = true)]
     crash_reports: bool,
+    #[arg(long, group = "root", global = true)]
+    core_app: Option<String>,
+    #[arg(long, group = "root", global = true)]
+    core_group: Option<String>,
+    #[arg(long, group = "root", global = true)]
+    core_temp: bool,
+    #[arg(long, group = "root", global = true)]
+    core_crashes: bool,
     #[command(subcommand)]
     action: Action,
 }
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// List an absolute device path through Instruments. Requires the developer image.
+    InstrumentsLs {
+        path: String,
+    },
     /// List a directory.
     Ls {
         #[arg(default_value = "/")]
@@ -39,6 +51,9 @@ enum Action {
     Pull {
         path: String,
         output: PathBuf,
+        /// Read twice and compare SHA-256 and metadata before publishing.
+        #[arg(long)]
+        verify: bool,
         #[arg(long,default_value_t=TRANSFER_MAX)]
         max_bytes: u64,
     },
@@ -116,6 +131,13 @@ fn confirm(ctx: &Context<'_>, action: &Action) -> Result<()> {
 }
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     confirm(ctx, &command.action)?;
+    let domain = command
+        .core_app
+        .as_deref()
+        .map(Domain::App)
+        .or_else(|| command.core_group.as_deref().map(Domain::Group))
+        .or_else(|| command.core_temp.then_some(Domain::Temporary))
+        .or_else(|| command.core_crashes.then_some(Domain::CrashLogs));
     let root = match (
         command.app_documents.as_deref(),
         command.app_container.as_deref(),
@@ -124,9 +146,18 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         (Some(id), None, false) => Root::Documents(id),
         (None, Some(id), false) => Root::Container(id),
         (None, None, true) => Root::Reports,
-        (None, None, false) => Root::Media,
+        (None, None, false) => domain.map_or(Root::Media, Root::Core),
         _ => return Err(DeviceError::invalid("Choose one file location")),
     };
+    if let Action::InstrumentsLs { path } = command.action {
+        if !matches!(root, Root::Media) {
+            return Err(DeviceError::invalid(
+                "Instruments uses absolute paths. Omit file location options.",
+            ));
+        }
+        let names = Box::pin(Files::instruments_list(&mut ctx.session().await?, &path)).await?;
+        return ctx.emit(&names, || names.join("\n"));
+    }
     let mut session = ctx.session().await?;
     let mut files = Box::pin(Files::connect(&mut session, root)).await?;
     if matches!(command.action, Action::Shell) {
@@ -162,7 +193,43 @@ fn commands() -> Result<mpsc::Receiver<Result<String>>> {
         .map_err(|_| DeviceError::invalid("Could not start the input reader"))?;
     Ok(receiver)
 }
-async fn shell(ctx: &Context<'_>, files: &mut Files) -> Result<()> {
+fn words(line: &str) -> Result<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut active = false;
+    let mut quote = None;
+    let mut escape = false;
+    for ch in line.chars() {
+        if escape {
+            word.push(ch);
+            escape = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escape = true;
+            active = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() && matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            active = true;
+        } else if quote.is_none() && ch.is_whitespace() {
+            if active {
+                words.push(std::mem::take(&mut word));
+                active = false;
+            }
+        } else {
+            word.push(ch);
+            active = true;
+        }
+    }
+    if escape || quote.is_some() {
+        return Err(DeviceError::invalid("Finish the quote or escape"));
+    }
+    if active {
+        words.push(word);
+    }
+    Ok(words)
+}
+pub(super) async fn shell(ctx: &Context<'_>, files: &mut Files) -> Result<()> {
     let mut input = commands()?;
     for _ in 0..100_000 {
         ctx.note("file>")?;
@@ -179,7 +246,7 @@ async fn shell(ctx: &Context<'_>, files: &mut Files) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        match Line::try_parse_from(std::iter::once("file").chain(line.split_whitespace())) {
+        match Line::try_parse_from(std::iter::once("file".to_owned()).chain(words(&line)?)) {
             Ok(cmd) => {
                 confirm(ctx, &cmd.action)?;
                 Box::pin(execute(ctx, files, cmd.action)).await?;
@@ -268,9 +335,14 @@ async fn execute(ctx: &Context<'_>, files: &mut Files, action: Action) -> Result
         Action::Pull {
             path,
             output,
+            verify,
             max_bytes,
         } => {
-            let bytes = Box::pin(files.pull(&path, &output, max_bytes, progress(ctx))).await?;
+            let bytes = if verify {
+                Box::pin(files.pull_verified(&path, &output, max_bytes, progress(ctx))).await?
+            } else {
+                Box::pin(files.pull(&path, &output, max_bytes, progress(ctx))).await?
+            };
             return ctx.emit(&serde_json::json!({"bytes":bytes}), || {
                 format!("Downloaded {bytes} bytes")
             });
@@ -285,15 +357,18 @@ async fn execute(ctx: &Context<'_>, files: &mut Files, action: Action) -> Result
                 format!("Uploaded {bytes} bytes")
             });
         }
-        Action::Cat { path } => {
-            return cat(ctx, files, &path).await;
-        }
+        Action::Cat { path } => return cat(ctx, files, &path).await,
         Action::Touch { path } => files.create_empty(&path).await?,
         Action::Watch { path } => return watch(ctx, files, &path).await,
         Action::Mkdir { path } => files.mkdir(&path).await?,
         Action::Rm { path, recursive } => Box::pin(files.remove(&path, recursive)).await?,
         Action::Mv { path, to } => files.rename(&path, &to).await?,
         Action::Ln { target, link } => files.link(&target, &link).await?,
+        Action::InstrumentsLs { .. } => {
+            return Err(DeviceError::invalid(
+                "Run instruments-ls outside the file shell",
+            ));
+        }
         Action::Shell => return Err(DeviceError::invalid("Already in the file shell")),
     }
     ctx.emit(&serde_json::json!({"ok":true}), || "Done".into())
@@ -303,11 +378,25 @@ async fn execute(ctx: &Context<'_>, files: &mut Files, action: Action) -> Result
 mod tests {
     use super::*;
     #[test]
+    fn quoted_paths() {
+        assert_eq!(
+            words(r#"mv 'file one' "file two""#).unwrap(),
+            ["mv", "file one", "file two"]
+        );
+        assert_eq!(words(r"stat a\ b").unwrap(), ["stat", "a b"]);
+        assert!(words("rm 'bad").is_err());
+    }
+    #[test]
     fn arguments() {
         for args in [
+            "instruments-ls /Applications",
+            "--core-app id ls",
+            "--core-group group.id ls",
+            "--core-temp ls",
+            "--core-crashes ls",
             "ls -rl",
             "stat a",
-            "pull / d --max-bytes 5",
+            "pull / d --max-bytes 5 --verify",
             "push a b",
             "rm -r a",
             "mkdir a",
