@@ -51,6 +51,9 @@ impl FakeUsbmuxd {
 
     pub(crate) fn options(&self) -> ConnectOptions {
         ConnectOptions {
+            address: None,
+            rsd: None,
+            pairing_dir: None,
             usbmuxd_socket: self.socket(),
             udid: None,
             label: "test".to_owned(),

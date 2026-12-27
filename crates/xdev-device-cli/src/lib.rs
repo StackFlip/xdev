@@ -34,6 +34,15 @@ const TIMEOUT_SECONDS_MAX: u64 = 600;
 #[derive(Debug, Parser)]
 #[command(name = "xdev-device", version, about, arg_required_else_help = true)]
 struct Cli {
+    /// Wi-Fi sync IP and port (62078). Requires --udid
+    #[arg(long, global = true, conflicts_with = "rsd")]
+    address: Option<std::net::SocketAddr>,
+    /// Existing tunnel service directory (IP:PORT). Requires --udid
+    #[arg(long, global = true)]
+    rsd: Option<std::net::SocketAddr>,
+    /// Private folder for wireless pairing records
+    #[arg(long, global = true)]
+    pairing_dir: Option<PathBuf>,
     /// Device to use; needed when more than one is connected
     #[arg(long, global = true, value_name = "UDID")]
     udid: Option<String>,
@@ -69,6 +78,9 @@ pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     };
     let format = if cli.json { Format::Json } else { Format::Text };
     let options = ConnectOptions {
+        address: cli.address,
+        rsd: cli.rsd,
+        pairing_dir: cli.pairing_dir,
         usbmuxd_socket: usbmuxd_socket(inputs.usbmuxd_socket_address.as_deref()),
         udid: cli.udid,
         label: "xdev-device".to_owned(),
