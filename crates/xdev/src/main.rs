@@ -1362,7 +1362,7 @@ mod readiness_tests {
             run_device_ready(&env, &options, &mut out, &mut err),
             EXIT_OK
         );
-        assert!(err.is_empty());
+        assert_eq!(err.as_slice(), b"");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&out).unwrap()["ok"],
             false

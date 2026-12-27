@@ -673,7 +673,7 @@ async fn check_bridge_request(stream: &mut UnixStream, name: &str) {
     assert!(found);
 }
 
-fn check_tags(mut request: Dictionary, expected: Dictionary) {
+fn check_tags(mut request: Dictionary, expected: &Dictionary) {
     let uuid = request.remove("@UUID").unwrap().into_string().unwrap();
     assert_eq!(uuid.len(), 36);
     assert_eq!(
@@ -684,7 +684,7 @@ fn check_tags(mut request: Dictionary, expected: Dictionary) {
         request.remove("@VersionInfo").unwrap().as_string(),
         Some("libauthinstall-1033.0.2")
     );
-    assert_eq!(request, expected);
+    assert_eq!(&request, expected);
 }
 
 #[test]
@@ -734,7 +734,7 @@ fn only_trust_cache_rules_apply_to_the_entire_personalized_request() {
         }
         check_tags(
             signing::personalized(&identity, &ids, 11, vec![3; 32]).unwrap(),
-            expected,
+            &expected,
         );
     }
 }
@@ -764,7 +764,7 @@ fn cryptex_ticket_signs_only_personalized_digests_and_uses_binary_udid() {
     });
     check_tags(
         signing::cryptex(&identity, &ids, &[8; 48]).unwrap(),
-        expected,
+        &expected,
     );
 }
 
@@ -808,7 +808,7 @@ async fn interrupted_or_changed_upload_never_mounts() {
             match scenario {
                 "cancel" => assert!(result.is_err()),
                 "locked" => {
-                    assert_eq!(result.unwrap().unwrap_err().code(), ErrorCode::DeviceLocked)
+                    assert_eq!(result.unwrap().unwrap_err().code(), ErrorCode::DeviceLocked);
                 }
                 _ => assert!(result.unwrap().is_err()),
             }
@@ -836,40 +836,44 @@ async fn cryptex_disk_crosses_both_flow_control_windows() {
         let args = routine(&mut stream, "install").await;
         assert!(args.contains_key("image"));
         for channel in [5, 7, 9, 11, 13] {
-            assert_eq!(frame(&mut stream).await.1, channel);
-            let (_, id, preamble) = frame(&mut stream).await;
-            assert_eq!(id, channel);
-            assert_eq!(
-                XPCMessage::decode(&preamble).unwrap().message_id,
-                Some(u64::from((channel - 3) / 2))
-            );
-            if channel == 5 {
-                for id in [0, 5] {
-                    stream.write_u32(0x408).await.unwrap();
-                    stream.write_u8(0).await.unwrap();
-                    stream.write_u32(id).await.unwrap();
-                    stream.write_u32(150_000).await.unwrap();
-                }
-            }
-            let mut total = 0;
-            for _ in 0..32 {
-                let (flags, id, data) = frame(&mut stream).await;
-                assert_eq!(id, channel);
-                assert!(data.len() <= 16384);
-                if channel == 5 {
-                    assert!(data.iter().all(|b| *b == 42));
-                }
-                total += data.len();
-                if flags == 1 {
-                    break;
-                }
-            }
-            assert_eq!(total, if channel == 5 { 150_000 } else { 1 });
+            read_transfer(&mut stream, channel).await;
         }
         respond(&mut stream, plist!({"error":1})).await;
     };
     let (result, ()) = tokio::join!(Box::pin(send), script);
     assert_eq!(result.unwrap_err().code(), ErrorCode::Rejected);
+}
+
+async fn read_transfer(stream: &mut UnixStream, channel: u32) {
+    assert_eq!(frame(stream).await.1, channel);
+    let (_, id, preamble) = frame(stream).await;
+    assert_eq!(id, channel);
+    assert_eq!(
+        XPCMessage::decode(&preamble).unwrap().message_id,
+        Some(u64::from((channel - 3) / 2))
+    );
+    if channel == 5 {
+        for id in [0, 5] {
+            stream.write_u32(0x408).await.unwrap();
+            stream.write_u8(0).await.unwrap();
+            stream.write_u32(id).await.unwrap();
+            stream.write_u32(150_000).await.unwrap();
+        }
+    }
+    let mut total = 0;
+    for _ in 0..32 {
+        let (flags, id, data) = frame(stream).await;
+        assert_eq!(id, channel);
+        assert!(data.len() <= 16384);
+        if channel == 5 {
+            assert!(data.iter().all(|b| *b == 42));
+        }
+        total += data.len();
+        if flags == 1 {
+            break;
+        }
+    }
+    assert_eq!(total, if channel == 5 { 150_000 } else { 1 });
 }
 
 async fn cryptex_pair() -> (CryptexdClient<Box<dyn idevice::ReadWrite>>, UnixStream) {
@@ -1009,18 +1013,23 @@ async fn read_only_script(listener: &TcpListener, mounted: bool) {
     let (mut cryptex, _) = listener.accept().await.unwrap();
     assert!(routine(&mut cryptex, "copy-installed").await.is_empty());
     respond(&mut cryptex, plist!({"error":0,"argv":{}})).await;
-    let mut mounter = checkin(listener).await;
-    assert_eq!(read_tcp(&mut mounter).await, command("CopyDevices"));
+    let mut service = checkin(listener).await;
+    assert_eq!(read_tcp(&mut service).await, command("CopyDevices"));
     write_tcp(
-        &mut mounter,
+        &mut service,
         plist!({"EntryList":[{"DiskImageType":"Personalized","IsMounted":mounted}]}),
     )
     .await;
-    for socket in [&mut lock, &mut mounter] {
+    for socket in [&mut lock, &mut service] {
         assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
     }
+    finish_xpc(cryptex).await;
+}
+
+// Leave the socket open until idevice has acknowledged the final DATA frame.
+async fn finish_xpc(stream: tokio::net::TcpStream) {
     let mut remaining = Vec::new();
-    cryptex.take(64).read_to_end(&mut remaining).await.unwrap();
+    stream.take(64).read_to_end(&mut remaining).await.unwrap();
     assert!(remaining.len() <= 26);
     for frame in remaining.chunks(13) {
         assert_eq!(frame.get(..4), Some(&[0, 0, 4, 8][..]));
@@ -1145,6 +1154,7 @@ async fn maintenance_requests_are_sent_once_on_separate_connections() {
             Some("com.apple.MobileAsset.DDI")
         );
         respond(&mut stream, plist!({"error":0})).await;
+        finish_xpc(stream).await;
     };
     let work = async {
         for nonce in [Nonce::Personalization, Nonce::Cryptex, Nonce::Domain(7)] {
@@ -1207,6 +1217,7 @@ async fn cryptex_probe_reports_only_identifier_count_and_nonce_size() {
             plist!({"argv":{"nonce":Value::Data(vec![0,0,42,1,0,0,0])}}),
         )
         .await;
+        finish_xpc(stream).await;
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         let (result, ()) = tokio::join!(
