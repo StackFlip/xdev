@@ -43,6 +43,9 @@ struct Cli {
     /// Open a paired developer tunnel via Bonjour or --wireless=IP:PORT
     #[arg(long,global=true,requires_all=["udid","pairing_dir"],conflicts_with="rsd",num_args=0..=1,require_equals=true,default_missing_value="auto",value_parser=wireless)]
     wireless: Option<xdev_device::session::Network>,
+    /// Open a paired tunnel through the initial USB network directory (IPv6:PORT)
+    #[arg(long,global=true,requires_all=["udid","pairing_dir"],conflicts_with_all=["wireless","address","rsd"])]
+    usb_network: Option<std::net::SocketAddr>,
     /// Private folder for wireless pairing records
     #[arg(long, global = true)]
     pairing_dir: Option<PathBuf>,
@@ -84,7 +87,11 @@ pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         address: cli
             .address
             .map(xdev_device::session::Network::Sync)
-            .or(cli.wireless),
+            .or(cli.wireless)
+            .or_else(|| {
+                cli.usb_network
+                    .map(xdev_device::session::Network::UsbDirectory)
+            }),
         rsd: cli.rsd,
         pairing_dir: cli.pairing_dir,
         usbmuxd_socket: usbmuxd_socket(inputs.usbmuxd_socket_address.as_deref()),

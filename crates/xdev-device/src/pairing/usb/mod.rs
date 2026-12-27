@@ -298,9 +298,9 @@ mod tests {
     #[test]
     fn supervisor_paths_are_private_and_explicit() {
         let org = Supervisor {
+            openssl: "openssl".into(),
             certificate: "cert".into(),
             key: "private-secret".into(),
-            openssl: "openssl".into(),
         };
         assert!(openssl(&org, &[], &[]).is_err());
         assert!(!format!("{org:?}").contains("private-secret"));

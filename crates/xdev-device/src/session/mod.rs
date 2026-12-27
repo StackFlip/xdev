@@ -85,6 +85,8 @@ pub enum Network {
     Sync(std::net::SocketAddr),
     /// Open a paired developer tunnel. Discover the endpoint when omitted.
     Wireless(Option<std::net::SocketAddr>),
+    /// Initial untrusted RSD address on an already configured USB network interface.
+    UsbDirectory(std::net::SocketAddr),
 }
 
 /// Which device to connect to, and how.

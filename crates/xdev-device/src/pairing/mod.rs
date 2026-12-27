@@ -133,6 +133,8 @@ pub(crate) async fn open_network(options: &ConnectOptions) -> Result<Session> {
     let session = if let Some(addr) = options.rsd {
         let tunnel = crate::session::direct_directory(addr).await?;
         Session::from_tunnel(tunnel, options.timeout)?
+    } else if let Some(Network::UsbDirectory(addr)) = options.address {
+        wireless::usb(options, id, addr).await?
     } else if let Some(Network::Wireless(endpoint)) = options.address {
         wireless::open(options, id, endpoint).await?
     } else {

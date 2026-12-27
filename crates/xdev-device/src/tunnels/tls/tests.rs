@@ -1,11 +1,11 @@
 use super::*;
+use std::fmt::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
 #[test]
 fn rfc4231_case_one() {
     let tag = mac(&[0x0b; 20], &[b"Hi There"]).unwrap();
-    use std::fmt::Write as _;
     let mut hex = String::new();
     for byte in tag {
         write!(hex, "{byte:02x}").unwrap();

@@ -55,6 +55,25 @@ pub async fn pair_remote<F: Future<Output = Result<String>>>(
     pin: impl Fn() -> F,
 ) -> Result<String> {
     let dir = records::directory(options, true)?;
+    if options.address.is_some() || options.rsd.is_some() {
+        let Some(crate::session::Network::UsbDirectory(addr)) = options.address else {
+            return Err(DeviceError::invalid(
+                "Use pair remote with USB, --usb-network or a manual endpoint.",
+            ));
+        };
+        if address.is_some() || options.rsd.is_some() {
+            return Err(DeviceError::invalid("Use only the USB network directory."));
+        }
+        let id = options
+            .udid
+            .as_deref()
+            .ok_or_else(|| DeviceError::invalid("Specify --udid."))?;
+        let mut client =
+            within(options.timeout, super::wireless::channel(options, id, addr)).await?;
+        let mut file = RpPairingFile::generate(&host_name()?);
+        let (id, peer) = within(options.timeout, client.initiate(&mut file, pin)).await?;
+        return store(options, &dir, id, &peer, &file);
+    }
     let stream = within(options.timeout, socket(options, address)).await?;
     let mut client = Wire {
         io: Checked(RpPairingSocket::new(stream)),
