@@ -203,6 +203,8 @@ mod tests {
 mod framing;
 
 mod discovery;
+#[cfg(test)]
+mod hostile;
 
 mod records;
 

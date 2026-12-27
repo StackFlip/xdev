@@ -1,10 +1,11 @@
 //! SRP with explicit approval, followed by signed device and host identities.
 use super::{
-    DeviceError, Result,
+    DeviceError, ErrorCode, Result,
     identity::{self, Peer},
     remote::refused,
     wire::{Wire, crypt, derive, field, random},
 };
+use crate::session::Link;
 use idevice::remote_pairing::{RpPairingFile, RpPairingSocketProvider};
 use idevice_srp::{client::SrpClient, groups::G_3072, server::SrpServer};
 use sha2::Sha512;
@@ -25,12 +26,22 @@ impl<R: RpPairingSocketProvider> Wire<R> {
     pub(super) async fn initiate<F: Future<Output = Result<String>>>(
         &mut self,
         file: &mut RpPairingFile,
+        link: Link,
         pin: impl FnOnce() -> F,
     ) -> Result<(String, Peer)> {
         self.hello(false).await?;
         self.send_data(false, 1, &[(0, &[0])]).await?;
         let msg = self.recv().await?;
         let (fields, code) = if field(&msg, &["event", "_0", "awaitingUserConsent"]).is_ok() {
+            // Approval on the device replaces the code by a public constant, so nothing then proves
+            // who answered. Only a cable makes that certain.
+            if matches!(link, Link::Network) {
+                return Err(DeviceError::new(
+                    ErrorCode::Rejected,
+                    "The network device did not ask for a pairing code, so its identity is unproven.",
+                )
+                .with_hint("Connect the device with a cable and pair without an address."));
+            }
             (self.data(2).await?, Zeroizing::new(String::from("000000")))
         } else {
             (Self::decode(&msg, 2)?, Zeroizing::new(pin().await?))
@@ -126,4 +137,15 @@ impl<R: RpPairingSocketProvider> Wire<R> {
         self.send_data(false, 6, &[(5, &encrypted)]).await?;
         Ok(peer)
     }
+}
+
+#[test]
+fn setup_encryption_key_matches_openssl() {
+    // OpenSSL 3 HKDF, SHA-512, 32 bytes of 0x42 and the Pair-Setup-Encrypt labels.
+    let result = key(&[0x42; 32]).unwrap();
+    assert_eq!(
+        &*result,
+        b"\x48\xec\xfd\xfd\x57\x60\x4b\x29\x3c\xe3\x40\x06\x52\xb8\x9a\x63\
+            \x5b\xca\x5f\x38\x19\xf8\xad\x11\xad\xe7\xbf\x9a\x03\x1c\xac\x2b"
+    );
 }

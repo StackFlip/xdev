@@ -23,11 +23,10 @@ enum Action {
     /// Check Developer Mode, lock state, images and services without changing anything
     Status,
     /// List developer images known to both the image mounter and cryptexd
-    #[command(alias = "lookup")]
     List,
     #[command(flatten)]
     Diagnostic(Diagnostic),
-    /// Mount an image from a local Xcode folder
+    /// Mount from a folder or an Xcode archive (archives need 7zz or 7z)
     Mount {
         path: PathBuf,
         /// Require the Cryptex1 image on a capable device from iOS 26.4
@@ -41,7 +40,7 @@ enum Action {
     Unmount,
     /// Mount a local image if needed and check again for developer services
     Ensure {
-        /// Use this Xcode, `DeviceSupport` or Restore folder
+        /// Use Xcode.app, Xcode.xip, `iOS_DDI.dmg` (archives need 7-Zip), `DeviceSupport` or Restore
         #[arg(long)]
         image: Option<PathBuf>,
         /// Look here before the standard Xcode locations
@@ -86,6 +85,8 @@ enum Diagnostic {
 enum Mode {
     /// Check whether Developer Mode is on
     Status,
+    /// Show Developer Mode in Settings (requires --yes)
+    Reveal,
     /// Request a reboot and confirm on the device afterwards (requires --yes)
     Enable,
 }
@@ -117,7 +118,13 @@ fn confirm(ctx: &Context<'_>, action: &Action) -> Result<()> {
         }
         Action::Devmode {
             action: Mode::Enable,
-        } => ctx.confirm("Enabling Developer Mode restarts the device."),
+        } => {
+            ctx.note("Enabling Developer Mode restarts the device. Unlock it afterward and confirm on the device.")?;
+            ctx.confirm("Restart the device to request Developer Mode.")
+        }
+        Action::Devmode {
+            action: Mode::Reveal,
+        } => ctx.confirm("Show Developer Mode in Settings."),
         Action::Unmount => {
             ctx.confirm("Removing the developer image interrupts developer services.")
         }
@@ -179,36 +186,72 @@ async fn diagnostic(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI process boundary for optional archive decoder discovery"
+)]
+fn seven_zip() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| [dir.join("7zz"), dir.join("7z")])
+        .find(|path| path.is_file())
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI process boundary for the folder of extracted files"
+)]
+fn staging() -> PathBuf {
+    std::env::temp_dir()
+}
+
+async fn developer_mode(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    action: Mode,
+) -> Result<()> {
+    match action {
+        Mode::Reveal => {
+            use xdev_device::diagnostics::{Control, control};
+            let reply = control(session, &Control::Reveal).await?;
+            ctx.emit(&reply, || {
+                "Check Settings > Privacy & Security > Developer Mode.".into()
+            })
+        }
+        Mode::Status => {
+            session.require_version(OsVersion::new(16, 0), "Developer Mode")?;
+            let status = Box::pin(images::status(session)).await?;
+            ctx.emit(
+                &serde_json::json!({"developer_mode":status.developer_mode}),
+                || format!("Developer Mode {:?}", status.developer_mode),
+            )
+        }
+        Mode::Enable => {
+            Box::pin(images::enable(session)).await?;
+            let message =
+                "Restart requested. Unlock the device and confirm Developer Mode on its screen.";
+            ctx.emit(
+                &serde_json::json!({"restart_requested":true,"next":message}),
+                || message.to_owned(),
+            )
+        }
+    }
+}
+
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     confirm(ctx, &command.action)?;
     let mut session = ctx.session().await?;
     let explicit = matches!(&command.action, Action::Mount { .. });
     let options = match command.action {
         Action::Diagnostic(action) => return diagnostic(ctx, &mut session, action).await,
-        Action::Status | Action::List => {
+        Action::Devmode { action } => {
+            return Box::pin(developer_mode(ctx, &mut session, action)).await;
+        }
+        Action::List => return list(ctx, &mut session).await,
+        Action::Status => {
             let status = Box::pin(images::status(&mut session)).await?;
             return ctx.emit(&status, || status.to_string());
-        }
-        Action::Devmode {
-            action: Mode::Status,
-        } => {
-            session.require_version(OsVersion::new(16, 0), "Developer Mode")?;
-            let status = Box::pin(images::status(&mut session)).await?;
-            return ctx.emit(
-                &serde_json::json!({"developer_mode":status.developer_mode}),
-                || format!("Developer Mode {:?}", status.developer_mode),
-            );
-        }
-        Action::Devmode {
-            action: Mode::Enable,
-        } => {
-            Box::pin(images::enable(&mut session)).await?;
-            let message =
-                "Restart requested. Unlock the device and confirm Developer Mode on its screen.";
-            return ctx.emit(
-                &serde_json::json!({"restart_requested":true,"next":message}),
-                || message.to_owned(),
-            );
         }
         Action::Unmount => {
             Box::pin(images::unmount(&mut session)).await?;
@@ -221,6 +264,8 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             personalize,
             cryptex,
         } => Options {
+            seven_zip: seven_zip(),
+            staging: Some(staging()),
             cryptex,
             image: Some(path),
             cache: None,
@@ -231,18 +276,53 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             cache,
             personalize,
         } => Options {
+            seven_zip: seven_zip(),
+            staging: Some(staging()),
             cryptex: false,
             image,
             cache,
             personalize,
         },
     };
-    let report = if explicit {
-        Box::pin(images::mount_local(&mut session, &options)).await?
-    } else {
-        Box::pin(images::ensure(&mut session, &options)).await?
+    prepare(ctx, &mut session, &options, explicit).await
+}
+
+async fn list(ctx: &Context<'_>, session: &mut xdev_device::session::Session) -> Result<()> {
+    let status = Box::pin(images::status(session)).await?;
+    let rows = [
+        ("Developer", status.developer_mounted),
+        ("Personalized", status.personalized_mounted),
+        ("Cryptex1", status.cryptex_installed),
+    ];
+    let entries = rows.map(|(name, state)| serde_json::json!({"name":name,"installed":state}));
+    ctx.emit(&entries, || {
+        rows.map(|(name, state)| format!("{name}  {state:?}"))
+            .join("\n")
+    })
+}
+async fn prepare(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    options: &Options,
+    explicit: bool,
+) -> Result<()> {
+    let work = async {
+        if explicit {
+            Box::pin(images::mount_local(session, options)).await
+        } else {
+            Box::pin(images::ensure(session, options)).await
+        }
     };
-    ctx.emit(&report, || report.to_string())
+    tokio::select! {
+        result = Box::pin(work) => {
+            let report = result?;
+            ctx.emit(&report, || report.to_string())
+        }
+        Ok(()) = tokio::signal::ctrl_c() => ctx.emit(
+            &serde_json::json!({"cancelled":true}),
+            || "Interrupted. Check image status before retrying.".into(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -264,7 +344,7 @@ mod tests {
         for args in [
             "status",
             "list",
-            "lookup",
+            "devmode reveal --yes",
             "probe",
             "probe --handle 5",
             "bridge",
@@ -273,6 +353,8 @@ mod tests {
             "roll-nonce --handle 5 --yes",
             "mount Restore --cryptex --personalize",
             "mount Restore --personalize",
+            "ensure --image Xcode.xip --personalize",
+            "ensure --image iOS_DDI.dmg --personalize",
             "unmount --yes",
             "devmode status",
             "devmode enable --yes",
@@ -285,7 +367,7 @@ mod tests {
             )
             .unwrap();
         }
-        for args in ["unmount", "devmode enable", "roll-nonce"] {
+        for args in ["unmount", "devmode reveal", "devmode enable", "roll-nonce"] {
             let inputs = Inputs {
                 args: ["xdev-device", "image"]
                     .into_iter()

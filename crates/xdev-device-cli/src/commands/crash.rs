@@ -16,6 +16,7 @@ pub(crate) struct Command {
 
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// List crash reports
     List,
     /// Open the file shell in the reports folder.
     Shell,
@@ -27,16 +28,17 @@ enum Action {
     /// Preserve folder structure when copying one report or all reports.
     Pull {
         name: Option<String>,
-        #[arg(long)]
+        #[arg(short, long)]
         output: PathBuf,
         #[arg(long)]
         remove: bool,
     },
+    /// Watch for new crash reports until Ctrl-C
     Watch,
+    /// Ask the device to flush pending reports
     Flush,
-    Rm {
-        name: String,
-    },
+    /// Remove one crash report (requires --yes)
+    Rm { name: String },
     /// Delete all listed reports.
     Clear,
     /// Wait for a capture you start on the device.
@@ -44,7 +46,7 @@ enum Action {
         /// Start capture through `CoreDevice` on iOS 17 or later.
         #[arg(long)]
         start: bool,
-        #[arg(long)]
+        #[arg(short, long)]
         output: PathBuf,
         #[arg(long,default_value_t=600,value_parser=clap::value_parser!(u64).range(1..=86400))]
         wait_seconds: u64,

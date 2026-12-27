@@ -82,6 +82,50 @@ impl<R: AsyncWrite + Unpin> AsyncWrite for Transport<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_open_stops_the_driver() {
+        let (started, opening) = oneshot::channel();
+        let (guard, finished) = oneshot::channel::<()>();
+        let task = tokio::spawn(drive(move |lease| async move {
+            started.send(()).unwrap();
+            std::future::pending::<()>().await;
+            Ok((lease, guard))
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            opening.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            assert!(finished.await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_the_transport_stops_background_tasks() {
+        let (guard, finished) = oneshot::channel::<()>();
+        let transport = drive(move |lease| async move {
+            tokio::spawn(async move {
+                std::future::pending::<()>().await;
+                drop(guard);
+            });
+            Ok(Transport {
+                stream: tokio::io::empty(),
+                _lease: lease,
+            })
+        })
+        .await
+        .unwrap();
+        drop(transport);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), finished)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn driver_progresses_while_caller_is_blocked() {
         let (signal, wait) = std::sync::mpsc::sync_channel(1);

@@ -2,6 +2,7 @@ use super::*;
 use std::fmt::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use tokio::io::DuplexStream;
 
 #[test]
 fn rfc4231_case_one() {
@@ -144,6 +145,11 @@ async fn rejects_wrong_finished_renegotiation_and_alerts() {
         (false, 21, vec![1, 0]),
     ] {
         let (a, mut b) = tokio::io::duplex(4096);
+        let expected = if kind == 21 && data == [1, 0] {
+            Ok(0)
+        } else {
+            Err(ErrorKind::InvalidData)
+        };
         let peer = async move {
             let (_, mut tx) = server(&mut b, &[3; 32], wrong).await.unwrap();
             tx.send(&mut b, kind, &data).await.unwrap();
@@ -155,7 +161,8 @@ async fn rejects_wrong_finished_renegotiation_and_alerts() {
                 assert!(stream.is_err());
             } else {
                 let mut data = Vec::new();
-                stream.unwrap().read_to_end(&mut data).await.unwrap();
+                let result = stream.unwrap().read_to_end(&mut data).await;
+                assert_eq!(result.map_err(|error| error.kind()), expected);
                 assert_eq!(data, Vec::<u8>::new());
             }
         };
@@ -177,4 +184,64 @@ pub(crate) async fn accept(mut stream: tokio::net::TcpStream, secret: &[u8; 32])
         Ok::<_, Error>(())
     });
     a
+}
+
+#[tokio::test]
+async fn reads_while_a_large_write_is_pending() {
+    let (a, mut b) = tokio::io::duplex(512);
+    let (client, peer) = tokio::join!(connect(a, &[3; 32]), server(&mut b, &[3; 32], false));
+    let mut client = client.unwrap();
+    let (mut rx, mut tx) = peer.unwrap();
+    let payload = vec![42; 4096];
+    client.write_all(&payload).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        // Once the header arrives the client is writing a record larger than the pipe.
+        let mut header = [0; 5];
+        b.read_exact(&mut header).await.unwrap();
+        tx.send(&mut b, 23, b"ready").await.unwrap();
+        let mut reply = [0; 5];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ready");
+        let mut input = header.as_slice().chain(&mut b);
+        assert_eq!(rx.receive(&mut input).await.unwrap(), (23, payload));
+    })
+    .await
+    .unwrap();
+}
+
+// IETF TLS list, SHA-384 PRF vector, also used by rustls 0.23.49.
+// https://mailarchive.ietf.org/arch/msg/tls/fzVCzk-z3FShgGJ6DOXqM1ydxms/
+#[test]
+fn sha384_prf_spans_multiple_blocks() {
+    let secret = b"\xb8\x0b\x73\x3d\x6c\xee\xfc\xdc\x71\x56\x6e\xa4\x8e\x55\x67\xdf";
+    let seed = b"\xcd\x66\x5c\xf6\xa8\x44\x7d\xd6\xff\x8b\x27\x55\x5e\xdb\x74\x65";
+    let result = prf::<148>(secret, b"test label", seed).unwrap();
+    let mut hex = String::new();
+    for byte in result.iter() {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    assert_eq!(
+        hex,
+        concat!(
+            "7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cd",
+            "e9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd",
+            "8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d918425",
+            "9b5bf8cd4d90fa0d31e2dec479e4f1a26066f2eea9a69236a3e52655c9e9aee6",
+            "91c8f3a26854308d5eaa3be85e0990703d73e56f"
+        )
+    );
+}
+
+#[tokio::test]
+async fn reports_transport_eof_after_delivering_complete_records() {
+    let (a, mut b) = tokio::io::duplex(4096);
+    let (client, peer) = tokio::join!(connect(a, &[3; 32]), server(&mut b, &[3; 32], false));
+    let (_, mut tx) = peer.unwrap();
+    tx.send(&mut b, 23, b"complete").await.unwrap();
+    b.shutdown().await.unwrap();
+    let mut data = Vec::new();
+    let result = client.unwrap().read_to_end(&mut data).await;
+    assert_eq!(data, b"complete");
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof);
 }

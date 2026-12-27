@@ -13,14 +13,18 @@ pub(crate) struct Command {
 }
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Manage provisioning profiles
     #[command(subcommand)]
     Provision(ProvisionAction),
+    /// Manage configuration profiles and supervision
     Profile(ProfileArgs),
     /// Create a private supervision key and certificate without connecting to a device.
     CreateIdentity {
         organization: String,
+        #[arg(short = 'o', long = "output")]
         directory: PathBuf,
     },
+    /// Check or change device activation
     #[command(subcommand)]
     Activation(ActivationAction),
     /// Prepare supervision on an unconfigured device with a DER certificate.
@@ -33,20 +37,30 @@ enum Action {
 }
 #[derive(Debug, Subcommand)]
 enum ProvisionAction {
+    /// List provisioning profiles
     List,
+    /// Install a provisioning profile (requires --yes)
     Install { file: PathBuf },
+    /// Remove a provisioning profile by UUID (requires --yes)
     Remove { uuid: String },
+    /// Remove all provisioning profiles (requires --yes)
     Clear,
-    Dump { directory: PathBuf },
+    /// Save profiles to a new private directory
+    Dump {
+        #[arg(short = 'o', long = "output")]
+        directory: PathBuf,
+    },
 }
 #[derive(Debug, Subcommand)]
 enum ActivationAction {
+    /// Read activation state
     State,
     /// Send the device handshake and activation data, including identifiers, to Apple.
     Activate {
         #[arg(long, required = true)]
         contact_apple: bool,
     },
+    /// Deactivate this device (requires --yes)
     Deactivate,
 }
 #[derive(Debug, Args)]
@@ -70,28 +84,30 @@ enum Toggle {
 }
 #[derive(Debug, Subcommand)]
 enum ProfileAction {
+    /// Check the configuration service
     Hello,
+    /// Flush pending configuration changes (requires --yes)
     Flush,
+    /// Check for a stored profile
     Stored,
+    /// List installed configuration profiles
     List,
-    Install {
-        file: PathBuf,
-    },
-    Remove {
-        identifier: String,
-    },
-    Store {
-        file: PathBuf,
-    },
-    #[command(alias = "supervision")]
+    /// Install a configuration profile (requires --yes)
+    Install { file: PathBuf },
+    /// Remove a configuration profile (requires --yes)
+    Remove { identifier: String },
+    /// Store a configuration profile (requires --yes)
+    Store { file: PathBuf },
+    /// Read cloud configuration flags
     CloudConfiguration,
+    /// Download and apply cloud configuration (requires --yes)
     DownloadCloudConfiguration {
         #[arg(long, required = true)]
         contact_apple: bool,
     },
-    SetWifiPower {
-        state: Toggle,
-    },
+    /// Turn Wi-Fi on or off (requires --yes)
+    SetWifiPower { state: Toggle },
+    /// Install a Wi-Fi profile (requires --yes)
     InstallWifiProfile {
         ssid: String,
         #[arg(long, required_unless_present = "open")]
@@ -99,17 +115,22 @@ enum ProfileAction {
         #[arg(long, conflicts_with = "password_file")]
         open: bool,
     },
+    /// Install an HTTP proxy profile (requires --yes)
     InstallHttpProxy {
         server: String,
         #[arg(value_parser=clap::value_parser!(u16).range(1..))]
         port: u16,
     },
+    /// Remove the HTTP proxy profile (requires --yes)
     RemoveHttpProxy,
+    /// Install device restrictions (requires --yes)
     InstallRestrictionsProfile {
         #[arg(long)]
         camera: Toggle,
     },
+    /// Read device security information
     SecurityInfo,
+    /// Set the wallpaper (requires --yes)
     SetWallpaper {
         file: PathBuf,
         #[arg(long,default_value_t=2,value_parser=clap::value_parser!(u8).range(1..=3))]
@@ -274,10 +295,18 @@ async fn run_profile(ctx: &Context<'_>, args: &ProfileArgs) -> Result<serde_json
     }
     let op = prepare(args)?;
     let mut session = ctx.session().await?;
-    if let Some(folder) = args.identity.as_deref() {
-        return Box::pin(management::profile_local(&mut session, op, folder)).await;
+    let mut response = if let Some(folder) = args.identity.as_deref() {
+        Box::pin(management::profile_local(&mut session, op, folder)).await?
+    } else {
+        Box::pin(management::profile(&mut session, op, identity)).await?
+    };
+    if matches!(args.action, ProfileAction::List) {
+        return response
+            .get_mut("identifiers")
+            .map(serde_json::Value::take)
+            .ok_or_else(|| DeviceError::protocol("Missing profile list."));
     }
-    Box::pin(management::profile(&mut session, op, identity)).await
+    Ok(response)
 }
 #[cfg(test)]
 mod tests {
@@ -286,13 +315,13 @@ mod tests {
     #[test]
     fn arguments() {
         for args in [
-            "create-identity org folder",
+            "create-identity org --output folder",
             "profile --identity folder list",
             "provision list",
             "provision install file",
             "provision remove id",
             "provision clear",
-            "provision dump dir",
+            "provision dump --output dir",
             "profile list",
             "profile hello",
             "profile flush",

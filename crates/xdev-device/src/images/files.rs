@@ -2,11 +2,13 @@
 
 use std::fs::File;
 use std::io::{Read, Seek};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use plist::{Dictionary, Value};
 use sha2::{Digest, Sha256, Sha384};
 
+use super::archive::{self, Archive};
 use super::{DeviceError, ErrorCode, Options, OsVersion, Result};
 
 const METADATA_MAX: u64 = 16 * 1024 * 1024;
@@ -15,7 +17,8 @@ const MANIFEST: &str = "BuildManifest.plist";
 const LEGACY: &str = "DeveloperDiskImage.dmg";
 
 pub(super) struct Payload {
-    pub file: File,
+    file: File,
+    stamp: (i64, i64),
     pub size: u64,
 }
 
@@ -32,22 +35,46 @@ impl Payload {
             return Err(invalid());
         }
         let file = File::open(path).map_err(|_| invalid())?;
-        let size = file.metadata().map_err(|_| invalid())?.len();
+        let metadata = file.metadata().map_err(|_| invalid())?;
+        let stamp = (metadata.ctime(), metadata.ctime_nsec());
+        let size = metadata.len();
         if !(1..=max).contains(&size) {
             return Err(invalid());
         }
-        Ok(Self { file, size })
+        Ok(Self { file, stamp, size })
     }
 
-    pub fn bytes(self) -> Result<Vec<u8>> {
+    fn unchanged(&self) -> Result<()> {
+        let meta = self.file.metadata().map_err(|_| invalid())?;
+        if meta.len() != self.size || (meta.ctime(), meta.ctime_nsec()) != self.stamp {
+            return Err(DeviceError::invalid(
+                "The image changed during preparation. Check image status before retrying with an intact copy.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn reader(self) -> Result<Reader> {
+        self.unchanged()?;
+        let file = tokio::fs::File::from_std(self.file.try_clone().map_err(|_| invalid())?);
+        Ok(Reader {
+            left: self.size,
+            source: self,
+            file,
+        })
+    }
+
+    pub fn bytes(mut self) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         self.file
+            .by_ref()
             .take(self.size)
             .read_to_end(&mut bytes)
             .map_err(|_| invalid())?;
         if u64::try_from(bytes.len()) != Ok(self.size) {
             return Err(invalid());
         }
+        self.unchanged()?;
         Ok(bytes)
     }
 
@@ -55,6 +82,7 @@ impl Payload {
         let mut hasher = D::new();
         let count = std::io::copy(&mut self.file.by_ref().take(self.size), &mut hasher)
             .map_err(|_| invalid())?;
+        self.unchanged()?;
         self.file.rewind().map_err(|_| invalid())?;
         if count != self.size || hasher.finalize().as_slice() != digest {
             return Err(DeviceError::invalid(
@@ -62,6 +90,32 @@ impl Payload {
             ));
         }
         Ok(())
+    }
+}
+
+pub(super) struct Reader {
+    left: u64,
+    source: Payload,
+    file: tokio::fs::File,
+}
+
+impl Reader {
+    pub async fn next<'a>(&mut self, buffer: &'a mut [u8]) -> Result<Option<&'a [u8]>> {
+        use tokio::io::AsyncReadExt as _;
+        if self.left == 0 {
+            self.source.unchanged()?;
+            return Ok(None);
+        }
+        let n = usize::try_from(self.left)
+            .map_err(|_| invalid())?
+            .min(buffer.len());
+        let chunk = buffer.get_mut(..n).ok_or_else(invalid)?;
+        self.file.read_exact(chunk).await.map_err(|_| invalid())?;
+        self.left = self
+            .left
+            .checked_sub(u64::try_from(n).map_err(|_| invalid())?)
+            .ok_or_else(invalid)?;
+        Ok(Some(chunk))
     }
 }
 
@@ -74,10 +128,15 @@ pub(super) fn invalid() -> DeviceError {
 pub(super) struct Bundle {
     root: PathBuf,
     name: PathBuf,
+    archive: Option<Archive>,
 }
 
 impl Bundle {
-    pub fn find(options: &Options, version: OsVersion) -> Result<Self> {
+    pub fn find(
+        options: &Options,
+        version: OsVersion,
+        active: std::sync::Weak<()>,
+    ) -> Result<Self> {
         let legacy = version.major() < 17;
         let name = if legacy { LEGACY } else { MANIFEST };
         let roots = [
@@ -93,11 +152,28 @@ impl Bundle {
             if let Some(bundle) = locate(path, name, version)? {
                 return Ok(bundle);
             }
+            if !legacy && let Some(container) = archive::locate(path)? {
+                let archive = Archive::open(
+                    &container,
+                    options.seven_zip.as_deref(),
+                    options
+                        .staging
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("/tmp")),
+                    active,
+                )?;
+                let name = archive.get(Path::new(MANIFEST), METADATA_MAX)?;
+                return Ok(Self {
+                    root: archive.dir.clone(),
+                    name,
+                    archive: Some(archive),
+                });
+            }
         }
         let hint = if legacy {
             "Pass --image pointing to your Xcode DeviceSupport folder for this iOS version."
         } else {
-            "Pass --image pointing to your Xcode iOS_DDI/Restore folder containing BuildManifest.plist."
+            "Pass --image with Xcode.app, Xcode.xip, iOS_DDI.dmg or a Restore folder containing BuildManifest.plist."
         };
         Err(DeviceError::new(
             ErrorCode::DeveloperImageMissing,
@@ -150,7 +226,11 @@ impl Bundle {
         } else {
             METADATA_MAX
         };
-        let mut payload = Payload::open(&self.root, Path::new(name), limit)?;
+        let local = match &self.archive {
+            Some(archive) => archive.get(Path::new(name), limit)?,
+            None => PathBuf::from(name),
+        };
+        let mut payload = Payload::open(&self.root, &local, limit)?;
         for size in [info.get("Size"), entry.get("Size")].into_iter().flatten() {
             if size.as_unsigned_integer() != Some(payload.size) {
                 return Err(invalid());
@@ -177,6 +257,7 @@ fn locate(path: &Path, name: &str, version: OsVersion) -> Result<Option<Bundle>>
             return Ok(Some(Bundle {
                 root,
                 name: name.into(),
+                archive: None,
             }));
         }
         return Ok(None);
@@ -219,6 +300,7 @@ fn locate(path: &Path, name: &str, version: OsVersion) -> Result<Option<Bundle>>
             return Ok(Some(Bundle {
                 root,
                 name: name.into(),
+                archive: None,
             }));
         }
     }

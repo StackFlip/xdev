@@ -197,7 +197,7 @@ pub fn delete(options: &ConnectOptions) -> Result<()> {
         .map_err(|e| DeviceError::local_io(&file, &e))
 }
 
-fn decode(bytes: &[u8]) -> Result<(RpPairingFile, Peer)> {
+pub(super) fn decode(bytes: &[u8]) -> Result<(RpPairingFile, Peer)> {
     let bad = || {
         DeviceError::new(
             ErrorCode::NotPaired,
@@ -234,7 +234,7 @@ fn decode(bytes: &[u8]) -> Result<(RpPairingFile, Peer)> {
     };
     Ok((file, Peer { id, key }))
 }
-fn encode(file: &RpPairingFile, peer: &Peer) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+pub(super) fn encode(file: &RpPairingFile, peer: &Peer) -> Result<zeroize::Zeroizing<Vec<u8>>> {
     let mut dict: plist::Dictionary =
         plist::from_bytes(&file.to_bytes()).map_err(|_| unsafe_path())?;
     dict.insert("peer_id".into(), plist::Value::Data(peer.id.clone()));

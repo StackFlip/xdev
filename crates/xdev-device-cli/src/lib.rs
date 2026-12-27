@@ -50,7 +50,7 @@ struct Cli {
     #[arg(long, global = true)]
     pairing_dir: Option<PathBuf>,
     /// Device to use; needed when more than one is connected
-    #[arg(long, visible_alias = "device", global = true, value_name = "UDID")]
+    #[arg(long, global = true, value_name = "UDID")]
     udid: Option<String>,
     /// Print results as JSON, one value per line
     #[arg(long, global = true)]
@@ -80,6 +80,19 @@ pub struct Inputs {
 pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let cli = match Cli::try_parse_from(&inputs.args) {
         Ok(cli) => cli,
+        Err(usage)
+            if usage.use_stderr()
+                && inputs
+                    .args
+                    .iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "--json") =>
+        {
+            // Parser errors may quote an argument, including a private URL.
+            let error = DeviceError::invalid("Invalid command or arguments.")
+                .with_hint("Use --help after the command to check its arguments.");
+            return report_failure(&error, Format::Json, out, err);
+        }
         Err(usage) => return report_usage(&usage, out, err),
     };
     let format = if cli.json { Format::Json } else { Format::Text };
@@ -106,9 +119,13 @@ pub fn run_embedded(
         Some((group, _)) if group == "web" => ("xdev", args),
         _ => return Err(DeviceError::invalid("Expected web or device.")),
     };
-    let json = tail.iter().any(|arg| arg == "--json");
+    let json = tail
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
     let parsed = Cli::command()
         .bin_name(name)
+        .mut_arg("udid", |arg| arg.visible_alias("device"))
         .mut_subcommand("web", |web| {
             web.after_help("For Metro and simulator debugging, see xdev debug.")
         })
@@ -123,9 +140,9 @@ pub fn run_embedded(
         }
         Err(usage) => {
             let hint = if name == "xdev" {
-                "Run xdev web --help."
+                "Run `xdev web --help`."
             } else {
-                "Run xdev device --help."
+                "Run `xdev device --help`."
             };
             // Parser diagnostics may include a private URL or expression.
             Err(
@@ -160,7 +177,25 @@ fn execute(
         timeout: Duration::from_secs(cli.timeout),
     };
     let ctx = Context::new(options, format, cli.yes, out, err);
-    block_on(cli.group.run(&ctx))
+    block_on(cli.group.run(&ctx)).map_err(actionable)
+}
+
+fn actionable(failure: DeviceError) -> DeviceError {
+    if failure.hint().is_some() {
+        return failure;
+    }
+    match failure.code() {
+        ErrorCode::ServiceUnavailable => failure.with_hint(
+            "Unlock the device and check available services with `xdev-device info services`.",
+        ),
+        ErrorCode::DeviceSelection => {
+            failure.with_hint("Run `xdev-device list` and select a device with --udid.")
+        }
+        ErrorCode::Timeout | ErrorCode::ConnectionLost => {
+            failure.with_hint("Reconnect and unlock the device, then retry.")
+        }
+        _ => failure,
+    }
 }
 
 fn block_on(work: impl Future<Output = Result<(), DeviceError>>) -> Result<(), DeviceError> {
@@ -277,6 +312,20 @@ mod tests {
         assert!(err.contains("hint:"), "{err}");
     }
 
+    #[test]
+    fn json_syntax_failure_does_not_quote_input() {
+        let (code, out, err) = invoke(
+            &["--json", "info", "battery", "--interval", "private"],
+            "unused",
+        );
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(err, "");
+        assert!(!out.contains("private"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()["error"]["code"],
+            "invalid_argument"
+        );
+    }
     #[test]
     fn usage_errors_and_help_have_their_own_exit_codes() {
         assert_eq!(invoke(&["nonsense"], "unused").0, EXIT_USAGE);

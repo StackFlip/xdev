@@ -30,7 +30,7 @@ struct Data {
 struct Report {
     folder: PathBuf,
     /// Write private report contents to a new file.
-    #[arg(long)]
+    #[arg(short, long)]
     output: PathBuf,
 }
 #[derive(Debug, Args)]
@@ -58,30 +58,38 @@ enum Operation {
         #[arg(long)]
         incremental: bool,
     },
+    /// Save backup information to a new file
     Info(Report),
+    /// Save the backup file list to a new file
     List(Report),
+    /// Unpack a backup into its folder
     Unback(Data),
+    /// Extract one file from a backup
     Extract {
         #[command(flatten)]
         data: Data,
         domain: String,
         path: String,
         /// Decrypt locally with --udid and --password-fd. Writes unpacked/file.
-        #[arg(long, requires_all=["udid","password_fd"])]
+        #[arg(long, requires = "password_fd")]
         offline: bool,
     },
+    /// Restore device data (requires --yes and device ID confirmation)
     Restore(Restore),
+    /// Turn backup encryption on or off (requires --yes)
     Encryption {
         state: State,
         #[arg(long)]
         password_fd: u32,
     },
+    /// Change the backup password (requires --yes)
     ChangePassword {
         #[arg(long)]
         old_fd: u32,
         #[arg(long)]
         new_fd: u32,
     },
+    /// Change `iCloud` backup settings (requires --yes and --contact-apple)
     Cloud {
         state: State,
         #[arg(long, required = true)]

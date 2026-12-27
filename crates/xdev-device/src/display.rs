@@ -12,6 +12,9 @@ mod input {
     use std::time::Duration;
     /// A single gesture or keyboard sequence.
     pub enum Input {
+        Multi(Vec<Point>),
+        Report(Vec<u8>),
+        Script(Vec<Step>),
         Tap(u16, u16),
         Swipe((u16, u16), (u16, u16)),
         Pinch((u16, u16), u16, u16),
@@ -130,6 +133,9 @@ mod input {
         cancel: impl Future<Output = ()>,
     ) -> Result<()> {
         match input {
+            Input::Multi(points) => Box::pin(multi(session, points, cancel)).await,
+            Input::Report(bytes) => Box::pin(report(session, bytes, cancel)).await,
+            Input::Script(steps) => Box::pin(script(session, steps, cancel)).await,
             Input::Tap(x, y) => gesture(session, (x, y), (x, y), cancel).await,
             Input::Swipe(a, b) => gesture(session, a, b, cancel).await,
             Input::Pinch(center, from, to) => pinch(session, center, from, to, cancel).await,
@@ -145,6 +151,195 @@ mod input {
                 keyboard(session, &sequence, cancel).await
             }
         }
+    }
+    /// Read the connected HID surfaces without starting a media stream.
+    /// # Errors
+    /// Requires a tunnel and a device advertising universal HID.
+    pub async fn surfaces(session: &mut Session) -> Result<serde_json::Value> {
+        session.require_version(OsVersion::new(17, 0), "CoreDevice HID")?;
+        let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
+            .await
+            .map_err(unavailable)?;
+        Box::pin(connected(&mut c, session.timeout())).await
+    }
+    async fn connected(
+        c: &mut UniversalHidServiceClient<Socket>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
+        let rows = Box::pin(within(timeout, c.list_connected_services())).await?;
+        Ok(serde_json::Value::Array(rows.into_iter().map(|row|serde_json::json!({
+            "service_id":row.service_id,"product":row.product.as_deref().map(crate::diagnostics::wire::text),
+            "usage":row.primary_usage,"usage_page":row.primary_usage_page
+        })).collect()))
+    }
+
+    async fn multi(
+        session: &mut Session,
+        points: Vec<Point>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<()> {
+        use idevice::core_device::TouchscreenContact;
+        if !(1..=5).contains(&points.len()) {
+            return Err(DeviceError::invalid("Choose one to five contacts."));
+        }
+        let image = Box::pin(screenshot(session)).await?;
+        let rotation = rotation(session).await?;
+        let mut contacts = Vec::new();
+        for (i, p) in points.into_iter().enumerate() {
+            let (x, y) = native(point(p, &image)?, &rotation)?;
+            contacts.push(TouchscreenContact {
+                identity: u8::try_from(i).map_err(|_| invalid())?,
+                x,
+                y,
+                touching: true,
+            });
+        }
+        let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
+            .await
+            .map_err(unavailable)?;
+        contact_sequence(0, cancel, async |state, _| {
+            for contact in &mut contacts {
+                contact.touching = state == TOUCHSCREEN_STATE_CONTACT;
+            }
+            Box::pin(within(
+                session.timeout(),
+                c.send_multitouch(&contacts, None),
+            ))
+            .await
+        })
+        .await
+    }
+
+    // Only accept the known mainTouchscreen descriptor. Arbitrary vendor reports
+    // do not specify how to release a contact.
+    fn neutral(report: &[u8]) -> Result<Vec<u8>> {
+        let bad = || {
+            DeviceError::invalid(
+                "Use a 58-byte mainTouchscreen report with one to five distinct contacts.",
+            )
+        };
+        let [9, count @ 1..=5, 5, ..] = report else {
+            return Err(bad());
+        };
+        if report.len() != 58 || report.get(40..44) != Some(&[2, 0, 0, 0]) {
+            return Err(bad());
+        }
+        if report.get(28..40).is_none_or(|v| v.iter().any(|&b| b != 0))
+            || report.get(50..).is_none_or(|v| v.iter().any(|&b| b != 0))
+        {
+            return Err(bad());
+        }
+        let mut up = report.to_vec();
+        let mut used = 0_u8;
+        for (i, slot) in up
+            .get_mut(3..28)
+            .ok_or_else(bad)?
+            .as_chunks_mut::<5>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            if i >= usize::from(*count) {
+                if slot.iter().any(|&b| b != 0) {
+                    return Err(bad());
+                }
+                continue;
+            }
+            let state = slot.first_mut().ok_or_else(bad)?;
+            if !matches!(*state, 0..=4 | 0xc0..=0xc4) {
+                return Err(bad());
+            }
+            *state &= 7;
+            let bit = 1u8.checked_shl(u32::from(*state)).ok_or_else(bad)?;
+            if used & bit != 0 {
+                return Err(bad());
+            }
+            used |= bit;
+        }
+        // Give the lift its own timestamp so the device can distinguish the frames.
+        let mut time = [0; 8];
+        time.get_mut(..6)
+            .ok_or_else(bad)?
+            .copy_from_slice(report.get(44..50).ok_or_else(bad)?);
+        let next = u64::from_le_bytes(time)
+            .saturating_add(50_000_000)
+            .to_le_bytes();
+        up.get_mut(44..50)
+            .ok_or_else(bad)?
+            .copy_from_slice(next.get(..6).ok_or_else(bad)?);
+        Ok(up)
+    }
+
+    async fn report(
+        session: &mut Session,
+        bytes: Vec<u8>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
+            .await
+            .map_err(unavailable)?;
+        Box::pin(transmit(&mut c, session.timeout(), bytes, cancel)).await
+    }
+    async fn transmit(
+        c: &mut UniversalHidServiceClient<Socket>,
+        timeout: Duration,
+        bytes: Vec<u8>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let up = neutral(&bytes)?;
+        contact_sequence(0, cancel, async |state, _| {
+            let frame = if state == TOUCHSCREEN_STATE_CONTACT {
+                bytes.clone()
+            } else {
+                up.clone()
+            };
+            Box::pin(within(timeout, c.send_report(257, frame))).await
+        })
+        .await
+    }
+
+    /// A line of a bounded gesture script, in screenshot pixels.
+    #[derive(Debug, PartialEq)]
+    pub enum Step {
+        Touch(Point, Point),
+        Wait(Duration),
+    }
+    async fn script(
+        session: &mut Session,
+        steps: Vec<Step>,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let image = Box::pin(screenshot(session)).await?;
+        let rotation = rotation(session).await?;
+        let project = |p| native(point(p, &image)?, &rotation);
+        let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
+            .await
+            .map_err(unavailable)?;
+        tokio::pin!(cancel);
+        for step in steps {
+            let mut stopped = false;
+            let stop = async {
+                (&mut cancel).await;
+                stopped = true;
+            };
+            match step {
+                Step::Wait(delay) => tokio::select! {()=stop=>{},()=tokio::time::sleep(delay)=>{}},
+                Step::Touch(a, b) => {
+                    touch(project(a)?, project(b)?, stop, async |state, x, y| {
+                        Box::pin(within(
+                            session.timeout(),
+                            c.send_touchscreen(state, x, y, None),
+                        ))
+                        .await
+                    })
+                    .await?;
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+        Ok(())
     }
     type Point = (u16, u16);
     fn ends((x, y): Point, radius: u16) -> Result<[Point; 2]> {
@@ -381,6 +576,77 @@ mod input {
     #[cfg(test)]
     mod tests {
         use super::*;
+        async fn read_contacts(mut peer: tokio::net::UnixStream) {
+            use crate::diagnostics::xpc_peer::request;
+            for state in [0xc2, 2] {
+                let req = request(&mut peer, false).await;
+                let args = req.as_dictionary().unwrap()["payload"]
+                    .as_dictionary()
+                    .unwrap()["send"]
+                    .as_dictionary()
+                    .unwrap();
+                assert_eq!(args["_1"].as_unsigned_integer(), Some(257));
+                let data = args["_0"].as_data().unwrap();
+                assert_eq!(&data[..8], &[9, 1, 5, state, 1, 0, 2, 0]);
+                assert_eq!(data.len(), 58);
+            }
+        }
+        #[tokio::test]
+        async fn hid_list_and_raw_lift_over_remote_xpc() {
+            use crate::diagnostics::xpc_peer::{request, respond};
+            use idevice::RsdService;
+            use tokio::net::UnixStream;
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            let mut c = Box::pin(UniversalHidServiceClient::<Socket>::from_stream(Box::new(
+                stream,
+            )))
+            .await
+            .unwrap();
+            let script = async {
+                let req = request(&mut peer, true).await;
+                assert_eq!(
+                    req,
+                    plist::plist!({"messageType":"Request","featureIdentifier":"com.apple.coredevice.feature.remote.universalhidservice","payload":{"connectedServices":{}}})
+                );
+                respond(
+                    &mut peer,
+                    plist::plist!({"connectedServices":[{"_ServiceID":257,"Product":"Screen"}]}),
+                )
+                .await;
+                read_contacts(peer).await;
+            };
+            let work = async {
+                let timeout = Duration::from_secs(2);
+                let list = Box::pin(connected(&mut c, timeout)).await.unwrap();
+                assert_eq!(list[0]["service_id"], 257);
+                let mut bytes = vec![9, 1, 5, 0xc2, 1, 0, 2, 0];
+                bytes.resize(58, 0);
+                bytes[40] = 2;
+                Box::pin(transmit(&mut c, timeout, bytes, std::future::ready(())))
+                    .await
+                    .unwrap();
+            };
+            tokio::join!(script, work);
+        }
+        #[tokio::test]
+        async fn lifts_all_raw_contacts_on_error() {
+            let mut bytes = vec![9, 2, 5, 0xc0, 1, 0, 2, 0, 0xc4, 7, 0, 8, 0];
+            bytes.resize(58, 0);
+            bytes[40] = 2;
+            let up = neutral(&bytes).unwrap();
+            assert_eq!(&up[..13], &[9, 2, 5, 0, 1, 0, 2, 0, 4, 7, 0, 8, 0]);
+            bytes[8] = 0xc0;
+            assert!(neutral(&bytes).is_err());
+            assert!(neutral(&bytes[..57]).is_err());
+            let mut states = vec![];
+            let result = contact_sequence(0, std::future::pending(), async |state, _| {
+                states.push(state);
+                (states.len() >= 3).then_some(()).ok_or_else(invalid)
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(states, [0xc2, 2, 2]);
+        }
         #[tokio::test]
         async fn timed_out_press_and_failed_first_release_still_send_up() {
             let mut states = vec![];
@@ -798,7 +1064,7 @@ use idevice::{
         ScreenCaptureServiceClient, UserInterfaceStyle,
     },
 };
-pub use input::{Input, perform};
+pub use input::{Input, Step, perform, surfaces};
 use plist::{Dictionary, Value};
 pub use stream::MediaStream;
 use tokio::io::AsyncWriteExt;

@@ -156,3 +156,20 @@ The tests exercise frame parsing and cleanup using local streams. They cannot
 establish which services a device advertises, verify TLS negotiation, or
 confirm that an app sees and then loses an induced condition or location.
 After a disconnect, verify the device state before continuing a test.
+
+## Preferences, USB audio and developer access
+
+Read a preference before changing it. Writes print the previous value to stderr before the request and include it as `previous` on success. Use scalar values. Credentials, pairing and activation settings are protected. The device can refuse a preference even when unlocked.
+
+```sh
+xdev-device info name
+xdev-device info language
+xdev-device info locale
+xdev-device info idam status
+xdev-device info arbitration version
+xdev-device info monitor-standby-state
+```
+
+USB audio and MIDI sharing can be changed with `info idam enable --yes` or `info idam disable --yes`. With a developer image, use `info arbitration check-in HOST --yes` to claim a free device and `info arbitration check-out --yes` when finished. A busy device stays with its current host.
+
+Use `image devmode reveal --yes` to show the setting. Enabling Developer Mode with `image devmode enable --yes` restarts the device. Unlock it and finish the confirmation on screen. If iOS declines, use Settings > Privacy & Security. Only request `info trust-app-signer PROFILE_UUID --yes` for a signer you recognize. Respond to any prompt on the device.

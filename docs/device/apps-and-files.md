@@ -28,7 +28,7 @@ xdev-device app launch com.example.Demo --env DEMO=1 -- --example
 xdev-device app running
 xdev-device app icon com.example.Demo --output demo.png
 xdev-device file push sample.txt /xdev-test.txt
-xdev-device file pull /xdev-test.txt copied.txt
+xdev-device file pull /xdev-test.txt --output copied.txt
 cmp sample.txt copied.txt
 xdev-device file rm /xdev-test.txt --yes
 ```
@@ -67,12 +67,12 @@ URL without secrets. Shell history and the process list may retain command argum
   when that service is absent. The USB tunnel requires iOS 17.4 or later. A device on
   17.0 through 17.3 needs a separately established tunnel.
 - `app launch` accepts repeated `--env NAME=VALUE`, `--wait-for-debugger` and
-  `--kill-existing`. Put app arguments after `--`. The optional `--console` needs
+  `--kill-existing --yes`. Put app arguments after `--`. The optional `--console` needs
   the CoreDevice standard I/O socket. Ctrl-C stops reading and leaves the app running.
   `open-url` requires the app service and never retries with a plain launch.
-  `app terminate PID` sends SIGTERM. `app terminate-name NAME` matches the exact,
-  case-sensitive process name and requires `--yes` when several processes match.
-  Use a PID to target just one. `app signal PID NUMBER` uses Darwin signal numbers.
+  `app terminate PID --yes` sends SIGTERM. `app terminate-name NAME --yes` matches the exact,
+  case-sensitive process name and stops every match.
+  Use a PID to target just one. `app signal PID NUMBER --yes` uses Darwin signal numbers.
   `app wait PID` monitors termination on iOS 17 and later for up to a day. Ctrl-C
   ends monitoring and leaves the process running. A console socket is attached
   at launch. A running app may retain an earlier console until restarted.
@@ -99,8 +99,8 @@ and backslash escapes are supported. There is no variable or command expansion.
 Type `exit` to leave. `crash shell` opens the same shell in the reports folder.
 The shell inherits the outer command’s confirmation flag.
 
-Both `file pull REMOTE LOCAL` and `file push LOCAL REMOTE` use exact destinations.
-Use `file pull REMOTE LOCAL --verify` to read each regular file twice and compare
+Both `file pull REMOTE --output LOCAL` and `file push LOCAL REMOTE` use exact destinations.
+Use `file pull REMOTE --output LOCAL --verify` to read each regular file twice and compare
 SHA-256, size and metadata before publishing. This doubles device traffic and
 also works on services without a remote hash command. Transfers refuse links.
 A download creates each new file with mode
@@ -116,8 +116,8 @@ Use `pull` for binary files and sensitive content. `cat` accepts UTF-8 up to 1 M
 ## Reports
 
 `crash flush` asks the report mover to finish pending work. `crash watch` polls for
-new or changed files every two seconds until Ctrl-C or one day. Use `crash pull
-[NAME] --output DIRECTORY` for one report or the whole tree. A duplicate basename
+new or changed files every two seconds until Ctrl-C or one day.
+Use `crash pull [NAME] --output DIRECTORY` for one report or the whole tree. A duplicate basename
 requires the full path. Pull keeps the original report bytes, including the header
 and image list used by symbolication. The two-read verification is automatic.
 `--remove --yes` deletes each report after the local file and directory are synced

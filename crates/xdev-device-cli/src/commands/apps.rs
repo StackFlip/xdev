@@ -39,6 +39,7 @@ impl Kind {
 
 #[derive(Subcommand)]
 enum Action {
+    /// List installed apps
     List {
         #[arg(long, value_enum, default_value = "any")]
         kind: Kind,
@@ -48,32 +49,31 @@ enum Action {
         #[arg(long)]
         placeholders: bool,
     },
-    InstallRecord {
-        bundle: String,
-    },
+    /// Read installation metadata for an app
+    InstallRecord { bundle: String },
     /// Inspect one or more installed bundle IDs.
     Info {
         #[arg(required=true,num_args=1..=256)]
         bundles: Vec<String>,
     },
     /// Install a signed IPA or .app folder.
-    Install {
-        package: PathBuf,
-    },
-    Upgrade {
-        package: PathBuf,
-    },
+    Install { package: PathBuf },
+    /// Upgrade an installed app with a signed package
+    Upgrade { package: PathBuf },
+    /// Remove an app and its data (requires --yes)
     Remove {
         #[arg(long)]
         core: bool,
         bundle: String,
     },
+    /// Launch an installed app by bundle ID
     Launch {
         bundle: String,
         #[arg(long = "env", value_name = "NAME=VALUE")]
         environment: Vec<String>,
         #[arg(long)]
         wait_for_debugger: bool,
+        /// Stop a running instance first (requires --yes)
         #[arg(long)]
         kill_existing: bool,
         #[arg(long)]
@@ -81,27 +81,20 @@ enum Action {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Send SIGTERM to a process.
-    Terminate {
-        pid: u32,
-    },
-    Signal {
-        pid: u32,
-        number: u32,
-    },
+    /// Send SIGTERM to a process (requires --yes)
+    Terminate { pid: u32 },
+    /// Send a numeric signal to a process (requires --yes)
+    Signal { pid: u32, number: u32 },
     /// List installed apps through Instruments.
     ListInstruments,
     /// List installed apps through `CoreDevice` on iOS 17 or later.
     ListCore,
-    /// Send SIGTERM to exact process name matches. Multiple matches require --yes.
-    TerminateName {
-        name: String,
-    },
+    /// Send SIGTERM to exact process name matches. Requires --yes.
+    TerminateName { name: String },
+    /// List running processes
     Running,
     /// Wait for a process to exit through `CoreDevice`. Ctrl-C stops monitoring.
-    Wait {
-        pid: u32,
-    },
+    Wait { pid: u32 },
     /// Deliver a URL to the app without a restart.
     OpenUrl {
         bundle: String,
@@ -111,7 +104,7 @@ enum Action {
     /// Save an app icon as a PNG.
     Icon {
         bundle: String,
-        #[arg(long)]
+        #[arg(short, long)]
         output: PathBuf,
     },
 }
@@ -226,11 +219,7 @@ async fn running(ctx: &Context<'_>) -> Result<()> {
     })
 }
 
-fn matching(
-    processes: &[apps::Process],
-    name: &str,
-    confirm: impl FnOnce(&str) -> Result<()>,
-) -> Result<Vec<u32>> {
+fn matching(processes: &[apps::Process], name: &str) -> Result<Vec<u32>> {
     let ids: Vec<_> = processes
         .iter()
         .filter(|p| p.name == name)
@@ -239,18 +228,12 @@ fn matching(
     if ids.is_empty() {
         return Err(DeviceError::invalid("No process has this exact name"));
     }
-    if ids.len() > 1 {
-        confirm(&format!(
-            "This will terminate all {} matching processes.",
-            ids.len()
-        ))?;
-    }
     Ok(ids)
 }
 async fn terminate_name(ctx: &Context<'_>, name: &str) -> Result<()> {
     let mut session = ctx.session().await?;
     let processes = Box::pin(apps::running(&mut session)).await?;
-    let ids = matching(&processes, name, |message| ctx.confirm(message))?;
+    let ids = matching(&processes, name)?;
     for &pid in &ids {
         Box::pin(apps::signal(&mut session, pid, 15)).await?;
     }
@@ -297,8 +280,26 @@ async fn record(ctx: &Context<'_>, bundle: &str) -> Result<()> {
         )
     })
 }
+fn confirm_process_change(ctx: &Context<'_>, action: &Action) -> Result<()> {
+    if matches!(
+        action,
+        Action::Terminate { .. }
+            | Action::TerminateName { .. }
+            | Action::Signal { .. }
+            | Action::Launch {
+                kill_existing: true,
+                ..
+            }
+    ) {
+        ctx.confirm(
+            "Sending a signal or stopping matching processes can discard unsaved app data.",
+        )?;
+    }
+    Ok(())
+}
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let upgrade = matches!(command.action, Action::Upgrade { .. });
+    confirm_process_change(ctx, &command.action)?;
     match command.action {
         Action::List {
             kind,
@@ -368,18 +369,16 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
 mod tests {
     use clap::Parser;
     #[test]
-    fn exact_names_require_confirmation_before_multiple_signals() {
+    fn matches_all_and_only_exact_names() {
         let rows =
             [(1, "Demo"), (2, "demo"), (3, "Demo")].map(|(pid, name)| xdev_device::apps::Process {
                 pid,
                 name: name.into(),
                 is_application: true,
             });
-        let deny = |_: &str| Err(xdev_device::error::DeviceError::invalid("unconfirmed"));
-        assert!(super::matching(&rows, "Dem", deny).is_err());
-        assert_eq!(super::matching(&rows, "demo", deny).unwrap(), [2]);
-        assert!(super::matching(&rows, "Demo", deny).is_err());
-        assert_eq!(super::matching(&rows, "Demo", |_| Ok(())).unwrap(), [1, 3]);
+        assert!(super::matching(&rows, "Dem").is_err());
+        assert_eq!(super::matching(&rows, "demo").unwrap(), [2]);
+        assert_eq!(super::matching(&rows, "Demo").unwrap(), [1, 3]);
     }
     #[test]
     fn arguments() {

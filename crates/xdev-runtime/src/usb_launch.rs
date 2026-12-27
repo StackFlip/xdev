@@ -56,6 +56,11 @@ pub fn device_ready(
     let device = select_url_device(&devices, options.udid.as_deref())?;
     let connect = ConnectOptions::usb(socket, &device.udid, "xdev", LAUNCH_TIMEOUT);
     let image = images::Options {
+        seven_zip: ["7zz", "7z"]
+            .into_iter()
+            .find_map(|name| crate::toolchain::find_executable_in_env(env, name)),
+        staging: crate::build_common::resolve_cache_base(env)
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok()),
         image: options.image.clone(),
         cryptex: false,
         cache: None,
@@ -73,7 +78,13 @@ pub fn device_ready(
     runtime
         .block_on(Box::pin(async {
             let mut session = Session::open(&connect).await?;
-            Box::pin(images::ensure(&mut session, &image)).await
+            tokio::select! {
+                report=Box::pin(images::ensure(&mut session,&image))=>report,
+                Ok(())=tokio::signal::ctrl_c()=>Err(xdev_device::error::DeviceError::new(
+                    xdev_device::error::ErrorCode::ConnectionLost,
+                    "Preparation interrupted. Check `xdev-device image status` before retrying."
+                )),
+            }
         }))
         .map_err(|error| {
             let failure = XdevError::new(ErrorCode::IoError, error.message());
@@ -193,6 +204,10 @@ fn url_launch_failure(err: &DvtLaunchError, bundle_id: &str) -> XdevError {
         return message.with_hint(
             "USB URL delivery needs iOS 17.4 or newer. Open the link manually on this device",
         );
+    }
+    if matches!(err, DvtLaunchError::Rejected(_)) {
+        return message
+            .with_hint("Unlock the device and check that the installed app accepts this link");
     }
     match explain_failure(err, bundle_id) {
         UsbLaunchOutcome::UnavailableWithGuidance(hint) => message.with_hint(hint),
@@ -338,6 +353,10 @@ fn explain_device_text(text: &str, bundle_identifier: &str) -> UsbLaunchOutcome 
 
 /// Returns the first line of `text` without secrets or control characters.
 fn summarize(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("python") || lower.contains("pymobiledevice") || text.contains("://") {
+        return "check the device and try again".to_owned();
+    }
     redact_xtool_output(text)
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -465,6 +484,7 @@ mod tests {
     fn missing_app_service_explains_the_linux_recovery_without_assuming_mount_state() {
         let err = url_launch_failure(&DvtLaunchError::AppServiceUnavailable, "com.example.app");
         let hint = err.hint().unwrap();
+        native_hint(hint);
         assert!(hint.contains("CoreDevice app service"));
         assert!(hint.contains("xdev device-ready"));
         assert!(!hint.contains("is not mounted"));
@@ -625,9 +645,28 @@ mod tests {
         );
     }
 
+    fn native_hint(text: &str) {
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("python"), "{text}");
+        assert!(!lower.contains("pymobiledevice"), "{text}");
+    }
+
+    #[test]
+    fn device_messages_cannot_inject_external_tool_or_url_hints() {
+        for text in ["use Python", "pymobiledevice3", "demo://secret"] {
+            let err = DvtLaunchError::Rejected(text.into());
+            let hint = guidance(explain_failure(&err, "example.app"));
+            assert!(!hint.contains("secret"));
+            let url = url_launch_failure(&err, "example.app");
+            native_hint(url.hint().unwrap());
+            assert!(!url.hint().unwrap().contains("secret"));
+        }
+    }
+
     fn guidance(outcome: UsbLaunchOutcome) -> String {
         match outcome {
             UsbLaunchOutcome::UnavailableWithGuidance(text) => {
+                native_hint(&text);
                 assert_eq!(text.lines().count(), 1, "{text}");
                 text
             }
@@ -712,6 +751,7 @@ mod tests {
         ];
         let fixture = Fixture::new("exit 0");
         for (err, expected) in cases {
+            native_hint(url_launch_failure(&err, "example.app").hint().unwrap());
             let label = format!("{err:?}");
             let err = std::cell::Cell::new(Some(err));
             let text = guidance(fixture.launch_with(&[], &|_| Err(err.take().unwrap())));

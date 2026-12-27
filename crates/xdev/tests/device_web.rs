@@ -54,7 +54,7 @@ fn device_and_web_use_the_same_socket_and_selection() {
     let list = scripted(&["device", "list", "--json"]);
     assert!(list.status.success(), "{list:?}");
     let result: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
-    assert_eq!(result["devices"][0]["udid"], "FIRST");
+    assert_eq!(result[0]["udid"], "FIRST");
     for args in [
         &["web", "list", "--device", "SECOND", "--json"][..],
         &["device", "web", "--json", "list", "--udid", "SECOND"],

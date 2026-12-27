@@ -6,7 +6,7 @@ use super::framing::Checked;
 use super::{
     ConnectOptions, DeviceError, ErrorCode, Result, records, selected, usbmuxd_address, within,
 };
-use crate::session::same_udid;
+use crate::session::{Link, same_udid};
 use idevice::remote_pairing::{
     PairableHostInfo, RemotePairingLockdownService, RpPairingFile, RpPairingSocket,
 };
@@ -71,7 +71,8 @@ pub async fn pair_remote<F: Future<Output = Result<String>>>(
         let mut client =
             within(options.timeout, super::wireless::channel(options, id, addr)).await?;
         let mut file = RpPairingFile::generate(&host_name()?);
-        let (id, peer) = within(options.timeout, client.initiate(&mut file, pin)).await?;
+        let (id, peer) =
+            within(options.timeout, client.initiate(&mut file, Link::Usb, pin)).await?;
         return store(options, &dir, id, &peer, &file);
     }
     let stream = within(options.timeout, socket(options, address)).await?;
@@ -80,7 +81,8 @@ pub async fn pair_remote<F: Future<Output = Result<String>>>(
         seq: 0,
     };
     let mut file = RpPairingFile::generate(&host_name()?);
-    let (id, peer) = within(options.timeout, client.initiate(&mut file, pin)).await?;
+    let link = address.map_or(Link::Usb, |_| Link::Network);
+    let (id, peer) = within(options.timeout, client.initiate(&mut file, link, pin)).await?;
     store(options, &dir, id, &peer, &file)
 }
 
@@ -248,7 +250,7 @@ mod tests {
             seq: 0,
         };
         let (outcome, accepted) = tokio::join!(
-            client.initiate(&mut file, || async move {
+            client.initiate(&mut file, Link::Network, || async move {
                 let mut code = rx.await.unwrap();
                 if !valid {
                     code.replace_range(..1, if code.starts_with('0') { "1" } else { "0" });

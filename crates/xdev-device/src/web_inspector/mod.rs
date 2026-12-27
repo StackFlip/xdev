@@ -31,7 +31,7 @@ const MAX_COUNT: usize = 1024;
 fn service_error(error: DeviceError) -> DeviceError {
     match error.code() {
         ErrorCode::NotPaired => {
-            error.with_hint("Unlock the device, run xdev-device pair usb and tap Trust.")
+            error.with_hint("Unlock the device, run `xdev-device pair usb` and tap Trust.")
         }
         ErrorCode::DeviceLocked | ErrorCode::ConnectionLost => error,
         _ => error.with_hint(HELP),

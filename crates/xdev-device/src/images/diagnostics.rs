@@ -83,9 +83,7 @@ pub async fn probe_cryptex(session: &mut Session, handle: u64) -> Result<Probe> 
             .await
             .map_err(|_| failed())?;
         let client: Cryptex = super::cryptex::connect(session).await?;
-        let nonce = Box::pin(client.cryptex_nonce(handle))
-            .await
-            .map_err(|_| failed())?;
+        let nonce = super::cryptex::nonce(client, handle).await?;
         summary(&ids, &nonce, None)
     })
     .await

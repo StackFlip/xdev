@@ -11,6 +11,7 @@ use xdev_device::{
 
 #[derive(Args)]
 pub(crate) struct Command {
+    /// Include device identifiers in the output
     #[arg(long, global = true)]
     show_identifiers: bool,
     #[command(subcommand)]
@@ -29,7 +30,7 @@ enum Action {
     Bundle {
         #[arg(required=true,value_parser=["CrashReporter","MobileAsset","MobileInstallation","Network","NANDDebugInfo"])]
         sources: Vec<String>,
-        #[arg(long)]
+        #[arg(short, long)]
         output: std::path::PathBuf,
     },
     /// Estimate clock offset and round-trip time in microseconds (tunnel)
@@ -43,28 +44,35 @@ enum Action {
     MonitorHingeAngle,
     /// Report orientation changes of one degree, sampled every 100 ms
     MonitorSpatialOrientation,
+    /// Watch `StandBy` changes until Ctrl-C (iOS 17 or later, tunnel)
+    MonitorStandbyState,
+    /// Read device properties, optionally limited to a domain and key
     Device {
         #[arg(long)]
         domain: Option<String>,
         #[arg(long)]
         key: Option<String>,
     },
+    /// Read one lockdown preference
     Get {
         key: String,
         #[arg(long)]
         domain: Option<String>,
     },
+    /// Replace a preference with a JSON scalar or text (requires --yes)
     Set {
         key: String,
         value: String,
         #[arg(long)]
         domain: Option<String>,
     },
+    /// Remove a preference (requires --yes)
     Remove {
         key: String,
         #[arg(long)]
         domain: Option<String>,
     },
+    /// Read battery statistics once or at a regular interval
     Battery {
         #[arg(long)]
         monitor: bool,
@@ -72,17 +80,25 @@ enum Action {
         #[arg(long,default_value="5",value_parser=clap::value_parser!(u64).range(1..=3600))]
         interval: u64,
     },
+    /// Read disk usage
     Storage,
+    /// Read `CoreDevice` properties over a tunnel
     CoreDevice,
+    /// List supported motion sensors
     MotionCapabilities,
+    /// Read authorization listing identifiers
     AuthListingIdentifiers,
+    /// Read Wi-Fi diagnostics
     Wifi,
+    /// Read `MobileGestalt` properties over a tunnel
     #[command(name = "core-mobilegestalt")]
     CoreGestalt {
         #[arg(required = true)]
         keys: Vec<String>,
     },
+    /// Read the full diagnostics relay report
     Report,
+    /// Query the I/O Registry by name, plane or class
     #[command(name = "ioregistry")]
     IoRegistry {
         #[arg(long)]
@@ -98,53 +114,98 @@ enum Action {
         #[arg(required = true)]
         keys: Vec<String>,
     },
+    /// List available services
     Services {
         #[arg(long)]
         tunnel: bool,
     },
-    Name {
-        value: Option<String>,
-    },
-    Language {
-        value: Option<String>,
-    },
-    Locale {
-        value: Option<String>,
-    },
+    /// Read the device name or change it with --yes
+    Name { value: Option<String> },
+    /// Read the language or set a code such as en with --yes
+    Language { value: Option<String> },
+    /// Read the locale or set a value such as `en_US` with --yes
+    Locale { value: Option<String> },
+    /// Read device time in Unix seconds
     Date,
+    /// Read Developer Mode status on iOS 16 or later
     DeveloperMode,
+    /// Request trust for an installed profile signer (requires --yes)
+    TrustAppSigner { profile_uuid: String },
+    /// Check or change USB audio and MIDI sharing
+    #[command(subcommand)]
+    Idam(Idam),
+    /// Check or release exclusive developer access
+    #[command(subcommand)]
+    Arbitration(Arbitration),
+    /// Read the current lock state
     LockState,
+    /// Restart the device (requires --yes)
     Restart,
+    /// Shut down the device (requires --yes)
     Shutdown,
+    /// Put the device to sleep (requires --yes)
     Sleep,
     /// Keep the device awake while a local program runs
     PowerAssertion {
         #[arg(required = true, trailing_var_arg = true)]
         program: Vec<String>,
     },
+    /// Respond to heartbeats until Ctrl-C
     Heartbeat,
+    /// Count paired watches
     Companions,
+    /// Change watch port forwarding (requires --yes)
     Forward {
         port: std::num::NonZeroU16,
         #[arg(long)]
         stop: bool,
     },
 }
-pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
+#[derive(Subcommand)]
+enum Idam {
+    /// Read USB audio and MIDI configuration
+    Status,
+    /// Turn on USB audio and MIDI (requires --yes)
+    Enable,
+    /// Turn off USB audio and MIDI (requires --yes)
+    Disable,
+}
+#[derive(Subcommand)]
+enum Arbitration {
+    /// Read the developer arbitration service version
+    Version,
+    /// Claim an available device for this host (requires --yes)
+    CheckIn { hostname: String },
+    /// Release this host's claim (requires --yes)
+    CheckOut,
+}
+
+fn consent(ctx: &Context<'_>, action: &Action) -> Result<()> {
     use Action as A;
-    let show = command.show_identifiers;
-    match &command.action {
-        A::Restart => ctx.confirm("this restarts the device")?,
-        A::Shutdown => ctx.confirm("this shuts down the device")?,
-        A::Sleep => ctx.confirm("this puts the device to sleep")?,
+    match action {
+        A::TrustAppSigner { .. } => {
+            ctx.confirm("Request trust for this app signer. Check the device for a prompt.")
+        }
+        A::Idam(Idam::Enable | Idam::Disable) => ctx.confirm("Change USB audio and MIDI sharing."),
+        A::Arbitration(Arbitration::CheckIn { .. } | Arbitration::CheckOut) => {
+            ctx.confirm("Change exclusive access to this device.")
+        }
+        A::Restart => ctx.confirm("Restart the device."),
+        A::Shutdown => ctx.confirm("Shut down the device."),
+        A::Sleep => ctx.confirm("Put the device to sleep."),
+        A::Forward { .. } => ctx.confirm("Change watch port forwarding."),
         A::Set { .. }
         | A::Remove { .. }
         | A::Name { value: Some(_) }
         | A::Language { value: Some(_) }
-        | A::Locale { value: Some(_) } => ctx.confirm("this changes a device setting")?,
-        A::Forward { .. } => ctx.confirm("this changes watch port forwarding")?,
-        _ => {}
+        | A::Locale { value: Some(_) } => ctx.confirm("Change a device preference."),
+        _ => Ok(()),
     }
+}
+pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
+    use Action as A;
+    let show = command.show_identifiers;
+    consent(ctx, &command.action)?;
     if matches!(command.action, A::Doctor) {
         return Box::pin(doctor(ctx)).await;
     }
@@ -155,8 +216,12 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             json!({"bytes":size})
         }
         A::Clock { samples } => Box::pin(api::clock(&mut session, samples)).await?,
-        A::MonitorMotionState | A::MonitorHingeAngle | A::MonitorSpatialOrientation => {
+        A::MonitorStandbyState
+        | A::MonitorMotionState
+        | A::MonitorHingeAngle
+        | A::MonitorSpatialOrientation => {
             let mode = match command.action {
+                A::MonitorStandbyState => api::Motion::Standby,
                 A::MonitorHingeAngle => api::Motion::Hinge,
                 A::MonitorSpatialOrientation => api::Motion::Orientation,
                 _ => api::Motion::State,
@@ -180,8 +245,8 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         A::Forward { port, stop } => {
             api::companion(&mut session, Some((port.get(), !stop)), show).await?
         }
-        A::Services { tunnel } => api::services(&mut session, tunnel).await?,
-        action => Box::pin(read(&mut session, action, show)).await?,
+        A::Services { tunnel } => super::list_rows(api::services(&mut session, tunnel).await?)?,
+        action => Box::pin(read(ctx, &mut session, action, show)).await?,
     };
     emit(ctx, &result)
 }
@@ -199,18 +264,45 @@ async fn doctor(ctx: &Context<'_>) -> Result<()> {
 fn emit(ctx: &Context<'_>, value: &Value) -> Result<()> {
     ctx.emit(value, || format!("{value:#}"))
 }
-async fn read(session: &mut Session, action: Action, show: bool) -> Result<Value> {
+fn control(action: &Action) -> Option<api::Control> {
+    use api::Control as C;
+    Some(match action {
+        Action::TrustAppSigner { profile_uuid } => C::TrustSigner(profile_uuid.clone()),
+        Action::Idam(value) => C::Audio(match value {
+            Idam::Status => None,
+            Idam::Enable => Some(true),
+            Idam::Disable => Some(false),
+        }),
+        Action::Arbitration(value) => match value {
+            Arbitration::Version => C::Version,
+            Arbitration::CheckIn { hostname } => C::CheckIn(hostname.clone()),
+            Arbitration::CheckOut => C::CheckOut,
+        },
+        _ => return None,
+    })
+}
+async fn read(
+    ctx: &Context<'_>,
+    session: &mut Session,
+    action: Action,
+    show: bool,
+) -> Result<Value> {
     use Action as A;
+    if let Some(request) = control(&action) {
+        return api::control(session, &request).await;
+    }
+    if matches!(action, A::DeveloperMode) {
+        session.require_version(
+            xdev_device::version::OsVersion::new(16, 0),
+            "Developer Mode",
+        )?;
+    }
     let international = Some("com.apple.international");
     let (key, domain, change) = match &action {
         A::Device { domain, key } => (key.as_deref(), domain.as_deref(), None),
         A::Get { key, domain } => (Some(key.as_str()), domain.as_deref(), None),
         A::Set { key, value, domain } => {
-            let parsed = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
-            if parsed == Value::Null {
-                return Err(DeviceError::invalid("use remove to delete a key"));
-            }
-            (Some(key.as_str()), domain.as_deref(), Some(parsed))
+            (Some(key.as_str()), domain.as_deref(), Some(scalar(value)?))
         }
         A::Remove { key, domain } => (Some(key.as_str()), domain.as_deref(), Some(Value::Null)),
         A::Name { value } => (Some("DeviceName"), None, value.clone().map(Value::String)),
@@ -245,7 +337,27 @@ async fn read(session: &mut Session, action: Action, show: bool) -> Result<Value
         A::Storage => (None, Some("com.apple.disk_usage"), None),
         _ => return api::query(session, &request(action)?, show).await,
     };
-    api::setting(session, key, domain, change, show).await
+    if let Some(value) = change {
+        return api::change_setting(
+            session,
+            key.unwrap_or_default(),
+            domain,
+            value,
+            show,
+            |old| ctx.note(&format!("Previous value: {old}")),
+        )
+        .await;
+    }
+    api::setting(session, key, domain, show).await
+}
+fn scalar(value: &str) -> Result<Value> {
+    let parsed = serde_json::from_str(value).unwrap_or_else(|_| json!(value));
+    if parsed.is_null() {
+        return Err(DeviceError::invalid(
+            "Use info remove KEY to delete a preference.",
+        ));
+    }
+    Ok(parsed)
 }
 fn request(action: Action) -> Result<Value> {
     use Action as A;
@@ -394,6 +506,14 @@ mod tests {
             "language en",
             "locale en_US",
             "date",
+            "monitor-standby-state",
+            "idam status",
+            "idam enable",
+            "idam disable",
+            "arbitration version",
+            "arbitration check-in laptop",
+            "arbitration check-out",
+            "trust-app-signer 12345678-1234-1234-1234-123456789abc",
             "developer-mode",
             "lock-state",
             "restart",

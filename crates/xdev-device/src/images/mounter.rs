@@ -49,6 +49,7 @@ impl Client {
             .await
             .map_err(lost)?;
         self.0.write_all(&data).await.map_err(lost)?;
+        self.0.flush().await.map_err(lost)?;
         self.reply().await
     }
 
@@ -113,6 +114,9 @@ impl Client {
         let reply = self.call(&request).await?;
         let present = reply.get("ImagePresent").and_then(Value::as_boolean);
         let signature = reply.get("ImageSignature");
+        if present == Some(false) {
+            return Ok(State::No);
+        }
         if present == Some(true)
             || signature
                 .and_then(Value::as_data)
@@ -122,10 +126,9 @@ impl Client {
                 .is_some_and(|a| a.iter().any(|v| v.as_data().is_some_and(|d| !d.is_empty())))
         {
             Ok(State::Yes)
-        } else if present == Some(false)
-            || signature
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
+        } else if signature
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
             || reply.get("Status").and_then(Value::as_string) == Some("Complete")
         {
             Ok(State::No)
@@ -150,14 +153,12 @@ impl Client {
         request.insert("ImageSize".into(), image.size.into());
         request.insert("ImageSignature".into(), Value::Data(signature));
         check(&self.call(&request).await?, "ReceiveBytesAck")?;
-        let mut reader = tokio::fs::File::from_std(image.file).take(image.size);
-        if tokio::io::copy(&mut reader, &mut self.0)
-            .await
-            .map_err(lost)?
-            != image.size
-        {
-            return Err(invalid());
+        let mut reader = image.reader()?;
+        let mut buffer = vec![0; 64 * 1024];
+        while let Some(data) = reader.next(&mut buffer).await? {
+            self.0.write_all(data).await.map_err(lost)?;
         }
+        self.0.flush().await.map_err(lost)?;
         check(&self.reply().await?, "Complete")?;
         request.remove("ImageSize");
         request.insert("Command".into(), "MountImage".into());
