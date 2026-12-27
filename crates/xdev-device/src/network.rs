@@ -351,7 +351,7 @@ fn le(bytes: &[u8], offset: usize) -> Result<u32> {
     ))
 }
 impl Server {
-    fn new(stream: impl ReadWrite + 'static) -> Self {
+    pub(crate) fn new(stream: impl ReadWrite + 'static) -> Self {
         Self {
             device: idevice::Idevice::new(Box::new(stream), "xdev-device"),
             identifier: 0,
