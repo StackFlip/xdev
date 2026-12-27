@@ -46,7 +46,7 @@ Options:
   --allow-glibc-dev          Allow local Linux *-unknown-linux-gnu targets for offline
                              development dry runs (emits warning; never for releases).
   --skip-static-check        Skip static linkage verification on *-unknown-linux-musl targets.
-  --offline                  Pass --offline to cargo build.
+  --offline                  Pass --offline to both Cargo commands.
   -h, --help                 Show this help message.
 EOF
 }
@@ -309,6 +309,7 @@ main() {
         bin_path="${target_dir}/release/xdev"
     fi
 
+    [ -L "${bin_path}" ] && die "binary must be a non-symlink regular file: ${bin_path}"
     [ -f "${bin_path}" ] || die "expected built binary at '${bin_path}'"
 
     case "${TARGET}" in

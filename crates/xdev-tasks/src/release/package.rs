@@ -152,7 +152,16 @@ mod tests {
         let bytes = fs::read(&archive).unwrap();
         run(&args, &host).unwrap();
         assert_eq!(bytes, fs::read(&archive).unwrap());
-        let decoder = GzDecoder::new(bytes.as_slice());
+        check_archive(&bytes);
+        let (hash, size) = digest(bytes.as_slice()).unwrap();
+        check_json(&json, &hash, size);
+        fs::remove_file(&binary).unwrap();
+        symlink(archive, binary).unwrap();
+        assert!(run(&args, &host).is_err());
+    }
+
+    fn check_archive(bytes: &[u8]) {
+        let decoder = GzDecoder::new(bytes);
         let gzip = decoder.header().unwrap();
         assert_eq!(gzip.mtime(), 0);
         assert!(gzip.filename().is_none());
@@ -169,7 +178,9 @@ mod tests {
         member.read_to_string(&mut payload).unwrap();
         assert_eq!(payload, "sample");
         assert!(entries.next().is_none());
-        let (hash, size) = digest(bytes.as_slice()).unwrap();
+    }
+
+    fn check_json(json: &std::path::Path, hash: &str, size: u64) {
         assert_eq!(
             fs::read_to_string(json).unwrap(),
             format!(
@@ -184,8 +195,5 @@ mod tests {
 "#
             )
         );
-        fs::remove_file(&binary).unwrap();
-        symlink(archive, binary).unwrap();
-        assert!(run(&args, &host).is_err());
     }
 }
