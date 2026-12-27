@@ -330,7 +330,7 @@ mod process {
     const METHOD: &str =
         "launchSuspendedProcessWithDevicePath:bundleIdentifier:environment:arguments:options:";
     type Stream = Box<dyn ReadWrite>;
-    use crate::network::{Server as Instruments, instruments};
+    use crate::dtx::{Reply, Server as Instruments, instruments};
 
     #[derive(Default)]
     pub struct Launch {
@@ -432,25 +432,15 @@ mod process {
             )
             .await
             .map_err(|_| denied())?;
-        // An output notification can precede the reply. The helper also loses archived NSError replies.
-        for _ in 0..64 {
-            let reply = channel.read_reply().await.map_err(|_| denied())?;
-            match reply.data {
-                Some(Value::String(_)) => {}
-                Some(value @ Value::Integer(_)) => return pid(&value),
-                _ => {
-                    return Err(launch_refusal(
-                        reply.raw_data.as_deref().unwrap_or_default(),
-                    ));
-                }
-            }
+        match channel.read_reply().await.map_err(|_| denied())? {
+            Reply::Accepted(frame) => pid(&frame.data.ok_or_else(denied)?),
+            Reply::Refused(raw) => Err(launch_refusal(&raw)),
         }
-        Err(denied())
     }
 
     // Only return known categories. An archived NSError may contain the full command line.
     fn launch_refusal(raw: &[u8]) -> DeviceError {
-        if raw.len() > 1024 * 1024 {
+        if raw.len() > 1024 * 1024 || crate::diagnostics::wire::preflight(raw).is_none() {
             return denied();
         }
         let Ok(archive) = plist::from_bytes::<Dictionary>(raw) else {
@@ -957,8 +947,7 @@ mod process {
                 .map_err(|_| denied())?;
             let reply = channel.read_message().await.map_err(|_| denied())?;
             match reply.data {
-                Some(Value::Integer(_) | Value::Boolean(true)) => Ok(()),
-                None if reply.raw_data.is_none() => Ok(()),
+                Some(Value::Integer(_) | Value::Boolean(true)) | None => Ok(()),
                 _ => Err(denied()),
             }
         })

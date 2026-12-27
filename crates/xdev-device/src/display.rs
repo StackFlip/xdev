@@ -14,6 +14,7 @@ mod input {
     pub enum Input {
         Tap(u16, u16),
         Swipe((u16, u16), (u16, u16)),
+        Pinch((u16, u16), u16, u16),
         Button(u16, u16),
         Key(u8),
         Type(String),
@@ -47,6 +48,38 @@ mod input {
                 .ok_or_else(invalid)?,
         );
         Ok((normalize(p.0, width)?, normalize(p.1, height)?))
+    }
+    fn native((x, y): (u16, u16), rotation: &str) -> Result<(u16, u16)> {
+        match rotation {
+            "rot0" => Ok((x, y)),
+            "rot90" => Ok((y, !x)),
+            "rot180" => Ok((!x, !y)),
+            "rot270" => Ok((!y, x)),
+            _ => Err(DeviceError::protocol(
+                "Cannot determine the primary display rotation.",
+            )),
+        }
+    }
+    async fn rotation(session: &mut Session) -> Result<String> {
+        let info = Box::pin(super::configure(session, super::Setting::Info)).await?;
+        let displays = info
+            .as_dictionary()
+            .and_then(|v| v.get("displays"))
+            .and_then(plist::Value::as_array)
+            .ok_or_else(invalid)?;
+        let primary = displays
+            .iter()
+            .filter_map(plist::Value::as_dictionary)
+            .find(|d| {
+                displays.len() == 1
+                    || d.get("primary").and_then(plist::Value::as_boolean) == Some(true)
+            })
+            .ok_or_else(invalid)?;
+        Ok(primary
+            .get("currentOrientation")
+            .and_then(plist::Value::as_string)
+            .unwrap_or("rot0")
+            .to_owned())
     }
     fn lerp(a: u16, b: u16, i: u32) -> Result<u16> {
         let total = u32::from(a)
@@ -99,6 +132,7 @@ mod input {
         match input {
             Input::Tap(x, y) => gesture(session, (x, y), (x, y), cancel).await,
             Input::Swipe(a, b) => gesture(session, a, b, cancel).await,
+            Input::Pinch(center, from, to) => pinch(session, center, from, to, cancel).await,
             Input::Key(code) => press(session, None, code.into(), cancel).await,
             Input::Button(page, code) => press(session, Some(page), code, cancel).await,
             Input::Type(text) => {
@@ -112,6 +146,59 @@ mod input {
             }
         }
     }
+    type Point = (u16, u16);
+    fn ends((x, y): Point, radius: u16) -> Result<[Point; 2]> {
+        if radius == 0 {
+            return Err(DeviceError::invalid("Use a positive pinch radius."));
+        }
+        Ok([
+            (x.checked_sub(radius).ok_or_else(invalid)?, y),
+            (x.checked_add(radius).ok_or_else(invalid)?, y),
+        ])
+    }
+    fn fingers(
+        a: [Point; 2],
+        b: [Point; 2],
+        i: u32,
+        touching: bool,
+    ) -> Result<[idevice::core_device::TouchscreenContact; 2]> {
+        let finger = |identity, start: Point, end: Point| -> Result<_> {
+            Ok(idevice::core_device::TouchscreenContact {
+                identity,
+                touching,
+                x: lerp(start.0, end.0, i)?,
+                y: lerp(start.1, end.1, i)?,
+            })
+        };
+        let [left, right] = a;
+        let [last_left, last_right] = b;
+        Ok([finger(0, left, last_left)?, finger(1, right, last_right)?])
+    }
+    async fn pinch(
+        session: &mut Session,
+        center: Point,
+        from: u16,
+        to: u16,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<()> {
+        let image = Box::pin(screenshot(session)).await?;
+        let rotation = rotation(session).await?;
+        let project = |p| native(point(p, &image)?, &rotation);
+        let pair = |r| -> Result<_> {
+            let [a, b] = ends(center, r)?;
+            Ok([project(a)?, project(b)?])
+        };
+        let (start, end) = (pair(from)?, pair(to)?);
+        let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
+            .await
+            .map_err(unavailable)?;
+        let timeout = session.timeout();
+        contact_sequence(20, cancel, async |state, i| {
+            let contacts = fingers(start, end, i, state == TOUCHSCREEN_STATE_CONTACT)?;
+            Box::pin(within(timeout, c.send_multitouch(&contacts, None))).await
+        })
+        .await
+    }
     async fn gesture(
         session: &mut Session,
         a: (u16, u16),
@@ -119,7 +206,9 @@ mod input {
         cancel: impl Future<Output = ()>,
     ) -> Result<()> {
         let image = Box::pin(screenshot(session)).await?;
-        let (a, b) = (point(a, &image)?, point(b, &image)?);
+        let rotation = rotation(session).await?;
+        let a = native(point(a, &image)?, &rotation)?;
+        let b = native(point(b, &image)?, &rotation)?;
         let mut c = Box::pin(session.tunnel_service::<UniversalHidServiceClient<Socket>>())
             .await
             .map_err(unavailable)?;
@@ -135,24 +224,41 @@ mod input {
         cancel: impl Future<Output = ()>,
         mut send: impl AsyncFnMut(u8, u16, u16) -> Result<()>,
     ) -> Result<()> {
-        let mut pos = a;
+        contact_sequence(if a == b { 0 } else { 20 }, cancel, async |state, i| {
+            send(state, lerp(a.0, b.0, i)?, lerp(a.1, b.1, i)?).await
+        })
+        .await
+    }
+    async fn contact_sequence(
+        steps: u32,
+        cancel: impl Future<Output = ()>,
+        mut send: impl AsyncFnMut(u8, u32) -> Result<()>,
+    ) -> Result<()> {
+        let mut last = 0;
         tokio::pin!(cancel);
+        let delay = Duration::from_millis(if steps == 0 { 50 } else { 15 });
         let result = async {
-            let steps = if a == b { 0 } else { 20 };
-            let delay = Duration::from_millis(if a == b { 50 } else { 15 });
             for i in 0..=steps {
-                pos = (lerp(a.0, b.0, i)?, lerp(a.1, b.1, i)?);
-                send(TOUCHSCREEN_STATE_CONTACT, pos.0, pos.1).await?;
+                last = i;
+                send(TOUCHSCREEN_STATE_CONTACT, i).await?;
                 tokio::select! {
-                    () = &mut cancel => break,
-                    () = tokio::time::sleep(delay) => {}
+                    ()=&mut cancel=>break,
+                    ()=tokio::time::sleep(delay)=>{}
                 }
             }
             Ok(())
         }
         .await;
-        let lift = send(TOUCHSCREEN_STATE_RELEASE, pos.0, pos.1).await;
+        let lift = release(async || send(TOUCHSCREEN_STATE_RELEASE, last).await).await;
         lift.and(result)
+    }
+    // A release is idempotent. Retry it once, with its own transport deadline,
+    // even if the original contact never received an acknowledgement.
+    async fn release(mut send: impl AsyncFnMut() -> Result<()>) -> Result<()> {
+        if send().await.is_err() {
+            send().await?;
+        }
+        Ok(())
     }
     type Key = (u16, bool);
     fn key(ch: u8) -> Result<Key> {
@@ -229,6 +335,13 @@ mod input {
             Ok(())
         }
         .await;
+        if result.is_err() {
+            let _neutral = Box::pin(keyboard_result(
+                t,
+                c.set_main_keyboard_usages(&mut keyboard, []),
+            ))
+            .await;
+        }
         let cleanup = Box::pin(keyboard_result(t, c.remove_main_keyboard(&mut keyboard))).await;
         result.and(cleanup)
     }
@@ -242,13 +355,19 @@ mod input {
             .await
             .map_err(unavailable)?;
         let t = session.timeout();
-        let mut send = async |state| {
+        let send = async |state| {
             if let Some(page) = page {
                 Box::pin(within(t, c.send_button(page.into(), code.into(), state))).await
             } else {
                 Box::pin(within(t, c.send_keyboard(code.into(), state))).await
             }
         };
+        button_sequence(cancel, send).await
+    }
+    async fn button_sequence(
+        cancel: impl Future<Output = ()>,
+        mut send: impl AsyncFnMut(ButtonState) -> Result<()>,
+    ) -> Result<()> {
         let down = send(ButtonState::Down).await;
         if down.is_ok() {
             tokio::select! {
@@ -256,12 +375,25 @@ mod input {
                 ()=tokio::time::sleep(Duration::from_millis(50))=>{}
             }
         }
-        let up = send(ButtonState::Up).await;
+        let up = release(async || send(ButtonState::Up).await).await;
         down.and(up)
     }
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test]
+        async fn timed_out_press_and_failed_first_release_still_send_up() {
+            let mut states = vec![];
+            let result = button_sequence(std::future::ready(()), async |state| {
+                states.push(matches!(state, ButtonState::Down));
+                (states.len() >= 3)
+                    .then_some(())
+                    .ok_or_else(|| DeviceError::new(crate::error::ErrorCode::Timeout, "Timeout."))
+            })
+            .await;
+            assert!(result.is_err());
+            assert_eq!(states, [true, false, false]);
+        }
         #[tokio::test]
         async fn cancellation_and_failed_contact_both_lift() {
             check_lift(false).await;
@@ -284,6 +416,28 @@ mod input {
             .await;
             assert_eq!(result.is_err(), fail);
             assert_eq!(reports, [(0xc2, 1, 2), (2, 1, 2)]);
+        }
+        #[test]
+        fn pinch_preserves_both_identities_through_release() {
+            let a = ends((200, 50), 100).unwrap();
+            let b = ends((200, 50), 40).unwrap();
+            for (touching, first, second) in [(true, 192, 193), (false, 0, 1)] {
+                let contacts = fingers(a, b, 10, touching).unwrap();
+                let raw =
+                    idevice::core_device::build_multitouch_report(&contacts, Some(0)).unwrap();
+                assert_eq!(
+                    raw[..13],
+                    [9, 2, 5, first, 130, 0, 50, 0, second, 14, 1, 50, 0]
+                );
+            }
+            assert!(ends((1, 1), 2).is_err());
+        }
+        #[test]
+        fn landscape_uses_native_panel_axes() {
+            assert_eq!(native((123, 456), "rot270").unwrap(), (65079, 123));
+            assert_eq!(native((123, 456), "rot90").unwrap(), (456, 65412));
+            assert_eq!(native((0, 65535), "rot180").unwrap(), (65535, 0));
+            assert!(native((1, 2), "unknown").is_err());
         }
         #[test]
         fn exact_contact_and_release() {
@@ -575,6 +729,23 @@ mod stream {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test]
+        async fn routed_receiver_answers_the_media_source_port() {
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut address = peer.local_addr().unwrap();
+            address.set_port(1234);
+            let socket = Datagrams::bind(&crate::session::Connections::Routed(address))
+                .await
+                .unwrap();
+            let local = std::net::SocketAddr::new(socket.host_ip(), socket.local_port());
+            peer.send_to(b"rtp", local).await.unwrap();
+            let packet = socket.recv().await.unwrap();
+            assert_eq!(packet.data, b"rtp");
+            socket.send_to(packet.source_port, vec![9]).await.unwrap();
+            let mut buf = [0; 1];
+            assert_eq!(peer.recv_from(&mut buf).await.unwrap(), (1, local));
+            assert_eq!(buf, [9]);
+        }
         #[test]
         fn stream_negotiation_keeps_the_bound_port_and_media_kind() {
             for audio in [true, false] {
@@ -614,8 +785,8 @@ mod stream {
     }
 }
 use crate::{
+    dtx::{Client, unavailable},
     error::{DeviceError, Result},
-    profiling::dtx::{Client, unavailable},
     session::{Session, within},
     version::OsVersion,
 };
@@ -698,7 +869,7 @@ async fn legacy(socket: &mut Socket) -> Result<Vec<u8>> {
 /// # Errors
 /// All available services refused capture or returned an unknown image.
 pub async fn screenshot(session: &mut Session) -> Result<Vec<u8>> {
-    if session.version().major() >= 17
+    if session.version().major() >= 27
         && let Ok(mut service) =
             Box::pin(session.tunnel_service::<ScreenCaptureServiceClient<Socket>>()).await
         && let Ok(data) = Box::pin(within(
@@ -710,11 +881,16 @@ pub async fn screenshot(session: &mut Session) -> Result<Vec<u8>> {
     {
         return Ok(data);
     }
-    if let Ok(mut client) = Client::instruments(session, "screenshot").await
-        && let Ok(Value::Data(data)) = client.call("takeScreenshot", vec![]).await
-        && data.starts_with(PNG)
-    {
-        return Ok(data);
+    let result = async {
+        let mut client = Client::instruments(session, "screenshot").await?;
+        let Value::Data(data) = client.call("takeScreenshot", vec![]).await? else {
+            return Err(invalid());
+        };
+        checked_image(data)
+    }
+    .await;
+    if result.is_ok() || session.version().major() >= 17 {
+        return result;
     }
     let mut socket = session
         .raw_service("com.apple.mobile.screenshotr")
@@ -723,6 +899,9 @@ pub async fn screenshot(session: &mut Session) -> Result<Vec<u8>> {
         .get_socket()
         .ok_or_else(invalid)?;
     let data = within(session.timeout(), legacy(&mut socket)).await?;
+    checked_image(data)
+}
+fn checked_image(data: Vec<u8>) -> Result<Vec<u8>> {
     if data.starts_with(PNG) || data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
         Ok(data)
     } else {
@@ -858,7 +1037,7 @@ async fn configure_inner(session: &mut Session, option: Setting) -> Result<Value
                 Box::pin(session.tunnel_service::<PasteboardServiceClient<Socket>>()).await?;
             if let Some(text) = text {
                 Box::pin(board.set_text(&text, GENERAL_PASTEBOARD)).await?;
-                return Ok("Clipboard updated.".into());
+                return Ok("Clipboard write submitted.".into());
             }
             Box::pin(board.get(GENERAL_PASTEBOARD))
                 .await?
@@ -900,7 +1079,7 @@ async fn appearance(session: &mut Session, option: Setting) -> Result<Value> {
         }
         _ => return Err(invalid()),
     }
-    Ok("Setting changed.".into())
+    Ok("Setting write submitted.".into())
 }
 impl std::fmt::Debug for SpringBoard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -925,6 +1104,11 @@ impl std::fmt::Debug for MediaStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn instruments_may_also_return_tiff() {
+        assert_eq!(checked_image(b"II*\0".to_vec()).unwrap(), b"II*\0");
+        assert!(checked_image(vec![]).is_err());
+    }
     fn pair() -> (Socket, Socket) {
         let (a, b) = tokio::io::duplex(8192);
         (Box::new(a), Box::new(b))
