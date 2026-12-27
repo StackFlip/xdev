@@ -2228,9 +2228,14 @@ dependencies = [
 name = "xdev-device"
 version = "0.1.0-preview.3"
 dependencies = [
+ "aes",
+ "cbc",
+ "der",
  "flate2",
  "idevice",
  "plist",
+ "ring",
+ "rsa",
  "rustix",
  "serde",
  "serde_json",
@@ -2238,6 +2243,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "ureq",
+ "x509-cert",
+ "zeroize",
 ]
 
 [[package]]

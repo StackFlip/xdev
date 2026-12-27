@@ -16,6 +16,11 @@ enum Action {
     #[command(subcommand)]
     Provision(ProvisionAction),
     Profile(ProfileArgs),
+    /// Create a private supervision key and certificate without connecting to a device.
+    CreateIdentity {
+        organization: String,
+        directory: PathBuf,
+    },
     #[command(subcommand)]
     Activation(ActivationAction),
     /// Prepare supervision on an unconfigured device with a DER certificate.
@@ -37,6 +42,7 @@ enum ProvisionAction {
 #[derive(Debug, Subcommand)]
 enum ActivationAction {
     State,
+    /// Send the device handshake and activation data, including identifiers, to Apple.
     Activate {
         #[arg(long, required = true)]
         contact_apple: bool,
@@ -45,6 +51,9 @@ enum ActivationAction {
 }
 #[derive(Debug, Args)]
 struct ProfileArgs {
+    /// Directory created by manage create-identity. Use only with a trusted device.
+    #[arg(long,conflicts_with_all=["certificate","signer"])]
+    identity: Option<PathBuf>,
     /// DER certificate for a supervised operation.
     #[arg(long, requires = "signer")]
     certificate: Option<PathBuf>,
@@ -184,7 +193,10 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         Action::Provision(a) => {
             let op = match &a {
                 ProvisionAction::List => Provision::List,
-                ProvisionAction::Install { file } => Provision::Install(file),
+                ProvisionAction::Install { file } => {
+                    ctx.confirm("Install this provisioning profile.")?;
+                    Provision::Install(file)
+                }
                 ProvisionAction::Remove { uuid } => {
                     ctx.confirm("Remove this provisioning profile.")?;
                     Provision::Remove(uuid)
@@ -197,6 +209,13 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             };
             management::provision(&mut ctx.session().await?, op).await?
         }
+        Action::CreateIdentity {
+            organization,
+            directory,
+        } => {
+            management::create_identity(&directory, &organization)?;
+            serde_json::json!({"created":true})
+        }
         Action::Profile(args) => run_profile(ctx, &args).await?,
         Action::Activation(action) => {
             let (op, consent) = match action {
@@ -206,6 +225,9 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
                     (Activation::Deactivate, false)
                 }
                 ActivationAction::Activate { contact_apple } => {
+                    let message = "Activation sends the device’s handshake and activation data, which can include device and cellular identifiers, to Apple.";
+                    ctx.confirm(message)?;
+                    ctx.note(message)?;
                     (Activation::Activate, contact_apple)
                 }
             };
@@ -247,11 +269,15 @@ async fn run_profile(ctx: &Context<'_>, args: &ProfileArgs) -> Result<serde_json
         ctx.confirm("Change device configuration.")?;
     }
     let identity = args.certificate.as_deref().zip(args.signer.as_deref());
-    if identity.is_some() {
+    if identity.is_some() || args.identity.is_some() {
         ctx.confirm("Authenticate as supervisor and proceed with keybag migration.")?;
     }
     let op = prepare(args)?;
-    Box::pin(management::profile(&mut ctx.session().await?, op, identity)).await
+    let mut session = ctx.session().await?;
+    if let Some(folder) = args.identity.as_deref() {
+        return Box::pin(management::profile_local(&mut session, op, folder)).await;
+    }
+    Box::pin(management::profile(&mut session, op, identity)).await
 }
 #[cfg(test)]
 mod tests {
@@ -260,6 +286,8 @@ mod tests {
     #[test]
     fn arguments() {
         for args in [
+            "create-identity org folder",
+            "profile --identity folder list",
             "provision list",
             "provision install file",
             "provision remove id",
@@ -300,10 +328,13 @@ mod tests {
     #[test]
     fn confirmation_precedes_connection() {
         for args in [
+            "manage profile --identity folder list",
             "manage provision clear",
+            "manage provision install file",
             "manage provision remove id",
             "manage profile remove id",
             "manage activation deactivate",
+            "manage activation activate --contact-apple",
             "manage supervise org cert",
             "manage erase",
             "manage erase --yes",

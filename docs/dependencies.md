@@ -8,6 +8,13 @@ replaced by `std` without undue risk or complexity.
 
 | Crate | Version | Scope | Why it is needed |
 | :--- | :--- | :--- | :--- |
+| `aes` | `=0.8.4` | `xdev-device` | AES-256 for the RFC 3394 wrapped keys in a local backup. |
+| `cbc` | `=0.1.2` | `xdev-device` | Read encrypted backup pages and file streams. |
+| `der` | `=0.7.10` | `xdev-device` | Encode attached CMS supervision signatures. |
+| `ring` | `=0.17.14` | `xdev-device` | Derive backup keys with PBKDF2. |
+| `rsa` | `=0.9.10` | `xdev-device` | Generate and sign with a dedicated supervision key. The crate has an open timing advisory (RUSTSEC-2023-0071). Signing here is blinded, local and started by the owner, and private keys never decrypt data from others. |
+| `x509-cert` | `=0.2.5` | `xdev-device` | Issue and parse supervision certificates. |
+| `zeroize` | `=1.9.2` | `xdev-device` | Clear private key buffers after use. |
 | `clap` | `=4.6.10` | `xdev-device-cli` (no default features; `derive`, `error-context`, `help`, `std`, `suggestions`, `usage`) | Parses and documents the many commands of the device command line (ADR-0005). `xdev` itself keeps its own parser. |
 | `flate2` | `=1.1.11` | Workspace (`rust_backend`) | Pure-Rust streaming gzip decompression and raw deflate compression for Maven XCFrameworks, Expo prebuild `.tar.gz` archives, and Stage 5.3 `.ipa` ZIP packaging without system C zlib coupling. |
 | `idevice` | `=0.1.69` | `xdev-runtime`, `xdev-device`, `xdev-device-cli` (no default features; `full`, `ring`) | Clients for the services of iPhones and iPads: lockdown, `usbmuxd`, pairing, developer tunnels with an in-process TCP stack (no root), service discovery, and the individual developer services. Reimplementing these protocols would be a project of its own. `full` enables every service, because `xdev-device` covers them all; the linker drops what `xdev` does not call. `ring` selects the TLS backend that `ureq` already uses, instead of the default `aws-lc`. 0.1.69 corrects the lifetime of pairing certificates and moves to `curve25519-dalek` 5 (RUSTSEC-2026-0620). |

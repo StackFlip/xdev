@@ -66,6 +66,9 @@ enum Operation {
         data: Data,
         domain: String,
         path: String,
+        /// Decrypt locally with --udid and --password-fd. Writes unpacked/file.
+        #[arg(long, requires_all=["udid","password_fd"])]
+        offline: bool,
     },
     Restore(Restore),
     Encryption {
@@ -128,6 +131,9 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
             full,
             incremental,
         } => {
+            if !full {
+                ctx.note("Updating a backup can replace or delete files. An interrupted run can leave the previous backup unusable. Keep a separate verified copy.")?;
+            }
             let action = if incremental {
                 Action::Incremental
             } else {
@@ -143,7 +149,18 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
             output = Some(report.output);
             (Some(report.folder), Action::Info, None)
         }
-        Operation::Extract { data, domain, path } => (
+        Operation::Extract {
+            data,
+            domain,
+            path,
+            offline: true,
+        } => return offline_extract(ctx, &data, &domain, &path),
+        Operation::Extract {
+            data,
+            domain,
+            path,
+            offline: false,
+        } => (
             Some(data.folder),
             Action::Extract { domain, path },
             data.password_fd,
@@ -155,24 +172,10 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
             (Some(r.data.folder), action, r.data.password_fd)
         }
         Operation::Encryption { state, password_fd } => {
-            ctx.confirm("Change backup encryption.")?;
-            let secret = password(password_fd)?;
-            let (old, new) = match state {
-                State::On => (None, Some(secret)),
-                State::Off => (Some(secret), None),
-            };
-            (None, Action::Change { old, new }, None)
+            (None, encryption(ctx, state, password_fd)?, None)
         }
         Operation::ChangePassword { old_fd, new_fd } => {
-            ctx.confirm("Change the backup password.")?;
-            (
-                None,
-                Action::Change {
-                    old: Some(password(old_fd)?),
-                    new: Some(password(new_fd)?),
-                },
-                None,
-            )
+            (None, change_password(ctx, old_fd, new_fd)?, None)
         }
         Operation::Cloud { state, .. } => {
             ctx.confirm("Change iCloud backup settings.")?;
@@ -184,6 +187,33 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
         }
     };
     execute(ctx, folder, action, secret, output).await
+}
+fn encryption(ctx: &Context<'_>, state: State, fd: u32) -> Result<Action> {
+    ctx.confirm("Change backup encryption.")?;
+    let secret = password(fd)?;
+    let (old, new) = match state {
+        State::On => (None, Some(secret)),
+        State::Off => (Some(secret), None),
+    };
+    Ok(Action::Change { old, new })
+}
+fn change_password(ctx: &Context<'_>, old: u32, new: u32) -> Result<Action> {
+    ctx.confirm("Change the backup password.")?;
+    Ok(Action::Change {
+        old: Some(password(old)?),
+        new: Some(password(new)?),
+    })
+}
+fn offline_extract(ctx: &Context<'_>, data: &Data, domain: &str, path: &str) -> Result<()> {
+    let required =
+        || DeviceError::invalid("Provide --udid and --password-fd for offline extraction.");
+    let id = ctx.options().udid.as_deref().ok_or_else(required)?;
+    let secret = password(data.password_fd.ok_or_else(required)?)?;
+    backup::extract_offline(&data.folder, id, domain, path, &secret)?;
+    ctx.emit(
+        &serde_json::json!({"completed":true,"output":"unpacked/file"}),
+        || "Extracted to unpacked/file.".into(),
+    )
 }
 async fn execute(
     ctx: &Context<'_>,
@@ -233,6 +263,19 @@ mod tests {
     use crate::Cli;
     use clap::Parser;
     #[test]
+    fn warning_precedes_connection() {
+        let input = crate::Inputs {
+            args: ["x", "--json", "backup", "create", "dir", "--incremental"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            usbmuxd_socket_address: Some("/nonexistent/never-connect".into()),
+        };
+        let mut err = Vec::new();
+        assert_ne!(crate::run(&input, &mut Vec::new(), &mut err), 0);
+        assert!(String::from_utf8(err).unwrap().contains("unusable"));
+    }
+    #[test]
     fn arguments() {
         for args in [
             "create dir --full",
@@ -240,6 +283,7 @@ mod tests {
             "list dir --output file",
             "info dir --output file",
             "extract dir domain path --password-fd 0",
+            "extract dir domain path --password-fd 0 --udid id --offline",
             "unback dir",
             "restore dir --system-files --copy off --reboot off --preserve-settings --remove",
             "encryption on --password-fd 3",
