@@ -22,6 +22,42 @@ use crate::version::OsVersion;
 
 /// First version whose developer tunnel can be reached through `usbmuxd`.
 pub const TUNNEL_VERSION_MIN: OsVersion = OsVersion::new(17, 4);
+/// Transport shared by services behind one remote service directory.
+#[derive(Clone, Debug)]
+pub enum Connections {
+    /// In-process TCP stack.
+    Adapter(AdapterHandle),
+    /// Already routed tunnel address, preserving its interface scope.
+    Routed(std::net::SocketAddr),
+}
+
+impl idevice::provider::RsdProvider for Connections {
+    async fn connect_to_service_port(
+        &mut self,
+        port: u16,
+    ) -> std::result::Result<Box<dyn ReadWrite>, IdeviceError> {
+        match self {
+            Self::Adapter(adapter) => adapter.connect_to_service_port(port).await,
+            Self::Routed(address) => {
+                let mut address = *address;
+                address.set_port(port);
+                Ok(Box::new(tokio::net::TcpStream::connect(address).await?))
+            }
+        }
+    }
+}
+
+pub(crate) async fn direct_directory(address: std::net::SocketAddr) -> Result<Tunnel> {
+    let mut connections = Connections::Routed(address);
+    let stream = connections.connect_to_service_port(address.port()).await?;
+    let directory = Box::pin(RsdHandshake::new(stream))
+        .await
+        .map_err(|_| DeviceError::protocol("The endpoint did not provide a service directory."))?;
+    Ok(Tunnel {
+        connections,
+        directory,
+    })
+}
 
 /// How a device is connected to `usbmuxd`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -45,6 +81,12 @@ pub struct AttachedDevice {
 /// Which device to connect to, and how.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
+    /// Wi-Fi sync address, including a numeric scope for link-local IPv6.
+    pub address: Option<std::net::SocketAddr>,
+    /// Existing tunnel service directory.
+    pub rsd: Option<std::net::SocketAddr>,
+    /// Private remote records folder.
+    pub pairing_dir: Option<PathBuf>,
     /// Socket of `usbmuxd`.
     pub usbmuxd_socket: PathBuf,
     /// Device to use; `None` means the only attached one.
@@ -59,13 +101,12 @@ pub struct ConnectOptions {
 #[derive(Debug)]
 pub struct Tunnel {
     /// TCP connections through the tunnel.
-    pub connections: AdapterHandle,
+    pub connections: Connections,
     /// Services that the device lists.
     pub directory: RsdHandshake,
 }
 
 /// Connection to one device.
-#[derive(Debug)]
 pub struct Session {
     provider: Option<Arc<dyn IdeviceProvider>>,
     udid: String,
@@ -101,11 +142,11 @@ fn attached(device: &UsbmuxdDevice) -> Option<AttachedDevice> {
     })
 }
 
-fn usbmuxd_address(options: &ConnectOptions) -> UsbmuxdAddr {
+pub(crate) fn usbmuxd_address(options: &ConnectOptions) -> UsbmuxdAddr {
     UsbmuxdAddr::UnixSocket(options.usbmuxd_socket.to_string_lossy().into_owned())
 }
 
-async fn read_devices(options: &ConnectOptions) -> Result<Vec<UsbmuxdDevice>> {
+pub(crate) async fn read_devices(options: &ConnectOptions) -> Result<Vec<UsbmuxdDevice>> {
     let mut usbmuxd = usbmuxd_address(options).connect(0).await.map_err(|_| {
         DeviceError::new(
             ErrorCode::UsbmuxdUnreachable,
@@ -139,7 +180,10 @@ pub fn same_udid(left: &str, right: &str) -> bool {
 }
 
 /// Picks the named device, or the only one. A USB connection wins over Wi-Fi to the same device.
-fn select<'a>(devices: &'a [UsbmuxdDevice], udid: Option<&str>) -> Result<&'a UsbmuxdDevice> {
+pub(crate) fn select<'a>(
+    devices: &'a [UsbmuxdDevice],
+    udid: Option<&str>,
+) -> Result<&'a UsbmuxdDevice> {
     let mut chosen: Option<&UsbmuxdDevice> = None;
     for device in devices
         .iter()
@@ -169,6 +213,9 @@ impl Session {
     ///
     /// Returns an error if the selection is not exactly one reachable device.
     pub async fn open(options: &ConnectOptions) -> Result<Self> {
+        if options.rsd.is_some() || options.address.is_some() {
+            return within(options.timeout, crate::pairing::open_network(options)).await;
+        }
         let devices = read_devices(options).await?;
         let device = select(&devices, options.udid.as_deref())?;
         let provider = device.to_provider(usbmuxd_address(options), options.label.as_str());
@@ -405,6 +452,11 @@ impl Session {
         within(self.timeout, async {
             let proxy = CoreDeviceProxy::connect(&*provider).await?;
             let port = proxy.tunnel_info().server_rsd_port;
+            if proxy.tunnel_info().mtu < 1280 || port == 0 {
+                return Err(IdeviceError::UnexpectedResponse(
+                    "invalid tunnel parameters".into(),
+                ));
+            }
             let connections = proxy
                 .create_software_tunnel()
                 .map(Adapter::to_async_handle)?;
@@ -426,11 +478,19 @@ pub async fn open_directory(
     let stream = connections.connect_to_service_port(port).await?;
     let directory = Box::pin(RsdHandshake::new(stream)).await?;
     Ok(Tunnel {
-        connections,
+        connections: Connections::Adapter(connections),
         directory,
     })
 }
 
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("udid", &self.udid)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
