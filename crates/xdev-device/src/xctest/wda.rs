@@ -22,6 +22,8 @@ pub enum Action<'a> {
     Tap(&'a str),
     Press(&'a str),
     ListItems,
+    Unlock,
+    Find { strategy: &'a str, query: &'a str },
     Type(&'a str),
     Swipe([i64; 4]),
     WindowSize,
@@ -156,9 +158,13 @@ async fn interact(client: &WdaClient<'_>, action: Action<'_>) -> Result<Value> {
                 json!({"width":size.get("width").and_then(Value::as_f64),"height":size.get("height").and_then(Value::as_f64)}),
             );
         }
-        Action::ListItems => {
+        Action::ListItems | Action::Find { .. } => {
+            let (using, query) = match action {
+                Action::Find { strategy, query } => (strategy, query),
+                _ => ("predicate string", "visible == 1"),
+            };
             let ids = client
-                .find_elements("predicate string", "visible == 1", None)
+                .find_elements(using, query, None)
                 .await
                 .map_err(|_| rejected())?;
             let mut labels = Vec::new();
@@ -172,15 +178,27 @@ async fn interact(client: &WdaClient<'_>, action: Action<'_>) -> Result<Value> {
                     labels.push(crate::debugger::diagnostic(text));
                 }
             }
-            return Ok(json!({"items":labels}));
+            return Ok(json!({"items":labels,"matched":ids.len()}));
         }
         _ => return Err(invalid()),
     }
     Ok(ok)
 }
 
-async fn request(client: &mut WdaClient<'_>, action: Action<'_>) -> Result<Response> {
+async fn request(
+    client: &mut WdaClient<'_>,
+    action: Action<'_>,
+    bundle: Option<&str>,
+    limit: Duration,
+) -> Result<Response> {
     match action {
+        Action::Unlock => {
+            client
+                .unlock(None)
+                .await
+                .map_err(|_| rejected().with_hint("finish any passcode prompt on the device"))?;
+            Ok(Response::Json(json!({"ok":true})))
+        }
         Action::Status => {
             let status = client.status().await.map_err(|_| rejected())?;
             let value = status
@@ -188,7 +206,7 @@ async fn request(client: &mut WdaClient<'_>, action: Action<'_>) -> Result<Respo
                 .filter(|v| v.is_object())
                 .ok_or_else(invalid)?;
             Ok(Response::Json(
-                json!({"ready":value.get("ready").and_then(Value::as_bool).unwrap_or(true)}),
+                json!({"ready":value.get("ready").and_then(Value::as_bool).ok_or_else(invalid)?}),
             ))
         }
         Action::Screenshot => client
@@ -202,10 +220,14 @@ async fn request(client: &mut WdaClient<'_>, action: Action<'_>) -> Result<Respo
             .map(|s| Response::File(s.into_bytes()))
             .map_err(|_| rejected()),
         _ => {
-            let id = client.start_session(None).await.map_err(|_| rejected())?;
+            let id = within(limit, client.start_session(bundle))
+                .await
+                .map_err(|_| rejected())?;
             checked(&id)?;
-            let result = interact(client, action).await;
-            client.delete_session(&id).await.map_err(|_| rejected())?;
+            let result = within(limit, interact(client, action)).await;
+            within(Duration::from_secs(5), client.delete_session(&id))
+                .await
+                .map_err(|_| rejected())?;
             result.map(Response::Json)
         }
     }
@@ -215,7 +237,12 @@ async fn request(client: &mut WdaClient<'_>, action: Action<'_>) -> Result<Respo
 ///
 /// # Errors
 /// Reports failure to connect or an invalid agent response.
-pub async fn check(session: &Session, http: u16, action: Action<'_>) -> Result<Response> {
+pub async fn check(
+    session: &Session,
+    http: u16,
+    action: Action<'_>,
+    bundle: Option<&str>,
+) -> Result<Response> {
     let provider = Limited(provider(session)?);
     let mut client = WdaClient::new(&provider)
         .with_ports(WdaPorts {
@@ -223,7 +250,21 @@ pub async fn check(session: &Session, http: u16, action: Action<'_>) -> Result<R
             ..WdaPorts::default()
         })
         .with_timeout(session.timeout());
-    within(session.timeout(), request(&mut client, action)).await
+    let simple = matches!(
+        action,
+        Action::Status | Action::Unlock | Action::Source | Action::Screenshot
+    );
+    if simple && bundle.is_some() {
+        return Err(DeviceError::invalid(
+            "--bundle needs a session action such as find or tap",
+        ));
+    }
+    let work = request(&mut client, action, bundle, session.timeout());
+    if simple {
+        within(session.timeout(), work).await
+    } else {
+        Box::pin(work).await
+    }
 }
 
 async fn bridge(
@@ -264,7 +305,8 @@ pub async fn serve(
         .with_timeout(Duration::from_secs(2));
     within(Duration::from_secs(90), async {
         for _ in 0..180 {
-            if let Ok(Response::Json(v)) = request(&mut client, Action::Status).await
+            if let Ok(Response::Json(v)) =
+                request(&mut client, Action::Status, None, Duration::from_secs(2)).await
                 && v.get("ready").and_then(Value::as_bool) == Some(true)
             {
                 return Ok(());
@@ -330,6 +372,9 @@ mod tests {
                 break;
             }
         }
+        if port == 8102 {
+            return interaction(&headers, &mut server).await;
+        }
         assert!(headers.starts_with(b"GET /status HTTP/1.1"));
         let body = if port == 9100 {
             "jpeg"
@@ -341,6 +386,68 @@ mod tests {
             .write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").as_bytes())
             .await
             .unwrap();
+    }
+    async fn interaction(headers: &[u8], server: &mut tokio::io::DuplexStream) {
+        let text = std::str::from_utf8(headers).unwrap();
+        let size = text
+            .lines()
+            .find_map(|s| s.strip_prefix("Content-Length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; size];
+        server.read_exact(&mut body).await.unwrap();
+        let reply = match text.split(" HTTP").next().unwrap() {
+            "POST /session" => {
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["capabilities"]["alwaysMatch"]["bundleId"], "org.example");
+                json!({"value":{"sessionId":"private"}})
+            }
+            "POST /session/private/elements" => {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body).unwrap(),
+                    json!({"using":"accessibility id","value":"login"})
+                );
+                json!({"value":[{"element-6066-11e4-a52e-4f735466cecf":"e1"}]})
+            }
+            "GET /session/private/element/e1/attribute/name" => json!({"value":"Sign in"}),
+            "DELETE /session/private" | "POST /wda/unlock" => json!({"value":null}),
+            _ => panic!(),
+        }
+        .to_string();
+        server
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn query_and_standard_unlock() {
+        let provider = Limited(Arc::new(Fake));
+        let mut client = WdaClient::new(&provider).with_ports(WdaPorts {
+            http: 8102,
+            mjpeg: 9100,
+        });
+        let limit = Duration::from_secs(2);
+        request(&mut client, Action::Unlock, None, limit)
+            .await
+            .unwrap();
+        let action = Action::Find {
+            strategy: "accessibility id",
+            query: "login",
+        };
+        let Response::Json(result) = request(&mut client, action, Some("org.example"), limit)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(result, json!({"items":["Sign in"],"matched":1}));
     }
     async fn verify_port(port: u16, suffix: &str) {
         let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
@@ -369,7 +476,11 @@ mod tests {
     async fn bounded_and_redacted_status() {
         let provider = Limited(Arc::new(Fake));
         let mut client = WdaClient::new(&provider);
-        let Response::Json(status) = request(&mut client, Action::Status).await.unwrap() else {
+        let Response::Json(status) =
+            request(&mut client, Action::Status, None, Duration::from_secs(2))
+                .await
+                .unwrap()
+        else {
             panic!()
         };
         assert_eq!(status, json!({"ready":true}));
@@ -377,6 +488,10 @@ mod tests {
             http: 8101,
             mjpeg: 9100,
         });
-        assert!(request(&mut hostile, Action::Status).await.is_err());
+        assert!(
+            request(&mut hostile, Action::Status, None, Duration::from_secs(2))
+                .await
+                .is_err()
+        );
     }
 }

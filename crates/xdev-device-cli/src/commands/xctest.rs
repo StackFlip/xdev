@@ -23,6 +23,9 @@ enum Action {
         /// Device HTTP port
         #[arg(long,global=true,default_value_t=8100,value_parser=clap::value_parser!(u16).range(1..))]
         http_port: u16,
+        /// App bundle ID for actions that create a WebDriver session
+        #[arg(long, global = true)]
+        bundle: Option<String>,
         #[command(subcommand)]
         action: Agent,
     },
@@ -105,6 +108,14 @@ enum Agent {
         button: String,
     },
     ListItems,
+    /// Request the standard WDA unlock action. Complete passcode prompts on the device.
+    Unlock,
+    /// List up to 100 element names and the total match count
+    Find {
+        query: String,
+        #[arg(long,default_value="id",value_parser=["id","predicate","chain","xpath"])]
+        by: String,
+    },
     Type {
         text: String,
     },
@@ -304,10 +315,15 @@ async fn launch(ctx: &Context<'_>, runner: String, ports: WdaPorts) -> Result<()
     Ok(())
 }
 
-async fn agent(ctx: &Context<'_>, http: u16, cmd: Agent) -> Result<()> {
+async fn agent(ctx: &Context<'_>, http: u16, cmd: Agent, bundle: Option<&str>) -> Result<()> {
     let mut path = None;
     let action = match cmd {
         Agent::Launch { runner, mjpeg_port } => {
+            if bundle.is_some() {
+                return Err(DeviceError::invalid(
+                    "pass the installed runner ID as the launch argument",
+                ));
+            }
             return Box::pin(launch(
                 ctx,
                 runner,
@@ -330,12 +346,22 @@ async fn agent(ctx: &Context<'_>, http: u16, cmd: Agent) -> Result<()> {
         Agent::Tap { ref element } => wda::Action::Tap(element),
         Agent::Press { ref button } => wda::Action::Press(button),
         Agent::Type { ref text } => wda::Action::Type(text),
+        Agent::Unlock => wda::Action::Unlock,
+        Agent::Find { ref query, ref by } => wda::Action::Find {
+            query,
+            strategy: match by.as_str() {
+                "chain" => "class chain",
+                "predicate" => "predicate string",
+                "xpath" => "xpath",
+                _ => "accessibility id",
+            },
+        },
         Agent::ListItems => wda::Action::ListItems,
         Agent::Swipe { x, y, end_x, end_y } => wda::Action::Swipe([x, y, end_x, end_y]),
         Agent::WindowSize => wda::Action::WindowSize,
     };
     let session = ctx.session().await?;
-    match Box::pin(wda::check(&session, http, action)).await? {
+    match Box::pin(wda::check(&session, http, action, bundle)).await? {
         wda::Response::Json(v) => ctx.emit(&v, || v.to_string()),
         wda::Response::File(bytes) => {
             let path = path.ok_or_else(|| DeviceError::invalid("provide --output"))?;
@@ -350,7 +376,11 @@ async fn agent(ctx: &Context<'_>, http: u16, cmd: Agent) -> Result<()> {
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     match command.action {
         Action::Run(opts) => Box::pin(tests(ctx, &opts)).await,
-        Action::Wda { http_port, action } => Box::pin(agent(ctx, http_port, action)).await,
+        Action::Wda {
+            http_port,
+            action,
+            bundle,
+        } => Box::pin(agent(ctx, http_port, action, bundle.as_deref())).await,
     }
 }
 
@@ -364,6 +394,8 @@ mod tests {
             "run runner --kind hosted --xctestrun plan --configuration Debug",
             "wda launch runner --http-port 8101 --mjpeg-port 9101",
             "wda status",
+            "wda unlock",
+            "wda find login --bundle org.example --by id",
             "wda screenshot --output image.png",
             "wda source --output source.xml",
             "wda tap item",
@@ -380,7 +412,7 @@ mod tests {
             "run runner --attempts 0",
             "wda screenshot",
             "wda launch runner --http-port 0",
-            "wda unlock",
+            "wda find x --by unknown",
         ] {
             assert!(
                 crate::Cli::try_parse_from(
