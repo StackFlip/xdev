@@ -10,7 +10,10 @@ use idevice::{Idevice, afc::opcode::AfcOpcode as Op};
 use plist::{Dictionary, Value};
 use serde::Serialize;
 use std::{collections::BTreeMap, time::Duration};
-pub(crate) use transfer::Pending;
+pub(crate) use transfer::{Pending, open_regular};
+pub(crate) fn missing(e: &DeviceError) -> bool {
+    e.code() == ErrorCode::Rejected && e.message().ends_with("(status 8)")
+}
 pub use transfer::{TRANSFER_MAX, save};
 
 const ENTRIES_MAX: usize = 16_384;
@@ -929,13 +932,32 @@ mod transfer {
 
     // Resolve one component at a time. Keep the descriptor through publication and cleanup.
     fn ensure_dir(path: &Path) -> Result<File> {
+        walk(path, true)
+    }
+    pub(crate) fn open_regular(path: &Path) -> Result<File> {
+        let dir = walk(path.parent().ok_or_else(regular)?, false)?;
+        let file = File::from(
+            openat(
+                &dir,
+                path.file_name().ok_or_else(regular)?,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(os)?,
+        );
+        if !file.metadata().map_err(|e| io(&e))?.is_file() {
+            return Err(regular());
+        }
+        Ok(file)
+    }
+    fn walk(path: &Path, create: bool) -> Result<File> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut dir = File::from(openat(CWD, ".", flags, Mode::empty()).map_err(os)?);
         for component in path.components() {
             let name = component.as_os_str();
             let fd = match openat(&dir, name, flags, Mode::empty()) {
                 Ok(fd) => fd,
-                Err(rustix::io::Errno::NOENT) => {
+                Err(rustix::io::Errno::NOENT) if create => {
                     mkdirat(&dir, name, Mode::RWXU).map_err(os)?;
                     dir.sync_all().map_err(|e| io(&e))?;
                     openat(&dir, name, flags, Mode::empty()).map_err(os)?
@@ -1279,7 +1301,7 @@ mod transfer {
         async fn upload(
             &mut self,
             fd: u64,
-            file: &mut impl Read,
+            mut file: impl Read + Send + 'static,
             size: u64,
             mut progress: impl FnMut(u64) -> Result<()>,
         ) -> Result<()> {
@@ -1291,8 +1313,14 @@ mod transfer {
                 }
                 let len = usize::try_from(size.saturating_sub(offset).min(CHUNK as u64))
                     .map_err(|_| limit())?;
-                let bytes = buf.get_mut(..len).ok_or_else(limit)?;
-                file.read_exact(bytes).map_err(|e| io(&e))?;
+                (file, buf) = tokio::task::spawn_blocking(move || {
+                    file.read_exact(buf.get_mut(..len).ok_or_else(limit)?)
+                        .map_err(|e| io(&e))?;
+                    Ok::<_, DeviceError>((file, buf))
+                })
+                .await
+                .map_err(|_| regular())??;
+                let bytes = buf.get(..len).ok_or_else(limit)?;
                 match &mut self.backend {
                     Backend::Afc(a) => within(self.timeout, a.write(fd, bytes)).await?,
                     Backend::Core(c) => within(self.timeout, c.write(fd, offset, bytes)).await?,
@@ -1305,7 +1333,7 @@ mod transfer {
         pub(crate) async fn stage(
             &mut self,
             path: &str,
-            reader: &mut impl Read,
+            reader: impl Read + Send + 'static,
             len: u64,
             progress: impl FnMut(u64) -> Result<()>,
         ) -> Result<()> {
@@ -1356,6 +1384,9 @@ mod transfer {
                 };
                 let meta = fs::symlink_metadata(&local).map_err(|e| io(&e))?;
                 if meta.is_dir() {
+                    if count > 1 {
+                        self.require_new(&remote).await?;
+                    }
                     self.mkdir(&remote).await?;
                     enqueue(&mut todo, count, &local, &remote)?;
                     continue;
@@ -1367,10 +1398,13 @@ mod transfer {
                 if total.saturating_add(size) > max.min(TRANSFER_MAX) {
                     return Err(limit());
                 }
-                let mut file = File::open(local).map_err(|e| io(&e))?;
+                if count > 1 {
+                    self.require_new(&remote).await?;
+                }
+                let file = open_regular(&local)?;
                 let fd = self.open(&remote, true).await?;
                 let done = self
-                    .upload(fd, &mut file, size, |bytes| {
+                    .upload(fd, file, size, |bytes| {
                         progress(total.saturating_add(bytes))
                     })
                     .await;

@@ -2,7 +2,7 @@
 //! Offline peers exercise requests and refusals. Signing and device policy need hardware.
 use crate::{
     error::{DeviceError, ErrorCode, Result},
-    files::{Files, Root, TRANSFER_MAX, receive, send},
+    files::{Files, Kind, Root, TRANSFER_MAX, receive, send},
     session::{Session, within},
 };
 use idevice::Idevice;
@@ -13,10 +13,7 @@ pub use process::{
     remove_core, running, signal, wait,
 };
 use serde::Serialize;
-use std::{
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{path::Path, time::Duration};
 
 const PROXY: &str = "com.apple.mobile.installation_proxy";
 
@@ -101,7 +98,7 @@ async fn lookup(
     )
     .await?;
     let mut reply = receive(device).await?;
-    if reply.contains_key("Error") {
+    if proxy_error(&reply) {
         return Err(denied());
     }
     let entries = reply
@@ -143,6 +140,15 @@ pub enum Progress {
     Bytes(u64),
     Percent(u64),
 }
+fn proxy_error(reply: &Dictionary) -> bool {
+    ["Error", "ErrorDescription", "ErrorDetail", "ErrorCode"]
+        .iter()
+        .any(|key| reply.contains_key(key))
+        || matches!(
+            reply.get("Status").and_then(Value::as_string),
+            Some("Failed" | "Error")
+        )
+}
 async fn change(
     device: &mut Idevice,
     request: Dictionary,
@@ -152,7 +158,7 @@ async fn change(
     within(timeout, send(device, request)).await?;
     for _ in 0..1024 {
         let reply = within(timeout, receive(device)).await?;
-        if reply.contains_key("Error") || reply.contains_key("ErrorDescription") {
+        if proxy_error(&reply) {
             return Err(denied());
         }
         let status = reply
@@ -194,39 +200,22 @@ pub async fn install(
     upgrade: bool,
     mut progress: impl FnMut(Progress) -> Result<()>,
 ) -> Result<()> {
-    let mut archive = match package.extension().and_then(|s| s.to_str()) {
-        Some("app") => Some(archive::Archive::build(package)?),
-        Some("ipa") if package.is_file() => None,
-        _ => {
-            return Err(DeviceError::invalid(
-                "Provide a signed .ipa file or .app folder",
-            ));
-        }
-    };
+    let local = package.to_owned();
+    let (reader, len) = tokio::task::spawn_blocking(move || prepare(&local))
+        .await
+        .map_err(|_| DeviceError::invalid("Cannot prepare the signed package"))??;
     let mut files = Box::pin(Files::connect(session, Root::Media)).await?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| DeviceError::invalid("Check the host clock"))?
-        .as_nanos();
-    let dir = format!("/PublicStaging/xdev-{stamp}");
-    if files.stat("/PublicStaging").await.is_err() {
-        files.mkdir("/PublicStaging").await?;
+    match files.stat("/PublicStaging").await {
+        Ok(e) if e.kind == Kind::Directory => {}
+        Ok(_) => return Err(DeviceError::protocol("PublicStaging is not a directory")),
+        Err(e) if crate::files::missing(&e) => files.mkdir("/PublicStaging").await?,
+        Err(e) => return Err(e),
     }
-    files.mkdir(&dir).await?;
-    let staged = format!("{dir}/app.ipa");
+    let staged = format!("/PublicStaging/xdev-{}.ipa", process::identifier());
     let done = Box::pin(async {
-        if let Some(reader) = archive.as_mut() {
-            let len = u64::from(reader.len);
-            files
-                .stage(&staged, reader, len, |n| progress(Progress::Bytes(n)))
-                .await?;
-        } else {
-            files
-                .push(package, &staged, TRANSFER_MAX, |bytes| {
-                    progress(Progress::Bytes(bytes))
-                })
-                .await?;
-        }
+        files
+            .stage(&staged, reader, len, |n| progress(Progress::Bytes(n)))
+            .await?;
         let mut device = session.raw_service(PROXY).await?;
         let command = if upgrade { "Upgrade" } else { "Install" };
         let request =
@@ -234,8 +223,35 @@ pub async fn install(
         change(&mut device, request, session.timeout(), progress).await
     })
     .await;
-    let cleanup = Box::pin(files.remove(&dir, true)).await;
+    let cleanup = match files.remove(&staged, false).await {
+        Err(e) if crate::files::missing(&e) => Ok(()),
+        other => other,
+    };
     done.and(cleanup)
+}
+
+fn prepare(package: &Path) -> Result<(Box<dyn std::io::Read + Send>, u64)> {
+    match package.extension().and_then(|s| s.to_str()) {
+        Some("app") => {
+            let archive = archive::Archive::build(package)?;
+            let len = u64::from(archive.len);
+            Ok((Box::new(archive), len))
+        }
+        Some("ipa") if package.symlink_metadata().is_ok_and(|m| m.is_file()) => {
+            let file = crate::files::open_regular(package)?;
+            let len = file
+                .metadata()
+                .map_err(|_| DeviceError::invalid("Cannot measure the IPA"))?
+                .len();
+            if !(1..=TRANSFER_MAX).contains(&len) {
+                return Err(DeviceError::invalid("Provide a nonempty IPA up to 16 GiB"));
+            }
+            Ok((Box::new(file), len))
+        }
+        _ => Err(DeviceError::invalid(
+            "Provide a signed .ipa file or .app folder",
+        )),
+    }
 }
 
 /// # Errors
@@ -513,7 +529,7 @@ mod process {
     type Peer = idevice::RemoteXpcClient<Stream>;
 
     // Per-invocation correlation IDs, not credentials.
-    fn identifier() -> String {
+    pub(super) fn identifier() -> String {
         use std::hash::{BuildHasher, RandomState};
         let state = RandomState::new();
         let a = state.hash_one(0_u8);
@@ -1214,7 +1230,7 @@ mod tests {
     }
     #[tokio::test]
     async fn installation_progress_and_failures() {
-        for case in 0..5 {
+        for case in 0..7 {
             let (mut device, mut peer) = pair();
             let server = async move {
                 let req = read_plist(&mut peer).await.unwrap();
@@ -1229,6 +1245,20 @@ mod tests {
                     1 => write_plist(&mut peer, &plist::plist!({"Error":"private"})).await,
                     2 => peer.write_u32(u32::MAX).await.unwrap(),
                     3 => write_plist(&mut peer, &plist::plist!({"Status":42})).await,
+                    4 => {
+                        write_plist(
+                            &mut peer,
+                            &plist::plist!({"Status":"Complete","ErrorDetail":42}),
+                        )
+                        .await
+                    }
+                    5 => {
+                        write_plist(
+                            &mut peer,
+                            &plist::plist!({"Status":"Complete","ErrorCode":42}),
+                        )
+                        .await
+                    }
                     _ => (),
                 }
             };
@@ -1261,11 +1291,11 @@ mod archive {
         path::{Path, PathBuf},
     };
 
-    const ENTRY_MAX: usize = 16384;
+    const ENTRY_MAX: usize = 65_534;
     const HEADER_MAX: usize = 16 * 1024 * 1024;
     fn invalid() -> DeviceError {
         DeviceError::invalid(
-            "Cannot package this app safely. Use a signed IPA for bundles exceeding ZIP32 limits, special files or links outside the bundle.",
+            "Cannot package this app. ZIP32 requires less than 4 GiB, at most 65,534 entries and 16 MiB of headers. Use a signed IPA for larger apps. Check for special files and escaping links.",
         )
     }
     fn bytes16(bytes: &mut Vec<u8>, n: u16) {
@@ -1295,7 +1325,11 @@ mod archive {
             if !path.symlink_metadata()?.is_file() {
                 return Err(io::Error::other("Bundle changed during upload"));
             }
-            *part = Part::Open(File::open(path)?.take(*n));
+            *part = Part::Open(
+                crate::files::open_regular(path)
+                    .map_err(|_| io::Error::other("Bundle changed during upload"))?
+                    .take(*n),
+            );
         }
         Ok(match part {
             Part::Bytes(bytes) => bytes.read(buf)?,
@@ -1359,8 +1393,11 @@ mod archive {
     }
     fn content(root: &Path, path: &Path, meta: &fs::Metadata) -> Result<(Part, u32, u32)> {
         if meta.is_file() {
-            let len = u32::try_from(meta.len()).map_err(|_| invalid())?;
-            let mut file = File::open(path).map_err(|e| DeviceError::local_io(path, &e))?;
+            let len = u32::try_from(meta.len())
+                .ok()
+                .filter(|n| *n < u32::MAX)
+                .ok_or_else(invalid)?;
+            let mut file = crate::files::open_regular(path)?;
             return Ok((
                 Part::Disk(path.to_owned(), meta.len()),
                 len,
@@ -1487,6 +1524,32 @@ mod archive {
     mod tests {
         use super::*;
         use std::os::unix::fs::{PermissionsExt, symlink};
+        #[test]
+        fn refuses_zip64_before_upload() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("Demo.app");
+            fs::create_dir(&root).unwrap();
+            let file = File::create(root.join("large")).unwrap();
+            file.set_len(1_u64 << 32).unwrap();
+            assert!(
+                Archive::build(&root)
+                    .err()
+                    .unwrap()
+                    .message()
+                    .contains("4 GiB")
+            );
+            assert!(
+                children(&root, &mut Vec::new(), 65_534)
+                    .unwrap_err()
+                    .message()
+                    .contains("65,534")
+            );
+            let mut archive = Archive {
+                len: u32::MAX - 10,
+                ..Archive::default()
+            };
+            assert!(archive.finish().is_err());
+        }
         #[test]
         fn preserves_executable_mode_links_and_crc() {
             let temp = tempfile::tempdir().unwrap();

@@ -134,9 +134,7 @@ pub async fn watch(files: &mut Files, mut event: impl FnMut(&Entry) -> Result<()
 async fn archives(files: &mut Files) -> Result<Vec<Entry>> {
     let mut entries = match files.list(DIAGNOSTICS, false).await {
         Ok(entries) => entries,
-        Err(e) if e.code() == ErrorCode::Rejected && e.message().ends_with("(status 8)") => {
-            Vec::new()
-        }
+        Err(e) if crate::files::missing(&e) => Vec::new(),
         Err(e) => return Err(e),
     };
     entries.retain(|e| {
