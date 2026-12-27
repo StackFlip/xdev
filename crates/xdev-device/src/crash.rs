@@ -86,8 +86,13 @@ pub async fn pull(
         }
         let relative = entry.path.strip_prefix('/').unwrap_or(&entry.path);
         validate_path(relative)?;
+        if remove && (entry.modified_ns.is_none() || files.stat(&entry.path).await? != *entry) {
+            return Err(DeviceError::protocol(
+                "Cannot verify the report before deletion",
+            ));
+        }
         let count = files
-            .pull(
+            .pull_verified(
                 &entry.path,
                 &output.join(relative),
                 TRANSFER_MAX.saturating_sub(total),
@@ -97,12 +102,12 @@ pub async fn pull(
         total = total.saturating_add(count);
         if remove {
             let current = files.stat(&entry.path).await?;
-            if current.size != count || current.modified_ns != entry.modified_ns {
+            if current.size != count || current != *entry {
                 return Err(DeviceError::protocol(
                     "The report changed during transfer. It was not deleted.",
                 ));
             }
-            Box::pin(files.remove(&entry.path, false)).await?;
+            files.unlink(entry).await?;
         }
     }
     Ok(total)
@@ -135,65 +140,78 @@ async fn archives(files: &mut Files) -> Result<Vec<Entry>> {
         Err(e) => return Err(e),
     };
     entries.retain(|e| {
-        e.kind == Kind::File && e.path.ends_with(".tar.gz") && !e.path.contains("IN_PROGRESS_")
+        e.kind == Kind::File
+            && e.path
+                .starts_with("/DiagnosticLogs/sysdiagnose/sysdiagnose_")
+            && e.path.ends_with(".tar.gz")
+            && !e.path.contains("IN_PROGRESS_")
     });
     Ok(entries)
 }
 
-fn capture_path(output: &plist::Value) -> Result<String> {
-    let name = output
-        .as_dictionary()
-        .and_then(|d| d.get("preferredFilename"))
-        .and_then(plist::Value::as_string)
-        .filter(|s| !s.contains('/'))
-        .ok_or_else(|| DeviceError::protocol("The device did not provide a valid archive name"))?;
-    validate_path(name)?;
-    Ok(format!("{DIAGNOSTICS}/{name}"))
+fn archive_length(expected: u64, received: u64, chunk: u64) -> Result<u64> {
+    received
+        .checked_add(chunk)
+        .filter(|n| chunk > 0 && *n <= expected && expected <= TRANSFER_MAX)
+        .ok_or_else(|| DeviceError::protocol("Invalid diagnostic archive length"))
 }
 
-/// Starts a new diagnostic capture through the developer tunnel and pulls it over AFC.
+/// Receive the diagnostic archive directly from the developer service.
 /// # Errors
-/// Fails if developer services are unavailable, capture times out or download fails.
+/// Fails on refusal, timeout, an incomplete transfer or a local collision.
 pub async fn capture(
     session: &mut Session,
     output: &Path,
     timeout: Duration,
-    progress: impl FnMut(u64) -> Result<()>,
+    mut progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<u64> {
-    use tokio::io::AsyncReadExt;
+    use idevice::core_device::DiagnostisServiceClient;
+    use tokio::io::AsyncWriteExt;
     session.require_version(
         crate::version::OsVersion::new(17, 0),
         "Starting a sysdiagnose",
     )?;
-    let work = async {
-        let name = "com.apple.coredevice.diagnosticsservice";
-        let service = session.raw_tunnel_service(name).await.map_err(|e| {
+    let mut client: DiagnostisServiceClient<Box<dyn idevice::ReadWrite>> =
+        session.tunnel_service().await.map_err(|e| {
             e.with_hint(
                 "Run `xdev-device image ensure` or omit --start and trigger capture on the device.",
             )
         })?;
-        let (read, write) = tokio::io::split(service);
-        let stream = tokio::io::join(read.take(4 * 1024 * 1024), write);
-        let mut client =
-            Box::pin(idevice::core_device::CoreDeviceServiceClient::new(stream)).await?;
-        let input = plist::plist_dict! {
-            "options": {"collectFullLogs": true},
-            "isDryRun": false
-        };
-        let feature = "com.apple.coredevice.feature.capturesysdiagnose";
-        let result = Box::pin(client.invoke_with_plist(feature, input))
+    let pending = crate::files::Pending::new(output)?;
+    let mut writer = pending.writer()?;
+    let mut response = within(timeout, async {
+        Box::pin(client.capture_sysdiagnose(false))
             .await
             .map_err(|_| {
                 DeviceError::new(
                     ErrorCode::Rejected,
                     "iOS did not confirm the diagnostic capture",
                 )
-            })?;
-        let path = capture_path(&result)?;
-        let mut files = Box::pin(Files::connect(session, crate::files::Root::Reports)).await?;
-        files.pull(&path, output, TRANSFER_MAX, progress).await
-    };
-    within(timeout, work).await
+            })
+    })
+    .await?;
+    let size = response.expected_length as u64;
+    archive_length(size, 0, size)?;
+    let mut total = 0;
+    for _ in 0..4_194_304 {
+        let next = std::future::poll_fn(|cx| response.stream.as_mut().poll_next(cx));
+        let data = tokio::time::timeout(session.timeout(), next)
+            .await
+            .map_err(|_| DeviceError::new(ErrorCode::Timeout, "Diagnostic transfer stalled"))?
+            .ok_or_else(|| DeviceError::protocol("Incomplete diagnostic archive"))?
+            .map_err(|_| DeviceError::protocol("Diagnostic transfer failed"))?;
+        total = archive_length(size, total, data.len() as u64)?;
+        writer
+            .write_all(&data)
+            .await
+            .map_err(|_| DeviceError::new(ErrorCode::LocalIo, "Cannot save diagnostic archive"))?;
+        progress(total)?;
+        if total == size {
+            pending.finish(writer).await?;
+            return Ok(total);
+        }
+    }
+    Err(DeviceError::protocol("Too many diagnostic archive chunks"))
 }
 /// Waits for a manually triggered archive to appear with a stable size.
 /// # Errors
@@ -204,7 +222,7 @@ pub async fn sysdiagnose(
     timeout: Duration,
     mut progress: impl FnMut(u64) -> Result<()>,
 ) -> Result<u64> {
-    within(timeout, async {
+    let path = within(timeout, async {
         let initial = archives(files).await?;
         let prior = snapshot(&initial);
         progress(0)?;
@@ -219,9 +237,7 @@ pub async fn sysdiagnose(
                     && prior.get(entry.path.as_str()) != state
                     && stable.get(entry.path.as_str()) == state
                 {
-                    return files
-                        .pull(&entry.path, output, TRANSFER_MAX, progress)
-                        .await;
+                    return Ok(entry.path.clone());
                 }
             }
             previous = current;
@@ -231,21 +247,20 @@ pub async fn sysdiagnose(
             "No new sysdiagnose archive appeared",
         ))
     })
-    .await
+    .await?;
+    files
+        .pull_verified(&path, output, TRANSFER_MAX, progress)
+        .await
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::{io::AsyncWriteExt, net::UnixStream};
     #[test]
-    fn capture_is_scoped_to_one_archive() {
-        let valid = plist::plist!({"preferredFilename":"capture.tar.gz"});
-        assert_eq!(
-            capture_path(&valid).unwrap(),
-            "/DiagnosticLogs/sysdiagnose/capture.tar.gz"
-        );
-        for name in ["../escape", "dir/file", "/abs", "..", "bad\nname"] {
-            assert!(capture_path(&plist::plist!({"preferredFilename":name})).is_err());
+    fn capture_requires_exact_bounded_stream_lengths() {
+        assert_eq!(archive_length(10, 6, 4).unwrap(), 10);
+        for (size, got, n) in [(0, 0, 0), (11, 10, 2), (TRANSFER_MAX + 1, 0, 1), (10, 4, 0)] {
+            assert!(archive_length(size, got, n).is_err());
         }
     }
     #[tokio::test]
