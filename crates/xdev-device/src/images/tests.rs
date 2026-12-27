@@ -253,7 +253,7 @@ fn generation_needs_version_and_both_capabilities() {
 use idevice::cryptexd::CryptexdClient;
 use idevice::xpc::{XPCMessage, XPCObject};
 
-async fn frame(stream: &mut UnixStream) -> (u8, u32, Vec<u8>) {
+async fn frame(stream: &mut impl idevice::ReadWrite) -> (u8, u32, Vec<u8>) {
     let length = stream.read_u32().await.unwrap();
     let flags = stream.read_u8().await.unwrap();
     let id = stream.read_u32().await.unwrap();
@@ -262,7 +262,7 @@ async fn frame(stream: &mut UnixStream) -> (u8, u32, Vec<u8>) {
     (flags, id, data)
 }
 
-async fn routine(stream: &mut UnixStream, name: &str) -> idevice::xpc::Dictionary {
+async fn routine(stream: &mut impl idevice::ReadWrite, name: &str) -> idevice::xpc::Dictionary {
     let mut preface = [0; 24];
     stream.read_exact(&mut preface).await.unwrap();
     assert!(preface.starts_with(b"PRI * HTTP/2.0"));
@@ -281,11 +281,11 @@ async fn routine(stream: &mut UnixStream, name: &str) -> idevice::xpc::Dictionar
     msg["argv"].as_dictionary().unwrap().clone()
 }
 
-async fn respond(stream: &mut UnixStream, reply: Value) {
+async fn respond(stream: &mut impl idevice::ReadWrite, reply: Value) {
     respond_on(stream, 3, reply).await;
 }
 
-async fn respond_on(stream: &mut UnixStream, channel: u32, reply: Value) {
+async fn respond_on(stream: &mut impl idevice::ReadWrite, channel: u32, reply: Value) {
     let message = XPCMessage::new(None, Some(XPCObject::from(reply)), Some(1))
         .encode(1)
         .unwrap();
@@ -920,4 +920,304 @@ async fn cryptex_nonce_cannot_overlap_its_length_field() {
         let (result, ()) = tokio::join!(Box::pin(cryptex::nonce(client, 42)), script);
         assert_eq!(result.ok(), (count == 3).then_some(vec![1, 2, 3]));
     }
+}
+
+async fn checkin(listener: &TcpListener) -> tokio::net::TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_eq!(
+        read_tcp(&mut stream).await["Request"].as_string(),
+        Some("RSDCheckin")
+    );
+    for request in ["RSDCheckin", "StartService"] {
+        write_tcp(&mut stream, plist!({"Request":request})).await;
+    }
+    stream
+}
+
+async fn read_tcp(stream: &mut tokio::net::TcpStream) -> Dictionary {
+    let size = stream.read_u32().await.unwrap();
+    assert!(size < 64 * 1024);
+    let mut bytes = vec![0; usize::try_from(size).unwrap()];
+    stream.read_exact(&mut bytes).await.unwrap();
+    plist::from_bytes(&bytes).unwrap()
+}
+
+async fn write_tcp(stream: &mut tokio::net::TcpStream, value: Value) {
+    let mut bytes = Vec::new();
+    value.to_writer_xml(&mut bytes).unwrap();
+    stream
+        .write_u32(u32::try_from(bytes.len()).unwrap())
+        .await
+        .unwrap();
+    stream.write_all(&bytes).await.unwrap();
+}
+
+fn tunnel_session(listener: &TcpListener, version: &str) -> Session {
+    use crate::session::{Connections, Tunnel};
+    use idevice::rsd::{RsdHandshake, RsdService};
+    let address = listener.local_addr().unwrap();
+    let mut names = vec![
+        "com.apple.mobile.lockdown.remote.trusted",
+        "com.apple.mobile.mobile_image_mounter.shim.remote",
+        "com.apple.instruments.dtservicehub",
+    ];
+    if version == "27.2.1" {
+        names.push(cryptex::SERVICE);
+    }
+    let directory = RsdHandshake {
+        services: names
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    RsdService {
+                        entitlement: "test".into(),
+                        port: address.port(),
+                        uses_remote_xpc: name == cryptex::SERVICE,
+                        features: Some(vec!["ReadIdentifiers".into(), "CryptexInstall".into()]),
+                        service_version: None,
+                    },
+                )
+            })
+            .collect(),
+        protocol_version: 7,
+        properties: [
+            ("UniqueDeviceID".into(), "test".into()),
+            ("OSVersion".into(), version.into()),
+        ]
+        .into(),
+        uuid: "test".into(),
+    };
+    Session::from_tunnel(
+        Tunnel {
+            connections: Connections::Routed(address),
+            directory,
+        },
+        Duration::from_secs(2),
+    )
+    .unwrap()
+}
+
+async fn read_only_script(listener: &TcpListener, mounted: bool) {
+    let mut lock = checkin(listener).await;
+    for (key, value) in [("DeviceLocked", false), ("DeveloperModeStatus", true)] {
+        let req = read_tcp(&mut lock).await;
+        assert_eq!(req["Request"].as_string(), Some("GetValue"));
+        assert_eq!(req["Key"].as_string(), Some(key));
+        write_tcp(&mut lock, plist!({"Value":value})).await;
+    }
+    let (mut cryptex, _) = listener.accept().await.unwrap();
+    assert!(routine(&mut cryptex, "copy-installed").await.is_empty());
+    respond(&mut cryptex, plist!({"error":0,"argv":{}})).await;
+    let mut mounter = checkin(listener).await;
+    assert_eq!(read_tcp(&mut mounter).await, command("CopyDevices"));
+    write_tcp(
+        &mut mounter,
+        plist!({"EntryList":[{"DiskImageType":"Personalized","IsMounted":mounted}]}),
+    )
+    .await;
+    for socket in [&mut lock, &mut mounter] {
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+    }
+    let mut remaining = Vec::new();
+    cryptex.take(64).read_to_end(&mut remaining).await.unwrap();
+    assert!(remaining.len() <= 26);
+    for frame in remaining.chunks(13) {
+        assert_eq!(frame.get(..4), Some(&[0, 0, 4, 8][..]));
+    }
+}
+
+#[tokio::test]
+async fn ipad_status_and_ensure_without_consent_only_read_state() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = tunnel_session(&listener, "27.2.1");
+    let script = async {
+        read_only_script(&listener, false).await;
+        read_only_script(&listener, false).await;
+    };
+    let work = async {
+        let state = status(&mut session).await.unwrap();
+        assert_eq!(state.version, "27.2.1");
+        assert_eq!(state.mechanism, Mechanism::Cryptex1);
+        assert_eq!(state.cryptex_installed, State::No);
+        assert!(!state.mounted());
+        assert!(state.to_string().contains("Instruments"));
+        let err = ensure(&mut session, &Options::default()).await.unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ConfirmationRequired);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(script, work);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn negative_lookup_overrides_a_stale_signature() {
+    let (mut client, mut stream) = peer();
+    write_plist(
+        &mut stream,
+        &plist!({"ImagePresent":false,"ImageSignature":Value::Data(vec![4])}),
+    )
+    .await;
+    assert_eq!(client.lookup("Developer").await.unwrap(), State::No);
+}
+
+async fn legacy_status(listener: &TcpListener, mounted: bool) {
+    let mut lock = checkin(listener).await;
+    for (key, value) in [("DeviceLocked", false), ("DeveloperModeStatus", true)] {
+        assert_eq!(read_tcp(&mut lock).await["Key"].as_string(), Some(key));
+        write_tcp(&mut lock, plist!({"Value":value})).await;
+    }
+    let mut client = checkin(listener).await;
+    assert_eq!(read_tcp(&mut client).await, command("CopyDevices"));
+    write_tcp(
+        &mut client,
+        plist!({"EntryList":[{"DiskImageType":"Developer","IsMounted":mounted}]}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_ensure_mounts_without_signing_or_an_app_service() {
+    let dir = TempDir::new().unwrap();
+    let path = dir
+        .path()
+        .join("Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/16.7 (20H19)");
+    fs::create_dir_all(&path).unwrap();
+    fs::write(path.join("DeveloperDiskImage.dmg"), b"disk").unwrap();
+    fs::write(path.join("DeveloperDiskImage.dmg.signature"), b"sig").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = tunnel_session(&listener, "16.7.1");
+    let options = Options {
+        image: Some(dir.path().to_owned()),
+        ..Options::default()
+    };
+    let script = async {
+        legacy_status(&listener, false).await;
+        let mut client = checkin(&listener).await;
+        let upload = read_tcp(&mut client).await;
+        assert_eq!(upload["Command"].as_string(), Some("ReceiveBytes"));
+        assert_eq!(upload["ImageType"].as_string(), Some("Developer"));
+        write_tcp(&mut client, plist!({"Status":"ReceiveBytesAck"})).await;
+        let mut data = [0; 4];
+        client.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"disk");
+        write_tcp(&mut client, plist!({"Status":"Complete"})).await;
+        assert_eq!(
+            read_tcp(&mut client).await["Command"].as_string(),
+            Some("MountImage")
+        );
+        write_tcp(&mut client, plist!({"Status":"Complete"})).await;
+        legacy_status(&listener, true).await;
+    };
+    let work = async {
+        let report = ensure(&mut session, &options).await.unwrap();
+        assert_eq!(report.mounted, Some(Mechanism::Legacy));
+        assert!(!report.contacted_apple);
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(script, work);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn maintenance_requests_are_sent_once_on_separate_connections() {
+    use diagnostics::Nonce;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = tunnel_session(&listener, "27.2.1");
+    let script = async {
+        for command_name in ["RollPersonalizationNonce", "RollCryptexNonce"] {
+            let mut stream = checkin(&listener).await;
+            assert_eq!(read_tcp(&mut stream).await, command(command_name));
+            write_tcp(&mut stream, plist!({"Status":"Complete"})).await;
+        }
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let args = routine(&mut stream, "roll-nonce").await;
+        assert_eq!(args["nonce-domain-handle"].as_unsigned_integer(), Some(7));
+        respond(&mut stream, plist!({"error":0})).await;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let args = routine(&mut stream, "uninstall").await;
+        assert_eq!(
+            args["remote-cryptex-identifier"].as_string(),
+            Some("com.apple.MobileAsset.DDI")
+        );
+        respond(&mut stream, plist!({"error":0})).await;
+    };
+    let work = async {
+        for nonce in [Nonce::Personalization, Nonce::Cryptex, Nonce::Domain(7)] {
+            diagnostics::roll_nonce(&mut session, nonce).await.unwrap();
+        }
+        cryptex::remove(&mut session, "com.apple.MobileAsset.DDI")
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(script, work);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn personalized_unmount_uses_the_developer_mount_point_only() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = tunnel_session(&listener, "27.2.1");
+    let script = async {
+        read_only_script(&listener, true).await;
+        let mut stream = checkin(&listener).await;
+        let req = read_tcp(&mut stream).await;
+        assert_eq!(
+            req,
+            plist_dict!({"Command":"UnmountImage","MountPath":"/System/Developer"})
+        );
+        write_tcp(&mut stream, plist!({"Status":"Complete"})).await;
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(Box::pin(unmount(&mut session)), script);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cryptex_probe_reports_only_identifier_count_and_nonce_size() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut session = tunnel_session(&listener, "27.2.1");
+    let script = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert!(
+            routine(&mut stream, "read-personalization-id")
+                .await
+                .is_empty()
+        );
+        respond(
+            &mut stream,
+            plist!({"argv":{"img4_chip_ecid":12345,"img4_chip_chip":23}}),
+        )
+        .await;
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let args = routine(&mut stream, "get-nonce").await;
+        assert_eq!(args["nonce-domain-handle"].as_unsigned_integer(), Some(7));
+        respond(
+            &mut stream,
+            plist!({"argv":{"nonce":Value::Data(vec![0,0,42,1,0,0,0])}}),
+        )
+        .await;
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(
+            Box::pin(diagnostics::probe_cryptex(&mut session, 7)),
+            script
+        );
+        assert_eq!(
+            serde_json::to_value(result.unwrap()).unwrap(),
+            serde_json::json!({"identifier_count":2,"nonce_bytes":1,"manifest_cached":null})
+        );
+    })
+    .await
+    .unwrap();
 }

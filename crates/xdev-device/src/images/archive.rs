@@ -169,7 +169,7 @@ impl Archive {
 
     fn monitor(
         &self,
-        rx: std::sync::mpsc::Receiver<bool>,
+        rx: &std::sync::mpsc::Receiver<bool>,
         mut child: std::process::Child,
         early: bool,
     ) -> bool {
@@ -232,7 +232,7 @@ impl Archive {
         let stdin = child.stdin.take();
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
-            let watcher = scope.spawn(move || self.monitor(rx, child, early));
+            let watcher = scope.spawn(move || self.monitor(&rx, child, early));
             let writer = scope.spawn(move || match (stdin, input) {
                 (Some(mut pipe), Some(data)) => pipe.write_all(data).is_ok(),
                 _ => true,

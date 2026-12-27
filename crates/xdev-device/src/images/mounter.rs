@@ -49,6 +49,7 @@ impl Client {
             .await
             .map_err(lost)?;
         self.0.write_all(&data).await.map_err(lost)?;
+        self.0.flush().await.map_err(lost)?;
         self.reply().await
     }
 
@@ -113,6 +114,9 @@ impl Client {
         let reply = self.call(&request).await?;
         let present = reply.get("ImagePresent").and_then(Value::as_boolean);
         let signature = reply.get("ImageSignature");
+        if present == Some(false) {
+            return Ok(State::No);
+        }
         if present == Some(true)
             || signature
                 .and_then(Value::as_data)
@@ -122,10 +126,9 @@ impl Client {
                 .is_some_and(|a| a.iter().any(|v| v.as_data().is_some_and(|d| !d.is_empty())))
         {
             Ok(State::Yes)
-        } else if present == Some(false)
-            || signature
-                .and_then(Value::as_array)
-                .is_some_and(Vec::is_empty)
+        } else if signature
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
             || reply.get("Status").and_then(Value::as_string) == Some("Complete")
         {
             Ok(State::No)

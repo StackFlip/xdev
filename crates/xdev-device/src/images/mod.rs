@@ -130,7 +130,7 @@ impl std::fmt::Display for Status {
             if self.cryptex_installed == State::No {
                 write!(
                     f,
-                    "\nThe cryptex service reported no developer image installed."
+                    "\nThe cryptex service reported no developer image installed through cryptexd."
                 )?;
             }
             if list.contains(&"com.apple.instruments.dtservicehub") && !list.contains(&APP_SERVICE)
@@ -360,8 +360,11 @@ impl Status {
     }
 
     fn ready(&self, version: OsVersion) -> bool {
+        if version.major() < 17 {
+            return self.developer_mounted == State::Yes;
+        }
         if version < TUNNEL_VERSION_MIN {
-            return self.mounted();
+            return self.personalized_mounted == State::Yes;
         }
         self.services
             .as_ref()
@@ -474,6 +477,7 @@ pub async fn mount_local(session: &mut Session, options: &Options) -> Result<Rep
     let reconnected = session.version() >= TUNNEL_VERSION_MIN && session.provider().is_some();
     session.close_tunnel();
     let after = status(session).await?;
+    after.check()?;
     let confirmed = match kind {
         Mechanism::Legacy => after.developer_mounted,
         Mechanism::Personalized => after.personalized_mounted,
