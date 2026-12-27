@@ -1,17 +1,11 @@
 //! Developer image readiness. Protocol checks use synthetic peers only. Physical mounting,
 //! ticket acceptance and the services made available after reconnecting remain unverified.
 
-#[path = "images/cryptex.rs"]
 mod cryptex;
-#[path = "images/decode.rs"]
 mod decode;
-#[path = "images/diagnostics.rs"]
 pub mod diagnostics;
-#[path = "images/files.rs"]
 mod files;
-#[path = "images/mounter.rs"]
 mod mounter;
-#[path = "images/signing.rs"]
 mod signing;
 
 use std::path::PathBuf;
@@ -55,7 +49,7 @@ const SERVICES: [&str; 24] = [
     cryptex::SERVICE,
 ];
 const CRYPTEX_MIN: OsVersion = OsVersion::new(26, 4);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Inputs are local paths only. A signing request always requires separate consent.
 #[derive(Debug, Default)]
@@ -126,7 +120,23 @@ impl std::fmt::Display for Status {
             self.developer_mounted,
             self.personalized_mounted,
             self.cryptex_installed
-        )
+        )?;
+        if let Some(list) = &self.services {
+            if self.cryptex_installed == State::No {
+                write!(
+                    f,
+                    "\nThe cryptex service reported no developer image installed."
+                )?;
+            }
+            if list.contains(&"com.apple.instruments.dtservicehub") && !list.contains(&APP_SERVICE)
+            {
+                write!(
+                    f,
+                    "\nInstruments is advertised and may launch apps without an image. USB links need the missing CoreDevice app service. Run `xdev device-ready` to check image requirements."
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -514,9 +524,11 @@ async fn verify(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        if let Ok(after) = refresh().await
-            && after.ready(version)
-        {
+        if let Ok(after) = refresh().await {
+            after.check().map_err(|error| error.with_hint("Unlock the device, check Developer Mode and run image status before retrying. The image may already be installed."))?;
+            if !after.ready(version) {
+                continue;
+            }
             return Ok(Report {
                 mounted,
                 contacted_apple: mounted.is_some_and(|m| m != Mechanism::Legacy),
@@ -541,10 +553,9 @@ async fn verify(
         format!("{outcome} Could not confirm {missing}."),
     )
     .with_hint(
-        "Unlock the device, reconnect it over USB and try again. Check the image version in Xcode.",
+        "Unlock and reconnect over USB. Run `xdev-device image status`. If still missing, restart the device, unlock it and check status again before retrying with a newer image.",
     ))
 }
 
 #[cfg(test)]
-#[path = "images/tests.rs"]
 mod tests;

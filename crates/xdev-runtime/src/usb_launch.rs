@@ -199,6 +199,10 @@ fn url_launch_failure(err: &DvtLaunchError, bundle_id: &str) -> XdevError {
             "USB URL delivery needs iOS 17.4 or newer. Open the link manually on this device",
         );
     }
+    if matches!(err, DvtLaunchError::Rejected(_)) {
+        return message
+            .with_hint("Unlock the device and check that the installed app accepts this link");
+    }
     match explain_failure(err, bundle_id) {
         UsbLaunchOutcome::UnavailableWithGuidance(hint) => message.with_hint(hint),
         _ => message.with_hint("check that the app is installed and the bundle ID is correct"),
@@ -343,6 +347,10 @@ fn explain_device_text(text: &str, bundle_identifier: &str) -> UsbLaunchOutcome 
 
 /// Returns the first line of `text` without secrets or control characters.
 fn summarize(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("python") || lower.contains("pymobiledevice") || text.contains("://") {
+        return "check the device and try again".to_owned();
+    }
     redact_xtool_output(text)
         .lines()
         .find(|line| !line.trim().is_empty())
@@ -470,6 +478,7 @@ mod tests {
     fn missing_app_service_explains_the_linux_recovery_without_assuming_mount_state() {
         let err = url_launch_failure(&DvtLaunchError::AppServiceUnavailable, "com.example.app");
         let hint = err.hint().unwrap();
+        native_hint(hint);
         assert!(hint.contains("CoreDevice app service"));
         assert!(hint.contains("xdev device-ready"));
         assert!(!hint.contains("is not mounted"));
@@ -630,9 +639,28 @@ mod tests {
         );
     }
 
+    fn native_hint(text: &str) {
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("python"), "{text}");
+        assert!(!lower.contains("pymobiledevice"), "{text}");
+    }
+
+    #[test]
+    fn device_messages_cannot_inject_external_tool_or_url_hints() {
+        for text in ["use Python", "pymobiledevice3", "demo://secret"] {
+            let err = DvtLaunchError::Rejected(text.into());
+            let hint = guidance(explain_failure(&err, "example.app"));
+            assert!(!hint.contains("secret"));
+            let url = url_launch_failure(&err, "example.app");
+            native_hint(url.hint().unwrap());
+            assert!(!url.hint().unwrap().contains("secret"));
+        }
+    }
+
     fn guidance(outcome: UsbLaunchOutcome) -> String {
         match outcome {
             UsbLaunchOutcome::UnavailableWithGuidance(text) => {
+                native_hint(&text);
                 assert_eq!(text.lines().count(), 1, "{text}");
                 text
             }
@@ -717,6 +745,7 @@ mod tests {
         ];
         let fixture = Fixture::new("exit 0");
         for (err, expected) in cases {
+            native_hint(url_launch_failure(&err, "example.app").hint().unwrap());
             let label = format!("{err:?}");
             let err = std::cell::Cell::new(Some(err));
             let text = guidance(fixture.launch_with(&[], &|_| Err(err.take().unwrap())));

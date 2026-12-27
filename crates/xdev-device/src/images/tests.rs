@@ -401,11 +401,33 @@ async fn existing_mount_only_needs_a_fresh_directory() {
         services: Some(directory(false).await),
         identifier: None,
     };
+    status.cryptex_installed = State::No;
+    status.services = Some(vec![cryptex::SERVICE, "com.apple.instruments.dtservicehub"]);
+    assert!(status.to_string().contains("no developer image installed"));
+    assert!(status.to_string().contains("USB links"));
     assert!(status.mounted());
     assert!(!status.ready(version));
     status.locked = State::Yes;
     assert_eq!(status.check().unwrap_err().code(), ErrorCode::DeviceLocked);
-    status.locked = State::No;
+    status.services = Some(vec![APP_SERVICE]);
+    let mut locked = Some(status);
+    let error = verify(version, Some(Mechanism::Cryptex1), true, async || {
+        Ok(locked.take().unwrap())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), ErrorCode::DeviceLocked);
+    let mut status = Status {
+        version: version.to_string(),
+        developer_mode: State::Yes,
+        locked: State::No,
+        mechanism: Mechanism::Personalized,
+        developer_mounted,
+        personalized_mounted,
+        cryptex_installed: State::No,
+        services: None,
+        identifier: None,
+    };
     status.developer_mode = State::No;
     assert_eq!(
         status.check().unwrap_err().code(),
