@@ -281,6 +281,7 @@ pub(crate) async fn read_plist(socket: &mut Box<dyn idevice::ReadWrite>) -> Resu
     }
     let mut data = vec![0; usize::try_from(n).map_err(|_| invalid())?];
     socket.read_exact(&mut data).await.map_err(|_| invalid())?;
+    crate::diagnostics::wire::preflight(&data).ok_or_else(invalid)?;
     plist::from_bytes(&data).map_err(|_| invalid())
 }
 /// Lists running processes and optionally filters their executable names.
@@ -793,6 +794,21 @@ fn process_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn reject_deep_service_plists_before_deserialization() {
+        use tokio::io::AsyncWriteExt;
+        let value = (0..80).fold(Value::Boolean(true), |v, _| Value::Array(vec![v]));
+        let mut bytes = Vec::new();
+        value.to_writer_binary(&mut bytes).unwrap();
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        writer
+            .write_u32(u32::try_from(bytes.len()).unwrap())
+            .await
+            .unwrap();
+        writer.write_all(&bytes).await.unwrap();
+        let mut socket: Box<dyn idevice::ReadWrite> = Box::new(reader);
+        assert!(read_plist(&mut socket).await.is_err());
+    }
     #[test]
     fn system_attributes_filter_and_sort_by_name() {
         let fields = vec!["cpuUsage".into(), "physFootprint".into()];
