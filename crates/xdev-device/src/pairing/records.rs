@@ -1,4 +1,5 @@
 //! Keep remote identities separate from usbmuxd's lockdown records.
+use super::identity::Peer;
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read as _, Write as _};
@@ -107,9 +108,7 @@ pub(super) fn directory(options: &ConnectOptions, create: bool) -> Result<Direct
 }
 
 fn path(dir: &Path, id: &str) -> Result<PathBuf> {
-    if id.is_empty()
-        || id.len() > 80
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    if id.is_empty() || id.len() > 80 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return Err(unsafe_path());
     }
@@ -120,40 +119,48 @@ fn check(file: &Path) -> Result<()> {
     let meta = file
         .symlink_metadata()
         .map_err(|e| DeviceError::local_io(file, &e))?;
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o7777 != 0o600
-        || meta.len() > 65536
-    {
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7777 != 0o600 || meta.len() > 65536 {
         return Err(unsafe_path());
     }
     Ok(())
 }
 
-pub(super) fn load(options: &ConnectOptions, id: &str) -> Result<RpPairingFile> {
+pub(super) fn load(options: &ConnectOptions, id: &str) -> Result<(RpPairingFile, Peer)> {
     let dir = directory(options, false)?;
     let file = path(&dir, id)?;
     check(&file)?;
-    let mut bytes = Vec::new();
-    OpenOptions::new()
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let input = OpenOptions::new()
         .read(true)
         .custom_flags(NOFOLLOW)
         .open(&file)
-        .and_then(|f| f.take(65537).read_to_end(&mut bytes))
+        .map_err(|_| unsafe_path())?;
+    let meta = input.metadata().map_err(|_| unsafe_path())?;
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+        || meta.uid() != dir.metadata().map_err(|_| unsafe_path())?.uid()
+    {
+        return Err(unsafe_path());
+    }
+    input
+        .take(65537)
+        .read_to_end(&mut bytes)
         .map_err(|e| DeviceError::local_io(&file, &e))?;
     if bytes.len() > 65536 {
         return Err(unsafe_path());
     }
-    RpPairingFile::from_bytes(&bytes)
-        .map_err(|_| DeviceError::new(ErrorCode::NotPaired, "Invalid remote pairing record."))
+    decode(&bytes)
 }
 
-pub(super) fn save(dir: &Path, id: &str, record: &RpPairingFile) -> Result<()> {
+pub(super) fn save(dir: &Path, id: &str, record: &RpPairingFile, peer: &Peer) -> Result<()> {
     let file = path(dir, id)?;
+    let _lock = lock(dir)?;
     if file.symlink_metadata().is_ok() {
         check(&file)?;
     }
-    let tmp = dir.join(format!(".{id}.tmp"));
+    let tmp = dir.join(format!(".{id}.{}.tmp", super::usb::host_id()?));
+    let data = encode(record, peer)?;
     let mut handle = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -161,7 +168,7 @@ pub(super) fn save(dir: &Path, id: &str, record: &RpPairingFile) -> Result<()> {
         .open(&tmp)
         .map_err(|e| DeviceError::local_io(&tmp, &e))?;
     let result = handle
-        .write_all(&record.to_bytes())
+        .write_all(&data)
         .and_then(|()| handle.sync_all())
         .and_then(|()| fs::rename(&tmp, &file))
         .and_then(|()| File::open(dir)?.sync_all());
@@ -183,8 +190,11 @@ pub fn delete(options: &ConnectOptions) -> Result<()> {
         .ok_or_else(|| DeviceError::invalid("Specify --udid."))?;
     let dir = directory(options, false)?;
     let file = path(&dir, id)?;
+    let _lock = lock(&dir)?;
     check(&file)?;
-    fs::remove_file(&file).map_err(|e| DeviceError::local_io(&file, &e))
+    fs::remove_file(&file)
+        .and_then(|()| File::open(&*dir)?.sync_all())
+        .map_err(|e| DeviceError::local_io(&file, &e))
 }
 
 #[cfg(test)]
@@ -205,18 +215,27 @@ mod tests {
             timeout: std::time::Duration::from_secs(1),
         };
         let record = RpPairingFile::generate("test");
+        let peer = Peer {
+            id: vec![1],
+            key: record.e_public_key,
+        };
         directory(&options, true).unwrap();
-        save(&dir, "AB", &record).unwrap();
+        save(&dir, "AB", &record, &peer).unwrap();
         assert_eq!(
-            load(&options, "AB").unwrap().identifier(),
+            load(&options, "AB").unwrap().0.identifier(),
             record.identifier()
         );
         assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
         let file = path(&dir, "AB").unwrap();
+        let held = lock(&dir).unwrap();
+        assert!(delete(&options).is_err());
+        assert!(save(&dir, "AB", &record, &peer).is_err());
+        drop(held);
+        assert!(decode(&record.to_bytes()).is_err());
         assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
         delete(&options).unwrap();
         symlink("elsewhere", &file).unwrap();
-        assert!(save(&dir, "AB", &record).is_err());
+        assert!(save(&dir, "AB", &record, &peer).is_err());
         assert!(delete(&options).is_err());
         assert!(load(&options, "../bad").is_err());
         let link = fake.path().join("link");
@@ -224,4 +243,65 @@ mod tests {
         options.pairing_dir = Some(link);
         assert!(directory(&options, true).is_err());
     }
+}
+
+fn decode(bytes: &[u8]) -> Result<(RpPairingFile, Peer)> {
+    let bad = || {
+        DeviceError::new(
+            ErrorCode::NotPaired,
+            "This record lacks a valid device identity. Run pair remote again.",
+        )
+    };
+    let dict: plist::Dictionary = plist::from_bytes(bytes).map_err(|_| bad())?;
+    let data = |name: &str| {
+        dict.get(name)
+            .and_then(plist::Value::as_data)
+            .ok_or_else(bad)
+    };
+    let private =
+        ed25519_dalek::SigningKey::from_bytes(data("private_key")?.try_into().map_err(|_| bad())?);
+    let public = private.verifying_key();
+    if public.as_bytes() != data("public_key")? {
+        return Err(bad());
+    }
+    let identifier = dict
+        .get("identifier")
+        .and_then(plist::Value::as_string)
+        .filter(|s| !s.is_empty() && s.len() <= 80)
+        .ok_or_else(bad)?
+        .to_owned();
+    let id = data("peer_id")?.to_vec();
+    let key =
+        ed25519_dalek::VerifyingKey::from_bytes(data("peer_key")?.try_into().map_err(|_| bad())?)
+            .map_err(|_| bad())?;
+    let file = RpPairingFile {
+        identifier,
+        e_private_key: private,
+        e_public_key: public,
+        alt_irk: data("alt_irk").ok().map(<[u8]>::to_vec),
+    };
+    Ok((file, Peer { id, key }))
+}
+fn encode(file: &RpPairingFile, peer: &Peer) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut dict: plist::Dictionary =
+        plist::from_bytes(&file.to_bytes()).map_err(|_| unsafe_path())?;
+    dict.insert("peer_id".into(), plist::Value::Data(peer.id.clone()));
+    dict.insert(
+        "peer_key".into(),
+        plist::Value::Data(peer.key.to_bytes().to_vec()),
+    );
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    plist::to_writer_xml(&mut *bytes, &dict).map_err(|_| unsafe_path())?;
+    Ok(bytes)
+}
+
+fn lock(dir: &Path) -> Result<File> {
+    let file = File::open(dir).map_err(|_| unsafe_path())?;
+    file.try_lock().map_err(|_| {
+        DeviceError::new(
+            ErrorCode::LocalIo,
+            "Another operation is updating remote records. Try again.",
+        )
+    })?;
+    Ok(file)
 }

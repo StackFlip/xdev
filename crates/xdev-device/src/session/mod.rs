@@ -78,11 +78,20 @@ pub struct AttachedDevice {
     pub link: Link,
 }
 
+/// Select the network transport independently of the target identifier.
+#[derive(Debug, Clone, Copy)]
+pub enum Network {
+    /// Lockdown over Wi-Fi sync.
+    Sync(std::net::SocketAddr),
+    /// Open a paired developer tunnel. Discover the endpoint when omitted.
+    Wireless(Option<std::net::SocketAddr>),
+}
+
 /// Which device to connect to, and how.
 #[derive(Debug, Clone)]
 pub struct ConnectOptions {
-    /// Wi-Fi sync address, including a numeric scope for link-local IPv6.
-    pub address: Option<std::net::SocketAddr>,
+    /// Network transport, including a numeric scope for link-local IPv6.
+    pub address: Option<Network>,
     /// Existing tunnel service directory.
     pub rsd: Option<std::net::SocketAddr>,
     /// Private remote records folder.

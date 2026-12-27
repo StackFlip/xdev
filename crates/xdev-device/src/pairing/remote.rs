@@ -1,5 +1,6 @@
 //! Remote pairing uses the idevice SRP implementation. Never fall back to
 //! pairing when an existing record fails verification.
+use super::{identity::Peer, wire::Wire};
 
 use super::framing::Checked;
 use super::{
@@ -7,14 +8,13 @@ use super::{
 };
 use crate::session::same_udid;
 use idevice::remote_pairing::{
-    PairableHost, PairableHostInfo, RemotePairingClient, RemotePairingLockdownService,
-    RpPairingFile, RpPairingSocket,
+    PairableHostInfo, RemotePairingLockdownService, RpPairingFile, RpPairingSocket,
 };
 use idevice::{IdeviceService, ReadWrite};
 use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream};
 
-fn refused() -> DeviceError {
+pub(super) fn refused() -> DeviceError {
     DeviceError::new(
         ErrorCode::Rejected,
         "Remote pairing failed. Check the endpoint, unlock the device and confirm the pairing code.",
@@ -56,34 +56,13 @@ pub async fn pair_remote<F: Future<Output = Result<String>>>(
 ) -> Result<String> {
     let dir = records::directory(options, true)?;
     let stream = within(options.timeout, socket(options, address)).await?;
-    let mut client =
-        RemotePairingClient::new(Checked(RpPairingSocket::new(stream)), &options.label);
-    let mut file = RpPairingFile::generate(&host_name()?);
-    let (sender, mut errors) = tokio::sync::mpsc::channel(1);
-    let get_code = || async {
-        match pin().await {
-            Ok(code) if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) => code,
-            result => {
-                let error = result
-                    .err()
-                    .unwrap_or_else(|| DeviceError::invalid("Enter six digits."));
-                drop(sender.try_send(error));
-                std::future::pending().await
-            }
-        }
+    let mut client = Wire {
+        io: Checked(RpPairingSocket::new(stream)),
+        seq: 0,
     };
-    tokio::select! {
-        result=tokio::time::timeout(options.timeout,Box::pin(client.connect(&mut file,get_code)))=>{
-            result.map_err(|_|DeviceError::new(ErrorCode::Timeout,"Timed out waiting for the device."))?.map_err(|_|refused())?;
-        }
-        error=errors.recv()=>return Err(error.unwrap_or_else(refused)),
-    }
-    let id = client
-        .paired_peer_device()
-        .map_err(|_| refused())?
-        .remotepairing_udid
-        .clone();
-    store(options, &dir, id, &file)
+    let mut file = RpPairingFile::generate(&host_name()?);
+    let (id, peer) = within(options.timeout, client.initiate(&mut file, pin)).await?;
+    store(options, &dir, id, &peer, &file)
 }
 
 fn host_name() -> Result<String> {
@@ -94,6 +73,7 @@ fn store(
     options: &ConnectOptions,
     dir: &std::path::Path,
     id: String,
+    peer: &Peer,
     file: &RpPairingFile,
 ) -> Result<String> {
     if options
@@ -106,7 +86,7 @@ fn store(
             "The paired device identifier differs from --udid.",
         ));
     }
-    records::save(dir, &id, file)?;
+    records::save(dir, &id, file, peer)?;
     Ok(id)
 }
 
@@ -157,19 +137,14 @@ pub async fn verify_remote(options: &ConnectOptions, address: SocketAddr) -> Res
         .udid
         .as_deref()
         .ok_or_else(|| DeviceError::invalid("Specify --udid."))?;
-    let mut file = records::load(options, id)?;
+    let (file, peer) = records::load(options, id)?;
     let stream = within(options.timeout, socket(options, Some(address))).await?;
-    let mut client =
-        RemotePairingClient::new(Checked(RpPairingSocket::new(stream)), &options.label);
-    within(options.timeout, async {
-        let handshake = client.attempt_pair_verify().await.map_err(|_| refused())?;
-        client
-            .validate_pairing(&mut file)
-            .await
-            .map_err(|_| refused())?;
-        Ok::<_, DeviceError>(metadata(&handshake))
-    })
-    .await
+    let mut client = Wire {
+        io: Checked(RpPairingSocket::new(stream)),
+        seq: 0,
+    };
+    let (hello, _) = within(options.timeout, client.verify(&file, &peer)).await?;
+    Ok(metadata(&hello))
 }
 
 /// Advertises a single-use pairing listener. The returned advertisement
@@ -197,17 +172,17 @@ pub async fn respond<G, F: Future<Output = ()>>(
         info.mdns_txt_records(file.identifier()),
     )?;
     let (stream, _) = listener.accept().await.map_err(|_| refused())?;
-    let mut host = PairableHost::new(Checked(RpPairingSocket::new_device(stream)), info);
-    let peer = Box::pin(host.accept(&mut file, display))
-        .await
-        .map_err(|_| refused())?;
-    store(options, &dir, peer.remotepairing_udid, &file)
+    let mut host = Wire {
+        io: Checked(RpPairingSocket::new_device(stream)),
+        seq: 0,
+    };
+    let (id, peer) = Box::pin(host.accept(&mut file, display)).await?;
+    store(options, &dir, id, &peer, &file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use idevice::remote_pairing::RpPairingSocketProvider as _;
     use tokio::sync::oneshot;
 
     #[test]
@@ -227,63 +202,41 @@ mod tests {
         srp_case(true).await;
         srp_case(false).await;
     }
-    async fn device(
-        server: tokio::io::DuplexStream,
-        tx: oneshot::Sender<String>,
-    ) -> std::result::Result<idevice::remote_pairing::PeerDevice, idevice::IdeviceError>
-    {
-        let mut info = PairableHostInfo::generate("phone", "iPhone");
-        info.udid = "A".into();
-        let mut host = PairableHost::new(Checked(RpPairingSocket::new_device(server)), info);
-        let mut file = RpPairingFile::generate("device");
-        host.accept(&mut file, |code| async move {
-            tx.send(code).unwrap();
-        })
-        .await
-    }
-    async fn computer(
-        client: tokio::io::DuplexStream,
-        rx: oneshot::Receiver<String>,
-        valid: bool,
-    ) -> (std::result::Result<(), idevice::IdeviceError>, usize) {
-        let mut socket = Checked(RpPairingSocket::new(client));
-        socket.send_plain(serde_json::json!({"request":{"_0":{"handshake":{"_0":{"hostOptions":{"attemptPairVerify":false},"wireProtocolVersion":19}}}}}),0).await.unwrap();
-        socket.recv_plain().await.unwrap();
-        let mut initiator = RemotePairingClient::new(socket, "computer");
-        let mut file = RpPairingFile::generate("client");
-        let shared = std::cell::RefCell::new(Some(rx));
-        let result = initiator
-            .pair(&mut file, || {
-                let rx = shared.borrow_mut().take().unwrap();
-                code(rx, valid)
-            })
-            .await;
-        (result, initiator.encryption_key().len())
-    }
-    async fn code(rx: oneshot::Receiver<String>, valid: bool) -> String {
-        let pin = rx.await.unwrap();
-        if valid {
-            pin
-        } else if pin == "000000" {
-            "111111".into()
-        } else {
-            "000000".into()
-        }
-    }
     async fn srp_case(valid: bool) {
-        let (client, server) = tokio::io::duplex(32768);
+        let (a, b) = tokio::io::duplex(32768);
         let (tx, rx) = oneshot::channel();
-        let (peer, (outcome, key_len)) =
-            tokio::join!(device(server, tx), computer(client, rx, valid));
-        // The stock initiator's M5 identifies a computer. The stock responder
-        // requires a phone's remotepairing_udid, so it ends after authenticating M5.
+        let mut file = RpPairingFile::generate("client");
+        let mut other = RpPairingFile::generate("phone");
+        let id = other.identifier.clone();
+        let peer = async move {
+            let mut server = Wire {
+                io: Checked(RpPairingSocket::new_device(b)),
+                seq: 0,
+            };
+            server
+                .accept(&mut other, |pin| async move { tx.send(pin).unwrap() })
+                .await
+        };
+        let mut client = Wire {
+            io: Checked(RpPairingSocket::new(a)),
+            seq: 0,
+        };
+        let (outcome, accepted) = tokio::join!(
+            client.initiate(&mut file, || async move {
+                let mut code = rx.await.unwrap();
+                if !valid {
+                    code.replace_range(..1, if code.starts_with('0') { "1" } else { "0" });
+                }
+                Ok(code)
+            }),
+            peer
+        );
         if valid {
-            assert!(peer.unwrap_err().to_string().contains("remotepairing_udid"));
-            assert_eq!(key_len, 64);
+            assert_eq!(outcome.unwrap().0, id);
+            assert_eq!(accepted.unwrap().0, file.identifier);
         } else {
-            assert!(peer.is_err());
-            assert_ne!(key_len, 64);
+            assert!(outcome.is_err());
+            assert!(accepted.is_err());
         }
-        assert!(outcome.is_err());
     }
 }

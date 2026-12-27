@@ -8,7 +8,7 @@ pub use usb::{Supervisor, pair_usb};
 
 use crate::error::{DeviceError, ErrorCode, Result};
 use crate::session::{
-    ConnectOptions, Session, read_devices, same_udid, select, usbmuxd_address, within,
+    ConnectOptions, Network, Session, read_devices, same_udid, select, usbmuxd_address, within,
 };
 use idevice::{
     IdeviceError, IdeviceService, lockdown::LockdownClient, provider::TcpProvider,
@@ -127,13 +127,18 @@ pub(crate) async fn open_network(options: &ConnectOptions) -> Result<Session> {
         .udid
         .as_deref()
         .ok_or_else(|| DeviceError::invalid("Specify --udid for network connections."))?;
+    if options.rsd.is_some() && options.address.is_some() {
+        return Err(DeviceError::invalid("Choose one network transport."));
+    }
     let session = if let Some(addr) = options.rsd {
         let tunnel = crate::session::direct_directory(addr).await?;
         Session::from_tunnel(tunnel, options.timeout)?
+    } else if let Some(Network::Wireless(endpoint)) = options.address {
+        wireless::open(options, id, endpoint).await?
     } else {
-        let addr = options
-            .address
-            .ok_or_else(|| DeviceError::invalid("Missing Wi-Fi address."))?;
+        let Some(Network::Sync(addr)) = options.address else {
+            return Err(DeviceError::invalid("Missing Wi-Fi address."));
+        };
         if addr.port() != 62078 {
             return Err(DeviceError::invalid("Wi-Fi sync uses port 62078."));
         }
@@ -201,4 +206,11 @@ mod records;
 
 mod remote;
 
+mod identity;
+#[cfg(test)]
+mod peer;
+mod setup;
 mod usb;
+mod verify;
+mod wire;
+mod wireless;

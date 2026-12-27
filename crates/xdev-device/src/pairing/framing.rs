@@ -35,8 +35,14 @@ impl<R: ReadWrite> RpPairingSocketProvider for Checked<R> {
             }
             let mut bytes = vec![0u8; usize::from(len)];
             self.0.inner.read_exact(&mut bytes).await?;
-            let frame: serde_json::Value =
-                serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            let frame: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+            if frame
+                .pointer("/message/streamEncrypted/_0")
+                .is_some_and(serde_json::Value::is_string)
+                && frame.pointer("/message/plain").is_none()
+            {
+                return plist::to_value(&frame).map_err(|_| invalid());
+            }
             let value = frame
                 .pointer("/message/plain/_0")
                 .filter(|v| v.is_object())

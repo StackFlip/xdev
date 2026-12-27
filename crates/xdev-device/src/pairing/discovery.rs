@@ -244,8 +244,7 @@ mod tests {
     fn scoped_answer_and_compression() {
         let mut packet = vec![0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0];
         packet.extend_from_slice(b"\x01x\x08_remoted\x04_tcp\x05local\0");
-        packet
-            .extend_from_slice(&[0, 33, 0, 1, 0, 0, 0, 60, 0, 9, 0, 0, 0, 0, 1, 2, 1, b'h', 0]);
+        packet.extend_from_slice(&[0, 33, 0, 1, 0, 0, 0, 60, 0, 9, 0, 0, 0, 0, 1, 2, 1, b'h', 0]);
         packet.extend_from_slice(b"\x01h\0");
         packet.extend_from_slice(&[0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
         packet.extend_from_slice(&"fe80::1".parse::<Ipv6Addr>().unwrap().octets());
