@@ -1,11 +1,13 @@
 //! Developer image readiness. Protocol checks use synthetic peers only. Physical mounting,
 //! ticket acceptance and the services made available after reconnecting remain unverified.
 
+mod archive;
 mod cryptex;
 mod decode;
 pub mod diagnostics;
 mod files;
 mod mounter;
+mod pbzx;
 mod signing;
 
 use std::path::PathBuf;
@@ -52,8 +54,10 @@ const CRYPTEX_MIN: OsVersion = OsVersion::new(26, 4);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(1800);
 
 /// Inputs are local paths only. A signing request always requires separate consent.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Absolute path discovered by the caller for reading Xcode containers.
+    pub seven_zip: Option<PathBuf>,
     pub image: Option<PathBuf>,
     pub cache: Option<PathBuf>,
     pub personalize: bool,
@@ -409,7 +413,14 @@ async fn mount(
     } else {
         mechanism
     };
-    let bundle = Bundle::find(options, session.version())?;
+    if mechanism != Mechanism::Legacy {
+        check_consent(options.personalize)?;
+    }
+    let inputs = options.clone();
+    let version = session.version();
+    let bundle = tokio::task::spawn_blocking(move || Bundle::find(&inputs, version))
+        .await
+        .map_err(|_| files::invalid())??;
     if mechanism == Mechanism::Legacy {
         let (image, signature) = bundle.legacy()?;
         Client::mounter(session)
@@ -419,7 +430,6 @@ async fn mount(
         return Ok(mechanism);
     }
     let manifest = bundle.manifest()?;
-    check_consent(options.personalize)?;
     if mechanism == Mechanism::Cryptex1
         && let Ok(identity) = idevice::tss::select_cryptex_build_identity(&manifest)
     {

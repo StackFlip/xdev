@@ -61,6 +61,9 @@ pub fn device_ready(
         timeout: LAUNCH_TIMEOUT,
     };
     let image = images::Options {
+        seven_zip: ["7zz", "7z"]
+            .into_iter()
+            .find_map(|name| crate::toolchain::find_executable_in_env(env, name)),
         image: options.image.clone(),
         cryptex: false,
         cache: None,

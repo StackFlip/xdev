@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use plist::{Dictionary, Value};
 use sha2::{Digest, Sha256, Sha384};
 
+use super::archive::{self, Archive};
 use super::{DeviceError, ErrorCode, Options, OsVersion, Result};
 
 const METADATA_MAX: u64 = 16 * 1024 * 1024;
@@ -74,6 +75,7 @@ pub(super) fn invalid() -> DeviceError {
 pub(super) struct Bundle {
     root: PathBuf,
     name: PathBuf,
+    archive: Option<Archive>,
 }
 
 impl Bundle {
@@ -93,11 +95,20 @@ impl Bundle {
             if let Some(bundle) = locate(path, name, version)? {
                 return Ok(bundle);
             }
+            if !legacy && let Some(container) = archive::locate(path)? {
+                let archive = Archive::open(&container, options.seven_zip.as_deref())?;
+                let name = archive.get(Path::new(MANIFEST), METADATA_MAX)?;
+                return Ok(Self {
+                    root: archive.dir.clone(),
+                    name,
+                    archive: Some(archive),
+                });
+            }
         }
         let hint = if legacy {
             "Pass --image pointing to your Xcode DeviceSupport folder for this iOS version."
         } else {
-            "Pass --image pointing to your Xcode iOS_DDI/Restore folder containing BuildManifest.plist."
+            "Pass --image with Xcode.app, Xcode.xip, iOS_DDI.dmg or a Restore folder containing BuildManifest.plist."
         };
         Err(DeviceError::new(
             ErrorCode::DeveloperImageMissing,
@@ -150,7 +161,11 @@ impl Bundle {
         } else {
             METADATA_MAX
         };
-        let mut payload = Payload::open(&self.root, Path::new(name), limit)?;
+        let local = match &self.archive {
+            Some(archive) => archive.get(Path::new(name), limit)?,
+            None => PathBuf::from(name),
+        };
+        let mut payload = Payload::open(&self.root, &local, limit)?;
         for size in [info.get("Size"), entry.get("Size")].into_iter().flatten() {
             if size.as_unsigned_integer() != Some(payload.size) {
                 return Err(invalid());
@@ -177,6 +192,7 @@ fn locate(path: &Path, name: &str, version: OsVersion) -> Result<Option<Bundle>>
             return Ok(Some(Bundle {
                 root,
                 name: name.into(),
+                archive: None,
             }));
         }
         return Ok(None);
@@ -219,6 +235,7 @@ fn locate(path: &Path, name: &str, version: OsVersion) -> Result<Option<Bundle>>
             return Ok(Some(Bundle {
                 root,
                 name: name.into(),
+                archive: None,
             }));
         }
     }
