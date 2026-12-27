@@ -23,7 +23,23 @@ fn invalid() -> DeviceError {
         "The device did not establish a TCP developer tunnel. Check Developer Mode and the pairing record.",
     )
 }
-pub(crate) async fn wireless(stream: tokio::net::TcpStream, key: &[u8; 32]) -> Result<Tunnel> {
+pub(crate) async fn wireless(
+    address: std::net::SocketAddr,
+    key: zeroize::Zeroizing<[u8; 32]>,
+) -> Result<Tunnel> {
+    crate::session::driver::drive(move |lease| async move {
+        let stream = tokio::net::TcpStream::connect(address)
+            .await
+            .map_err(|_| invalid())?;
+        open(stream, &key, lease).await
+    })
+    .await
+}
+async fn open(
+    stream: tokio::net::TcpStream,
+    key: &[u8; 32],
+    lease: tokio::sync::oneshot::Sender<()>,
+) -> Result<Tunnel> {
     let mut socket = tls::connect(stream, key).await.map_err(|_| invalid())?;
     let request = br#"{"type":"clientHandshakeRequest","mtu":16000}"#;
     let mut frame = b"CDTunnel".to_vec();
@@ -52,7 +68,10 @@ pub(crate) async fn wireless(stream: tokio::net::TcpStream, key: &[u8; 32]) -> R
     }
     // The default 1220-byte MSS fits even the minimum negotiated IPv6 MTU.
     let handle = Adapter::new(
-        Box::new(socket),
+        Box::new(crate::session::driver::Transport {
+            stream: socket,
+            _lease: lease,
+        }),
         client.address.into(),
         response.server_address.into(),
     )

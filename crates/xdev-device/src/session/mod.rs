@@ -4,6 +4,7 @@
 //! iOS version. Services of iOS 17 and newer are listed by the remote service directory of the
 //! developer tunnel, whose TCP stack runs inside this process and needs no elevated rights.
 
+pub(crate) mod driver;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -460,19 +461,35 @@ impl Session {
         let provider = self.provider.clone().ok_or_else(|| {
             DeviceError::new(ErrorCode::ConnectionLost, "the developer tunnel is closed")
         })?;
-        within(self.timeout, async {
-            let proxy = CoreDeviceProxy::connect(&*provider).await?;
-            let port = proxy.tunnel_info().server_rsd_port;
-            if proxy.tunnel_info().mtu < 1280 || port == 0 {
-                return Err(IdeviceError::UnexpectedResponse(
-                    "invalid tunnel parameters".into(),
-                ));
-            }
-            let connections = proxy
-                .create_software_tunnel()
-                .map(Adapter::to_async_handle)?;
-            Box::pin(open_directory(connections, port)).await
-        })
+        within(
+            self.timeout,
+            driver::drive(move |lease| async move {
+                let proxy = CoreDeviceProxy::connect(&*provider).await?;
+                let port = proxy.tunnel_info().server_rsd_port;
+                if proxy.tunnel_info().mtu < 1280 || port == 0 {
+                    return Err(DeviceError::protocol("invalid tunnel parameters"));
+                }
+                let link = proxy.into_tunnel();
+                let client = link
+                    .info
+                    .client_address
+                    .parse()
+                    .map_err(|_| DeviceError::protocol("Invalid client address."))?;
+                let server = link
+                    .info
+                    .server_address
+                    .parse()
+                    .map_err(|_| DeviceError::protocol("Invalid device address."))?;
+                let stream = driver::Transport {
+                    stream: link.into_inner(),
+                    _lease: lease,
+                };
+                let connections = Adapter::new(Box::new(stream), client, server).to_async_handle();
+                Box::pin(open_directory(connections, port))
+                    .await
+                    .map_err(Into::into)
+            }),
+        )
         .await
     }
 }

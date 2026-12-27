@@ -58,8 +58,7 @@ async fn establish<R: idevice::remote_pairing::RpPairingSocketProvider>(
 ) -> Result<Session> {
     let (_, key) = client.verify(file, peer).await?;
     address.set_port(client.listener(&key).await?);
-    let stream = TcpStream::connect(address).await.map_err(|_| refused())?;
-    let tunnel = Box::pin(crate::tunnels::wireless(stream, &key)).await?;
+    let tunnel = Box::pin(crate::tunnels::wireless(address, key)).await?;
     let session = Session::from_tunnel(tunnel, timeout)?;
     session.require_version(OsVersion::new(17, 0), "Remote developer tunnels")?;
     if !crate::session::same_udid(id, session.udid()) {
