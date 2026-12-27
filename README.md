@@ -121,6 +121,21 @@ most recently modified app across both roots. Use `--keep 0` to remove all index
 apps. Unindexed files and shared downloads stay in place. Pruning refuses locked
 builds, symlinks, and records outside the expected fingerprint directories.
 
+## Inspect Safari and web views
+
+Unlock your iPhone or iPad, trust the computer and enable **Settings > Apps > Safari >
+Advanced > Web Inspector**. Keep a tab or an inspectable app in the foreground.
+
+```sh
+xdev web list
+xdev web inspect
+```
+
+Paste the printed address into Chrome. With several pages, run `xdev web inspect PAGE`
+using the ID from the list. Add `--device UDID` to select a device. On iOS 16.4 and later
+set `webView.isInspectable = true` in your app. See the [Web Inspector guide](docs/device/web-inspector.md)
+for the CDP subset and local access limits. Use `xdev debug inspector` for the simulator.
+
 ## Supported Frameworks
 
 `xdev` keeps Linux verification status transparent across ecosystems while offering native passthrough on macOS:

@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{CommandFactory as _, FromArgMatches as _, Parser};
 use xdev_device::error::{DeviceError, ErrorCode};
 use xdev_device::session::ConnectOptions;
 
@@ -96,6 +96,74 @@ pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Err(usage) => return report_usage(&usage, out, err),
     };
     let format = if cli.json { Format::Json } else { Format::Text };
+    let socket = usbmuxd_socket(inputs.usbmuxd_socket_address.as_deref());
+    match execute(cli, socket, out, err) {
+        Ok(()) => EXIT_OK,
+        Err(failure) => report_failure(&failure, format, out, err),
+    }
+}
+
+/// Runs the device command line inside xdev, keeping the host's error and exit conventions.
+/// Pass the entire argument list after the executable name, including web or device.
+///
+/// # Errors
+/// Returns argument, device, or output errors for the host to render.
+pub fn run_embedded(
+    args: &[String],
+    socket: PathBuf,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DeviceError> {
+    let (name, tail) = match args.split_first() {
+        Some((group, rest)) if group == "device" => ("xdev device", rest),
+        Some((group, _)) if group == "web" => ("xdev", args),
+        _ => return Err(DeviceError::invalid("Expected web or device.")),
+    };
+    let json = tail
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--json");
+    let parsed = embedded_command(name)
+        .try_get_matches_from(std::iter::once(name).chain(tail.iter().map(String::as_str)))
+        .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
+    match parsed {
+        Ok(cli) => execute(cli, socket, out, err),
+        Err(usage) if !usage.use_stderr() => {
+            let stream: &mut dyn Write = if json { &mut *err } else { &mut *out };
+            write!(stream, "{usage}")
+                .map_err(|_| DeviceError::new(ErrorCode::LocalIo, "Could not print help."))
+        }
+        Err(usage) => {
+            let hint = if name == "xdev" {
+                "Run `xdev web --help`."
+            } else {
+                "Run `xdev device --help`."
+            };
+            // Parser diagnostics may include a private URL or expression.
+            Err(
+                DeviceError::invalid(format!("Invalid device arguments ({})", usage.kind()))
+                    .with_hint(hint),
+            )
+        }
+    }
+}
+
+fn embedded_command(name: &'static str) -> clap::Command {
+    Cli::command()
+        .bin_name(name)
+        .mut_arg("udid", |arg| arg.visible_alias("device"))
+        .mut_subcommand("web", |web| {
+            web.after_help("For Metro and simulator debugging, see xdev debug.")
+        })
+}
+
+fn execute(
+    cli: Cli,
+    usbmuxd_socket: PathBuf,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<(), DeviceError> {
+    let format = if cli.json { Format::Json } else { Format::Text };
     let options = ConnectOptions {
         address: cli
             .address
@@ -107,19 +175,13 @@ pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             }),
         rsd: cli.rsd,
         pairing_dir: cli.pairing_dir,
-        usbmuxd_socket: usbmuxd_socket(inputs.usbmuxd_socket_address.as_deref()),
+        usbmuxd_socket,
         udid: cli.udid,
         label: "xdev-device".to_owned(),
         timeout: Duration::from_secs(cli.timeout),
     };
     let ctx = Context::new(options, format, cli.yes, out, err);
-    match block_on(cli.group.run(&ctx)) {
-        Ok(()) => EXIT_OK,
-        Err(failure) => {
-            drop(ctx);
-            report_failure(&actionable(failure), format, out, err)
-        }
-    }
+    block_on(cli.group.run(&ctx)).map_err(actionable)
 }
 
 fn actionable(failure: DeviceError) -> DeviceError {
@@ -214,7 +276,6 @@ fn report_failure(
 
 #[cfg(test)]
 mod tests {
-    use clap::CommandFactory as _;
 
     use super::*;
 
@@ -275,5 +336,28 @@ mod tests {
         let (code, out, _) = invoke(&["--help"], "unused");
         assert_eq!(code, EXIT_OK);
         assert!(out.contains("Inspect Safari"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_help_uses_the_invoked_name() {
+        for (args, usage) in [
+            ("web --help", "xdev web"),
+            ("device web --help", "xdev device web"),
+        ] {
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            let mut out = vec![];
+            run_embedded(&args, PathBuf::new(), &mut out, &mut vec![]).unwrap();
+            let help = String::from_utf8(out).unwrap();
+            assert!(
+                help.contains(usage) && help.contains("xdev debug"),
+                "{help}"
+            );
+            assert!(!help.contains("xdev-device"));
+        }
     }
 }

@@ -95,7 +95,7 @@ fn emit_debug_error(
                 || message.starts_with("failed reading ") =>
         {
             Some(
-                r#"export XDEV_TAILNET_PAIRING_DIR="$HOME/.xdev-pairing" && xdev-device pair remote --pairing-dir "$XDEV_TAILNET_PAIRING_DIR" # connect by USB first"#,
+                r#"export XDEV_TAILNET_PAIRING_DIR="$HOME/.xdev-pairing" && xdev device pair remote --pairing-dir "$XDEV_TAILNET_PAIRING_DIR" # connect by USB first"#,
             )
         }
         DebugCommand::NoXcode(_) if err.code() == ErrorCode::ProjectNotFound => Some(

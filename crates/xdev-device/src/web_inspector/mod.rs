@@ -26,8 +26,18 @@ const APP: &str = "WIRApplicationIdentifierKey";
 const PAGE: &str = "WIRPageIdentifierKey";
 const SESSION: &str = "WIRSessionIdentifierKey";
 const HELP: &str = "Unlock the device and enable Web Inspector in Settings > Apps > Safari > Advanced (older versions: Settings > Safari > Advanced). No developer image is needed.";
-pub const NO_PAGE: &str = "Open a Safari tab and run web list. For WKWebView on iOS 16.4 or later, set isInspectable to true in the app.";
+pub const NO_PAGE: &str = "Enable Web Inspector in Settings > Apps > Safari > Advanced (older versions: Settings > Safari > Advanced). Open a tab, keep Safari in the foreground and run web list --watch. For WKWebView on iOS 16.4 or later, set isInspectable to true in the app.";
 const MAX_COUNT: usize = 1024;
+fn service_error(error: DeviceError) -> DeviceError {
+    match error.code() {
+        ErrorCode::NotPaired => {
+            error.with_hint("Unlock the device, run `xdev-device pair usb` and tap Trust.")
+        }
+        ErrorCode::DeviceLocked | ErrorCode::ConnectionLost => error,
+        _ => error.with_hint(HELP),
+    }
+}
+
 fn bad() -> DeviceError {
     DeviceError::protocol("Invalid or oversized Web Inspector message.")
 }
@@ -160,7 +170,7 @@ impl Inspector {
         let device = session
             .raw_service("com.apple.webinspector")
             .await
-            .map_err(|e| e.with_hint(HELP))?;
+            .map_err(service_error)?;
         Self::open(device, session.version(), session.timeout()).await
     }
     /// Starts discovery on an already opened service.
@@ -190,6 +200,9 @@ impl Inspector {
             dropped: 0,
         };
         this.send("_rpc_reportIdentifier:", this.args(None)).await?;
+        // go-ios and ios-webkit-debug-proxy explicitly request the initial application list.
+        this.send("_rpc_getConnectedApplications:", this.args(None))
+            .await?;
         within(timeout, this.discover())
             .await
             .map_err(|e| e.with_hint(HELP))?;

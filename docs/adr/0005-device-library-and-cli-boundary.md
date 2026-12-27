@@ -31,7 +31,13 @@ Option 3:
 - `crates/xdev-device-cli` is its command line, covering everything the library can do. The entry
   point is a function that takes arguments and output streams, so another program can offer the
   same commands without starting a process.
-- `xdev` uses the library for developer workflows only.
+- While only `xdev` ships, it embeds the CLI under `xdev device`. The shortcut `xdev web`
+  selects the same WebKit group. Both run locally on Linux and macOS without project
+  detection or upstream passthrough. The host resolves the socket and renders errors.
+  Device commands keep the library's device-specific error codes.
+- These names and packaging are provisional. To split distribution again, remove the
+  dispatch in the binary, its path dependency and the help entries, then point the pairing
+  hints back to the standalone program. The standalone parser and handlers remain usable.
 - WebKit inspection stays apart from the Hermes and Metro debugger in `xdev debug`. They speak
   different protocols to different programs.
 - `xsim` keeps its own web inspector. The two share no code, only the names of similar commands.
@@ -42,7 +48,7 @@ The crate and binary names are placeholders. `publish = false` stays set.
 
 - Moving both crates to their own repository means moving two folders and changing one path
   dependency.
-- Merging them into `xdev` means adding one subcommand that calls the entry point.
+- Every device command linked through the shared parser adds to the shipped binary size.
 - Release packaging is unchanged: only `xdev` ships until the owner decides otherwise.
 - `clap` is a dependency of the device command line only. `xdev` keeps its own parser, which
   mirrors the flags of `@expo/cli`.

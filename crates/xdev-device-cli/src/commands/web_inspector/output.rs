@@ -1,4 +1,4 @@
-//! Render requested page content verbatim in JSON and neutralize terminal controls in text.
+//! Keep private URLs out of JSON and neutralize terminal controls in text.
 use super::{Context, DeviceError, Inspector, Result, Value, json};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -69,6 +69,45 @@ async fn exception(client: &mut Inspector, result: &Value) -> DeviceError {
     }
     DeviceError::new(ErrorCode::Rejected, message)
 }
+// Console events include arbitrary nested arguments and stack frames. Avoid changing the
+// underlying inspector messages since WebKit and the attached debugger need the original URLs.
+pub(super) fn public_text(text: &str) -> String {
+    if !text.contains("://") && !text.contains("data:") {
+        return text.to_owned();
+    }
+    let mut result = String::with_capacity(text.len());
+    let delimiter =
+        |c: char| c.is_whitespace() || matches!(c, '"' | '’' | '<' | '>') || c == char::from(39);
+    for token in text.split_inclusive(delimiter) {
+        let word = token.trim_end_matches(delimiter);
+        if word.contains("data:") || word.matches("://").count() > 1 {
+            result.push_str("[URL omitted]");
+        } else if word.contains("://") {
+            result.push_str(&display_url(word));
+        } else {
+            result.push_str(word);
+        }
+        if let Some(separator) = token.get(word.len()..) {
+            result.push_str(separator);
+        }
+    }
+    result
+}
+
+fn public_value(value: &mut Value) {
+    match value {
+        Value::String(text) => *text = public_text(text),
+        Value::Array(items) => items.iter_mut().for_each(public_value),
+        Value::Object(map) => {
+            for (key, mut item) in std::mem::take(map) {
+                public_value(&mut item);
+                map.insert(public_text(&key), item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn render(v: &Value) -> String {
     v.as_str().map_or_else(|| v.to_string(), str::to_owned)
 }
@@ -102,6 +141,9 @@ pub(super) async fn eval(
         && let Some(map) = output.as_object_mut()
     {
         map.remove("value");
+    }
+    if ctx.format() == super::Format::Json {
+        public_value(&mut output);
     }
     ctx.emit(&output, || {
         if kind == "undefined" {
@@ -284,7 +326,13 @@ pub(super) fn report(ctx: &Context<'_>, network: &mut Network, event: &Value) ->
         _ => None,
     };
     if let Some(line) = line {
-        ctx.emit(event, || terminal(&line))?;
+        if ctx.format() == super::Format::Json {
+            let mut public = event.clone();
+            public_value(&mut public);
+            ctx.emit(&public, String::new)?;
+        } else {
+            ctx.emit(event, || terminal(&line))?;
+        }
     }
     Ok(())
 }

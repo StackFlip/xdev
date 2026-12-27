@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod cmd_debug;
+mod cmd_device;
 mod cmd_ecosystem;
 mod cmd_release;
 
@@ -251,6 +252,20 @@ fn main() -> ExitCode {
 
     if let Some(code) = try_dispatch_internal_shim(&inputs, &mut stdout, &mut stderr) {
         return code;
+    }
+
+    if inputs.args.len() <= xdev_core::cli::ARGS_COUNT_MAX
+        && matches!(
+            inputs.args.first().map(String::as_str),
+            Some("web" | "device")
+        )
+    {
+        return ExitCode::from(cmd_device::run(
+            &inputs,
+            output_format,
+            &mut stdout,
+            &mut stderr,
+        ));
     }
 
     let code = match parse_command(&inputs.args, &inputs.cwd) {

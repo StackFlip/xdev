@@ -791,7 +791,7 @@ fn resolve_pairing_record_path(
                 pairing_dir.display()
             ),
         )
-        .with_hint("connect by USB and run `xdev-device pair remote --pairing-dir ~/.xdev-pairing` then pass --pairing-record <file>")),
+        .with_hint("connect by USB and run `xdev device pair remote --pairing-dir ~/.xdev-pairing` then pass --pairing-record <file>")),
         _ => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!(

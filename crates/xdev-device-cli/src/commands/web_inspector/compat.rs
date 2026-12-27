@@ -45,9 +45,13 @@ impl State {
             | "Emulation.clearDeviceMetricsOverride"
             | "Emulation.clearGeolocationOverride"
             | "Emulation.clearIdleOverride" => Some(json!({})),
+            "Overlay.setShowFPSCounter" if params.get("show") == Some(&Value::Bool(false)) => {
+                Some(json!({}))
+            }
+            "Overlay.setShowPaintRects" if params.get("result") == Some(&Value::Bool(false)) => {
+                Some(json!({}))
+            }
             "Emulation.setTouchEmulationEnabled"
-            | "Overlay.setShowFPSCounter"
-            | "Overlay.setShowPaintRects"
                 if params.get("enabled") == Some(&Value::Bool(false)) =>
             {
                 Some(json!({}))

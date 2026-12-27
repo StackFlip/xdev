@@ -252,7 +252,7 @@ fn parse_subcommand(
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, device-ready, open-url, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
+            "expected one of: detect, doctor, devices, device, web, device-ready, open-url, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
         )),
     }
 }
@@ -1137,6 +1137,8 @@ USAGE:\n\
   xdev fastlane <lane> [dir] [--json]\n\
   xdev carthage <bootstrap|update|plan> [dir] [--json]\n\
   xdev pods <install|plan> [dir] [--json]\n\
+  xdev device <command> [options]   Work with a connected iPhone or iPad\n\
+  xdev web <command> [options]      Inspect Safari and WKWebView on a physical device\n\
   xdev debug <lldb|tailnet|symbolicate|inspector|profile|network|no-xcode> [options]\n\
   xdev build [dir] [--release] [--app-bundle <path>] [--output <ipa>] [--export-method app-store|ad-hoc|development] [--profile <path>] [--upload] [--no-verify] [--dry-run] [--json]\n\
   xdev cache prune [--dry-run] [--keep <N>] [--json]\n\
@@ -1151,7 +1153,7 @@ DEBUG SUBCOMMANDS (Stage 5.2):\n\
   xdev debug lldb         Managed LLDB with isolated libpython (usb|tailnet|simulator) + simctl debugserver (probe|lldb-config|serve)\n\
   xdev debug tailnet      iOS >= 27 wireless RemotePairing deploy with 0600 pairing check\n\
   xdev debug symbolicate  Local .ips/.crash symbolication via Mach-O UUID + llvm-symbolizer\n\
-  xdev debug inspector    WebKit Remote Web Inspector via simctl web_inspector (targets|eval|dom|navigate|console)\n\
+  xdev debug inspector    Inspect simulator WebKit via simctl web_inspector. For an iPhone or iPad, use xdev web.\n\
   xdev debug profile      Guest perf_event_open hook or folded stacks -> SVG flamegraph\n\
   xdev debug network      Zero-proxy loopback network capture & fault/mock rule validation\n\
   xdev debug no-xcode     Experimental sdk-free TBD v4 link-stub workspace inside .xdev/build\n\

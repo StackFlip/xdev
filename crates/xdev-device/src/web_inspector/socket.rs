@@ -4,6 +4,21 @@ use super::{
 };
 use serde_json::json;
 
+impl Page {
+    /// Checks whether another inspector already owns this page.
+    /// # Errors
+    /// Returns a rejection if the listing reports a competing connection.
+    pub fn ensure_available(&self) -> Result<()> {
+        if self.connected {
+            return Err(DeviceError::new(
+                ErrorCode::Rejected,
+                "Page is in use by another inspector. Close it before attaching.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Inspector {
     fn address(&self, page: &Page) -> Dictionary {
         let mut args = self.args(Some(&page.application));
@@ -21,7 +36,9 @@ impl Inspector {
     /// # Errors
     /// Returns an error for a missing page or failed write.
     pub async fn highlight(&mut self, id: &str, enabled: bool) -> Result<()> {
-        let mut args = self.address(&self.page(id)?);
+        let page = self.page(id)?;
+        let mut args = self.args(Some(&page.application));
+        args.insert(PAGE.into(), page.number.into());
         args.insert("WIRIndicateEnabledKey".into(), enabled.into());
         self.send("_rpc_forwardIndicateWebView:", args).await
     }
@@ -30,12 +47,7 @@ impl Inspector {
     /// Fails if busy, unavailable, or the target is late.
     pub async fn attach(&mut self, id: &str) -> Result<()> {
         let page = self.page(id)?;
-        if page.connected {
-            return Err(DeviceError::new(
-                ErrorCode::Rejected,
-                "Page is in use by another inspector. Close it before attaching.",
-            ));
-        }
+        page.ensure_available()?;
         let routed =
             self.modern && matches!(page.kind.as_str(), "WIRTypeWebPage" | "WIRTypePage" | "");
         self.setup(page).await?;
@@ -274,7 +286,7 @@ impl Inspector {
             self.send("_rpc_requestApplicationLaunch:", launch).await?;
         }
         within(self.timeout, self.automation()).await.map_err(|e| {
-            e.with_hint("Open Safari and enable Remote Automation in Safari's Advanced settings.")
+            e.with_hint("Open Safari and enable Remote Automation in Settings > Apps > Safari > Advanced (older versions: Settings > Safari > Advanced).")
         })?;
         let context = self
             .call(

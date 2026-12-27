@@ -2209,6 +2209,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "xdev-core",
+ "xdev-device-cli",
  "xdev-runtime",
 ]
 

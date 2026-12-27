@@ -23,7 +23,6 @@ fn actions() {
         "list --watch --full-urls",
         "serve --full-urls",
         "eval --await PID:1.7 Promise.resolve(7)",
-        "targets",
         "eval PID:1.7 21+21",
         "dom PID:1.7",
         "console PID:1.7 --network",
@@ -34,12 +33,16 @@ fn actions() {
         "highlight PID:1.7",
         "launch about:blank",
         "serve --port 0",
+        "inspect",
+        "inspect PID:1.7 --port 9222",
     ] {
         assert!(
             TestArgs::try_parse_from(std::iter::once("web").chain(args.split_whitespace())).is_ok(),
             "{args}"
         );
     }
+    assert!(TestArgs::try_parse_from(["web", "targets"]).is_err());
+    assert!(TestArgs::try_parse_from(["web", "screenshot", "PID:1.7", "page.png"]).is_err());
     assert!(TestArgs::try_parse_from(["web", "screenshot", "PID:1.7"]).is_err());
 }
 async fn http(address: SocketAddr, path: &str, headers: &str) -> String {
@@ -130,6 +133,7 @@ async fn write(peer: &mut UnixStream, selector: &str, args: Value, data: Option<
 }
 async fn peer(mut stream: UnixStream) {
     read(&mut stream, "_rpc_reportIdentifier:").await;
+    read(&mut stream, "_rpc_getConnectedApplications:").await;
     write(
         &mut stream,
         "_rpc_reportConnectedApplicationList:",
@@ -198,12 +202,14 @@ fn debugger(address: SocketAddr, raw: bool) {
         serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap()
     };
     for (id, method) in [
+        (18, "Overlay.setShowFPSCounter"),
+        (19, "Overlay.setShowPaintRects"),
         (20, "Unknown.enable"),
         (21, "Runtime.evaluate"),
         (22, "Page.navigate"),
         (23, "DOM.getDocument"),
     ] {
-        if raw && id == 20 {
+        if raw && id <= 20 {
             continue;
         }
         let method = if raw && id == 22 {
@@ -211,7 +217,11 @@ fn debugger(address: SocketAddr, raw: bool) {
         } else {
             method
         };
-        let params = if raw && id == 22 {
+        let params = if id == 18 {
+            json!({"show":false})
+        } else if id == 19 {
+            json!({"result":false})
+        } else if raw && id == 22 {
             super::navigation("about:blank")
         } else {
             json!({"expression":"6*7","url":"about:blank"})
@@ -223,6 +233,7 @@ fn debugger(address: SocketAddr, raw: bool) {
         let reply = read(&mut ws);
         assert_eq!(reply["id"], id);
         match id {
+            18 | 19 => assert_eq!(reply["result"], json!({})),
             20 => assert_eq!(reply["error"]["code"], -32601),
             21 => {
                 assert_eq!(reply["result"]["result"]["value"], 42);
@@ -311,4 +322,181 @@ async fn rejects_web_origin_during_upgrade() {
 #[test]
 fn terminal_controls() {
     assert_eq!(super::terminal("a\x1b[31m\tX\n\r"), "a�[31m\tX\n�");
+}
+#[tokio::test]
+async fn debugger_explains_a_competing_inspector() {
+    let (a, mut peer) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(async move {
+        read(&mut peer, "_rpc_reportIdentifier:").await;
+        read(&mut peer, "_rpc_getConnectedApplications:").await;
+        write(&mut peer, "_rpc_reportConnectedApplicationList:", json!({"WIRApplicationDictionaryKey":{"PID:1":{"WIRApplicationIdentifierKey":"PID:1"}}}), None).await;
+        read(&mut peer, "_rpc_forwardGetListing:").await;
+        write(&mut peer, "_rpc_applicationSentListing:", json!({"WIRApplicationIdentifierKey":"PID:1","WIRListingKey":{"7":{"WIRPageIdentifierKey":7,"WIRConnectionIdentifierKey":"other"}}}), None).await;
+    });
+    let mut inspector = Inspector::open(
+        Idevice::new(Box::new(a), "test"),
+        OsVersion::new(27, 2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    task.await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let browser = tokio::task::spawn_blocking(move || {
+        let stream = std::net::TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (mut ws, _) = client(format!("ws://{address}/devtools/page/PID:1.7"), stream).unwrap();
+        let msg: Value = serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(msg["method"], "Inspector.detached");
+        assert!(
+            msg["params"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("another inspector")
+        );
+    });
+    let (tcp, _) = listener.accept().await.unwrap();
+    let (_, pages) = watch::channel(inspector.pages());
+    let (mut ws, id, raw) = bridge::handshake(tcp, &address.to_string(), &pages)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bridge::relay(&mut ws, &mut inspector, &id, raw)
+            .await
+            .is_err()
+    );
+    drop(ws);
+    browser.await.unwrap();
+}
+#[test]
+fn console_does_not_emit_private_urls_in_json() {
+    let (mut out, mut err) = (vec![], vec![]);
+    let ctx = super::Context::new(
+        xdev_device::session::ConnectOptions::usb(
+            "/unused".into(),
+            "test",
+            "test",
+            Duration::from_secs(2),
+        ),
+        super::Format::Json,
+        false,
+        &mut out,
+        &mut err,
+    );
+    let url = "https://user:private@site/page?token=private#private";
+    let event = json!({"method":"Console.messageAdded","params":{"message":{"url":url,"text":format!("opened {url}"),"parameters":[{"value":url}]}}});
+    super::output::report(&ctx, &mut super::output::Network::default(), &event).unwrap();
+    let message: Value = serde_json::from_slice(&out).unwrap();
+    assert!(!message.to_string().contains("private"));
+    assert_eq!(message["params"]["message"]["url"], "https://site/page");
+}
+#[tokio::test]
+async fn inspect_selects_only_one_page_and_stops_when_it_closes() {
+    let (a, mut peer) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(async move {
+        read(&mut peer, "_rpc_reportIdentifier:").await;
+        read(&mut peer, "_rpc_getConnectedApplications:").await;
+        write(&mut peer, "_rpc_reportConnectedApplicationList:", json!({"WIRApplicationDictionaryKey":{"PID:1":{"WIRApplicationIdentifierKey":"PID:1"}}}), None).await;
+        read(&mut peer, "_rpc_forwardGetListing:").await;
+        for pages in [json!({"7":{"WIRPageIdentifierKey":7}}), json!({})] {
+            write(
+                &mut peer,
+                "_rpc_applicationSentListing:",
+                json!({"WIRApplicationIdentifierKey":"PID:1","WIRListingKey":pages}),
+                None,
+            )
+            .await;
+        }
+    });
+    let inspector = Inspector::open(
+        Idevice::new(Box::new(a), "test"),
+        OsVersion::new(27, 2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let (mut out, mut err) = (vec![], vec![]);
+    let ctx = super::Context::new(
+        xdev_device::session::ConnectOptions::usb(
+            "/unused".into(),
+            "test",
+            "test",
+            Duration::from_secs(2),
+        ),
+        super::Format::Json,
+        false,
+        &mut out,
+        &mut err,
+    );
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let cmd = TestArgs::try_parse_from(["web", "inspect"]).unwrap();
+    let failure = super::execute(&ctx, cmd.web, inspector, bridge::Source::Adapter(rx))
+        .await
+        .unwrap_err();
+    assert!(failure.message().contains("closed"), "{failure}");
+    let payload: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(payload["id"], "PID:1.7");
+    let url = payload["devtoolsFrontendUrl"].as_str().unwrap();
+    assert!(url.starts_with("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:"));
+    assert!(url.ends_with("/devtools/page/PID:1.7"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn inspect_requires_a_choice_when_multiple_pages_are_open() {
+    let (a, mut peer) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(async move {
+        read(&mut peer, "_rpc_reportIdentifier:").await;
+        read(&mut peer, "_rpc_getConnectedApplications:").await;
+        write(&mut peer, "_rpc_reportConnectedApplicationList:", json!({"WIRApplicationDictionaryKey":{"PID:1":{"WIRApplicationIdentifierKey":"PID:1"}}}), None).await;
+        read(&mut peer, "_rpc_forwardGetListing:").await;
+        let pages = json!({"7":{"WIRPageIdentifierKey":7},"8":{"WIRPageIdentifierKey":8,"WIRConnectionIdentifierKey":"other"}});
+        write(
+            &mut peer,
+            "_rpc_applicationSentListing:",
+            json!({"WIRApplicationIdentifierKey":"PID:1","WIRListingKey":pages}),
+            None,
+        )
+        .await;
+    });
+    let inspector = Inspector::open(
+        Idevice::new(Box::new(a), "test"),
+        OsVersion::new(27, 2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    task.await.unwrap();
+    let (mut out, mut err) = (vec![], vec![]);
+    let ctx = super::Context::new(
+        xdev_device::session::ConnectOptions::usb(
+            "/unused".into(),
+            "test",
+            "test",
+            Duration::from_secs(2),
+        ),
+        super::Format::Text,
+        false,
+        &mut out,
+        &mut err,
+    );
+    assert!(super::choose(&ctx, &inspector, None).is_err());
+    assert_eq!(
+        super::choose(&ctx, &inspector, Some("PID:1.7")).unwrap(),
+        "PID:1.7"
+    );
+    assert!(
+        super::choose(&ctx, &inspector, Some("PID:1.8"))
+            .unwrap_err()
+            .message()
+            .contains("another inspector")
+    );
+    assert!(super::choose(&ctx, &inspector, Some("PID:1.9")).is_err());
+    let choices = String::from_utf8(err).unwrap();
+    assert!(choices.contains("PID:1.7") && choices.contains("PID:1.8"));
+    assert_eq!(out, [] as [u8; 0]);
 }
