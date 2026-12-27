@@ -172,7 +172,7 @@ pub async fn capture(
         "Starting a sysdiagnose",
     )?;
     let mut client: DiagnostisServiceClient<Box<dyn idevice::ReadWrite>> =
-        session.tunnel_service().await.map_err(|e| {
+        Box::pin(session.tunnel_service()).await.map_err(|e| {
             e.with_hint(
                 "Run `xdev-device image ensure` or omit --start and trigger capture on the device.",
             )

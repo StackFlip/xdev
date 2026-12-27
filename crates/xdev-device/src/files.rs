@@ -197,8 +197,8 @@ impl Files {
                     .require_version(crate::version::OsVersion::new(17, 0), "CoreDevice files")?;
                 let core = within(timeout, Core::connect(session, domain)).await?;
                 return Ok(Self {
-                    backend: Backend::Core(Box::new(core)),
                     documents: false,
+                    backend: Backend::Core(Box::new(core)),
                     timeout,
                 });
             }
@@ -921,6 +921,7 @@ mod transfer {
     }
     use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, mkdirat, openat, unlinkat};
     use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
 
     fn os(e: rustix::io::Errno) -> DeviceError {
         io(&e.into())
@@ -971,7 +972,7 @@ mod transfer {
     impl Drop for Pending {
         fn drop(&mut self) {
             if self.owns_temp() {
-                let _ = unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty());
+                let _cleanup = unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty());
             }
         }
     }
@@ -1000,7 +1001,6 @@ mod transfer {
             })
         }
         fn owns_temp(&self) -> bool {
-            use std::os::unix::fs::MetadataExt;
             let Ok(m) = self.file.metadata() else {
                 return false;
             };
@@ -1025,7 +1025,7 @@ mod transfer {
                 AtFlags::empty(),
             )
             .map_err(os)?;
-            use std::os::unix::fs::MetadataExt;
+
             let published =
                 rustix::fs::statat(&self.dir, &self.name, AtFlags::SYMLINK_NOFOLLOW).map_err(os)?;
             if published.st_ino != self.file.metadata().map_err(|e| io(&e))?.ino() {
@@ -1228,42 +1228,53 @@ mod transfer {
                 if total.saturating_add(entry.size) > max.min(TRANSFER_MAX) {
                     return Err(limit());
                 }
-                let pending = Pending::new(&local)?;
-                let mut writer = pending.writer()?;
-                let mut hash = Sha256::new();
-                self.copy(
-                    &entry,
-                    |data| {
-                        if verify {
-                            hash.update(data);
-                        }
-                        total = total.saturating_add(data.len() as u64);
-                        progress(total)
-                    },
-                    Some(&mut writer),
-                )
-                .await?;
-                if verify {
-                    let mut check = Sha256::new();
-                    self.copy(
-                        &entry,
-                        |data| {
-                            check.update(data);
-                            Ok(())
-                        },
-                        None,
-                    )
+                self.pull_file(&entry, &local, verify, &mut total, progress)
                     .await?;
-                    if hash.finalize() != check.finalize() || self.stat(&entry.path).await? != entry
-                    {
-                        return Err(DeviceError::protocol(
-                            "The file changed or failed SHA-256 verification",
-                        ));
-                    }
-                }
-                pending.finish(writer).await?;
             }
             Ok(total)
+        }
+        async fn pull_file(
+            &mut self,
+            entry: &Entry,
+            local: &Path,
+            verify: bool,
+            total: &mut u64,
+            progress: &mut impl FnMut(u64) -> Result<()>,
+        ) -> Result<()> {
+            let pending = Pending::new(local)?;
+            let mut writer = pending.writer()?;
+            let mut hash = Sha256::new();
+            self.copy(
+                entry,
+                |data| {
+                    if verify {
+                        hash.update(data);
+                    }
+                    *total = total.saturating_add(data.len() as u64);
+                    progress(*total)
+                },
+                Some(&mut writer),
+            )
+            .await?;
+            if verify {
+                let mut check = Sha256::new();
+                self.copy(
+                    entry,
+                    |data| {
+                        check.update(data);
+                        Ok(())
+                    },
+                    None,
+                )
+                .await?;
+                if hash.finalize() != check.finalize() || self.stat(&entry.path).await? != *entry {
+                    return Err(DeviceError::protocol(
+                        "The file changed or failed SHA-256 verification",
+                    ));
+                }
+            }
+
+            pending.finish(writer).await
         }
         async fn upload(
             &mut self,
