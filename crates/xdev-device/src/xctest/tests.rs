@@ -420,6 +420,7 @@ fn verify(outcome: Outcome, result: Result<Option<Report>>, attachment: bool) {
         _ => {
             let report = result.unwrap().unwrap();
             assert_eq!(report.passed(), outcome == Outcome::Pass);
+            assert_eq!(report.retryable(), outcome == Outcome::Fail);
             if outcome != Outcome::Empty {
                 assert!(attachment);
                 assert!(report.junit().contains("A&lt;&amp;&apos;&quot;/test"));
@@ -474,7 +475,7 @@ async fn interleaved_reverse_calls_preserve_wire_identity() {
         (80, 0x30001, 5, 5),
         (80, 0x30002, 11, 11),
     ] {
-        for word in [0x1f3d5b79, 32, fragment, length, id, 0, 0xffff_fffe, 1] {
+        for word in [0x1f3d_5b79, 32, fragment, length, id, 0, 0xffff_fffe, 1] {
             stub.io.write_u32_le(word).await.unwrap();
         }
         stub.io.write_all(&vec![0; body]).await.unwrap();
@@ -484,7 +485,7 @@ async fn interleaved_reverse_calls_preserve_wire_identity() {
         assert_eq!((f.channel, f.id), (-2, id));
         peer.answer(&f, &[]).await.unwrap();
         for word in [
-            0x1f3d5b79,
+            0x1f3d_5b79,
             32,
             0x10000,
             16,

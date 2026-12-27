@@ -73,6 +73,15 @@ fn xml(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 impl Report {
+    /// Only a completed selection with a failed case can be retried.
+    #[must_use]
+    pub fn retryable(&self) -> bool {
+        self.complete
+            && self.active.is_empty()
+            && self.suites.is_empty()
+            && self.issues.is_empty()
+            && self.cases.iter().any(|c| c.status == Status::Failed)
+    }
     #[must_use]
     pub fn passed(&self) -> bool {
         self.complete

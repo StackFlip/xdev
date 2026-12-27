@@ -248,7 +248,7 @@ fn subarchive(v: &Value, key: &str) -> Result<Vec<u8>> {
         .ok_or_else(invalid)?;
     copy_refs(&mut reference, src, &mut dest, 16)?;
     binary(&crate::debugger::dict([
-        ("$version", 100000u32.into()),
+        ("$version", 100_000_u32.into()),
         ("$archiver", "NSKeyedArchiver".into()),
         ("$objects", Value::Array(dest)),
         ("$top", crate::debugger::dict([("root", reference)])),

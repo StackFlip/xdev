@@ -23,7 +23,7 @@ enum Action {
         /// Device HTTP port
         #[arg(long,global=true,default_value_t=8100,value_parser=clap::value_parser!(u16).range(1..))]
         http_port: u16,
-        /// App bundle ID for actions that create a WebDriver session
+        /// App bundle ID for actions that create a `WebDriver` session
         #[arg(long, global = true)]
         bundle: Option<String>,
         #[command(subcommand)]
@@ -50,7 +50,8 @@ struct Run {
     #[arg(long)]
     xctestrun: Option<PathBuf>,
     #[arg(long, requires = "xctestrun")]
-    configuration: Option<String>,
+    /// Repeat to run several enabled configurations in order
+    configuration: Vec<String>,
     #[arg(long, alias = "only-testing")]
     only: Vec<String>,
     #[arg(long, alias = "skip-testing")]
@@ -69,6 +70,12 @@ struct Run {
     /// Repeat the entire selected plan
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..=100))]
     attempts: Option<u32>,
+    /// Stop repeating a failed selection once it passes
+    #[arg(long, requires = "attempts")]
+    retry_on_failure: bool,
+    /// Save up to 1 MiB of runner console output from unsuccessful attempts
+    #[arg(long)]
+    failure_log: bool,
     /// New `JUnit` XML result file
     #[arg(long)]
     junit: Option<PathBuf>,
@@ -144,14 +151,9 @@ fn merge(env: &mut plist::Dictionary, pairs: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn plan(opts: &Run) -> Result<Plan> {
+fn plan(opts: &Run, configuration: Option<&str>) -> Result<Plan> {
     let mut p = if let Some(path) = &opts.xctestrun {
-        Plan::read(
-            path,
-            &opts.runner,
-            opts.configuration.as_deref(),
-            opts.module.as_deref(),
-        )?
+        Plan::read(path, &opts.runner, configuration, opts.module.as_deref())?
     } else {
         Plan {
             runner: opts.runner.clone(),
@@ -205,62 +207,168 @@ async fn cancel() -> Result<()> {
         .await
         .map_err(|_| DeviceError::new(ErrorCode::LocalIo, "could not listen for Ctrl-C"))
 }
-async fn tests(ctx: &Context<'_>, opts: &Run) -> Result<()> {
-    let p = plan(opts)?;
+fn worker_error(_: tokio::task::JoinError) -> DeviceError {
+    DeviceError::new(
+        ErrorCode::LocalIo,
+        "could not complete local test file work",
+    )
+}
+
+#[derive(Default)]
+struct Artifacts {
+    count: u32,
+    total: usize,
+    pending: Vec<tokio::task::JoinHandle<Result<PathBuf>>>,
+}
+
+impl Artifacts {
+    fn queue(&mut self, dir: &std::path::Path, extension: &str, data: &[u8]) -> Result<()> {
+        self.count = self.count.saturating_add(1);
+        self.total = self.total.saturating_add(data.len());
+        if self.count > 4096
+            || self.total > 512 * 1024 * 1024
+            || !matches!(extension, "jpg" | "png" | "bin" | "log")
+        {
+            return Err(DeviceError::protocol(
+                "invalid or excessive test attachments",
+            ));
+        }
+        let path = dir.join(format!("attachment-{}.{extension}", self.count));
+        let data = data.to_owned();
+        self.pending.push(tokio::task::spawn_blocking(move || {
+            let dir = path
+                .parent()
+                .ok_or_else(|| DeviceError::invalid("choose an attachment directory"))?;
+            super::debugger::check_destination(dir)?;
+            std::fs::create_dir_all(dir).map_err(|e| DeviceError::local_io(dir, &e))?;
+            if dir.ancestors().any(std::path::Path::is_symlink) {
+                return Err(DeviceError::invalid(
+                    "choose an attachment directory without symbolic links",
+                ));
+            }
+            write_new(&path, &data)?;
+            Ok(path)
+        }));
+        Ok(())
+    }
+    async fn finish(&mut self, ctx: &Context<'_>) -> Result<()> {
+        let mut result = Ok(());
+        for task in self.pending.drain(..) {
+            let saved = task
+                .await
+                .map_err(worker_error)
+                .and_then(std::convert::identity)
+                .and_then(|path| {
+                    ctx.emit(&json!({"event":"attachment","path":path}), || {
+                        format!("saved {}", path.display())
+                    })
+                });
+            result = result.and(saved);
+        }
+        result
+    }
+}
+
+async fn attempt(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    opts: &Run,
+    p: &Plan,
+    files: &mut Artifacts,
+) -> Result<xctest::Report> {
+    let mut log = String::new();
+    let sink = |event: Event<'_>| {
+        if let Event::Attachment { extension, data } = event {
+            return files.queue(&opts.output, extension, data);
+        }
+        if opts.failure_log
+            && let Event::Console { text } = &event
+            && log.len().saturating_add(text.len()) < 1024 * 1024
+        {
+            log.push_str(text);
+            log.push('\n');
+        }
+        emit(ctx, &event)
+    };
+    let limit = Duration::from_secs(p.time_limit.unwrap_or(600));
+    let result = Box::pin(xctest::run(session, p, limit, sink, cancel()))
+        .await
+        .and_then(|r| {
+            r.ok_or_else(|| DeviceError::new(ErrorCode::Rejected, "test run interrupted"))
+        });
+    if !log.is_empty() && !result.as_ref().is_ok_and(xctest::Report::passed) {
+        files.queue(&opts.output, "log", log.as_bytes())?;
+    }
+    files.finish(ctx).await?;
+    result
+}
+
+fn plans(opts: &Run) -> Result<Vec<Plan>> {
+    if opts.configuration.len() > 16 {
+        return Err(DeviceError::invalid("select up to 16 configurations"));
+    }
+    let plans = (0..opts.configuration.len().max(1))
+        .map(|i| plan(opts, opts.configuration.get(i).map(String::as_str)))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(plans)
+}
+async fn tests(ctx: &Context<'_>, opts: Box<Run>) -> Result<()> {
+    let (opts, plans) = tokio::task::spawn_blocking(move || {
+        let all = plans(&opts)?;
+        Ok::<_, DeviceError>((opts, all))
+    })
+    .await
+    .map_err(worker_error)??;
     let mut session = ctx.session().await?;
+    let mut files = Artifacts::default();
     let mut passed = true;
     let mut xml = String::from("<testsuites>\n");
-    let mut count = 0u32;
-    let mut total = 0usize;
-    for attempt in 1..=p.attempts.unwrap_or(1) {
-        ctx.emit(&json!({"event":"attempt","attempt":attempt}), || {
-            format!("attempt {attempt}")
-        })?;
-        let sink = |event: Event<'_>| {
-            if let Event::Attachment { extension, data } = event {
-                count = count.saturating_add(1);
-                total = total.saturating_add(data.len());
-                if count > 4096 || total > 512 * 1024 * 1024 {
-                    return Err(DeviceError::protocol("test attachments exceed the limit"));
+    for (i, p) in plans.iter().enumerate() {
+        let mut success = true;
+        for n in 1..=p.attempts.unwrap_or(1) {
+            let configuration = i.saturating_add(1);
+            ctx.emit(
+                &json!({"event":"attempt","attempt":n,"configuration":configuration}),
+                || format!("configuration {configuration}, attempt {n}"),
+            )?;
+            let report = match Box::pin(attempt(ctx, &mut session, &opts, p, &mut files)).await {
+                Ok(report) => report,
+                Err(error) => {
+                    if let Some(path) = &opts.junit {
+                        xml.push_str(r#"<testsuite name="XCTest" tests="1" errors="1"><testcase name="runner"><error message="test run interrupted"/></testcase></testsuite></testsuites>"#);
+                        save_xml(path.clone(), xml).await?;
+                    }
+                    return Err(error);
                 }
-                super::debugger::check_destination(&opts.output)?;
-                std::fs::create_dir_all(&opts.output)
-                    .map_err(|e| DeviceError::local_io(&opts.output, &e))?;
-                let path = opts.output.join(format!("attachment-{count}.{extension}"));
-                write_new(&path, data)?;
-                ctx.emit(&json!({"event":"attachment","path":path}), || {
-                    format!("saved {}", path.display())
-                })
+            };
+            if opts.junit.is_some() {
+                xml.push_str(&report.junit().replacen(
+                    "name=\"XCTest\"",
+                    &format!("name=\"XCTest {configuration}.{n}\""),
+                    1,
+                ));
+                if xml.len() > 64 * 1024 * 1024 {
+                    return Err(DeviceError::protocol("JUnit report exceeds 64 MiB"));
+                }
+            }
+            ctx.emit(
+                &json!({"event":"summary","tests":report.cases.len(),"passed":report.passed()}),
+                || format!("{} tests, passed = {}", report.cases.len(), report.passed()),
+            )?;
+            if opts.retry_on_failure {
+                success = report.passed();
+                if success || !report.retryable() {
+                    break;
+                }
             } else {
-                emit(ctx, &event)
-            }
-        };
-        let limit = Duration::from_secs(p.time_limit.unwrap_or(600));
-        let report = match Box::pin(xctest::run(&mut session, &p, limit, sink, cancel())).await {
-            Ok(Some(report)) => report,
-            result => {
-                if let Some(path) = &opts.junit {
-                    xml.push_str(r#"<testsuite name="XCTest" tests="1" errors="1"><testcase name="runner"><error message="test run interrupted"/></testcase></testsuite></testsuites>"#);
-                    write_new(path, xml.as_bytes())?;
-                }
-                return result.map(|_| ());
-            }
-        };
-        passed &= report.passed();
-        if opts.junit.is_some() {
-            xml.push_str(&report.junit());
-            if xml.len() > 64 * 1024 * 1024 {
-                return Err(DeviceError::protocol("JUnit report exceeds 64 MiB"));
+                success &= report.passed();
             }
         }
-        ctx.emit(
-            &json!({"event":"summary","tests":report.cases.len(),"passed":report.passed()}),
-            || format!("{} tests, passed = {}", report.cases.len(), report.passed()),
-        )?;
+        passed &= success;
     }
-    if let Some(path) = &opts.junit {
+    if let Some(path) = opts.junit {
         xml.push_str("</testsuites>\n");
-        write_new(path, xml.as_bytes())?;
+        save_xml(path, xml).await?;
     }
     if passed {
         Ok(())
@@ -270,6 +378,11 @@ async fn tests(ctx: &Context<'_>, opts: &Run) -> Result<()> {
             "tests failed or no tests ran",
         ))
     }
+}
+async fn save_xml(path: PathBuf, xml: String) -> Result<()> {
+    tokio::task::spawn_blocking(move || write_new(&path, xml.as_bytes()))
+        .await
+        .map_err(worker_error)?
 }
 
 async fn launch(ctx: &Context<'_>, runner: String, ports: WdaPorts) -> Result<()> {
@@ -375,7 +488,7 @@ async fn agent(ctx: &Context<'_>, http: u16, cmd: Agent, bundle: Option<&str>) -
 
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     match command.action {
-        Action::Run(opts) => Box::pin(tests(ctx, &opts)).await,
+        Action::Run(opts) => Box::pin(tests(ctx, opts)).await,
         Action::Wda {
             http_port,
             action,
@@ -387,11 +500,47 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
+    #[tokio::test]
+    async fn attachments_reject_links_and_unsafe_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let mut files = super::Artifacts::default();
+        assert!(files.queue(dir.path(), "../bad", b"x").is_err());
+        files.queue(&link, "png", b"secret").unwrap();
+        assert!(files.pending.pop().unwrap().await.unwrap().is_err());
+        assert!(!dir.path().join("attachment-2.png").exists());
+    }
+    #[test]
+    fn configurations_keep_their_own_arguments() {
+        #[derive(clap::Parser)]
+        struct Options {
+            #[command(flatten)]
+            run: super::Run,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan");
+        let settings=["Debug","Release"].map(|name|serde_json::json!({"Name":name,"TestTargets":[{"TestHostBundleIdentifier":"runner","CommandLineArguments":[name]}]}));
+        plist::to_file_binary(&path, &serde_json::json!({"TestConfigurations":settings})).unwrap();
+        let opts = Options::parse_from([
+            "dev",
+            "runner",
+            "--xctestrun",
+            path.to_str().unwrap(),
+            "--configuration",
+            "Release",
+            "--configuration",
+            "Debug",
+        ]);
+        let plans = super::plans(&opts.run).unwrap();
+        assert_eq!(plans[0].args, ["Release"]);
+        assert_eq!(plans[1].args, ["Debug"]);
+    }
     #[test]
     fn arguments() {
         for cmd in [
             "run runner --target app --only A/b --skip B/c --arg -v --env A=B --attempts 2 --junit result.xml",
-            "run runner --kind hosted --xctestrun plan --configuration Debug",
+            "run runner --kind hosted --xctestrun plan --configuration Debug --configuration Release --attempts 3 --retry-on-failure --failure-log",
             "wda launch runner --http-port 8101 --mjpeg-port 9101",
             "wda status",
             "wda unlock",
@@ -410,6 +559,7 @@ mod tests {
         }
         for cmd in [
             "run runner --attempts 0",
+            "run runner --retry-on-failure",
             "wda screenshot",
             "wda launch runner --http-port 0",
             "wda find x --by unknown",

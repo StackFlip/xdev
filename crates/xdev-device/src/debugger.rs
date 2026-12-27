@@ -946,14 +946,13 @@ pub mod legacy {
             assert_eq!(peer.read_u64().await.unwrap(), 0x1_0000_0005);
             peer.write_u32(0).await.unwrap();
             assert!(list(&mut client).await.is_err());
-            for size in [u64::MAX, 100] {
-                peer.write_u32(1).await.unwrap();
-                peer.write_u64(size).await.unwrap();
-                if size == 100 {
-                    peer.shutdown().await.unwrap();
-                }
-                assert!(fetch(&mut client, 0, &mut output).await.is_err());
-            }
+            peer.write_u32(1).await.unwrap();
+            peer.write_u64(u64::MAX).await.unwrap();
+            assert!(fetch(&mut client, 0, &mut output).await.is_err());
+            peer.write_u32(1).await.unwrap();
+            peer.write_u64(100).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(fetch(&mut client, 0, &mut output).await.is_err());
         }
     }
 }
