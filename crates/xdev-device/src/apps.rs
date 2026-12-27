@@ -947,8 +947,7 @@ mod process {
                 .map_err(|_| denied())?;
             let reply = channel.read_message().await.map_err(|_| denied())?;
             match reply.data {
-                Some(Value::Integer(_) | Value::Boolean(true)) => Ok(()),
-                None => Ok(()),
+                Some(Value::Integer(_) | Value::Boolean(true)) | None => Ok(()),
                 _ => Err(denied()),
             }
         })
