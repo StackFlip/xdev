@@ -66,6 +66,9 @@ enum Operation {
         data: Data,
         domain: String,
         path: String,
+        /// Decrypt locally with --udid and --password-fd. Writes unpacked/file.
+        #[arg(long, requires_all=["udid","password_fd"])]
+        offline: bool,
     },
     Restore(Restore),
     Encryption {
@@ -146,7 +149,18 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
             output = Some(report.output);
             (Some(report.folder), Action::Info, None)
         }
-        Operation::Extract { data, domain, path } => (
+        Operation::Extract {
+            data,
+            domain,
+            path,
+            offline: true,
+        } => return offline_extract(ctx, &data, &domain, &path),
+        Operation::Extract {
+            data,
+            domain,
+            path,
+            offline: false,
+        } => (
             Some(data.folder),
             Action::Extract { domain, path },
             data.password_fd,
@@ -187,6 +201,17 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
         }
     };
     execute(ctx, folder, action, secret, output).await
+}
+fn offline_extract(ctx: &Context<'_>, data: &Data, domain: &str, path: &str) -> Result<()> {
+    let required =
+        || DeviceError::invalid("Provide --udid and --password-fd for offline extraction.");
+    let id = ctx.options().udid.as_deref().ok_or_else(required)?;
+    let secret = password(data.password_fd.ok_or_else(required)?)?;
+    backup::extract_offline(&data.folder, id, domain, path, &secret)?;
+    ctx.emit(
+        &serde_json::json!({"completed":true,"output":"unpacked/file"}),
+        || "Extracted to unpacked/file.".into(),
+    )
 }
 async fn execute(
     ctx: &Context<'_>,
@@ -256,6 +281,7 @@ mod tests {
             "list dir --output file",
             "info dir --output file",
             "extract dir domain path --password-fd 0",
+            "extract dir domain path --password-fd 0 --udid id --offline",
             "unback dir",
             "restore dir --system-files --copy off --reboot off --preserve-settings --remove",
             "encryption on --password-fd 3",
