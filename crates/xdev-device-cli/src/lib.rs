@@ -1,0 +1,197 @@
+//! Command line for the developer services of iPhones and iPads.
+//!
+//! [`run`] takes everything it needs as arguments, so that another program can offer the same
+//! commands (ADR-0005).
+
+#![forbid(unsafe_code)]
+
+mod commands;
+pub mod context;
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use clap::Parser;
+use xdev_device::error::{DeviceError, ErrorCode};
+use xdev_device::session::ConnectOptions;
+
+use crate::commands::Group;
+use crate::context::{Context, Format};
+
+/// Exit code after success.
+pub const EXIT_OK: u8 = 0;
+/// Exit code after a failure.
+pub const EXIT_ERROR: u8 = 1;
+/// Exit code after invalid arguments.
+pub const EXIT_USAGE: u8 = 2;
+
+const DEFAULT_USBMUXD_SOCKET: &str = "/var/run/usbmuxd";
+const TIMEOUT_SECONDS_MAX: u64 = 600;
+
+/// Work with a connected iPhone or iPad
+#[derive(Debug, Parser)]
+#[command(name = "xdev-device", version, about, arg_required_else_help = true)]
+struct Cli {
+    /// Device to use; needed when more than one is connected
+    #[arg(long, global = true, value_name = "UDID")]
+    udid: Option<String>,
+    /// Print results as JSON, one value per line
+    #[arg(long, global = true)]
+    json: bool,
+    /// Go ahead with an action that changes or removes something on the device
+    #[arg(long, global = true)]
+    yes: bool,
+    /// Seconds to wait for a connection to the device
+    #[arg(long, global = true, value_name = "SECONDS", default_value_t = 15,
+          value_parser = clap::value_parser!(u64).range(1..=TIMEOUT_SECONDS_MAX))]
+    timeout: u64,
+    #[command(subcommand)]
+    group: Group,
+}
+
+/// What the process gives to the command line.
+#[derive(Debug, Clone, Default)]
+pub struct Inputs {
+    /// Arguments, starting with the program name.
+    pub args: Vec<OsString>,
+    /// Value of `USBMUXD_SOCKET_ADDRESS`, if set.
+    pub usbmuxd_socket_address: Option<String>,
+}
+
+/// Runs one command and returns its exit code. Results go to `out`, everything else to `err`.
+#[must_use]
+pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let cli = match Cli::try_parse_from(&inputs.args) {
+        Ok(cli) => cli,
+        Err(usage) => return report_usage(&usage, out, err),
+    };
+    let format = if cli.json { Format::Json } else { Format::Text };
+    let options = ConnectOptions {
+        usbmuxd_socket: usbmuxd_socket(inputs.usbmuxd_socket_address.as_deref()),
+        udid: cli.udid,
+        label: "xdev-device".to_owned(),
+        timeout: Duration::from_secs(cli.timeout),
+    };
+    let ctx = Context::new(options, format, cli.yes, out, err);
+    match block_on(cli.group.run(&ctx)) {
+        Ok(()) => EXIT_OK,
+        Err(failure) => {
+            drop(ctx);
+            report_failure(&failure, format, out, err)
+        }
+    }
+}
+
+fn block_on(work: impl Future<Output = Result<(), DeviceError>>) -> Result<(), DeviceError> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| {
+            DeviceError::new(
+                ErrorCode::LocalIo,
+                format!("could not start the runtime: {err}"),
+            )
+        })?
+        .block_on(Box::pin(work))
+}
+
+fn usbmuxd_socket(address: Option<&str>) -> PathBuf {
+    let address = address.map(str::trim).filter(|text| !text.is_empty());
+    let path = address.unwrap_or(DEFAULT_USBMUXD_SOCKET);
+    let path = path
+        .strip_prefix("UNIX:")
+        .or_else(|| path.strip_prefix("unix:"))
+        .unwrap_or(path);
+    PathBuf::from(path)
+}
+
+fn report_usage(usage: &clap::Error, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
+    let (written, code) = if usage.use_stderr() {
+        (write!(err, "{usage}"), EXIT_USAGE)
+    } else {
+        (write!(out, "{usage}"), EXIT_OK)
+    };
+    match written {
+        Ok(()) => code,
+        Err(_) => EXIT_ERROR,
+    }
+}
+
+fn report_failure(
+    failure: &DeviceError,
+    format: Format,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> u8 {
+    let written = match format {
+        Format::Text => writeln!(err, "error: {failure}"),
+        Format::Json => {
+            let value = serde_json::json!({
+                "error": {
+                    "code": failure.code(),
+                    "message": failure.message(),
+                    "hint": failure.hint(),
+                }
+            });
+            writeln!(out, "{value}")
+        }
+    };
+    match (written, failure.code()) {
+        (Ok(()), ErrorCode::InvalidArgument | ErrorCode::ConfirmationRequired) => EXIT_USAGE,
+        _ => EXIT_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    use super::*;
+
+    fn invoke(args: &[&str], socket: &str) -> (u8, String, String) {
+        let inputs = Inputs {
+            args: std::iter::once("xdev-device")
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .collect(),
+            usbmuxd_socket_address: Some(socket.to_owned()),
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&inputs, &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn arguments_are_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn json_failures_are_one_json_value_on_standard_output() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let socket = format!("UNIX:{}", dir.path().join("absent.sock").display());
+        let (code, out, err) = invoke(&["list", "--json"], &socket);
+        assert_eq!(code, EXIT_ERROR);
+        let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(value["error"]["code"], "usbmuxd_unreachable");
+        assert!(err.is_empty(), "{err}");
+        let (code, out, err) = invoke(&["list"], &socket);
+        assert_eq!(code, EXIT_ERROR);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("hint:"), "{err}");
+    }
+
+    #[test]
+    fn usage_errors_and_help_have_their_own_exit_codes() {
+        assert_eq!(invoke(&["nonsense"], "unused").0, EXIT_USAGE);
+        let (code, out, _) = invoke(&["--help"], "unused");
+        assert_eq!(code, EXIT_OK);
+        assert!(out.contains("Inspect Safari"), "{out}");
+    }
+}

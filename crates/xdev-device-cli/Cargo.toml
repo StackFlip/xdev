@@ -1,0 +1,28 @@
+[package]
+name = "xdev-device-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Command line for the developer services of iPhones and iPads"
+
+[[bin]]
+name = "xdev-device"
+path = "src/main.rs"
+
+# This crate must not depend on `xdev-core` or `xdev-runtime` (ADR-0005).
+[dependencies]
+clap = { workspace = true }
+idevice = { workspace = true }
+plist = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+xdev-device = { path = "../xdev-device" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
