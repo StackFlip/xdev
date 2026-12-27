@@ -9,7 +9,8 @@ use idevice::Idevice;
 use plist::{Dictionary, Value};
 pub(crate) use process::instruments;
 pub use process::{
-    InstallRecord, Launch, Process, install_record, launch, open_url, running, signal,
+    InstallRecord, Launch, Process, install_record, launch, list_core, list_instruments, open_url,
+    remove_core, running, signal, wait,
 };
 use serde::Serialize;
 use std::{
@@ -267,10 +268,7 @@ mod process {
     };
     use idevice::{
         ReadWrite,
-        core_device::CoreDeviceServiceClient,
-        dvt::{
-            device_info::DeviceInfoClient, message::AuxValue, remote_server::RemoteServerClient,
-        },
+        dvt::{message::AuxValue, remote_server::RemoteServerClient},
         xpc::{self, XPCObject},
     };
     use plist::{Dictionary, Value};
@@ -315,7 +313,7 @@ mod process {
                 .map_err(|_| DeviceError::invalid("Cannot encode launch options"))?;
             let mut options = plist::plist_dict! {
             "arguments":self.arguments(),"environmentVariables":self.env(),
-            "standardIOUsesPseudoterminals":false,"startStopped":self.wait_for_debugger,
+            "standardIOUsesPseudoterminals":stdio.is_some(),"startStopped":self.wait_for_debugger,
             "terminateExisting":self.kill_existing,"user":{"active":true},
             "platformSpecificOptions":Value::Data(platform)};
             if let Some(url) = url {
@@ -345,7 +343,7 @@ mod process {
         value
             .as_unsigned_integer()
             .and_then(|n| u32::try_from(n).ok())
-            .filter(|n| *n != 0)
+            .filter(|n| (1..=i32::MAX as u32).contains(n))
             .ok_or_else(denied)
     }
     fn confirm(output: &Value) -> Result<u32> {
@@ -398,11 +396,47 @@ mod process {
             let reply = channel.read_message().await.map_err(|_| denied())?;
             match reply.data {
                 Some(Value::String(_)) => {}
-                Some(value) => return pid(&value),
-                None => return Err(denied()),
+                Some(value @ Value::Integer(_)) => return pid(&value),
+                _ => {
+                    return Err(launch_refusal(
+                        reply.raw_data.as_deref().unwrap_or_default(),
+                    ));
+                }
             }
         }
         Err(denied())
+    }
+
+    // Only return known categories. An archived NSError may contain the full command line.
+    fn launch_refusal(raw: &[u8]) -> DeviceError {
+        if raw.len() > 1024 * 1024 {
+            return denied();
+        }
+        let Ok(archive) = plist::from_bytes::<Dictionary>(raw) else {
+            return denied();
+        };
+        for text in archive
+            .get("$objects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_string)
+        {
+            let lower = text.to_ascii_lowercase();
+            let reason = if lower.contains("locked") {
+                "Unlock the device before launching the app"
+            } else if lower.contains("not installed") {
+                "Install the app before launching it"
+            } else if lower.contains("signature") || lower.contains("provision") {
+                "iOS rejected the app signature or provisioning profile"
+            } else if lower.contains("not trusted") || lower.contains("untrusted") {
+                "iOS does not trust the app developer"
+            } else {
+                continue;
+            };
+            return DeviceError::new(ErrorCode::Rejected, reason);
+        }
+        denied()
     }
 
     fn bounded(stream: Stream) -> Stream {
@@ -473,14 +507,216 @@ mod process {
         })
         .await
     }
+    const STREAM: &str = "com.apple.coredevice.feature.streamapplist";
+    const LIST: &str = "com.apple.coredevice.feature.listapps";
+    const STATUS: &str = "CoreDevice.XPCMessageKey.sideChannelStatus";
+    type Peer = idevice::RemoteXpcClient<Stream>;
+
+    // Per-invocation correlation IDs, not credentials.
+    fn identifier() -> String {
+        use std::hash::{BuildHasher, RandomState};
+        let state = RandomState::new();
+        let a = state.hash_one(0_u8);
+        let b = state.hash_one(1_u8);
+        let mut raw = (u128::from(a) << 64) | u128::from(b);
+        raw = (raw & !0x0000_0000_0000_f000_c000_0000_0000_0000_u128)
+            | 0x0000_0000_0000_4000_8000_0000_0000_0000;
+        format!(
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            raw >> 96,
+            (raw >> 80) & 65535,
+            (raw >> 64) & 65535,
+            (raw >> 48) & 65535,
+            raw & 0xffff_ffff_ffff
+        )
+    }
+    async fn request(stream: Stream, feature: &str, input: XPCObject) -> Result<Peer> {
+        let mut peer = idevice::RemoteXpcClient::new(bounded(stream))
+            .await
+            .map_err(|_| denied())?;
+        Box::pin(peer.do_handshake()).await.map_err(|_| denied())?;
+        let req = idevice::xpc!({
+            "CoreDevice.CoreDeviceDDIProtocolVersion":2_i64,
+            "CoreDevice.action":XPCObject::Dictionary(xpc::Dictionary::new()),
+            "CoreDevice.coreDeviceVersion":{"components":[629_u64,3_u64],"originalComponentsCount":2_i64,"stringValue":"629.3"},
+            "CoreDevice.deviceIdentifier":identifier(),
+            "CoreDevice.invocationIdentifier":identifier(),
+            "CoreDevice.featureIdentifier":feature,
+            "CoreDevice.input":input
+        });
+        Box::pin(peer.send_object(req, true))
+            .await
+            .map_err(|_| denied())?;
+        Ok(peer)
+    }
+    async fn response(client: &mut Peer) -> Result<Dictionary> {
+        let reply = Box::pin(client.recv_any())
+            .await
+            .map_err(|_| denied())?
+            .into_dictionary()
+            .ok_or_else(denied)?;
+        if let Some(error) = reply.get("CoreDevice.error") {
+            if let Some(code) = error
+                .as_dictionary()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_signed_integer)
+            {
+                return Err(DeviceError::new(
+                    ErrorCode::Rejected,
+                    format!("iOS refused the app request (CoreDevice error {code})"),
+                )
+                .with_hint("Unlock the device and check the app's signing and bundle ID."));
+            }
+            return Err(denied());
+        }
+        Ok(reply)
+    }
+    async fn output(stream: Stream, feature: &str, input: XPCObject) -> Result<Value> {
+        let mut peer = Box::pin(request(stream, feature, input)).await?;
+        response(&mut peer)
+            .await?
+            .remove("CoreDevice.output")
+            .ok_or_else(denied)
+    }
     async fn invoke(stream: Stream, input: xpc::Dictionary) -> Result<u32> {
-        let mut client = Box::pin(CoreDeviceServiceClient::new(bounded(stream)))
-            .await
-            .map_err(|_| denied())?;
-        let output = Box::pin(client.invoke(FEATURE, Some(input)))
-            .await
-            .map_err(|_| denied())?;
-        confirm(&output)
+        confirm(&output(stream, FEATURE, input.into()).await?)
+    }
+
+    fn list_input(side: Option<&str>) -> Result<XPCObject> {
+        let params = idevice::xpc!({
+            "includeAppClips":true,"includeRemovableApps":true,"includeHiddenApps":true,
+            "includeInternalApps":true,"includeDefaultApps":true,"requireContainerAccess":false,
+            "includeAppGroupIdentifiers":false,"includeContainerPaths":false
+        });
+        let Some(id) = side else { return Ok(params) };
+        let uuid = XPCObject::Uuid(id.parse().map_err(|_| denied())?);
+        Ok(idevice::xpc!({"actualInput":params,"streamProxy":{"sideChannel":uuid}}))
+    }
+    fn batch(mut reply: Dictionary, side: Option<&str>) -> Result<Option<Vec<Value>>> {
+        let Some(id) = side else {
+            return reply
+                .remove("CoreDevice.output")
+                .and_then(Value::into_array)
+                .map(Some)
+                .ok_or_else(denied);
+        };
+        if reply
+            .get("XPCSideChannel.uniqueIdentifier")
+            .and_then(Value::as_string)
+            != Some(id)
+        {
+            return Err(denied());
+        }
+        let mut status = reply
+            .remove(STATUS)
+            .and_then(Value::into_dictionary)
+            .filter(|d| d.len() == 1)
+            .ok_or_else(denied)?;
+        if status.contains_key("finishStreaming") {
+            return Ok(None);
+        }
+        status
+            .remove("pushing")
+            .and_then(Value::into_dictionary)
+            .and_then(|mut p| p.remove("elements"))
+            .and_then(Value::into_array)
+            .map(Some)
+            .ok_or_else(denied)
+    }
+    fn core_app(value: Value) -> Result<super::App> {
+        let mut d = value.into_dictionary().ok_or_else(denied)?;
+        let id = d
+            .remove("bundleIdentifier")
+            .and_then(Value::into_string)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(denied)?;
+        let mut attrs = Dictionary::new();
+        for (src, dest) in [
+            ("name", "CFBundleName"),
+            ("version", "CFBundleShortVersionString"),
+            ("bundleVersion", "CFBundleVersion"),
+        ] {
+            if let Some(v) = d.remove(src) {
+                attrs.insert(dest.into(), v);
+            }
+        }
+        super::parse_app((id, attrs.into()))
+    }
+    async fn inventory(stream: Stream, streaming: bool) -> Result<Vec<super::App>> {
+        let side = streaming.then(identifier);
+        let feature = if streaming { STREAM } else { LIST };
+        let mut client = Box::pin(request(stream, feature, list_input(side.as_deref())?)).await?;
+        let mut result = Vec::new();
+        for _ in 0..=16_384 {
+            let Some(items) = batch(response(&mut client).await?, side.as_deref())? else {
+                return Ok(result);
+            };
+            if result.len().saturating_add(items.len()) > 16_384 {
+                return Err(super::malformed());
+            }
+            for item in items {
+                result.push(core_app(item)?);
+            }
+            if !streaming {
+                return Ok(result);
+            }
+        }
+        Err(super::malformed())
+    }
+    /// Choose the inventory protocol advertised by the developer image.
+    /// # Errors
+    /// Fails when unsupported or the side channel terminates without a finish marker.
+    pub async fn list_core(session: &mut Session) -> Result<Vec<super::App>> {
+        session.require_version(OsVersion::new(17, 0), "CoreDevice app list")?;
+        let modern = session.version().major() >= 26;
+        let services = &session.tunnel().await?.directory.services;
+        let features = services
+            .get(APP)
+            .and_then(|s| s.features.as_deref())
+            .unwrap_or_default();
+        let streaming = features.iter().any(|s| s == STREAM);
+        if !streaming && (modern || !features.is_empty()) && !features.iter().any(|s| s == LIST) {
+            return Err(developer(DeviceError::new(
+                ErrorCode::ServiceUnavailable,
+                "The developer image advertises no supported app list service",
+            )));
+        }
+        let stream = session.raw_tunnel_service(APP).await.map_err(developer)?;
+        within(session.timeout(), inventory(stream, streaming)).await
+    }
+
+    /// # Errors
+    /// Fails if the app service does not confirm removal.
+    pub async fn remove_core(session: &mut Session, bundle: &str) -> Result<()> {
+        session.require_version(OsVersion::new(17, 0), "CoreDevice uninstall")?;
+        let stream = session.raw_tunnel_service(APP).await.map_err(developer)?;
+        let input = idevice::xpc!({"bundleIdentifier":bundle});
+        within(
+            session.timeout(),
+            output(stream, "com.apple.coredevice.feature.uninstallapp", input),
+        )
+        .await?;
+        Ok(())
+    }
+    /// # Errors
+    /// Fails when the process is unavailable or monitoring times out.
+    pub async fn wait(session: &mut Session, id: u32) -> Result<()> {
+        session.require_version(OsVersion::new(17, 0), "Process monitoring")?;
+        if id == 0 || id > i32::MAX as u32 {
+            return Err(DeviceError::invalid("Use a positive process ID"));
+        }
+        let stream = session.raw_tunnel_service(APP).await.map_err(developer)?;
+        let input = idevice::xpc!({"processToken":{"processIdentifier":i64::from(id)}});
+        within(
+            std::time::Duration::from_hours(24),
+            output(
+                stream,
+                "com.apple.coredevice.feature.monitorprocesstermination",
+                input,
+            ),
+        )
+        .await?;
+        Ok(())
     }
     async fn core(
         session: &mut Session,
@@ -507,7 +743,13 @@ mod process {
     /// # Errors
     /// Fails when `CoreDevice` cannot confirm delivery. Never retries as a normal launch.
     pub async fn open_url(session: &mut Session, bundle: &str, url: &str) -> Result<u32> {
-        if !url.contains(':') || url.chars().any(char::is_control) {
+        if !url.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        }) || url.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err(DeviceError::invalid("Provide an absolute URL"));
         }
         let launch = Launch {
@@ -551,38 +793,96 @@ mod process {
         pub name: String,
         pub is_application: bool,
     }
+    fn processes(value: Value) -> Result<Vec<Process>> {
+        let items = value
+            .into_array()
+            .filter(|a| a.len() <= 16_384)
+            .ok_or_else(denied)?;
+        let mut result = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for item in items {
+            let d = item.as_dictionary().ok_or_else(denied)?;
+            let raw = d.get("pid").ok_or_else(denied)?;
+            if raw.as_unsigned_integer() == Some(0) {
+                continue;
+            }
+            let id = pid(raw)?;
+            if !seen.insert(id) {
+                return Err(DeviceError::protocol("Duplicate process ID"));
+            }
+            if let Some(name) = d
+                .get("name")
+                .and_then(Value::as_string)
+                .filter(|s| !s.is_empty() && clean(s))
+            {
+                result.push(Process {
+                    pid: id,
+                    name: name.to_owned(),
+                    is_application: d.get("isApplication").and_then(Value::as_boolean)
+                        == Some(true),
+                });
+            }
+        }
+        Ok(result)
+    }
     /// # Errors
     /// Returns an error if Instruments cannot enumerate processes.
     pub async fn running(session: &mut Session) -> Result<Vec<Process>> {
         let mut client = Box::pin(instruments(session)).await?;
         within(session.timeout(), async {
-            let processes = DeviceInfoClient::new(&mut client)
-                .await
-                .map_err(|_| denied())?
-                .running_processes()
+            let mut channel = client
+                .make_channel("com.apple.instruments.server.services.deviceinfo")
                 .await
                 .map_err(|_| denied())?;
-            if processes.len() > 16384 {
-                return Err(DeviceError::protocol("Too many processes"));
-            }
-            Ok::<_, DeviceError>(
-                processes
-                    .into_iter()
-                    .filter(|p| p.pid > 0 && clean(&p.name))
-                    .map(|p| Process {
-                        pid: p.pid,
-                        name: p.name,
-                        is_application: p.is_application,
-                    })
-                    .collect(),
+            channel
+                .call_method(Some("runningProcesses"), None, true)
+                .await
+                .map_err(|_| denied())?;
+            processes(
+                channel
+                    .read_message()
+                    .await
+                    .map_err(|_| denied())?
+                    .data
+                    .ok_or_else(denied)?,
             )
+        })
+        .await
+    }
+
+    /// # Errors
+    /// Fails if Instruments denies or returns an invalid app list.
+    pub async fn list_instruments(session: &mut Session) -> Result<Vec<super::App>> {
+        use idevice::dvt::application_listing::ApplicationListingClient;
+        let mut client = Box::pin(instruments(session)).await?;
+        within(session.timeout(), async {
+            let mut listing = ApplicationListingClient::new(&mut client)
+                .await
+                .map_err(|_| denied())?;
+            let apps = listing
+                .installed_applications()
+                .await
+                .map_err(|_| denied())?;
+            if apps.len() > 16_384 {
+                return Err(super::malformed());
+            }
+            apps.into_iter()
+                .map(|d| {
+                    let id = d
+                        .get("CFBundleIdentifier")
+                        .or_else(|| d.get("bundleIdentifier"))
+                        .and_then(Value::as_string)
+                        .ok_or_else(super::malformed)?;
+                    super::parse_app((id.into(), d.into()))
+                })
+                .collect::<Result<Vec<_>>>()
         })
         .await
     }
     /// # Errors
     /// Rejects invalid PIDs and signals or a refusal by Instruments.
     pub async fn signal(session: &mut Session, id: u32, number: u32) -> Result<()> {
-        if !(1..=31).contains(&number) || id == 0 {
+        if !(1..=31).contains(&number) || id == 0 || id > i32::MAX as u32 {
             return Err(DeviceError::invalid(
                 "Use a positive PID and a Darwin signal from 1 to 31",
             ));
@@ -619,6 +919,23 @@ mod process {
         use tokio::{io::AsyncWriteExt, net::UnixStream};
 
         #[test]
+        fn rejects_truncated_and_duplicate_process_ids() {
+            for id in [2_147_483_648_u64, 4_294_967_297] {
+                assert!(processes(plist::plist!([{"pid":id,"name":"Demo"}])).is_err());
+            }
+            assert!(
+                processes(plist::plist!([{"pid":3,"name":"Demo"},{"pid":3,"name":"Other"}]))
+                    .is_err()
+            );
+            let mut bytes = Vec::new();
+            plist::plist!({"$objects":["device locked demo://secret"]})
+                .to_writer_binary(&mut bytes)
+                .unwrap();
+            let error = launch_refusal(&bytes);
+            assert!(error.message().contains("Unlock"));
+            assert!(!error.message().contains("secret"));
+        }
+        #[test]
         fn url_stays_in_the_payload_and_requires_a_process_token() {
             let launch = Launch {
                 bundle: "demo".into(),
@@ -651,10 +968,43 @@ mod process {
                 .clone()
                 .to_dictionary()
                 .unwrap();
-            assert!(matches!(ids["standardOutput"], XPCObject::Uuid(_)));
+            for key in ["standardInput", "standardError", "standardOutput"] {
+                assert!(matches!(&ids[key], XPCObject::Uuid(id) if id.as_bytes()==&[1;16]));
+            }
+            assert_eq!(
+                input["options"].as_dictionary().unwrap()["standardIOUsesPseudoterminals"],
+                XPCObject::Bool(true)
+            );
         }
 
-        async fn xpc_peer(mut peer: UnixStream, reply: XPCObject) -> UnixStream {
+        #[test]
+        fn inventory_requires_the_matching_stream_and_explicit_finish() {
+            let id = "12345678-1234-4321-8000-000000000001";
+            let request = list_input(Some(id)).unwrap().to_plist();
+            let d = request.as_dictionary().unwrap();
+            assert_eq!(d["actualInput"], list_input(None).unwrap().to_plist());
+            assert_eq!(d["streamProxy"], plist::plist!({"sideChannel":id}));
+            assert_eq!(
+                d["actualInput"].as_dictionary().unwrap()["requireContainerAccess"],
+                false.into()
+            );
+            let mut reply = plist::plist_dict! {"XPCSideChannel.uniqueIdentifier":id,
+            "CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[{"bundleIdentifier":"com.demo","name":"Demo","path":"secret"}]}}};
+            assert!(batch(reply.clone(), Some("wrong")).is_err());
+            let item = batch(reply.clone(), Some(id))
+                .unwrap()
+                .unwrap()
+                .pop()
+                .unwrap();
+            let app = core_app(item).unwrap();
+            assert_eq!(app.bundle_id, "com.demo");
+            assert!(!format!("{app:?}").contains("secret"));
+            reply.insert(STATUS.into(), plist::plist!({"receivedError":{}}));
+            assert!(batch(reply.clone(), Some(id)).is_err());
+            reply.insert(STATUS.into(), plist::plist!({"finishStreaming":{}}));
+            assert!(batch(reply, Some(id)).unwrap().is_none());
+        }
+        async fn read_request(peer: &mut UnixStream) -> xpc::Dictionary {
             let mut magic = [0; 24];
             peer.read_exact(&mut magic).await.unwrap();
             assert_eq!(&magic, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
@@ -675,26 +1025,73 @@ mod process {
                     continue;
                 }
                 assert_eq!(
-                    req["CoreDevice.featureIdentifier"],
-                    XPCObject::String(FEATURE.into())
+                    req["CoreDevice.CoreDeviceDDIProtocolVersion"],
+                    XPCObject::Int64(2)
                 );
-                assert!(
-                    req["CoreDevice.input"].as_dictionary().unwrap()["options"]
-                        .as_dictionary()
-                        .unwrap()
-                        .contains_key("payloadURL")
-                );
-                let bytes = xpc::XPCMessage::new(None, Some(reply), Some(1))
-                    .encode(1)
-                    .unwrap();
-                let n = u32::try_from(bytes.len()).unwrap().to_be_bytes();
-                peer.write_all(&[n[1], n[2], n[3], 0, 0, 0, 0, 0, 3])
-                    .await
-                    .unwrap();
-                peer.write_all(&bytes).await.unwrap();
-                return peer;
+                return req;
             }
-            panic!("No launch request")
+            panic!("No app request")
+        }
+        async fn send_reply(peer: &mut UnixStream, reply: XPCObject, channel: u8) {
+            let bytes = xpc::XPCMessage::new(None, Some(reply), Some(1))
+                .encode(1)
+                .unwrap();
+            let n = u32::try_from(bytes.len()).unwrap().to_be_bytes();
+            peer.write_all(&[n[1], n[2], n[3], 0, 0, 0, 0, 0, channel])
+                .await
+                .unwrap();
+            peer.write_all(&bytes).await.unwrap();
+        }
+        async fn xpc_peer(mut peer: UnixStream, reply: XPCObject) -> UnixStream {
+            let req = read_request(&mut peer).await;
+            assert_eq!(
+                req["CoreDevice.featureIdentifier"].as_string(),
+                Some("com.apple.coredevice.feature.launchapplication")
+            );
+            let opts = req["CoreDevice.input"].as_dictionary().unwrap()["options"]
+                .as_dictionary()
+                .unwrap();
+            assert!(opts.contains_key("payloadURL"));
+            assert_eq!(opts["terminateExisting"], XPCObject::Bool(false));
+            send_reply(&mut peer, reply, 3).await;
+            peer
+        }
+        #[tokio::test]
+        async fn app_list_waits_for_finish_and_rejects_partial_streams() {
+            for finish in [true, false] {
+                let (host, mut peer) = UnixStream::pair().unwrap();
+                let server = async move {
+                    let req = read_request(&mut peer).await;
+                    assert_eq!(
+                        req["CoreDevice.featureIdentifier"].as_string(),
+                        Some("com.apple.coredevice.feature.streamapplist")
+                    );
+                    let input = req["CoreDevice.input"].as_dictionary().unwrap();
+                    let side = input["streamProxy"].as_dictionary().unwrap()["sideChannel"].clone();
+                    assert!(matches!(side, XPCObject::Uuid(_)));
+                    let app = idevice::xpc!({"bundleIdentifier":"org.example","name":"Demo"});
+                    send_reply(&mut peer,idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side.clone(),
+                        "CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[app]}}}),1).await;
+                    if finish {
+                        let end = XPCObject::Dictionary(xpc::Dictionary::new());
+                        send_reply(
+                            &mut peer,
+                            idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side,
+                            "CoreDevice.XPCMessageKey.sideChannelStatus":{"finishStreaming":end}}),
+                            1,
+                        )
+                        .await;
+                    }
+                };
+                let ((), result) = tokio::join!(
+                    server,
+                    within(Duration::from_secs(2), inventory(Box::new(host), true))
+                );
+                assert_eq!(result.is_ok(), finish);
+                if finish {
+                    assert_eq!(result.unwrap()[0].bundle_id, "org.example");
+                }
+            }
         }
         #[tokio::test]
         async fn core_reply_is_confirmed_or_redacted() {

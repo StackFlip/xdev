@@ -357,9 +357,7 @@ async fn execute(ctx: &Context<'_>, files: &mut Files, action: Action) -> Result
                 format!("Uploaded {bytes} bytes")
             });
         }
-        Action::Cat { path } => {
-            return cat(ctx, files, &path).await;
-        }
+        Action::Cat { path } => return cat(ctx, files, &path).await,
         Action::Touch { path } => files.create_empty(&path).await?,
         Action::Watch { path } => return watch(ctx, files, &path).await,
         Action::Mkdir { path } => files.mkdir(&path).await?,
