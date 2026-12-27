@@ -122,6 +122,9 @@ mod gpx {
         if xml.len() > 4_194_304 {
             return Err(invalid());
         }
+        if interval <= 0.0 {
+            return Err(invalid());
+        }
         delay(interval, speed)?;
         let mut previous = None;
         let mut steps = Vec::new();
@@ -315,20 +318,26 @@ pub(crate) async fn modern(
         server.make_channel("com.apple.instruments.server.services.LocationSimulation"),
     )
     .await?;
-    let result = tokio::select! {
-        done=stop=>done,
-        done=async{
-            for step in steps{
-                tokio::time::sleep(step.wait).await;
-                within(timeout,update(&mut channel,Some(step.point))).await?;
+    tokio::pin!(stop);
+    let result=async{
+        for step in steps{
+            tokio::select! {
+                biased;
+                done=&mut stop=>return done,
+                ()=tokio::time::sleep(step.wait)=>{}
             }
-            if hold{
-                channel.read_message().await?;
-                return Err(DeviceError::protocol("location service interrupted"))
-            }
-            Ok(())
-        }=>done,
-    };
+            // Finish writing the command before sending a reset on the same stream.
+            within(timeout,update(&mut channel,Some(step.point))).await?;
+        }
+        if hold{
+            return tokio::select!{
+                biased;
+                done=&mut stop=>done,
+                _=channel.read_message()=>Err(DeviceError::protocol("location service interrupted")),
+            };
+        }
+        Ok(())
+    }.await;
     result.and(within(timeout, update(&mut channel, None)).await)
 }
 #[cfg(test)]
@@ -376,6 +385,7 @@ mod tests {
             load(&path, 2.0, 1.0).unwrap()[1].wait,
             Duration::from_secs(3)
         );
+        assert!(load(&path, 1.0, 0.0).is_err());
         for bad in [
             "<!DOCTYPE gpx>",
             "<link href='file:///private'/>",

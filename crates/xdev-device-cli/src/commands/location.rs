@@ -26,8 +26,10 @@ enum Action {
     Play {
         gpx: PathBuf,
         #[arg(long, default_value = "1")]
+        /// Playback multiplier. Use 2 for double speed
         speed: f64,
         #[arg(long, default_value = "1")]
+        /// Seconds between untimed points before scaling
         interval: f64,
     },
     /// Move from one coordinate to another over --duration seconds
@@ -56,7 +58,9 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             gpx,
             speed,
             interval,
-        } => location::load(&gpx, speed, interval)?,
+        } => tokio::task::spawn_blocking(move || location::load(&gpx, speed, interval))
+            .await
+            .map_err(|_| DeviceError::invalid("could not read GPX file"))??,
         Action::Route {
             lat,
             lon,
@@ -80,10 +84,13 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     if !steps.is_empty() {
         ctx.note("Keep this connection open. Completion or Ctrl-C restores the real location.")?;
     }
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|_| DeviceError::protocol("could not listen for Ctrl-C"))?;
     let stop = async {
-        tokio::signal::ctrl_c()
+        interrupt
+            .recv()
             .await
-            .map_err(|_| DeviceError::protocol("could not listen for Ctrl-C"))
+            .ok_or_else(|| DeviceError::protocol("interrupt listener closed"))
     };
     Box::pin(location::simulate(&mut session, &steps, hold, stop)).await?;
     ctx.emit(&serde_json::json!({"simulated":false}), || {
