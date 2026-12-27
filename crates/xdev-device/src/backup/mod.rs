@@ -212,7 +212,7 @@ pub async fn execute(
         timeout: session.timeout(),
     };
     link::connect(&mut wire).await?;
-    let lock = if create {
+    let lock = if create || matches!(action, Action::Restore(_)) {
         Some(Box::pin(sync::Sync::acquire(session)).await?)
     } else {
         None
