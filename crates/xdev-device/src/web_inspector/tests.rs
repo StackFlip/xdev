@@ -277,6 +277,8 @@ async fn refusal_and_highlight() {
     let task = tokio::spawn(async move {
         discover(&mut peer).await;
         let args = read(&mut peer, "_rpc_forwardIndicateWebView:").await;
+        assert!(!args.contains_key("WIRSenderKey"));
+        assert_eq!(args["WIRPageIdentifierKey"].as_unsigned_integer(), Some(8));
         assert_eq!(args["WIRIndicateEnabledKey"].as_boolean(), Some(true));
         let setup = read(&mut peer, "_rpc_forwardSocketSetup:").await;
         let sender = field(&setup, "WIRSenderKey");

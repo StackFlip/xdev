@@ -21,7 +21,9 @@ impl Inspector {
     /// # Errors
     /// Returns an error for a missing page or failed write.
     pub async fn highlight(&mut self, id: &str, enabled: bool) -> Result<()> {
-        let mut args = self.address(&self.page(id)?);
+        let page = self.page(id)?;
+        let mut args = self.args(Some(&page.application));
+        args.insert(PAGE.into(), page.number.into());
         args.insert("WIRIndicateEnabledKey".into(), enabled.into());
         self.send("_rpc_forwardIndicateWebView:", args).await
     }
