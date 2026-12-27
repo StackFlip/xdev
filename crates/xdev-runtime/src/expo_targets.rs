@@ -5747,7 +5747,38 @@ fn stage_objc_podspec_files(
             )?,
         );
     }
+    filter_excluded_header_dirs(cfg.spec, cfg.spec_base, source_target, &mut header_dirs);
     Ok((header_dirs, expected_files))
+}
+
+/// A raw `-I` path can make an excluded umbrella header visible to `__has_include`.
+/// Search the target's staged siblings for directories with header exclusions.
+fn filter_excluded_header_dirs(
+    spec: &PodSpec,
+    spec_base: &Path,
+    source_target: &Path,
+    dirs: &mut BTreeSet<PathBuf>,
+) {
+    let exclusions = std::iter::once(spec)
+        .chain(active_subspecs(spec))
+        .flat_map(|pod| &pod.exclude_files);
+    for pattern in exclusions {
+        let path = Path::new(pattern);
+        if !has_ext(path, "h") && !has_ext(path, "hpp") {
+            continue;
+        }
+        if let Some(parent) = path.parent()
+            && parent.components().all(|c| {
+                matches!(
+                    c,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                )
+            })
+            && dirs.remove(&spec_base.join(parent))
+        {
+            dirs.insert(source_target.join("native").join(parent));
+        }
+    }
 }
 
 fn write_objc_podspec_target(
@@ -11624,6 +11655,28 @@ let package = Package(
                 ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: {version:?})"
             )));
         }
+    }
+
+    #[test]
+    fn excluded_subspec_header_does_not_leak_into_the_include_search_path() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let spec = PodSpec {
+            name: "Picker".to_owned(),
+            subspecs: vec![PodSpec {
+                name: "Gallery".to_owned(),
+                exclude_files: vec!["ios/Gallery/Gallery.h".to_owned()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let base = h.project_dir.join("picker");
+        let target = h.project_dir.join("out/Sources/Picker");
+        let mut dirs = BTreeSet::from([base.join("ios/Gallery"), base.join("ios/src")]);
+        filter_excluded_header_dirs(&spec, &base, &target, &mut dirs);
+        assert_eq!(
+            dirs,
+            BTreeSet::from([target.join("native/ios/Gallery"), base.join("ios/src")])
+        );
     }
 
     #[test]
