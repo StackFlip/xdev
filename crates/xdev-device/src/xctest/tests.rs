@@ -268,6 +268,9 @@ async fn activity(main: &mut Peer) {
     .unwrap();
 }
 async fn events(main: &mut Peer, outcome: Outcome, version: u32) {
+    main.send(7, "_XCT_didBeginExecutingTestPlan", vec![], false)
+        .await
+        .unwrap();
     if outcome != Outcome::Empty {
         let name = "A<&'\"";
         let status = match outcome {
@@ -495,4 +498,49 @@ async fn interleaved_reverse_calls_preserve_wire_identity() {
         }
     }
     assert_eq!(peer.send(1, "test", vec![], false).await.unwrap(), 82);
+}
+
+#[test]
+fn missing_callbacks_cannot_turn_a_partial_run_green() {
+    let mut report = Report::default();
+    let mut record = |method: &str, args: Vec<Value>| {
+        report
+            .record(
+                &dtx::Frame {
+                    id: 1,
+                    channel: 1,
+                    reply: false,
+                    wants: false,
+                    data: Some(method.into()),
+                    args,
+                },
+                &mut |_| Ok(()),
+            )
+            .unwrap();
+    };
+    record("_XCT_didBeginExecutingTestPlan", vec![]);
+    record("_XCT_testSuite:didStartAt:", vec!["Suite".into()]);
+    record(
+        "_XCT_testCaseDidStartForTestClass:method:",
+        vec!["A".into(), "test".into()],
+    );
+    record(
+        "_XCT_testCaseDidFinishForTestClass:method:withStatus:duration:",
+        vec!["A".into(), "test".into(), "passed".into(), 0.1.into()],
+    );
+    record(
+        "_XCT_testSuite:didFinishAt:runCount:withFailures:unexpected:testDuration:totalDuration:",
+        vec![
+            "Suite".into(),
+            "date".into(),
+            2u32.into(),
+            0u32.into(),
+            0u32.into(),
+        ],
+    );
+    record("_XCT_didFinishExecutingTestPlan", vec![]);
+    assert!(!report.passed());
+    assert!(report.junit().contains("<error "));
+    report.cases[0].name = "\0\u{b}\u{fffe}ok".into();
+    assert!(report.junit().contains("name=\"ok\""));
 }

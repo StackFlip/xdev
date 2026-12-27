@@ -24,6 +24,12 @@ pub struct Report {
     pub cases: Vec<Case>,
     pub suite_failed: bool,
     #[serde(skip)]
+    began: bool,
+    #[serde(skip)]
+    complete: bool,
+    #[serde(skip)]
+    suites: Vec<usize>,
+    #[serde(skip)]
     issues: std::collections::BTreeMap<String, String>,
     #[serde(skip)]
     bytes: usize,
@@ -59,7 +65,7 @@ impl std::fmt::Debug for Event<'_> {
 }
 pub(super) type Sink<'a> = dyn FnMut(Event<'_>) -> Result<()> + 'a;
 fn xml(s: &str) -> String {
-    s.replace(['\u{fffe}', '\u{ffff}'], "")
+    s.chars().filter(|c| matches!(c,'\t'|'\r'|'\n'|' '..='\u{d7ff}'|'\u{e000}'..='\u{fffd}'|'\u{10000}'..='\u{10ffff}')).collect::<String>()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -69,7 +75,9 @@ fn xml(s: &str) -> String {
 impl Report {
     #[must_use]
     pub fn passed(&self) -> bool {
-        !self.suite_failed
+        self.complete
+            && self.suites.is_empty()
+            && !self.suite_failed
             && self.active.is_empty()
             && self.issues.is_empty()
             && self.cases.iter().any(|c| c.status == Status::Passed)
@@ -78,12 +86,13 @@ impl Report {
     #[must_use]
     pub fn junit(&self) -> String {
         let count = |status| self.cases.iter().filter(|c| c.status == status).count();
+        let error = !self.passed() && count(Status::Failed) == 0;
         let mut out = format!(
             "<testsuite name=\"XCTest\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" errors=\"{}\">\n",
-            self.cases.len(),
+            self.cases.len().saturating_add(usize::from(error)),
             count(Status::Failed),
             count(Status::Skipped),
-            u8::from(!self.passed() && count(Status::Failed) == 0)
+            u8::from(error)
         );
         for case in &self.cases {
             let _written = write!(
@@ -105,6 +114,9 @@ impl Report {
             }
             out.push_str("</testcase>\n");
         }
+        if error {
+            out.push_str(r#"<testcase name="runner"><error message="XCTest did not complete successfully"/></testcase>"#);
+        }
         out.push_str("</testsuite>\n");
         out
     }
@@ -121,7 +133,14 @@ impl Report {
     pub(super) fn record(&mut self, f: &Frame, sink: &mut Sink<'_>) -> Result<bool> {
         let method = f.selector();
         let a = &f.args;
+        if method == super::wire::XCT_DID_BEGIN_TEST_PLAN {
+            if self.began || !self.cases.is_empty() {
+                return Err(invalid());
+            }
+            self.began = true;
+        }
         if method == super::wire::XCT_DID_FINISH_TEST_PLAN {
+            self.complete = self.began;
             return Ok(true);
         }
         if fatal(method) {
@@ -144,18 +163,8 @@ impl Report {
                 attachments(value, sink, 24)?;
             }
         }
-        if method.contains("testSuite") && method.contains("didFinish") {
-            let indices = if method.contains("skipCount") {
-                [4, 6]
-            } else {
-                [3, 4]
-            };
-            for i in indices {
-                self.suite_failed |= a
-                    .get(i)
-                    .and_then(Value::as_unsigned_integer)
-                    .is_some_and(|n| n > 0);
-            }
+        if method.contains("testSuite") {
+            self.suite(method, a)?;
         }
         if !method.contains("testCase") || method.contains("Activity") {
             return Ok(false);
@@ -163,11 +172,39 @@ impl Report {
         self.record_case(method, a, sink)?;
         Ok(false)
     }
+    fn suite(&mut self, method: &str, a: &[Value]) -> Result<()> {
+        if method.contains("didStart") {
+            if self.suites.len() >= 128 {
+                return Err(invalid());
+            }
+            self.suites.push(self.cases.len());
+        } else if method.contains("didFinish") {
+            let before = self.suites.pop().ok_or_else(invalid)?;
+            let count = |index: usize| {
+                a.get(index)
+                    .and_then(Value::as_unsigned_integer)
+                    .ok_or_else(invalid)
+            };
+            let (fail, unexpected) = if method.contains("skipCount") {
+                (4, 6)
+            } else {
+                (3, 4)
+            };
+            self.suite_failed |= count(fail)? > 0
+                || count(unexpected)? > 0
+                || count(2)? > self.cases.len().saturating_sub(before) as u64;
+        } else if method.contains("didRecordIssue") {
+            self.suite_failed = true;
+        }
+        Ok(())
+    }
     fn record_case(&mut self, method: &str, a: &[Value], sink: &mut Sink<'_>) -> Result<()> {
         let (name, offset) = identifier(a)?;
         self.charge(name.len())?;
         if method.contains("DidStart") || method.contains("didStart") {
-            self.active.insert(name.clone());
+            if !self.began || !self.active.insert(name.clone()) {
+                return Err(invalid());
+            }
             sink(Event::Started { name })?;
         } else if method.contains("DidFail") || method.contains("didRecordIssue") {
             let issue = a.get(offset).ok_or_else(invalid)?;
@@ -181,7 +218,9 @@ impl Report {
             self.issues.insert(name.clone(), message.clone());
             sink(Event::Issue { name, message })?;
         } else if method.contains("DidFinish") || method.contains("didFinishWithStatus") {
-            self.active.remove(&name);
+            if !self.active.remove(&name) {
+                return Err(invalid());
+            }
             let issue = self.issues.remove(&name);
             let status = match a.get(offset).and_then(Value::as_string) {
                 Some("passed" | "success" | "expected failure") if issue.is_none() => {
