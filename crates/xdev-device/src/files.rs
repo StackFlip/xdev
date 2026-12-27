@@ -20,9 +20,18 @@ const PATH_MAX: usize = 4096;
 #[derive(Debug, Clone, Copy)]
 pub enum Root<'a> {
     Media,
+    Core(Domain<'a>),
     Documents(&'a str),
     Container(&'a str),
     Reports,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Domain<'a> {
+    App(&'a str),
+    Group(&'a str),
+    Temporary,
+    CrashLogs,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
@@ -147,12 +156,52 @@ impl Files {
             format!("/Documents/{}", path.trim_start_matches('/'))
         }
     }
+    /// List the absolute device path visible to Instruments.
+    /// # Errors
+    /// Fails if the path is invalid, inaccessible, or the reply is too large.
+    pub async fn instruments_list(session: &mut Session, path: &str) -> Result<Vec<String>> {
+        validate_path(path)?;
+        if !path.starts_with('/') {
+            return Err(DeviceError::invalid("Use an absolute device path"));
+        }
+        let mut client = Box::pin(crate::apps::instruments(session)).await?;
+        within(session.timeout(), async {
+            let mut info = idevice::dvt::device_info::DeviceInfoClient::new(&mut client)
+                .await
+                .map_err(|_| malformed())?;
+            let names = info.directory_listing(path).await.map_err(|_| {
+                DeviceError::new(
+                    ErrorCode::Rejected,
+                    "Instruments cannot list this directory",
+                )
+            })?;
+            if names.len() > ENTRIES_MAX {
+                return Err(malformed());
+            }
+            for name in &names {
+                validate_name(name)?;
+            }
+            Ok(names)
+        })
+        .await
+    }
+
     /// Opens the requested file service.
     /// # Errors
     /// Returns an error when iOS denies access or a service is missing.
     pub async fn connect(session: &mut Session, root: Root<'_>) -> Result<Self> {
         let timeout = session.timeout();
         let result = match root {
+            Root::Core(domain) => {
+                session
+                    .require_version(crate::version::OsVersion::new(17, 0), "CoreDevice files")?;
+                let core = within(timeout, Core::connect(session, domain)).await?;
+                return Ok(Self {
+                    backend: Backend::Core(Box::new(core)),
+                    documents: false,
+                    timeout,
+                });
+            }
             Root::Media => session.raw_service("com.apple.afc").await,
             Root::Reports => session.raw_service("com.apple.crashreportcopymobile").await,
             Root::Documents(id) | Root::Container(id) => {
@@ -176,7 +225,9 @@ impl Files {
                         ErrorCode::Rejected | ErrorCode::ServiceUnavailable
                     ) =>
             {
-                Backend::Core(Box::new(within(timeout, Core::connect(session, id)).await?))
+                Backend::Core(Box::new(
+                    within(timeout, Core::connect(session, Domain::App(id))).await?,
+                ))
             }
             (Err(err), _) => return Err(err),
         };
@@ -605,8 +656,47 @@ mod core {
         Ok(X::Int64(i64::try_from(fd).map_err(|_| malformed())?))
     }
 
+    fn create_session(domain: super::Domain<'_>) -> Result<X> {
+        use super::Domain;
+        let (number, id) = match domain {
+            Domain::App(id) => (1, id),
+            Domain::Group(id) => (2, id),
+            Domain::Temporary => (3, ""),
+            Domain::CrashLogs => (5, ""),
+        };
+        if number <= 2 {
+            validate_name(id)?;
+        }
+        Ok(
+            idevice::xpc!({"Cmd":"CreateSession","Domain":X::UInt64(number),"Identifier":id,"Session":"","User":"mobile"}),
+        )
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::super::Domain;
+        use super::{X, create_session};
+        #[test]
+        fn domain_and_identifier_are_scoped() {
+            for (domain, number, id) in [
+                (Domain::App("id"), 1, "id"),
+                (Domain::Group("group.id"), 2, "group.id"),
+                (Domain::Temporary, 3, ""),
+                (Domain::CrashLogs, 5, ""),
+            ] {
+                let request = create_session(domain).unwrap().to_dictionary().unwrap();
+                assert_eq!(request["Domain"], X::UInt64(number));
+                assert_eq!(request["Identifier"], X::String(id.into()));
+                assert_eq!(request["Cmd"], X::String("CreateSession".into()));
+                assert!(!request.contains_key("CoreDevice.input"));
+            }
+            assert!(create_session(Domain::App("")).is_err());
+        }
+    }
     impl Core {
-        pub(super) async fn connect(session: &mut Session, bundle: &str) -> Result<Self> {
+        pub(super) async fn connect(
+            session: &mut Session,
+            domain: super::Domain<'_>,
+        ) -> Result<Self> {
             let stream = session
                 .raw_tunnel_service("com.apple.coredevice.fileservice.control")
                 .await?;
@@ -625,10 +715,7 @@ mod core {
                 id: String::new(),
                 sequence: 0,
             };
-            let request = idevice::xpc!({
-                "Cmd":"CreateSession","Domain":X::UInt64(1),
-                "Identifier":bundle,"Session":"","User":"mobile"
-            });
+            let request = create_session(domain)?;
             let reply = this.call(request).await?;
             let id = reply
                 .get("NewSessionID")
@@ -652,7 +739,10 @@ mod core {
                 .map_err(|_| rejected())?
                 .into_dictionary()
                 .ok_or_else(malformed)?;
-            if reply.contains_key("EncodedError") || reply.contains_key("Error") {
+            if reply.contains_key("CoreDevice.error")
+                || reply.contains_key("EncodedError")
+                || reply.contains_key("Error")
+            {
                 return Err(rejected());
             }
             Ok(reply)
@@ -714,7 +804,11 @@ mod core {
                 Some(
                     r.get("TargetPath")
                         .and_then(Value::as_string)
-                        .filter(|s| !s.chars().any(char::is_control))
+                        .filter(|s| {
+                            s.len() <= super::PATH_MAX
+                                && !s.contains("://")
+                                && !s.chars().any(char::is_control)
+                        })
                         .ok_or_else(malformed)?
                         .to_owned(),
                 )
@@ -725,7 +819,11 @@ mod core {
                 path: p.into(),
                 kind,
                 size,
-                modified_ns: None,
+                modified_ns: fields
+                    .get("modificationTime")
+                    .and_then(serde_json::Value::as_f64)
+                    .and_then(|t| std::time::Duration::try_from_secs_f64(t + 978_307_200.0).ok())
+                    .and_then(|t| u64::try_from(t.as_nanos()).ok()),
                 link_target,
             })
         }

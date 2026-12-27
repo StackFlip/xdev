@@ -7,6 +7,7 @@ use crate::{
 };
 use idevice::Idevice;
 use plist::{Dictionary, Value};
+pub(crate) use process::instruments;
 pub use process::{
     InstallRecord, Launch, Process, install_record, launch, open_url, running, signal,
 };
@@ -363,7 +364,7 @@ mod process {
             err
         }
     }
-    async fn instruments(session: &mut Session) -> Result<Instruments> {
+    pub(crate) async fn instruments(session: &mut Session) -> Result<Instruments> {
         if session.version().major() >= 17 {
             session.tunnel_service().await
         } else {
