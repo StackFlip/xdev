@@ -1072,7 +1072,7 @@ mod process {
             send_reply(&mut peer, reply, 3).await;
             peer
         }
-        async fn stream_peer(mut peer: UnixStream, finish: bool) {
+        async fn stream_peer(mut peer: UnixStream, finish: bool) -> Option<UnixStream> {
             let req = read_request(&mut peer).await;
             assert_eq!(
                 req["CoreDevice.featureIdentifier"].as_string(),
@@ -1094,6 +1094,7 @@ mod process {
                 )
                 .await;
             }
+            finish.then_some(peer)
         }
         #[tokio::test]
         async fn app_list_waits_for_finish_and_rejects_partial_streams() {
@@ -1103,11 +1104,11 @@ mod process {
         async fn inventory_reply(finish: bool) {
             let (host, peer) = UnixStream::pair().unwrap();
             let server = stream_peer(peer, finish);
-            let ((), result) = tokio::join!(
+            let (_connection, result) = tokio::join!(
                 server,
                 within(Duration::from_secs(2), inventory(Box::new(host), true))
             );
-            assert_eq!(result.is_ok(), finish);
+            assert_eq!(result.is_ok(), finish, "{result:?}");
             if finish {
                 assert_eq!(result.unwrap()[0].bundle_id, "org.example");
             }
