@@ -12,7 +12,6 @@ use tokio::{
     sync::oneshot,
 };
 
-const NAME: &str = "com.apple.instruments.remoteserver";
 type Stream = Box<dyn ReadWrite>;
 #[derive(Debug)]
 struct Borrowed {
@@ -66,13 +65,13 @@ fn borrow(stream: Stream) -> (Idevice, oneshot::Receiver<Stream>) {
     };
     (Idevice::new(Box::new(socket), "xdev-device"), rx)
 }
-pub(super) async fn open(session: &mut Session) -> Result<Idevice> {
+pub(super) async fn open(session: &mut Session, name: &str) -> Result<Idevice> {
     let Some(provider) = session.provider().cloned() else {
-        return session.raw_service(NAME).await;
+        return session.raw_service(name).await;
     };
     let mut lockdown = session.lockdown().await?;
     within(session.timeout(), async {
-        let (port, tls) = lockdown.start_service(NAME).await?;
+        let (port, tls) = lockdown.start_service(name).await?;
         let stream = provider.connect(port).await?;
         if !tls {
             return Ok::<_, DeviceError>(stream);

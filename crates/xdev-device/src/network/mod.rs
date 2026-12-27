@@ -1,6 +1,6 @@
 //! Packet capture and Instruments conditions. Offline protocol tests only.
 mod archive;
-mod legacy;
+
 mod capture {
     //! pcapd uses network byte order except for process IDs. Emit Ethernet and raw IP on
     //! separate pcapng interfaces. `PacketLogger` records already carry their own file header.
@@ -242,7 +242,12 @@ pub(crate) async fn instruments(session: &mut Session) -> Result<Server> {
             .raw_service("com.apple.instruments.remoteserver.DVTSecureSocketProxy")
             .await
     } else {
-        Box::pin(legacy::open(session)).await
+        Box::pin(crate::dtx::legacy(
+            session,
+            "com.apple.instruments.remoteserver",
+        ))
+        .await
+        .map(|socket| idevice::Idevice::new(socket, "xdev-device"))
     }
     .map_err(developer_error)?;
     Ok(Server {

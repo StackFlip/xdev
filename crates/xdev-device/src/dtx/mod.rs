@@ -21,81 +21,15 @@ use idevice::{
     dvt::message::{Aux, AuxValue, Message, MessageHeader, PayloadHeader},
 };
 use plist::{Dictionary, Value};
-use std::time::Duration;
-use std::{
-    io,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll},
-};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use std::{io, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-// Older lockdown services authenticate with a TLS handshake, then switch to
-// plain DTX on that same socket. Never start DTX unless authentication succeeds.
-#[derive(Debug)]
-struct Handshake(Arc<Mutex<Box<dyn ReadWrite>>>);
-impl Handshake {
-    fn poll<T>(
-        &self,
-        work: impl FnOnce(Pin<&mut dyn ReadWrite>) -> Poll<io::Result<T>>,
-    ) -> Poll<io::Result<T>> {
-        let mut socket = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("Handshake failed."))?;
-        work(Pin::new(&mut **socket))
-    }
-}
-impl AsyncRead for Handshake {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        self.poll(|s| s.poll_read(cx, buf))
-    }
-}
-impl AsyncWrite for Handshake {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        self.poll(|s| s.poll_write(cx, buf))
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll(|s| s.poll_flush(cx))
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll(|s| s.poll_shutdown(cx))
-    }
-}
+mod legacy;
 pub(crate) async fn legacy(session: &mut Session, name: &str) -> Result<Box<dyn ReadWrite>> {
-    let mut lockdown = session.lockdown().await?;
-    let provider = session.provider().ok_or_else(bad)?;
-    within(session.timeout(), async {
-        let (port, auth) = lockdown
-            .start_service(name)
-            .await
-            .map_err(DeviceError::from)
-            .map_err(unavailable)?;
-        let socket = provider.connect(port).await?.get_socket().ok_or_else(bad)?;
-        if !auth {
-            return Ok(socket);
-        }
-        let shared = Arc::new(Mutex::new(socket));
-        let mut device =
-            idevice::Idevice::new(Box::new(Handshake(Arc::clone(&shared))), "xdev-device");
-        device
-            .start_session(&provider.get_pairing_file().await?, false)
-            .await?;
-        drop(device);
-        Arc::try_unwrap(shared)
-            .map_err(|_| bad())?
-            .into_inner()
-            .map_err(|_| bad())
-    })
-    .await
+    legacy::open(session, name)
+        .await
+        .map_err(unavailable)?
+        .get_socket()
+        .ok_or_else(bad)
 }
 const MAX: usize = 32 * 1024 * 1024;
 pub(crate) struct Client {
