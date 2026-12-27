@@ -5,6 +5,8 @@
 //! Fragment routing agrees with go-ios channel.go. Negotiate uncompressed
 //! traffic as in the 11.84.0 DTX protocol notes.
 mod compression;
+mod service;
+pub(crate) use service::{Server, Service, instruments};
 use std::collections::{BTreeMap, VecDeque};
 type Key = (i32, u32, u32);
 struct Partial {
@@ -115,6 +117,11 @@ impl Client {
         }
     }
     pub(crate) async fn instruments(session: &mut Session, service: &str) -> Result<Self> {
+        let mut client = Self::connect(session).await?;
+        client.open(service).await?;
+        Ok(client)
+    }
+    async fn connect(session: &mut Session) -> Result<Self> {
         let socket = instruments_socket(session).await?;
         let mut client = Self::new(socket, session.timeout());
         let capabilities = Dictionary::from_iter([
@@ -125,7 +132,6 @@ impl Client {
             .send("_notifyOfPublishedCapabilities:", vec![arg(capabilities)])
             .await?;
         client.wait_for("_notifyOfPublishedCapabilities:").await?;
-        client.open(service).await?;
         Ok(client)
     }
     pub(crate) async fn open(&mut self, service: &str) -> Result<()> {
@@ -136,11 +142,18 @@ impl Client {
         };
         self.local = self.local.checked_add(1).ok_or_else(bad)?;
         self.channel = 0;
-        self.call(
-            "_requestChannelWithCode:identifier:",
-            vec![AuxValue::U32(self.local.unsigned_abs()), arg(name)],
-        )
-        .await?;
+        let response = self
+            .call(
+                CHANNEL,
+                vec![AuxValue::U32(self.local.unsigned_abs()), arg(name)],
+            )
+            .await?;
+        if !response.as_array().is_some_and(Vec::is_empty) {
+            return Err(unavailable(DeviceError::new(
+                ErrorCode::ServiceUnavailable,
+                "Instruments refused the channel.",
+            )));
+        }
         self.select(self.local);
         Ok(())
     }
@@ -725,30 +738,10 @@ impl Budget {
         )
     }
     fn validate(data: &[u8]) -> Result<()> {
-        use plist::stream::{Event as Token, Reader};
-        if !data.starts_with(b"bplist00") || data.len() > MAX {
+        if data.len() > MAX || !data.starts_with(b"bplist00") {
             return Err(bad());
         }
-        let mut depth = 0u8;
-        let mut bytes = MAX;
-        for (index, event) in Reader::new(io::Cursor::new(data)).enumerate() {
-            if index >= 500_000 {
-                return Err(bad());
-            }
-            match event.map_err(|_| bad())? {
-                Token::StartArray(n) | Token::StartDictionary(n) => {
-                    if depth >= 48 || n.is_some_and(|n| n > 250_000) {
-                        return Err(bad());
-                    }
-                    depth = depth.saturating_add(1);
-                }
-                Token::EndCollection => depth = depth.checked_sub(1).ok_or_else(bad)?,
-                Token::Data(v) => bytes = bytes.checked_sub(v.len()).ok_or_else(bad)?,
-                Token::String(v) => bytes = bytes.checked_sub(v.len()).ok_or_else(bad)?,
-                _ => {}
-            }
-        }
-        Ok(())
+        crate::diagnostics::wire::preflight(data).ok_or_else(bad)
     }
     fn decode(&mut self, data: &[u8]) -> Result<Value> {
         Self::validate(data)?;
@@ -1021,5 +1014,28 @@ mod tests {
             .is_err()
         );
         assert!(parse_aux(&[0xf0, 1], &mut Budget::new()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    #[test]
+    fn foundation_numeric_keys_and_cycles() {
+        let uid = |n| Value::Uid(plist::Uid::new(n));
+        for index in [1, 3] {
+            let archive = plist::plist!({"$top":{"root":uid(1)},"$objects":["$null",{"NS.keys":[uid(2)],"NS.objects":[uid(index)]},42,{"NS.time":12.5}]});
+            let mut data = Vec::new();
+            archive.to_writer_binary(&mut data).unwrap();
+            let result = Budget::new().decode(&data);
+            if index == 1 {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap().as_dictionary().unwrap()["42"].as_real(),
+                    Some(12.5)
+                );
+            }
+        }
     }
 }
