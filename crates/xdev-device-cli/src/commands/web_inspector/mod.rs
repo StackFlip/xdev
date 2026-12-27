@@ -1,7 +1,12 @@
 //! Inspect Safari and web views independently of Metro.
 
 mod bridge;
+#[cfg(test)]
+mod gtk;
+mod output;
+use output::{console, eval, terminal};
 mod cdp;
+mod compat;
 mod screenshot;
 #[cfg(test)]
 mod tests;
@@ -26,14 +31,21 @@ impl fmt::Debug for Command {
 }
 #[derive(Subcommand)]
 enum Action {
-    /// List targets with the origin of each URL.
+    /// List targets with sanitized URLs.
     #[command(alias = "targets")]
     List {
         #[arg(long)]
         watch: bool,
+        #[arg(long)]
+        full_urls: bool,
     },
     /// Evaluate JavaScript in a page.
-    Eval { page: String, expression: String },
+    Eval {
+        page: String,
+        expression: String,
+        #[arg(long = "await")]
+        wait: bool,
+    },
     /// Stream console messages and exceptions.
     Console {
         page: String,
@@ -62,22 +74,37 @@ enum Action {
     Serve {
         #[arg(long, default_value_t = 9222)]
         port: u16,
+        #[arg(long)]
+        full_urls: bool,
     },
 }
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let mut session = ctx.session().await?;
-    let mut client = Inspector::connect(&mut session).await?;
+    let client = Inspector::connect(&mut session).await?;
+    execute(
+        ctx,
+        command,
+        client,
+        bridge::Source::Device(Box::new(session)),
+    )
+    .await
+}
+async fn execute(
+    ctx: &Context<'_>,
+    command: Command,
+    mut client: Inspector,
+    source: bridge::Source,
+) -> Result<()> {
     let action = command.action;
     let page = match &action {
-        Action::List { watch } => return list(ctx, &mut client, *watch).await,
-        Action::Serve { port } => {
-            return Box::pin(bridge::serve(ctx, session, client, *port)).await;
+        Action::List { watch, full_urls } => {
+            return list(ctx, &mut client, *watch, *full_urls).await;
+        }
+        Action::Serve { port, full_urls } => {
+            return Box::pin(bridge::serve(ctx, source, client, *port, *full_urls)).await;
         }
         Action::Launch { url } => {
-            session.require_version(
-                xdev_device::version::OsVersion::new(13, 0),
-                "Remote Automation",
-            )?;
+            source.require_automation()?;
             let result = Box::pin(client.launch(url)).await;
             client.close().await?;
             result?;
@@ -102,7 +129,11 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         result=Box::pin(attached(ctx,&mut client,action))=>result,
         _=tokio::signal::ctrl_c()=>Ok(())
     };
+    let dropped = client.take_dropped();
     let close = client.close().await;
+    if dropped > 0 {
+        ctx.note(&format!("Dropped {dropped} buffered WebKit events."))?;
+    }
     result.and(close)
 }
 fn done(ctx: &Context<'_>) -> Result<()> {
@@ -110,8 +141,19 @@ fn done(ctx: &Context<'_>) -> Result<()> {
 }
 async fn attached(ctx: &Context<'_>, client: &mut Inspector, action: Action) -> Result<()> {
     match action {
-        Action::Eval { expression, .. } => return eval(ctx, client, &expression).await,
-        Action::Dom { .. } => return eval(ctx, client, "document.documentElement.outerHTML").await,
+        Action::Eval {
+            expression, wait, ..
+        } => return eval(ctx, client, &expression, wait, false).await,
+        Action::Dom { .. } => {
+            return eval(
+                ctx,
+                client,
+                "document.documentElement.outerHTML",
+                false,
+                true,
+            )
+            .await;
+        }
         Action::Shell { .. } => return shell(ctx, client).await,
         Action::Console { network, .. } => return console(ctx, client, network).await,
         Action::Navigate { url, .. } => {
@@ -134,23 +176,28 @@ async fn attached(ctx: &Context<'_>, client: &mut Inspector, action: Action) -> 
     }
     done(ctx)
 }
-async fn list(ctx: &Context<'_>, client: &mut Inspector, watch: bool) -> Result<()> {
+async fn list(
+    ctx: &Context<'_>,
+    client: &mut Inspector,
+    watch: bool,
+    full_urls: bool,
+) -> Result<()> {
     let mut previous = None;
     for _ in 0..u32::MAX {
-        let pages = client.pages();
+        let pages = client.list(full_urls);
         if previous.as_ref() != Some(&pages) {
             ctx.emit(&pages, || {
                 if pages.is_empty() {
                     return NO_PAGE.into();
                 }
-                let mut rows = vec!["PAGE\tAPP\tBUNDLE ID\tTYPE\tTITLE\tORIGIN".to_owned()];
+                let mut rows = vec!["PAGE\tAPP\tBUNDLE ID\tTYPE\tTITLE\tURL".to_owned()];
                 rows.extend(pages.iter().map(|p| {
                     format!(
                         "{}\t{}\t{}\t{}\t{}\t{}",
                         p.id, p.app, p.bundle_id, p.kind, p.title, p.url
                     )
                 }));
-                rows.join("\n")
+                terminal(&rows.join("\n"))
             })?;
             previous = Some(pages);
         }
@@ -158,69 +205,6 @@ async fn list(ctx: &Context<'_>, client: &mut Inspector, watch: bool) -> Result<
             break;
         }
         tokio::select! {result=client.next()=>{result?;},_=tokio::signal::ctrl_c()=>break}
-    }
-    Ok(())
-}
-async fn eval(ctx: &Context<'_>, client: &mut Inspector, expression: &str) -> Result<()> {
-    let result = client
-        .call(
-            "Runtime.evaluate",
-            json!({"expression":expression,"returnByValue":true,"includeCommandLineAPI":true}),
-        )
-        .await?;
-    if result.get("wasThrown") == Some(&Value::Bool(true)) {
-        return Err(DeviceError::protocol("JavaScript threw an exception."));
-    }
-    let value = result
-        .pointer("/result/value")
-        .or_else(|| result.pointer("/result/description"))
-        .or_else(|| result.pointer("/result/type"))
-        .ok_or_else(|| DeviceError::protocol("No JavaScript result."))?;
-    let mut output = json!({"value":value});
-    redact(&mut output);
-    ctx.emit(&output, || {
-        value
-            .as_str()
-            .map_or_else(|| value.to_string(), str::to_owned)
-    })
-}
-async fn console(ctx: &Context<'_>, client: &mut Inspector, network: bool) -> Result<()> {
-    enable(client, network).await?;
-    for _ in 0..u32::MAX {
-        let event = client.event().await?;
-        let method = event
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if method == "Runtime.executionContextsCleared" {
-            enable(client, network).await?;
-        }
-        if method.starts_with("Console.") || method == "Runtime.exceptionThrown" {
-            let text = event
-                .pointer("/params/message/text")
-                .or_else(|| event.pointer("/params/exceptionDetails/text"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let level = event
-                .pointer("/params/message/level")
-                .and_then(Value::as_str)
-                .unwrap_or(method);
-            let mut output = json!({"level":level,"text":text});
-            redact(&mut output);
-            ctx.emit(&output, || format!("[{level}] {text}"))?;
-        } else if network && method.starts_with("Network.") {
-            ctx.emit(
-                &json!({"method":method,"requestId":event.pointer("/params/requestId")}),
-                || method.into(),
-            )?;
-        }
-    }
-    Ok(())
-}
-async fn enable(client: &mut Inspector, network: bool) -> Result<()> {
-    client.call("Console.enable", json!({})).await?;
-    if network {
-        client.call("Network.enable", json!({})).await?;
     }
     Ok(())
 }
@@ -245,36 +229,13 @@ async fn shell(ctx: &Context<'_>, client: &mut Inspector) -> Result<()> {
             ctx.note("js>")?;
         }
         let Some(line) = rx.recv().await else { break };
-        if let Err(error) = eval(ctx, client, &line).await {
+        if let Err(error) = eval(ctx, client, &line, false, false).await {
             ctx.emit(&json!({"error":error.message()}), || error.to_string())?;
         }
     }
     Ok(())
 }
 
-// CLI JSON may be archived by build systems. Omit URL tokens even in nested JS values.
-fn redact(value: &mut Value) {
-    match value {
-        Value::String(text) if text.contains("://") => {
-            *text = text
-                .split_inclusive(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
-                .map(|token| {
-                    if token.contains("://") {
-                        "[URL omitted]"
-                    } else {
-                        token
-                    }
-                })
-                .collect();
-        }
-        Value::Array(items) => items.iter_mut().for_each(redact),
-        Value::Object(map) => {
-            map.retain(|k, _| !k.contains("://"));
-            map.values_mut().for_each(redact);
-        }
-        _ => {}
-    }
-}
 fn navigation(url: &str) -> Value {
     json!({"expression":format!("window.location.assign({})",json!(url)),"returnByValue":true})
 }

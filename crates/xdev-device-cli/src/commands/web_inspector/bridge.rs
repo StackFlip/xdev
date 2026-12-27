@@ -26,11 +26,36 @@ const WAIT: Duration = Duration::from_secs(5);
 fn failed() -> DeviceError {
     DeviceError::protocol("Local debugger connection failed.")
 }
+pub(super) enum Source {
+    Device(Box<Session>),
+    #[cfg(test)]
+    Adapter(tokio::sync::mpsc::Receiver<Inspector>),
+}
+impl Source {
+    pub(super) fn require_automation(&self) -> Result<()> {
+        match self {
+            Self::Device(session) => session.require_version(
+                xdev_device::version::OsVersion::new(13, 0),
+                "Remote Automation",
+            ),
+            #[cfg(test)]
+            Self::Adapter(_) => Ok(()),
+        }
+    }
+    async fn connect(&mut self) -> Result<Inspector> {
+        match self {
+            Self::Device(session) => Inspector::connect(session).await,
+            #[cfg(test)]
+            Self::Adapter(rx) => rx.recv().await.ok_or_else(failed),
+        }
+    }
+}
 pub(super) async fn serve(
     ctx: &Context<'_>,
-    session: Session,
+    session: Source,
     mut inspector: Inspector,
     port: u16,
+    full_urls: bool,
 ) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|_| {
         DeviceError::invalid("Cannot bind the debugger port. Choose another --port.")
@@ -39,7 +64,7 @@ pub(super) async fn serve(
     let session = Arc::new(Mutex::new(session));
     let mut tasks = JoinSet::new();
     let (stop, stopping) = watch::channel(());
-    let (tx, rx) = watch::channel(inspector.pages());
+    let (tx, rx) = watch::channel(inspector.list(full_urls));
     let url = format!("http://{address}/json/list");
     ctx.emit(&json!({"discovery":url}), || {
         format!("Open {url} and copy a devtoolsFrontendUrl into Chrome.")
@@ -50,7 +75,7 @@ pub(super) async fn serve(
             result = inspector.ready() => {
                 result?;
                 inspector.next().await?;
-                tx.send_replace(inspector.pages());
+                tx.send_replace(inspector.list(full_urls));
             }
             Some(_) = tasks.join_next() => {}
             accepted = listener.accept(), if tasks.len() < 8 => {
@@ -80,7 +105,12 @@ fn discovery(host: &str, pages: &[Page]) -> Value {
 fn trusted(req: &Request, host: &str) -> bool {
     let headers = req.headers();
     headers.get_all("host").iter().count() == 1
-        && headers.get("host").is_some_and(|v| v == host)
+        && headers.get("host").is_some_and(|v| {
+            v == host
+                || host
+                    .strip_prefix("127.0.0.1:")
+                    .is_some_and(|port| v == format!("localhost:{port}").as_str())
+        })
         && headers.get_all("origin").iter().count() <= 1
         && headers
             .get("origin")
@@ -245,7 +275,7 @@ async fn connection(
     tcp: TcpStream,
     host: String,
     pages: watch::Receiver<Vec<Page>>,
-    session: Arc<Mutex<Session>>,
+    session: Arc<Mutex<Source>>,
     mut stopping: watch::Receiver<()>,
 ) -> Result<()> {
     let Some((mut ws, id, raw)) = timeout(WAIT, handshake(tcp, &host, &pages))
@@ -256,7 +286,7 @@ async fn connection(
     };
     let mut inspector = tokio::select! {
         _ = stopping.changed() => return Ok(()),
-        result = Box::pin(async { Inspector::connect(&mut *session.lock().await).await }) => result?,
+        result = Box::pin(async { session.lock().await.connect().await }) => result?,
     };
     let result = tokio::select! {
         _ = stopping.changed() => Ok(()),
