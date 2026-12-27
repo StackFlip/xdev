@@ -8,7 +8,7 @@ use crate::session::{
 use idevice::{ReadWrite, provider::RsdProvider as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+mod status;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
@@ -167,24 +167,12 @@ impl Forward {
 
 async fn handle(mut local: TcpStream, mut target: Target, timeout: Duration) -> Result<()> {
     if let Target::Status(response) = target {
-        let _status = tokio::time::timeout(timeout, async {
-            let mut buf = [0u8; 4096];
-            let count = local.read(&mut buf).await?;
-            if buf
-                .get(..count)
-                .is_some_and(|request| request.starts_with(b"GET / HTTP/1."))
-            {
-                local.write_all(&response).await?;
-            }
-            local.shutdown().await
-        })
-        .await;
+        let _status = tokio::time::timeout(timeout, status::serve(&mut local, &response)).await;
         return Ok(());
     }
     let mut peer = within(timeout, open(&mut target)).await?;
-    tokio::io::copy_bidirectional(&mut local, &mut peer)
-        .await
-        .map_err(lost)?;
+    // An individual client reset must not tear down unrelated streams.
+    let _transfer = tokio::io::copy_bidirectional(&mut local, &mut peer).await;
     Ok(())
 }
 
@@ -231,6 +219,7 @@ pub async fn heartbeat(mut client: idevice::heartbeat::HeartbeatClient) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     #[tokio::test]
     async fn forwards_usbmuxd_to_selected_device() {
         use crate::fake::{FakeDevice, FakeUsbmuxd};
@@ -289,7 +278,13 @@ mod tests {
         let task = tokio::spawn(status.serve());
         let mut client = TcpStream::connect(address).await.unwrap();
         client
-            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(
+                format!(
+                    "GET / HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+                    address.port()
+                )
+                .as_bytes(),
+            )
             .await
             .unwrap();
         let mut reply = String::new();
@@ -310,7 +305,7 @@ mod tests {
         assert!(local.ip().is_loopback());
         let task = tokio::spawn(forward.serve());
         let mut clients = Vec::new();
-        for i in 0..4u8 {
+        for i in 0..32u8 {
             let mut client = TcpStream::connect(local).await.unwrap();
             let (mut peer, _) = server.accept().await.unwrap();
             client.write_u8(i).await.unwrap();
@@ -319,7 +314,16 @@ mod tests {
             assert_eq!(client.read_u8().await.unwrap(), i);
             clients.push((client, peer));
         }
-        assert_eq!(clients.len(), 4);
+        assert_eq!(clients.len(), 32);
+        for (mut client, mut peer) in clients {
+            client.shutdown().await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            peer.write_all(b"end").await.unwrap();
+            peer.shutdown().await.unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"end");
+        }
         task.abort();
         assert!(task.await.is_err());
         assert!(TcpStream::connect(local).await.is_err());
