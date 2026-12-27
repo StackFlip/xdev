@@ -28,6 +28,8 @@ use crate::context::Context;
 /// Command groups.
 #[derive(Debug, Subcommand)]
 pub(crate) enum Group {
+    /// Print the local package version without connecting to a device
+    Version,
     /// List the devices connected to this computer
     List,
     /// Inspect Safari tabs and inspectable web views
@@ -93,6 +95,12 @@ impl Group {
     /// Runs the command. Every future is boxed, because the clients make them large.
     pub(crate) async fn run(self, ctx: &Context<'_>) -> Result<()> {
         match self {
+            Self::Version => {
+                let version = env!("CARGO_PKG_VERSION");
+                ctx.emit(&serde_json::json!({"version":version}), || {
+                    version.to_owned()
+                })
+            }
             Self::List => list(ctx).await,
             Self::WebInspector(command) => Box::pin(web_inspector::run(ctx, command)).await,
             Self::Images(command) => Box::pin(images::run(ctx, command)).await,
@@ -118,8 +126,11 @@ impl Group {
 }
 
 async fn list(ctx: &Context<'_>) -> Result<()> {
-    let devices = xdev_device::session::list_devices(ctx.options()).await?;
-    ctx.emit(&serde_json::json!({ "devices": devices }), || {
+    let mut devices = xdev_device::session::list_devices(ctx.options()).await?;
+    if let Some(udid) = &ctx.options().udid {
+        devices.retain(|device| xdev_device::session::same_udid(&device.udid, udid));
+    }
+    ctx.emit(&devices, || {
         if devices.is_empty() {
             return "no devices connected".to_owned();
         }
@@ -132,4 +143,21 @@ async fn list(ctx: &Context<'_>) -> Result<()> {
         };
         devices.iter().map(line).collect::<Vec<_>>().join("\n")
     })
+}
+
+/// Preserve the keys of services that return a dictionary instead of an array.
+fn list_rows(value: serde_json::Value) -> Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    match value {
+        Value::Array(_) => Ok(value),
+        Value::Object(entries) => Ok(Value::Array(
+            entries
+                .into_iter()
+                .map(|(key, entry)| json!({"key":key,"value":entry}))
+                .collect(),
+        )),
+        _ => Err(xdev_device::error::DeviceError::protocol(
+            "Expected a list or keyed entries from the device.",
+        )),
+    }
 }

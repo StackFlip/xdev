@@ -80,6 +80,19 @@ pub struct Inputs {
 pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let cli = match Cli::try_parse_from(&inputs.args) {
         Ok(cli) => cli,
+        Err(usage)
+            if usage.use_stderr()
+                && inputs
+                    .args
+                    .iter()
+                    .take_while(|arg| *arg != "--")
+                    .any(|arg| arg == "--json") =>
+        {
+            // Parser errors may quote an argument, including a private URL.
+            let error = DeviceError::invalid("Invalid command or arguments.")
+                .with_hint("Use --help after the command to check its arguments.");
+            return report_failure(&error, Format::Json, out, err);
+        }
         Err(usage) => return report_usage(&usage, out, err),
     };
     let format = if cli.json { Format::Json } else { Format::Text };
@@ -104,8 +117,26 @@ pub fn run(inputs: &Inputs, out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Ok(()) => EXIT_OK,
         Err(failure) => {
             drop(ctx);
-            report_failure(&failure, format, out, err)
+            report_failure(&actionable(failure), format, out, err)
         }
+    }
+}
+
+fn actionable(failure: DeviceError) -> DeviceError {
+    if failure.hint().is_some() {
+        return failure;
+    }
+    match failure.code() {
+        ErrorCode::ServiceUnavailable => failure.with_hint(
+            "Unlock the device and check available services with `xdev-device info services`.",
+        ),
+        ErrorCode::DeviceSelection => {
+            failure.with_hint("Run `xdev-device list` and select a device with --udid.")
+        }
+        ErrorCode::Timeout | ErrorCode::ConnectionLost => {
+            failure.with_hint("Reconnect and unlock the device, then retry.")
+        }
+        _ => failure,
     }
 }
 
@@ -224,6 +255,20 @@ mod tests {
         assert!(err.contains("hint:"), "{err}");
     }
 
+    #[test]
+    fn json_syntax_failure_does_not_quote_input() {
+        let (code, out, err) = invoke(
+            &["--json", "info", "battery", "--interval", "private"],
+            "unused",
+        );
+        assert_eq!(code, EXIT_USAGE);
+        assert_eq!(err, "");
+        assert!(!out.contains("private"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()["error"]["code"],
+            "invalid_argument"
+        );
+    }
     #[test]
     fn usage_errors_and_help_have_their_own_exit_codes() {
         assert_eq!(invoke(&["nonsense"], "unused").0, EXIT_USAGE);
