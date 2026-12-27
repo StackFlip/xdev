@@ -221,13 +221,27 @@ pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         tokio::pin!(reader);
         let mut buf = vec![0; record::LIMIT];
         loop {
-            tokio::select! {
-                result=&mut reader=>{result?;break;}
-                n=from_client.read(&mut buf)=>{
-                    let n=n?;
-                    if n==0{break;}
-                    tx.send(&mut output,23,buf.get(..n).ok_or_else(invalid)?).await?;
+            let n = tokio::select! {
+                result = &mut reader => {
+                    result?;
+                    break;
                 }
+                n = from_client.read(&mut buf) => n?,
+            };
+            if n == 0 {
+                break;
+            }
+            let write = tx.send(&mut output, 23, buf.get(..n).ok_or_else(invalid)?);
+            tokio::pin!(write);
+            // Keep receiving while the socket is full. A close alert cannot
+            // interrupt a record already on the wire.
+            tokio::select! {
+                result = &mut reader => {
+                    result?;
+                    tokio::time::timeout(std::time::Duration::from_secs(2), write).await??;
+                    break;
+                }
+                result = &mut write => result?,
             }
         }
         tx.send(&mut output, 21, &[1, 0]).await?;

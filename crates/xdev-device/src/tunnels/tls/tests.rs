@@ -178,3 +178,27 @@ pub(crate) async fn accept(mut stream: tokio::net::TcpStream, secret: &[u8; 32])
     });
     a
 }
+
+#[tokio::test]
+async fn reads_while_a_large_write_is_pending() {
+    let (a, mut b) = tokio::io::duplex(512);
+    let (client, peer) = tokio::join!(connect(a, &[3; 32]), server(&mut b, &[3; 32], false));
+    let mut client = client.unwrap();
+    let (mut rx, mut tx) = peer.unwrap();
+    let payload = vec![42; 4096];
+    client.write_all(&payload).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        // Once the header arrives the client is writing a record larger than the pipe.
+        let mut header = [0; 5];
+        b.read_exact(&mut header).await.unwrap();
+        tx.send(&mut b, 23, b"ready").await.unwrap();
+        let mut reply = [0; 5];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ready");
+        let mut input = header.as_slice().chain(&mut b);
+        assert_eq!(rx.receive(&mut input).await.unwrap(), (23, payload));
+    })
+    .await
+    .unwrap();
+}
