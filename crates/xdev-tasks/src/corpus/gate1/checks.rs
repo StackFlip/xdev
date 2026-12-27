@@ -136,15 +136,17 @@ fn build(app: &App, xdev: &Xdev<'_>, row: &mut Row<'_>) -> Result<Verdict> {
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| get(&run, "artifact_path").as_str());
-    if let Some(path) = bundle
+    let path = bundle
         .filter(|p| Path::new(p).extension().is_some_and(|s| s == "app") && Path::new(p).is_dir())
-    {
-        row.app_bundle = Some(path.into());
-        verify(xdev, path, &row.path)?;
-        row.checks.push("verify-bundle:ok".into());
-    } else {
-        release(xdev, &row.path, None, true)?;
-    }
+        .ok_or_else(|| {
+            TaskError::new(format!(
+                "run:ios reported no existing .app bundle: {}",
+                bundle.unwrap_or("none")
+            ))
+        })?;
+    row.app_bundle = Some(path.into());
+    verify(xdev, path, &row.path)?;
+    row.checks.push("verify-bundle:ok".into());
     row.checks.push("build-release-dry-run:ok".into());
     Ok((Status::Pass, "Gate 1 checks passed".into()))
 }

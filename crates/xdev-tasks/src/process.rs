@@ -2,6 +2,7 @@
 
 use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,23 +20,25 @@ pub(crate) struct Output {
     pub(crate) stderr: String,
 }
 
-/// Runs `command` without input and collects its output. Kills it at the limit.
+/// Runs `command` without input and collects its output. Kills it at the limit. The limit also covers
+/// the output, which a process started by `command` can hold open after `command` has ended.
 pub(crate) fn capture(command: &mut Command, limit: Duration) -> Result<Output> {
     let name = command.get_program().to_string_lossy().into_owned();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let end = Instant::now() + limit;
     let mut child =
         start(command).map_err(|error| TaskError::new(format!("cannot start {name}: {error}")))?;
     let stdout = collect(child.stdout.take());
     let stderr = collect(child.stderr.take());
-    let status = wait(&mut child, limit)?
-        .ok_or_else(|| TaskError::new(format!("{name} timed out after {}s", limit.as_secs())))?;
+    let late = || TaskError::new(format!("{name} timed out after {}s", limit.as_secs()));
+    let status = wait(&mut child, end)?.ok_or_else(late)?;
     Ok(Output {
         status,
-        stdout: text(stdout)?,
-        stderr: text(stderr)?,
+        stdout: text(&stdout, end)?.ok_or_else(late)?,
+        stderr: text(&stderr, end)?.ok_or_else(late)?,
     })
 }
 
@@ -51,29 +54,32 @@ fn start(command: &mut Command) -> std::io::Result<Child> {
     command.spawn()
 }
 
-type Collector = thread::JoinHandle<std::io::Result<Vec<u8>>>;
+type Collector = mpsc::Receiver<std::io::Result<Vec<u8>>>;
 
 // Read both pipes at the same time, so a full pipe never blocks the child.
 fn collect(pipe: Option<impl Read + Send + 'static>) -> Collector {
+    let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            pipe.read_to_end(&mut bytes)?;
+        let result = pipe.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut bytes));
+        // Nobody is listening any more if the time limit has passed.
+        let _ignored = sender.send(result.map(|_| bytes));
+    });
+    receiver
+}
+
+fn text(collector: &Collector, end: Instant) -> Result<Option<String>> {
+    match collector.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes?).into_owned())),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(TaskError::new("cannot read the output of a process"))
         }
-        Ok(bytes)
-    })
+    }
 }
 
-fn text(collector: Collector) -> Result<String> {
-    let bytes = collector
-        .join()
-        .map_err(|_| TaskError::new("cannot read the output of a process"))??;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn wait(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>> {
-    let start = Instant::now();
-    while start.elapsed() < limit {
+fn wait(child: &mut Child, end: Instant) -> Result<Option<ExitStatus>> {
+    while Instant::now() < end {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
@@ -113,6 +119,18 @@ mod tests {
         let output = capture(&mut command, Duration::from_secs(10)).unwrap();
         assert_eq!(output.stdout, "ready\n");
         release.join().unwrap();
+    }
+
+    #[test]
+    fn the_limit_covers_output_held_open_by_another_process() {
+        let start = Instant::now();
+        let error = capture(
+            Command::new("sh").args(["-c", "sleep 3 & echo done"]),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(error.0.contains("timed out"), "{}", error.0);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

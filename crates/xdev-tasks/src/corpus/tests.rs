@@ -219,6 +219,17 @@ fn gate_one_build_classification_and_boundaries() {
 }
 
 #[test]
+fn gate_one_fails_without_the_built_app() {
+    let mut f = Fixture::new();
+    f.tools();
+    let row = &f.run("corpus-gate1", &["C01"], &[])["results"][0];
+    assert_eq!(row["status"], "FAIL");
+    let reason = row["reason"].as_str().unwrap();
+    assert!(reason.contains("no existing .app bundle"), "{reason}");
+    assert!(reason.contains("C01/Test.app"), "{reason}");
+}
+
+#[test]
 fn synthetic_no_xcode_needs_no_checkout() {
     let f = Fixture::new();
     let report = f.run("corpus-gate1", &[], &["--ids", "C45"]);
