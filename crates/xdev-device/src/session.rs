@@ -97,6 +97,22 @@ pub struct ConnectOptions {
     pub timeout: Duration,
 }
 
+impl ConnectOptions {
+    /// Selects one device attached over USB.
+    #[must_use]
+    pub fn usb(usbmuxd_socket: PathBuf, udid: &str, label: &str, timeout: Duration) -> Self {
+        Self {
+            address: None,
+            rsd: None,
+            pairing_dir: None,
+            usbmuxd_socket,
+            udid: Some(udid.to_owned()),
+            label: label.to_owned(),
+            timeout,
+        }
+    }
+}
+
 /// Developer tunnel and the services found behind it.
 #[derive(Debug)]
 pub struct Tunnel {

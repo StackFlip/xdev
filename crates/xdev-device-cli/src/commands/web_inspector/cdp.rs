@@ -4,12 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use tokio::time::Instant;
 
 struct Pending {
+    follow: Option<bool>,
+    remember: Option<Value>,
     id: i64,
     method: String,
     start: Instant,
 }
 pub(super) struct Router {
     raw: bool,
+    refresh_frame: Option<u64>,
+    refresh_load: Option<u64>,
+    state: super::compat::State,
     pending: BTreeMap<u64, Pending>,
     enabled: BTreeSet<String>,
     context: i64,
@@ -23,6 +28,9 @@ impl Router {
     pub(super) fn new(raw: bool) -> Self {
         Self {
             raw,
+            refresh_frame: None,
+            refresh_load: None,
+            state: super::compat::State::default(),
             pending: BTreeMap::new(),
             enabled: BTreeSet::new(),
             context: 1,
@@ -52,21 +60,50 @@ impl Router {
         if !params.is_object() {
             return Ok(vec![error(id, -32602, "Expected object params")]);
         }
+        let mut follow = None;
+        let mut remember = None;
         let wire = if self.raw {
             method
         } else {
-            if method == "Runtime.runIfWaitingForDebugger" {
+            if matches!(method, "Log.enable" | "Log.disable") {
+                self.state.log = method == "Log.enable";
+            }
+            if matches!(method, "Console.enable" | "Log.enable")
+                && self.enabled.contains("Console.enable")
+            {
                 return Ok(vec![json!({"id":id,"result":{}})]);
             }
+            if let Some(reply) = self.state.local(client, method, &params) {
+                return Ok(vec![json!({"id":id,"result":reply})]);
+            }
+            follow = defer_promise(method, &mut params);
             let Some(mapped) = translate(method, &mut params) else {
                 return Ok(vec![error(id, -32601, "Method is not translated")]);
             };
+            if super::compat::State::tracks(method) {
+                if params.to_string().len() > 65536 || !self.state.accepts(method) {
+                    return Ok(vec![error(id, -32000, "Exceeded debugger state limit")]);
+                }
+                remember = Some(params.clone());
+            }
             mapped
         };
+        if !self.raw && method.contains("ScriptToEvaluateOnNewDocument") {
+            let Some(combined) = self.state.bootstrap(method, &params) else {
+                return Ok(vec![error(
+                    id,
+                    -32602,
+                    "Invalid bootstrap script or identifier",
+                )]);
+            };
+            params = combined;
+        }
         let seq = client.request(wire, params).await?;
         self.pending.insert(
             seq,
             Pending {
+                follow,
+                remember,
                 id,
                 method: method.into(),
                 start: Instant::now(),
@@ -80,8 +117,8 @@ impl Router {
         mut msg: Value,
     ) -> Result<Vec<Value>> {
         if let Some(seq) = msg.get("id").and_then(Value::as_u64) {
-            let Some(pending) = self.pending.remove(&seq) else {
-                return Ok(vec![]);
+            let Some(mut pending) = self.pending.remove(&seq) else {
+                return Ok(self.after_swap(seq, &msg));
             };
             if let Some(id) = msg.get_mut("id") {
                 *id = json!(pending.id);
@@ -89,34 +126,65 @@ impl Router {
             if !self.raw
                 && let Some(result) = msg.get_mut("result")
             {
+                if let Some(by_value) = pending.follow.take()
+                    && let Some((method, params)) = super::output::follow_up(result, by_value)
+                {
+                    let key = client.request(method, params).await?;
+                    self.pending.insert(key, pending);
+                    return Ok(vec![]);
+                }
                 let method = pending.method.as_str();
-                if method.ends_with(".enable") {
-                    self.enabled.insert(method.into());
+                self.state.complete(method, pending.remember, result);
+                if method.contains("ScriptToEvaluateOnNewDocument") {
+                    self.state.remember_bootstrap(client);
                 }
-                if let Some(domain) = method.strip_suffix(".disable") {
-                    self.enabled.remove(&format!("{domain}.enable"));
-                }
-                if method == "Runtime.enable" && !self.enabled.contains("Console.enable") {
-                    client.request("Console.enable", json!({})).await?;
-                    self.enabled.insert("Console.enable".into());
-                }
-                if let Some(frame) = result
-                    .pointer("/frameTree/frame/id")
-                    .and_then(Value::as_str)
-                    .filter(|s| s.len() <= 256)
-                {
-                    self.frame = Some(frame.into());
-                }
-                normalize(method, result);
-                if method == "Page.navigate"
-                    && let Some(frame) = &self.frame
-                    && let Some(id) = result.get_mut("frameId")
-                {
-                    *id = json!(frame);
-                }
+                self.adjust(client, method, result).await?;
             }
             return Ok(vec![msg]);
         }
+        self.forward_event(client, msg).await
+    }
+    async fn adjust(
+        &mut self,
+        client: &mut Inspector,
+        method: &str,
+        result: &mut Value,
+    ) -> Result<()> {
+        if method.ends_with(".enable") {
+            self.enabled.insert(
+                if method == "Log.enable" {
+                    "Console.enable"
+                } else {
+                    method
+                }
+                .into(),
+            );
+        }
+        if let Some(domain) = method.strip_suffix(".disable") {
+            self.enabled.remove(&format!("{domain}.enable"));
+        }
+        if method == "Runtime.enable" && !self.enabled.contains("Console.enable") {
+            client.request("Console.enable", json!({})).await?;
+            self.enabled.insert("Console.enable".into());
+        }
+        if let Some(frame) = result
+            .pointer("/frameTree/frame/id")
+            .and_then(Value::as_str)
+            .filter(|s| s.len() <= 256)
+        {
+            self.frame = Some(frame.into());
+        }
+        super::compat::defaults(method, result);
+        normalize(method, result);
+        if method == "Page.navigate"
+            && let Some(frame) = &self.frame
+            && let Some(id) = result.get_mut("frameId")
+        {
+            *id = json!(frame);
+        }
+        Ok(())
+    }
+    async fn forward_event(&mut self, client: &mut Inspector, msg: Value) -> Result<Vec<Value>> {
         if self.raw {
             return Ok(vec![msg]);
         }
@@ -124,16 +192,75 @@ impl Router {
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        self.state.observe(method, &msg);
         if method == "Runtime.executionContextsCleared" {
-            for domain in &self.enabled {
-                client.request(domain, json!({})).await?;
+            for domain in [
+                "Runtime.enable",
+                "Network.enable",
+                "Debugger.enable",
+                "Console.enable",
+                "CSS.enable",
+            ] {
+                if self.enabled.contains(domain) {
+                    client.request(domain, json!({})).await?;
+                }
+            }
+            self.state.reapply(client).await?;
+            if self.enabled.contains("Page.enable") {
+                self.refresh_frame = Some(client.request("Page.getResourceTree", json!({})).await?);
+                self.refresh_load=Some(client.request("Runtime.evaluate",json!({"expression":"document.readyState === 'complete' ? performance.now() / 1000 : null","returnByValue":true})).await?);
             }
             return Ok(vec![
                 msg,
                 json!({"method":"DOM.documentUpdated","params":{}}),
             ]);
         }
-        Ok(self.translate_event(method, &msg))
+        if method == "Page.frameNavigated" && msg.pointer("/params/frame/parentId").is_none() {
+            self.refresh_frame = None;
+        }
+        if method == "Page.loadEventFired" {
+            self.refresh_load = None;
+        }
+        let mut events = self.translate_event(method, &msg);
+        if self.state.log
+            && method == "Console.messageAdded"
+            && let Some(message) = msg.pointer("/params/message")
+        {
+            events.push(super::compat::log_entry(message));
+        }
+        if let Some(extra) = msg
+            .get("params")
+            .and_then(|p| self.state.lifecycle(method, p, self.frame.as_deref()))
+        {
+            events.push(extra);
+        }
+        Ok(events)
+    }
+    // A new process can finish loading before it receives Page.enable.
+    fn after_swap(&mut self, seq: u64, msg: &Value) -> Vec<Value> {
+        if self.refresh_frame == Some(seq) {
+            self.refresh_frame = None;
+            if let Some(frame) = msg.pointer("/result/frameTree/frame") {
+                let event = json!({"params":{"frame":frame}});
+                self.state.observe("Page.frameNavigated", &event);
+                return self.translate_event("Page.frameNavigated", &event);
+            }
+        }
+        if self.refresh_load == Some(seq) {
+            self.refresh_load = None;
+            if let Some(timestamp) = msg.pointer("/result/result/value").and_then(Value::as_f64) {
+                let params = json!({"timestamp":timestamp});
+                let mut out = vec![json!({"method":"Page.loadEventFired","params":params})];
+                if let Some(e) =
+                    self.state
+                        .lifecycle("Page.loadEventFired", &params, self.frame.as_deref())
+                {
+                    out.push(e);
+                }
+                return out;
+            }
+        }
+        vec![]
     }
     fn translate_event(&mut self, method: &str, msg: &Value) -> Vec<Value> {
         if method == "Runtime.executionContextCreated"
@@ -177,6 +304,16 @@ impl Router {
         replies
     }
 }
+fn defer_promise(method: &str, params: &mut Value) -> Option<bool> {
+    if !matches!(method, "Runtime.evaluate" | "Runtime.callFunctionOn")
+        || params.get("awaitPromise") != Some(&Value::Bool(true))
+    {
+        return None;
+    }
+    let map = params.as_object_mut()?;
+    map.remove("awaitPromise");
+    Some(map.insert("returnByValue".into(), Value::Bool(false)) == Some(Value::Bool(true)))
+}
 fn translate<'a>(method: &'a str, params: &mut Value) -> Option<&'a str> {
     match method {
         "Runtime.evaluate" | "Runtime.callFunctionOn" => {
@@ -188,6 +325,22 @@ fn translate<'a>(method: &'a str, params: &mut Value) -> Option<&'a str> {
                 map.insert("emulateUserGesture".into(), gesture);
             }
         }
+        "Debugger.setAsyncCallStackDepth" => {
+            *params = json!({"depth":params.get("maxDepth")?.as_u64()?});
+            return Some("Debugger.setAsyncStackTraceDepth");
+        }
+        "Log.enable" => return Some("Console.enable"),
+        "Log.clear" => return Some("Console.clearMessages"),
+        "Page.addScriptToEvaluateOnNewDocument" | "Page.removeScriptToEvaluateOnNewDocument" => {
+            return Some("Page.setBootstrapScript");
+        }
+        "Emulation.setUserAgentOverride" | "Network.setUserAgentOverride" => {
+            *params = json!({"value":params.get("userAgent")?.as_str()?});
+            return Some("Page.overrideUserAgent");
+        }
+        "Overlay.highlightNode" => return Some("DOM.highlightNode"),
+        "Overlay.highlightRect" => return Some("DOM.highlightRect"),
+        "Overlay.hideHighlight" => return Some("DOM.hideHighlight"),
         "Page.navigate" => {
             *params = super::navigation(params.get("url")?.as_str()?);
             return Some("Runtime.evaluate");
@@ -409,6 +562,8 @@ fn event(context: i64, method: &str, mut params: Value) -> Vec<Value> {
     if method == "Runtime.executionContextCreated"
         && let Some(ctx) = params.get_mut("context").and_then(Value::as_object_mut)
     {
+        ctx.entry("uniqueId")
+            .or_insert_with(|| json!(format!("webkit-{context}")));
         ctx.entry("origin").or_insert(json!(""));
         ctx.entry("name").or_insert(json!(""));
         let frame = ctx.get("frameId").cloned();
@@ -419,9 +574,11 @@ fn event(context: i64, method: &str, mut params: Value) -> Vec<Value> {
         && let Some(map) = params.as_object_mut()
     {
         map.entry("executionContextId").or_insert(json!(context));
+        map.entry("buildId").or_insert(json!(""));
         map.entry("hash").or_insert(json!(""));
         map.entry("url").or_insert(json!(""));
     }
+    super::compat::defaults(method, &mut params);
     normalize(method, &mut params);
     vec![json!({"method":method,"params":params})]
 }

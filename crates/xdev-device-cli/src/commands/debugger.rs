@@ -16,7 +16,16 @@ pub(crate) struct Command {
 #[derive(Subcommand)]
 enum Action {
     /// List installed user apps and their device paths
-    Applist,
+    Applist {
+        /// Read bundle IDs from the legacy debugserver app list service
+        #[arg(long)]
+        legacy: bool,
+    },
+    /// List or copy symbols from the legacy developer image service
+    Symbols {
+        #[command(subcommand)]
+        action: Symbols,
+    },
     /// Forward one LLDB connection to the device
     #[command(alias = "start-server")]
     Serve {
@@ -30,6 +39,9 @@ enum Action {
     /// Launch without LLDB and report the exit status or first stop
     Run {
         bundle: String,
+        /// Set a launch variable. Repeat for additional variables.
+        #[arg(long, value_name = "KEY=VALUE")]
+        env: Vec<String>,
         #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..=86400))]
         time_limit: u64,
         #[arg(last = true)]
@@ -37,6 +49,60 @@ enum Action {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum Symbols {
+    /// List available files with their zero-based indexes
+    List,
+    /// Copy a file by index to a new local file
+    Download {
+        index: u32,
+        #[arg(long)]
+        output: PathBuf,
+    },
+}
+async fn symbols(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    action: &Symbols,
+) -> Result<()> {
+    match action {
+        Symbols::List => {
+            let names = debugger::legacy::symbols(session).await?;
+            ctx.emit(&names, || {
+                names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, n)| format!("{i}  {n}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        Symbols::Download { index, output } => {
+            check_destination(output)?;
+            let mut file = tokio::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(output)
+                .await
+                .map_err(|e| DeviceError::local_io(output, &e))?;
+            let result = tokio::select! {
+                r=debugger::legacy::download(session,*index,&mut file)=>r.map(Some),
+                r=tokio::signal::ctrl_c()=>r.map(|()|None).map_err(local),
+            };
+            drop(file);
+            if !matches!(result, Ok(Some(_))) {
+                tokio::fs::remove_file(output)
+                    .await
+                    .map_err(|e| DeviceError::local_io(output, &e))?;
+            }
+            let Some(bytes) = result? else { return Ok(()) };
+            ctx.emit(&serde_json::json!({"bytes":bytes,"index":index}), || {
+                format!("saved {bytes} bytes")
+            })
+        }
+    }
+}
 #[derive(Debug, Args)]
 struct Target {
     app: String,
@@ -201,15 +267,24 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     if let Action::Serve { port } = action {
         return Box::pin(relay(ctx, &mut session, port, None)).await;
     }
+    if let Action::Symbols { action } = &action {
+        return Box::pin(symbols(ctx, &mut session, action)).await;
+    }
+    if let Action::Applist { legacy: true } = action {
+        let bundles = debugger::legacy::bundles(&mut session).await?;
+        return ctx.emit(&bundles, || bundles.join("\n"));
+    }
     let apps = debugger::apps(&mut session).await?;
     match &action {
-        Action::Applist => ctx.emit(&apps, || {
+        Action::Applist { .. } => ctx.emit(&apps, || {
             apps.iter()
                 .map(|a| format!("{}  {}", a.bundle, a.binary()))
                 .collect::<Vec<_>>()
                 .join("\n")
         }),
-        Action::Serve { .. } => Err(DeviceError::invalid("unexpected serve request")),
+        Action::Serve { .. } | Action::Symbols { .. } => {
+            Err(DeviceError::invalid("unexpected serve request"))
+        }
         Action::Launch(t) | Action::Attach(t) => {
             let (app, pid) = if matches!(action, Action::Attach(_)) {
                 let (app, pid) = Box::pin(debugger::resolve(&mut session, &apps, &t.app)).await?;
@@ -221,38 +296,50 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         }
         Action::Run {
             bundle,
+            env,
             time_limit,
             args,
         } => {
             let app = installed(&apps, bundle)?;
-            let mut socket = debugger::connect(&mut session).await?;
-            let output = |s: &str| {
-                let text = debugger::diagnostic(s);
-                ctx.emit(&serde_json::json!({"output":text}), || text)
-            };
-            let result = debugger::run(
-                &mut *socket,
-                &app.binary(),
-                args,
-                Duration::from_secs(*time_limit),
-                output,
-                async { drop(tokio::signal::ctrl_c().await) },
-            )
-            .await?;
-            let Some(result) = result else { return Ok(()) };
-            ctx.emit(&result, || format!("{result:?}"))?;
-            if result.exit_code == Some(0) {
-                Ok(())
-            } else {
-                Err(DeviceError::new(
-                    ErrorCode::Rejected,
-                    "the app stopped or exited unsuccessfully",
-                ))
-            }
+            Box::pin(run_app(ctx, &mut session, &app, args, env, *time_limit)).await
         }
     }
 }
 
+async fn run_app(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    app: &App,
+    args: &[String],
+    env: &[String],
+    time_limit: u64,
+) -> Result<()> {
+    let mut socket = debugger::connect(session).await?;
+    let output = |s: &str| {
+        let text = debugger::diagnostic(s);
+        ctx.emit(&serde_json::json!({"output":text}), || text)
+    };
+    let result = debugger::run(
+        &mut *socket,
+        &app.binary(),
+        args,
+        env,
+        Duration::from_secs(time_limit),
+        output,
+        async { drop(tokio::signal::ctrl_c().await) },
+    )
+    .await?;
+    let Some(result) = result else { return Ok(()) };
+    ctx.emit(&result, || format!("{result:?}"))?;
+    if result.exit_code == Some(0) {
+        Ok(())
+    } else {
+        Err(DeviceError::new(
+            ErrorCode::Rejected,
+            "the app stopped or exited unsuccessfully",
+        ))
+    }
+}
 #[cfg(test)]
 mod tests {
     use clap::Parser as _;
@@ -272,10 +359,13 @@ mod tests {
     fn arguments() {
         for cmd in [
             "applist",
+            "applist --legacy",
+            "symbols list",
+            "symbols download 3 --output cache",
             "serve --port 1234",
             "launch app --executable /app --lldb",
             "attach 42 --executable /app --command-file cmds",
-            "run app --time-limit 2 -- -arg",
+            "run app --env FOO=bar --time-limit 2 -- -arg",
         ] {
             crate::Cli::try_parse_from(["dev", "debug"].into_iter().chain(cmd.split_whitespace()))
                 .unwrap();

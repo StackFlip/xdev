@@ -54,12 +54,7 @@ pub fn device_ready(
     let socket = resolve_usbmuxd_socket(env);
     let devices = list_usb_devices(&socket)?;
     let device = select_url_device(&devices, options.udid.as_deref())?;
-    let connect = ConnectOptions {
-        usbmuxd_socket: socket,
-        udid: Some(device.udid.clone()),
-        label: "xdev".to_owned(),
-        timeout: LAUNCH_TIMEOUT,
-    };
+    let connect = ConnectOptions::usb(socket, &device.udid, "xdev", LAUNCH_TIMEOUT);
     let image = images::Options {
         image: options.image.clone(),
         cryptex: false,

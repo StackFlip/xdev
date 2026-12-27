@@ -30,6 +30,12 @@ impl Inspector {
     /// Fails if busy, unavailable, or the target is late.
     pub async fn attach(&mut self, id: &str) -> Result<()> {
         let page = self.page(id)?;
+        if page.connected {
+            return Err(DeviceError::new(
+                ErrorCode::Rejected,
+                "Page is in use by another inspector. Close it before attaching.",
+            ));
+        }
         let routed =
             self.modern && matches!(page.kind.as_str(), "WIRTypeWebPage" | "WIRTypePage" | "");
         self.setup(page).await?;
@@ -69,13 +75,17 @@ impl Inspector {
     pub async fn close(&mut self) -> Result<()> {
         if let Some(page) = self.selected.take() {
             self.target = None;
+            self.prepare = false;
+            self.bootstrap = None;
             self.events.clear();
+            self.event_bytes = 0;
+            self.dropped = 0;
             self.send("_rpc_forwardDidClose:", self.address(&page))
                 .await?;
         }
         Ok(())
     }
-    pub(super) fn data(&mut self, args: &Dictionary) -> Result<Option<Json>> {
+    pub(super) async fn data(&mut self, args: &Dictionary) -> Result<Option<Json>> {
         let Some(page) = &self.selected else {
             return Ok(None);
         };
@@ -91,12 +101,7 @@ impl Inspector {
         match msg.get("method").and_then(Json::as_str) {
             Some("Target.targetCreated") => {
                 let info = msg.pointer("/params/targetInfo").ok_or_else(bad)?;
-                if info.get("type") == Some(&json!("page"))
-                    && info.get("isProvisional") != Some(&Json::Bool(true))
-                    && self.target.is_none()
-                {
-                    self.target = Some(target(info.get("targetId"))?);
-                }
+                self.created(info).await?;
             }
             Some("Target.didCommitProvisionalTarget") => {
                 if msg.pointer("/params/oldTargetId").and_then(Json::as_str)
@@ -124,16 +129,55 @@ impl Inspector {
         }
         Ok(None)
     }
+    async fn created(&mut self, info: &Json) -> Result<()> {
+        let page = info.get("type").and_then(Json::as_str) == Some("page");
+        let id = target(info.get("targetId"))?;
+        let provisional = info.get("isProvisional") == Some(&Json::Bool(true));
+        if page && provisional && self.prepare {
+            for method in ["Inspector.enable", "Page.enable", "Runtime.enable"] {
+                self.send_to(Some(&id), method, json!({})).await?;
+            }
+            if let Some(source) = &self.bootstrap {
+                let params = json!({"source":source});
+                self.send_to(Some(&id), "Page.setBootstrapScript", params)
+                    .await?;
+            }
+            self.send_to(Some(&id), "Inspector.initialized", json!({}))
+                .await?;
+        }
+        // Pause-on-start applies to child frames too. Leaving one paused stalls navigation.
+        if self.prepare && info.get("isPaused") == Some(&Json::Bool(true)) {
+            self.send_to(None, "Target.resume", json!({"targetId":id}))
+                .await?;
+        }
+        if page && !provisional && self.target.is_none() {
+            self.target = Some(id);
+        }
+        Ok(())
+    }
+    /// Preserve an accepted bootstrap script for the next provisional page.
+    pub fn remember_bootstrap(&mut self, source: String) {
+        self.bootstrap = (!source.is_empty() && source.len() <= 2 * 1024 * 1024).then_some(source);
+    }
     /// Sends an Inspector request. Use the returned ID to match the inner reply.
     /// # Errors
     /// Returns an error on overflow, missing attachment or transport failure.
     pub async fn request(&mut self, method: &str, params: Json) -> Result<u64> {
+        let route = self.target.clone();
+        if !self.prepare && route.is_some() && matches!(method, "Page.enable" | "Console.enable") {
+            self.prepare = true;
+            self.send_to(None, "Target.setPauseOnStart", json!({"pauseOnStart":true}))
+                .await?;
+        }
+        self.send_to(route.as_deref(), method, params).await
+    }
+    async fn send_to(&mut self, route: Option<&str>, method: &str, params: Json) -> Result<u64> {
         let page = self.selected.as_ref().ok_or_else(bad)?;
         let mut args = self.address(page);
         self.sequence = self.sequence.checked_add(1).ok_or_else(bad)?;
         let id = self.sequence;
         let mut msg = json!({"id":id,"method":method,"params":params});
-        if let Some(target) = &self.target {
+        if let Some(target) = route {
             msg = json!({"id":id,"method":"Target.sendMessageToTarget","params":{"targetId":target,"message":msg.to_string()}});
         }
         if !page.automation.is_empty() {
@@ -147,16 +191,31 @@ impl Inspector {
         self.send("_rpc_forwardSocketData:", args).await?;
         Ok(id)
     }
-    fn queue(&mut self, msg: Json) -> Result<()> {
-        if self.events.len() >= 128 || msg.to_string().len() > 65536 {
-            return Err(bad());
+    fn queue(&mut self, msg: &Json) {
+        const MAX_BYTES: usize = 4 * 1024 * 1024;
+        let Ok(bytes) = serde_json::to_vec(msg) else {
+            return;
+        };
+        let size = bytes.len().saturating_add(32);
+        while self.event_bytes.saturating_add(size) > MAX_BYTES {
+            self.dropped = self.dropped.saturating_add(1);
+            let Some(old) = self.events.pop_front() else {
+                return;
+            };
+            self.event_bytes = self
+                .event_bytes
+                .saturating_sub(old.len().saturating_add(32));
         }
-        self.events.push_back(msg);
-        Ok(())
+        self.event_bytes = self.event_bytes.saturating_add(size);
+        self.events.push_back(bytes);
+    }
+    /// Number of buffered events evicted since the last report.
+    pub fn take_dropped(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped)
     }
     async fn collect(&mut self) -> Result<()> {
         if let Some(msg) = self.next().await? {
-            self.queue(msg)?;
+            self.queue(&msg);
         }
         Ok(())
     }
@@ -164,10 +223,18 @@ impl Inspector {
     /// # Errors
     /// Reports disconnection or invalid data.
     pub async fn event(&mut self) -> Result<Json> {
-        while self.events.is_empty() {
+        while self.events.is_empty() && self.dropped == 0 {
             self.collect().await?;
         }
-        self.events.pop_front().ok_or_else(bad)
+        let count = self.take_dropped();
+        if count > 0 {
+            return Ok(json!({"method":"Inspector.eventsDropped","params":{"count":count}}));
+        }
+        let bytes = self.events.pop_front().ok_or_else(bad)?;
+        self.event_bytes = self
+            .event_bytes
+            .saturating_sub(bytes.len().saturating_add(32));
+        serde_json::from_slice(&bytes).map_err(|_| bad())
     }
     /// Runs one request, preserving intervening events.
     /// # Errors
@@ -175,7 +242,8 @@ impl Inspector {
     pub async fn call(&mut self, method: &str, params: Json) -> Result<Json> {
         let id = self.request(method, params).await?;
         within(self.timeout, async {
-            for _ in 0..65536 {
+            let start = tokio::time::Instant::now();
+            while start.elapsed() < self.timeout {
                 let Some(msg) = self.next().await? else {
                     continue;
                 };
@@ -183,10 +251,13 @@ impl Inspector {
                     return reply(&msg);
                 }
                 if msg.get("method").is_some() {
-                    self.queue(msg)?;
+                    self.queue(&msg);
                 }
             }
-            Err(bad())
+            Err(DeviceError::new(
+                ErrorCode::Timeout,
+                "WebKit did not reply in time.",
+            ))
         })
         .await
     }
@@ -270,7 +341,14 @@ fn reply(msg: &Json) -> Result<Json> {
     if msg.get("error").is_some() {
         return Err(DeviceError::new(
             ErrorCode::Rejected,
-            "WebKit rejected the request.",
+            format!(
+                "WebKit rejected the request. {}",
+                super::diagnostic(
+                    msg.pointer("/error/message")
+                        .and_then(Json::as_str)
+                        .unwrap_or_default()
+                )
+            ),
         ));
     }
     msg.get("result").cloned().ok_or_else(bad)

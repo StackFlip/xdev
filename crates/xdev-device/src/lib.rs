@@ -9,6 +9,7 @@ pub mod accessibility;
 pub mod apps;
 pub mod backup;
 pub mod crash;
+mod datagrams;
 pub mod debugger;
 pub mod diagnostics;
 pub mod display;
