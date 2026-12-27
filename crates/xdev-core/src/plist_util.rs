@@ -487,8 +487,8 @@ mod tests {
     #[test]
     fn expands_nested_scene_delegate_and_sets_linux_launch_screen() {
         let vars = BTreeMap::from([
-            ("EXECUTABLE_NAME".to_owned(), "MedMate".to_owned()),
-            ("PRODUCT_MODULE_NAME".to_owned(), "MedMate".to_owned()),
+            ("EXECUTABLE_NAME".to_owned(), "Harbour".to_owned()),
+            ("PRODUCT_MODULE_NAME".to_owned(), "Harbour".to_owned()),
         ]);
         let rendered = prepare_ios_info_plist(SAMPLE_INFO_PLIST, &vars, &[1]).unwrap();
         let parsed = Value::from_reader(Cursor::new(&rendered)).unwrap();
@@ -496,7 +496,7 @@ mod tests {
 
         assert_eq!(
             dict.get("CFBundleExecutable").and_then(Value::as_string),
-            Some("MedMate")
+            Some("Harbour")
         );
         assert!(dict.get("UILaunchStoryboardName").is_none());
         assert!(
@@ -520,14 +520,14 @@ mod tests {
                 .as_dictionary()
                 .unwrap()["UISceneDelegateClassName"]
                 .as_string();
-        assert_eq!(scene, Some("MedMate.SceneDelegate"));
+        assert_eq!(scene, Some("Harbour.SceneDelegate"));
     }
 
     #[test]
     fn preserves_compiled_launch_storyboard_name_when_provided() {
         let vars = BTreeMap::from([
-            ("EXECUTABLE_NAME".to_owned(), "MedMate".to_owned()),
-            ("PRODUCT_MODULE_NAME".to_owned(), "MedMate".to_owned()),
+            ("EXECUTABLE_NAME".to_owned(), "Harbour".to_owned()),
+            ("PRODUCT_MODULE_NAME".to_owned(), "Harbour".to_owned()),
         ]);
         let rendered = prepare_ios_info_plist_with_launch_storyboard(
             SAMPLE_INFO_PLIST,
@@ -609,7 +609,7 @@ mod tests {
     fn patches_simulator_info_plist_and_strips_arm64_for_x86_64() {
         let input = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleExecutable</key><string>MusicApp</string>
+  <key>CFBundleExecutable</key><string>Lakeside</string>
   <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
   <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string><string>armv7</string></array>
 </dict></plist>"#;

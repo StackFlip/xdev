@@ -5,7 +5,7 @@
 
 ## Context
 
-Empirical builds of MedMate on Linux show that a clean native compile of 54 pods takes
+Empirical builds of Harbour on Linux show that a clean native compile of 54 pods takes
 ~11 minutes, and an incremental SwiftPM rebuild still takes several minutes. Yet 95%+
 of day-to-day React Native and Expo iteration touches only TypeScript/JavaScript, styles,
 and JS assets, with zero native code changes.

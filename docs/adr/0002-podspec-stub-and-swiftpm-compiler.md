@@ -7,12 +7,12 @@
 
 Compiling real Expo/React Native apps on Linux requires turning ~40–60 heterogeneous
 iOS native libraries into an arm64 Darwin `.app` bundle without `xcodebuild`,
-CocoaPods, or macOS. Empirical builds of two real applications, `music-app` (Expo
-`57.0.18`, RN `0.86.2`, 16 native packages including Nitro Modules) and MedMate (Expo
+CocoaPods, or macOS. Empirical builds of two real applications, `lakeside` (Expo
+`57.0.18`, RN `0.86.2`, 16 native packages including Nitro Modules) and Harbour (Expo
 `58.0.26`, RN `0.88.1`, 39 Expo modules / 40 Expo pods + 14 RN autolinked pods),
 revealed critical ground truth:
 
-1. **Expo SDK 58+ is actively migrating to SwiftPM:** 31 of MedMate's 40 Expo pods
+1. **Expo SDK 58+ is actively migrating to SwiftPM:** 31 of Harbour's 40 Expo pods
    already ship `spm.config.json`, 5 packages ship dual-flavor `prebuilds/`
    XCFrameworks (`expo-file-system`, `expo-font`, `expo-image`, `expo-modules-core`,
    `expo-modules-jsi`), and RN 0.88 replaced `React-VFS-template.yaml` with
@@ -98,7 +98,7 @@ zero GNUstep runtime**:
   to instant **Precompiled Frameworks** without rewriting the build engine.
 - **Prevents silent runtime crashes and `node_modules/` corruption:** both the symlink
   containment guard and the Mach-O `@rpath` + Fabric **Link Verification Gate** catch
-  the two hardest failure modes observed on MedMate before anything touches a device.
+  the two hardest failure modes observed on Harbour before anything touches a device.
 
 ### Negative / Trade-offs
 

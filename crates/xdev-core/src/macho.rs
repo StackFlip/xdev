@@ -1315,7 +1315,7 @@ mod tests {
     #[test]
     fn catches_missing_embedded_rpath_framework_and_passes_when_present() {
         let dir = TempDir::new().unwrap();
-        let app = dir.path().join("MedMate.app");
+        let app = dir.path().join("Harbour.app");
         let fws = app.join("Frameworks");
         fs::create_dir_all(&fws).unwrap();
 
@@ -1327,7 +1327,7 @@ mod tests {
             &["_OBJC_CLASS_$_RNSScreen", "_main"],
             &[],
         );
-        fs::write(app.join("MedMate"), app_bytes).unwrap();
+        fs::write(app.join("Harbour"), app_bytes).unwrap();
 
         let expo_image_dir = fws.join("ExpoImage.framework");
         fs::create_dir_all(&expo_image_dir).unwrap();
@@ -1335,7 +1335,7 @@ mod tests {
             build_synthetic_macho(&["@rpath/SDWebImage.framework/SDWebImage"], &[], &[]);
         fs::write(expo_image_dir.join("ExpoImage"), expo_image_bytes).unwrap();
 
-        let report_missing = verify_app_rpath_dependencies(&app, "MedMate").unwrap();
+        let report_missing = verify_app_rpath_dependencies(&app, "Harbour").unwrap();
         assert_eq!(report_missing.binaries_checked, 2);
         assert_eq!(report_missing.missing_libraries.len(), 1);
         assert!(report_missing.missing_libraries[0].contains("SDWebImage.framework"));
@@ -1348,7 +1348,7 @@ mod tests {
         )
         .unwrap();
 
-        let report_ok = verify_app_rpath_dependencies(&app, "MedMate").unwrap();
+        let report_ok = verify_app_rpath_dependencies(&app, "Harbour").unwrap();
         assert_eq!(report_ok.platform.as_deref(), Some("ios_device"));
         assert_eq!(report_ok.binaries_checked, 3);
         assert_eq!(report_ok.missing_libraries, Vec::<String>::new());
