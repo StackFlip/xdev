@@ -16,8 +16,8 @@ is a moving index. The pinned handlers control this inventory.
 |---|---:|
 | offline tested | 169 |
 | partial | 149 |
-| planned | 20 |
-| excluded | 4 |
+| planned | 19 |
+| excluded | 5 |
 | obsolete | 1 |
 | Python only | 9 |
 | Total | 352 |
@@ -291,7 +291,7 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | cryptex.roll-nonce | `cryptex roll-nonce` | cryptexd | R · R/M | P cryptexd | - | offline tested (image) | offline / no | Check signing, persistence and actual installed state. |
 | cryptex.uninstall | `cryptex uninstall` | cryptexd | R · R/M | P cryptexd | - | offline tested (image) | offline / no | Check signing, persistence and actual installed state. |
 | svc.storage | storage_mounter_bridge queries | storage_mounter_bridge | R · R | A | - | offline tested (image) | offline / no | Check mounted images, Developer Mode, identity and nonce responses. |
-| svc.preboard | preboard.create_stashbag, commit | preboard | ? · P | C preboard_service | - | planned (image) | none / no | Check manifest acceptance and commit during update. |
+| svc.preboard | preboard.create_stashbag, commit | preboard | ? · P | C preboard_service | - | excluded | none / no | Outside scope. A stashbag keeps material for unlocking without the owner. |
 | flow.mount | amfi developer-mode-status → enable-developer-mode → mounter auto-mount → list | amfi+mobile_image_mounter+cryptexd | I · PU/M | P mobile_image_mounter+cryptexd | - | partial (image) | offline / no | Verify post-reboot approval, signing consent, cached image and repeat mount. |
 
 ## xdev-device app
