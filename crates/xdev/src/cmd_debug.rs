@@ -94,7 +94,9 @@ fn emit_debug_error(
                 || message.starts_with("Tailnet pairing directory")
                 || message.starts_with("failed reading ") =>
         {
-            Some("pymobiledevice3 remote pair # connect the device via USB first")
+            Some(
+                r#"export XDEV_TAILNET_PAIRING_DIR="$HOME/.xdev-pairing" && xdev-device pair remote --pairing-dir "$XDEV_TAILNET_PAIRING_DIR" # connect by USB first"#,
+            )
         }
         DebugCommand::NoXcode(_) if err.code() == ErrorCode::ProjectNotFound => Some(
             "printf 'Local .tbd directory: ' && IFS= read -r XDEV_NO_XCODE_STUBS_DIR && export XDEV_NO_XCODE_STUBS_DIR",
