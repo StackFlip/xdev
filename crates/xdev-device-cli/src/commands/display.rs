@@ -231,6 +231,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         Action::Key { usage } => Input::Key(usage),
         other => return Box::pin(setting(ctx, &mut s, other)).await,
     };
+    ctx.note("Close other sharing clients. Input cleanup stops all device media streams.")?;
     Box::pin(perform(&mut s, input, interrupt())).await?;
     show(ctx, &json!({"released":true}))
 }

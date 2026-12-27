@@ -386,13 +386,9 @@ mod input {
             let mut states = vec![];
             let result = button_sequence(std::future::ready(()), async |state| {
                 states.push(matches!(state, ButtonState::Down));
-                if states.len() < 3 {
-                    return Err(DeviceError::new(
-                        crate::error::ErrorCode::Timeout,
-                        "Timeout.",
-                    ));
-                }
-                Ok(())
+                (states.len() >= 3)
+                    .then_some(())
+                    .ok_or_else(|| DeviceError::new(crate::error::ErrorCode::Timeout, "Timeout."))
             })
             .await;
             assert!(result.is_err());
