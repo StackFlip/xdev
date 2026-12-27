@@ -4,11 +4,21 @@ use aes::Aes256;
 use cbc::cipher::{
     BlockDecryptMut as _, BlockEncryptMut as _, KeyIvInit as _, block_padding::NoPadding,
 };
-use subtle::{Choice, ConstantTimeEq as _};
+use sha2::{Digest as _, Sha384};
+use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _, ConstantTimeGreater as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 pub(super) const LIMIT: usize = 16384;
+const MAC_LENGTH: usize = 48;
+/// Block size of SHA-384. A message is followed by at least 17 bytes of padding and length.
+const HASH_BLOCK: usize = 128;
+
+/// Blocks that the inner hash of the MAC takes for a record after its 13-byte prefix.
+const fn hashed_blocks(length: usize) -> usize {
+    length.saturating_add(13 + 17).div_ceil(HASH_BLOCK)
+}
+
 pub(super) struct Direction {
     auth: Zeroizing<[u8; 48]>,
     key: Zeroizing<[u8; 32]>,
@@ -94,27 +104,29 @@ impl Direction {
         Ok(length)
     }
     fn authenticate(&self, kind: u8, body: &[u8]) -> Result<usize> {
-        // Evaluate every possible padding length. Neither HMAC work nor memory
-        // access depends on the decrypted padding byte.
-        let mut valid = Choice::from(0);
+        // The MAC is computed for bad padding too, and the number of hashed blocks depends only
+        // on the record length. Timing therefore does not tell bad padding from a bad MAC.
         let last = *body.last().ok_or_else(invalid)?;
-        let mut padding = Choice::from(1);
-        for (pad, byte) in (0..=u8::MAX).zip(body.iter().rev()) {
-            padding &= last.ct_eq(byte);
-            let Some(n) = body.len().checked_sub(49 + usize::from(pad)) else {
-                break;
-            };
-            let (data, tail) = body.split_at_checked(n).ok_or_else(invalid)?;
-            let tag = tail.get(..48).ok_or_else(invalid)?;
-            valid |= padding & last.ct_eq(&pad) & self.tag(kind, data)?.as_slice().ct_eq(tag);
+        let longest = body.len().checked_sub(MAC_LENGTH + 1).ok_or_else(invalid)?;
+        let fits = Choice::from(u8::from(usize::from(last) <= longest));
+        let pad = u8::conditional_select(&0, &last, fits);
+        let mut valid = fits;
+        for (index, byte) in (0..=u8::MAX).zip(body.iter().rev()) {
+            valid &= index.ct_gt(&pad) | byte.ct_eq(&last);
         }
-        if !bool::from(valid) {
+        let length = longest.saturating_sub(usize::from(pad));
+        let (data, tail) = body.split_at_checked(length).ok_or_else(invalid)?;
+        let tag = tail.get(..MAC_LENGTH).ok_or_else(invalid)?;
+        valid &= self.tag(kind, data)?.as_slice().ct_eq(tag);
+        let mut filler = Sha384::new();
+        for _ in hashed_blocks(length)..hashed_blocks(longest) {
+            filler.update([0; HASH_BLOCK]);
+        }
+        std::hint::black_box(filler);
+        if !bool::from(valid) || length > LIMIT {
             return Err(invalid());
         }
-        body.len()
-            .checked_sub(49 + usize::from(last))
-            .filter(|n| *n <= LIMIT)
-            .ok_or_else(invalid)
+        Ok(length)
     }
     pub(super) async fn send(
         &mut self,
@@ -129,20 +141,7 @@ impl Direction {
         stream: &mut (impl AsyncRead + Unpin),
     ) -> Result<(u8, Vec<u8>)> {
         let (kind, mut buf) = read(stream, LIMIT + 320).await?;
-        // One bounded job per direction. CBC authentication must not monopolize
-        // the single-threaded runtime that also drives TCP acknowledgements.
-        let mut receiver = Self {
-            auth: self.auth.clone(),
-            key: self.key.clone(),
-            seq: self.seq,
-        };
-        let (mut buf, n) = tokio::task::spawn_blocking(move || {
-            let n = receiver.unseal(kind, &mut buf)?;
-            Ok::<_, std::io::Error>((buf, n))
-        })
-        .await
-        .map_err(|_| invalid())??;
-        self.advance()?;
+        let n = self.unseal(kind, &mut buf)?;
         buf.copy_within(16..16 + n, 0);
         buf.truncate(n);
         Ok((kind, buf))
@@ -152,6 +151,40 @@ impl Direction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tries every padding length, which is slow but obviously complete.
+    fn reference(direction: &Direction, body: &[u8]) -> Option<usize> {
+        (0..=u8::MAX).find_map(|pad| {
+            let length = body.len().checked_sub(MAC_LENGTH + 1 + usize::from(pad))?;
+            let (data, tail) = body.split_at(length);
+            let (tag, padding) = tail.split_at(MAC_LENGTH);
+            let good = padding.iter().all(|byte| *byte == pad);
+            (good && direction.tag(23, data).unwrap() == tag).then_some(length)
+        })
+    }
+
+    #[test]
+    fn every_padding_length_and_change_agrees_with_an_exhaustive_check() {
+        let direction = Direction::new([1; 48], [2; 32]);
+        for length in [0, 1, 97, 98, 99, 200] {
+            for pad in 0..=u8::MAX {
+                let data = vec![pad; length];
+                let mut body = data.clone();
+                body.extend(direction.tag(23, &data).unwrap());
+                body.resize(body.len() + 1 + usize::from(pad), pad);
+                assert_eq!(direction.authenticate(23, &body).unwrap(), length);
+                let at = usize::from(pad) * 7 % body.len();
+                body[at] ^= 1;
+                let expected = reference(&direction, &body);
+                assert_eq!(direction.authenticate(23, &body).ok(), expected);
+                *body.last_mut().unwrap() ^= 0x80;
+                let expected = reference(&direction, &body);
+                assert_eq!(direction.authenticate(23, &body).ok(), expected);
+            }
+        }
+        assert!(direction.authenticate(23, &[0; 48]).is_err());
+    }
+
     #[test]
     fn rejects_mac_padding_replay_and_exhaustion() {
         let new = || Direction::new([1; 48], [2; 32]);
@@ -163,6 +196,14 @@ mod tests {
                 new().unseal(23, &mut bad).unwrap_err().to_string(),
                 invalid().to_string()
             );
+        }
+        for at in 0..buf.len() {
+            for change in [1, 0x80, 0xff] {
+                let mut bad = buf.clone();
+                bad[at] ^= change;
+                assert!(new().unseal(23, &mut bad).is_err());
+            }
+            assert!(new().unseal(23, &mut buf.clone()[..at]).is_err());
         }
         let mut rx = new();
         assert_eq!(rx.unseal(23, &mut buf.clone()).unwrap(), 11);
