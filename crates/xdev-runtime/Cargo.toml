@@ -20,6 +20,7 @@ tar = { workspace = true }
 tokio = { workspace = true }
 ureq = { workspace = true }
 xdev-core = { path = "../xdev-core" }
+xdev-device = { path = "../xdev-device" }
 
 [dev-dependencies]
 tempfile = { workspace = true }

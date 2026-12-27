@@ -2191,8 +2191,10 @@ dependencies = [
  "plist",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "ureq",
 ]
 
 [[package]]
@@ -2226,6 +2228,7 @@ dependencies = [
  "tokio",
  "ureq",
  "xdev-core",
+ "xdev-device",
 ]
 
 [[package]]
