@@ -133,7 +133,14 @@ fn request(id: &str, action: Action, password: Option<String>) -> Dictionary {
         fields.insert("SourceIdentifier".into(), id.into());
     }
     let name = match action {
-        Action::Create { .. } | Action::Incremental => "Backup",
+        Action::Create { full: true } => {
+            fields.insert(
+                "Options".into(),
+                dict([("ForceFullBackup", true.into())]).into(),
+            );
+            "Backup"
+        }
+        Action::Create { full: false } | Action::Incremental => "Backup",
         Action::Info => "Info",
         Action::List => "List",
         Action::Erase => "EraseDevice",

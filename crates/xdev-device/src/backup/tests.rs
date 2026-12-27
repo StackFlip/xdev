@@ -538,3 +538,12 @@ async fn missing_hash_bucket_is_empty_and_copy_lists_metadata() {
     );
     result.unwrap();
 }
+#[test]
+fn full_backup_option_is_explicit() {
+    let msg = request("id", Action::Create { full: true }, None);
+    assert_eq!(
+        msg["Options"].as_dictionary().unwrap()["ForceFullBackup"].as_boolean(),
+        Some(true)
+    );
+    assert!(!request("id", Action::Incremental, None).contains_key("Options"));
+}
