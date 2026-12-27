@@ -386,6 +386,7 @@ fn dispatch_core_command(
             stderr,
         ),
         Command::Devices { output_format: fmt } => run_devices(ctx.env, *fmt, stdout, stderr),
+        Command::DeviceReady(options) => run_device_ready(ctx.env, options, stdout, stderr),
         Command::OpenUrl(options) => run_open_url(ctx.env, options, stdout, stderr),
         Command::Fingerprint {
             project_dir,
@@ -740,6 +741,31 @@ fn build_cli_fingerprint_context(
 ) -> xdev_core::fingerprint::FingerprintContext {
     let probe = probe_toolchain(host, env);
     default_fingerprint_context(project_dir, kind, configuration, &probe, env)
+}
+
+fn run_device_ready(
+    env: &EnvSnapshot,
+    options: &xdev_core::cli::DeviceReadyOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let format = options.output_format;
+    let report = match xdev_runtime::usb_launch::device_ready(env, options) {
+        Ok(report) => report,
+        Err(err) => return emit_error(&err, format, stdout, stderr),
+    };
+    let message = match format {
+        OutputFormat::Human => report.to_string(),
+        OutputFormat::Json => match serde_json::to_string(&report) {
+            Ok(value) => value,
+            Err(_) => return EXIT_ERROR,
+        },
+    };
+    if writeln!(stdout, "{message}").is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    }
 }
 
 fn run_open_url(

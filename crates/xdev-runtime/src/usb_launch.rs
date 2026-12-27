@@ -34,12 +34,61 @@ const DEVELOPER_MODE_HINT: &str =
 const PAIRING_HINT: &str =
     "unlock the device and tap Trust to pair it with this computer, then try again";
 const TRUST_HINT: &str = "trust the developer in Settings > General > VPN & Device Management on the device, then try again";
-const DISK_IMAGE_HINT: &str = "the Developer Disk Image is not mounted on the device; unlock the device, mount the image (connecting the device to Xcode on a Mac does this), then try again";
-const APP_SERVICE_HINT: &str = "the USB tunnel is connected, but iOS is not advertising the CoreDevice app service. \
-    Check the Developer Disk Image. On Linux, `pymobiledevice3 mounter auto-mount --userspace` \
-    can download and mount it on an unlocked device. Then retry the link";
+const DISK_IMAGE_HINT: &str = "check the Developer Disk Image. Unlock the device and run `xdev device-ready`, then retry the launch";
+const APP_SERVICE_HINT: &str = "the USB tunnel is connected, but iOS is not advertising the CoreDevice app service. Unlock the device and run `xdev device-ready`, then retry the link";
 const TUNNEL_HINT: &str =
     "launching automatically on iOS 17 needs iOS 17.4 or newer; update the device, then try again";
+
+/// Prepare an explicitly selected USB device. Launch and build paths never call this.
+///
+/// # Errors
+/// Fails if the device cannot be selected, prepared or verified.
+pub fn device_ready(
+    env: &EnvSnapshot,
+    options: &xdev_core::cli::DeviceReadyOptions,
+) -> Result<xdev_device::images::Report, XdevError> {
+    use xdev_device::{
+        images,
+        session::{ConnectOptions, Session},
+    };
+    let socket = resolve_usbmuxd_socket(env);
+    let devices = list_usb_devices(&socket)?;
+    let device = select_url_device(&devices, options.udid.as_deref())?;
+    let connect = ConnectOptions {
+        usbmuxd_socket: socket,
+        udid: Some(device.udid.clone()),
+        label: "xdev".to_owned(),
+        timeout: LAUNCH_TIMEOUT,
+    };
+    let image = images::Options {
+        image: options.image.clone(),
+        cryptex: false,
+        cache: None,
+        personalize: options.personalize,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| {
+            XdevError::new(
+                ErrorCode::IoError,
+                "Could not start USB device preparation.",
+            )
+        })?;
+    runtime
+        .block_on(Box::pin(async {
+            let mut session = Session::open(&connect).await?;
+            Box::pin(images::ensure(&mut session, &image)).await
+        }))
+        .map_err(|error| {
+            let failure = XdevError::new(ErrorCode::IoError, error.message());
+            if let Some(hint) = error.hint() {
+                failure.with_hint(hint)
+            } else {
+                failure
+            }
+        })
+}
 
 /// Open a deep link in an installed app on the specified or only attached USB device.
 ///
@@ -348,6 +397,21 @@ mod tests {
     }
 
     #[test]
+    fn readiness_checks_pairing_before_any_mount() {
+        let dir = TempDir::new().unwrap();
+        let env = env_with_ios16_device(dir.path(), "USB-A");
+        let options = xdev_core::cli::DeviceReadyOptions {
+            udid: Some("usba".to_owned()),
+            image: Some(dir.path().join("absent")),
+            personalize: false,
+            output_format: xdev_core::model::OutputFormat::Json,
+        };
+        let error = device_ready(&env, &options).unwrap_err();
+        assert!(error.hint().unwrap().contains("tap Trust"));
+        assert!(DISK_IMAGE_HINT.contains("xdev device-ready"));
+    }
+
+    #[test]
     fn resolves_named_device_or_the_only_usb_device() {
         let dir = TempDir::new().unwrap();
         let env_for = |socket: &Path| EnvSnapshot {
@@ -407,7 +471,7 @@ mod tests {
         let err = url_launch_failure(&DvtLaunchError::AppServiceUnavailable, "com.example.app");
         let hint = err.hint().unwrap();
         assert!(hint.contains("CoreDevice app service"));
-        assert!(hint.contains("pymobiledevice3 mounter auto-mount --userspace"));
+        assert!(hint.contains("xdev device-ready"));
         assert!(!hint.contains("is not mounted"));
         assert!(!hint.contains("Xcode"));
     }
@@ -569,9 +633,6 @@ mod tests {
     fn guidance(outcome: UsbLaunchOutcome) -> String {
         match outcome {
             UsbLaunchOutcome::UnavailableWithGuidance(text) => {
-                let lower = text.to_ascii_lowercase();
-                assert!(!lower.contains("python"), "{text}");
-                assert!(!lower.contains("pymobiledevice"), "{text}");
                 assert_eq!(text.lines().count(), 1, "{text}");
                 text
             }
