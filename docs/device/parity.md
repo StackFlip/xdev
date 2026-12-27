@@ -14,14 +14,24 @@ is a moving index. The pinned handlers control this inventory.
 
 | Status | Rows |
 |---|---:|
-| planned | 338 |
+| offline tested | 88 |
+| partial | 42 |
+| planned | 208 |
 | excluded | 4 |
 | obsolete | 1 |
 | Python only | 9 |
 | Total | 352 |
 
 Of the CLI leaves, 299 have a proposed owner, four are excluded for credentials or protections,
-nine expose Python objects and one handles obsolete setup. No new work has device verification.
+nine expose Python objects and one handles obsolete setup. No new work has device
+verification.
+
+Offline tested means that a command exists and that tests check its arguments and messages against
+scripted services, after a second review compared them with independent sources. Partial means that
+a command exists but part of the operation or its evidence is missing. The web inspector rows rest
+on a live test against WebKitGTK. Their second review is still open. Pairing, tunnels, images,
+display, profiling, accessibility, management, backup and recovery also have commands. Their rows
+stay planned until their second review ends.
 
 ## How to update a row
 
@@ -153,28 +163,28 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| doctor | `doctor` | host+mux+ld+mobile_image_mounter+rsd | ? · host/P | P usbmuxd+lockdown+rsd | U+L | planned (info) | none / no | Check host, trust, discovery, Developer Mode, image and tunnel diagnostics in doctor.py run_checks. |
-| lockdown.info | `lockdown info` | ld | ? · P | C lockdown/get_value | L | planned (info) | none / no | Compare domains, date units and access when locked. |
-| lockdown.get | `lockdown get` | ld | ? · P | C lockdown/get_value | L | planned (info) | none / no | Compare domains, date units and access when locked. |
-| lockdown.date | `lockdown date` | ld | ? · P | C lockdown/get_value | L | planned (info) | none / no | Compare domains, date units and access when locked. |
-| lockdown.heartbeat | `lockdown heartbeat` | heartbeat | ? · P | C heartbeat | - | planned (info) | none / no | Check keepalive cadence and disconnect. |
-| diagnostics.info | `diagnostics info` | diagnostics | ? · P | C diagnostics_relay | - | planned (info) | none / no | Check key availability and deprecated replies. |
-| diagnostics.ioregistry | `diagnostics ioregistry` | diagnostics | ? · P | C diagnostics_relay | - | planned (info) | none / no | Check key availability and deprecated replies. |
-| diagnostics.mg | `diagnostics mg` | diagnostics | ?→17.4g · P | C diagnostics_relay | - | planned (info) | none / no | Check key availability and deprecated replies. |
-| diagnostics.battery.single | `diagnostics battery single` | diagnostics | ? · P | P diagnostics_relay/ioregistry | - | planned (info) | none / no | Check battery units and changes over time. |
-| diagnostics.battery.monitor | `diagnostics battery monitor` | diagnostics | ? · P | P diagnostics_relay/ioregistry | - | planned (info) | none / no | Check battery units and changes over time. |
-| diagnostics.battery.wifi | `diagnostics battery wifi` | diagnostics | ? · P | P diagnostics_relay/ioregistry | - | planned (info) | none / no | Check battery units and changes over time. |
-| companion.list | `companion list` | companion | ? · P | C companion_proxy/get_device_registry | - | planned (info) | none / no | Requires a paired accessory to see entries. |
-| cd.get-device-info | `developer core-device get-device-info` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| cd.get-auth-listing-identifiers | `developer core-device get-auth-listing-identifiers` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| cd.get-motion-capabilities | `developer core-device get-motion-capabilities` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| cd.monitor-motion-state | `developer core-device monitor-motion-state` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| cd.monitor-hinge-angle | `developer core-device monitor-hinge-angle` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| cd.monitor-spatial-orientation | `developer core-device monitor-spatial-orientation` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| cd.query-mobilegestalt | `developer core-device query-mobilegestalt` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| cd.get-lockstate | `developer core-device get-lockstate` | @device_info | K · K | A | - | planned (info) | none / no | Feature advertisement and sensor hardware vary by model. |
-| svc.relay | file_relay.request_sources | file_relay | ? · PU | A | - | planned (info) | none / no | Legacy diagnostic bundles. Check entitlement and source availability. |
-| svc.clock | timesync.exchange, measure | timesync | R · R | A | - | planned (info) | none / no | Compare clock offset and round-trip delay. Observation on 27.2 is not a floor. |
+| doctor | `doctor` | host+mux+ld+mobile_image_mounter+rsd | ? · host/P | P usbmuxd+lockdown+rsd | U+L | offline tested (info) | offline / no | Check host, trust, discovery, Developer Mode, image and tunnel diagnostics in doctor.py run_checks. |
+| lockdown.info | `lockdown info` | ld | ? · P | C lockdown/get_value | L | offline tested (info) | offline / no | Compare domains, date units and access when locked. |
+| lockdown.get | `lockdown get` | ld | ? · P | C lockdown/get_value | L | offline tested (info) | offline / no | Compare domains, date units and access when locked. |
+| lockdown.date | `lockdown date` | ld | ? · P | C lockdown/get_value | L | offline tested (info) | offline / no | Compare domains, date units and access when locked. |
+| lockdown.heartbeat | `lockdown heartbeat` | heartbeat | ? · P | C heartbeat | - | offline tested (info) | offline / no | Check keepalive cadence and disconnect. |
+| diagnostics.info | `diagnostics info` | diagnostics | ? · P | C diagnostics_relay | - | offline tested (info) | offline / no | Check key availability and deprecated replies. |
+| diagnostics.ioregistry | `diagnostics ioregistry` | diagnostics | ? · P | C diagnostics_relay | - | offline tested (info) | offline / no | Check key availability and deprecated replies. |
+| diagnostics.mg | `diagnostics mg` | diagnostics | ?→17.4g · P | C diagnostics_relay | - | offline tested (info) | offline / no | Check key availability and deprecated replies. |
+| diagnostics.battery.single | `diagnostics battery single` | diagnostics | ? · P | P diagnostics_relay/ioregistry | - | offline tested (info) | offline / no | Check battery units and changes over time. |
+| diagnostics.battery.monitor | `diagnostics battery monitor` | diagnostics | ? · P | P diagnostics_relay/ioregistry | - | offline tested (info) | offline / no | Check battery units and changes over time. |
+| diagnostics.battery.wifi | `diagnostics battery wifi` | diagnostics | ? · P | P diagnostics_relay/ioregistry | - | offline tested (info) | offline / no | Check battery units and changes over time. |
+| companion.list | `companion list` | companion | ? · P | C companion_proxy/get_device_registry | - | offline tested (info) | offline / no | Requires a paired accessory to see entries. |
+| cd.get-device-info | `developer core-device get-device-info` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| cd.get-auth-listing-identifiers | `developer core-device get-auth-listing-identifiers` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| cd.get-motion-capabilities | `developer core-device get-motion-capabilities` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| cd.monitor-motion-state | `developer core-device monitor-motion-state` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| cd.monitor-hinge-angle | `developer core-device monitor-hinge-angle` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| cd.monitor-spatial-orientation | `developer core-device monitor-spatial-orientation` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| cd.query-mobilegestalt | `developer core-device query-mobilegestalt` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| cd.get-lockstate | `developer core-device get-lockstate` | @device_info | K · K | A | - | offline tested (info) | offline / no | Feature advertisement and sensor hardware vary by model. |
+| svc.relay | file_relay.request_sources | file_relay | ? · PU | A | - | partial (info) | offline / no | Legacy diagnostic bundles. Check entitlement and source availability. |
+| svc.clock | timesync.exchange, measure | timesync | R · R | A | - | offline tested (info) | offline / no | Compare clock offset and round-trip delay. Observation on 27.2 is not a floor. |
 
 ## xdev-device pair
 
@@ -289,118 +299,118 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| apps.list | `apps list` | installation_proxy | ? · PU | C installation_proxy | - | planned (app) | none / no | Validate signed package and final inventory. |
-| apps.query | `apps query` | installation_proxy | ? · PU | C installation_proxy | - | planned (app) | none / no | Validate signed package and final inventory. |
-| apps.uninstall | `apps uninstall` | installation_proxy | ? · PU | C installation_proxy | - | planned (app) | none / no | Validate signed package and final inventory. |
-| apps.install | `apps install` | installation_proxy+streaming_zip_conduit | ? · PU | P installation_proxy | I | planned (app) | none / no | Compare staged and streaming installs. |
-| apps.install-record | `apps install-record` | install_coordination_proxy | 17r · R | P installcoordination_proxy/query_app_path | - | planned (app) | none / no | Compare complete record with path-only reply. |
-| cd.launch-application | `developer core-device launch-application` | @app_service+@open_stdio_socket | K · K | P core_device/app_service+openstdiosocket | Y | planned (app) | none / no | Verify arguments, stdio and process token. |
-| cd.uninstall | `developer core-device uninstall` | @app_service | K · K | C core_device/app_service | - | planned (app) | none / no | Check app removal and the next inventory. |
-| cd.list-apps | `developer core-device list-apps` | @app_service | K→26a · K | C core_device/app_service | - | planned (app) | none / no | Confirm app identity and end of streamed inventory. |
-| cd.fetch-app-icon | `developer core-device fetch-app-icon` | @icon_service | K · K | C core_device/icon_service | - | planned (app) | none / no | Check image size and scale. |
-| dev.dvt.applist | `developer dvt applist` | dvt | D · D | C dvt/application_listing | - | planned (app) | none / no | Compare installed bundle identities and displayed names. |
-| dev.dvt.signal | `developer dvt signal` | dvt | D · D | A | - | planned (app) | none / no | Check PID, exit and signal delivery against a development app. |
-| dev.dvt.kill | `developer dvt kill` | dvt | D · D | C dvt/process_control/kill_app | - | planned (app) | none / no | Check PID, exit and signal delivery against a development app. |
-| dev.dvt.pkill | `developer dvt pkill` | dvt | D · D | P dvt/process_control+device_info | - | planned (app) | none / no | Check PID, exit and signal delivery against a development app. |
-| dev.dvt.launch | `developer dvt launch` | dvt | D · D | P dvt/process_control | A | planned (app) | none / no | Verify launch arguments, PID and replacement behavior. |
-| svc.stdio | open_stdio_socket | @open_stdio_socket | K · K | P core_device/openstdiosocket | - | planned (app) | none / no | Match UUIDs and stream lifetime to child process. |
-| svc.events | app_service.monitor_process_termination | @app_service | K · K | A | - | planned (app) | none / no | Verify terminal status after process exit. |
-| svc.zip | streaming_zip_conduit.install via apps install | streaming_zip_conduit | ? · PU | A | I | planned (app) | none / no | Check both app directory and IPA streaming. |
-| flow.launch | apps install → developer dvt launch → proclist | installation_proxy+dvt | D · PU/D | P installation_proxy+dvt/process_control | I+A | planned (app) | none / no | Verify signed app starts and installed identifier matches PID. |
-| flow.url | developer core-device launch-application and xdev open-url | @app_service | K · K | P core_device/app_service | Y | planned (app) | none / no | Check the target app actually handles the link. Acceptance alone cannot prove navigation. |
+| apps.list | `apps list` | installation_proxy | ? · PU | C installation_proxy | - | offline tested (app) | offline / no | Validate signed package and final inventory. |
+| apps.query | `apps query` | installation_proxy | ? · PU | C installation_proxy | - | offline tested (app) | offline / no | Validate signed package and final inventory. |
+| apps.uninstall | `apps uninstall` | installation_proxy | ? · PU | C installation_proxy | - | partial (app) | offline / no | Validate signed package and final inventory. |
+| apps.install | `apps install` | installation_proxy+streaming_zip_conduit | ? · PU | P installation_proxy | I | offline tested (app) | offline / no | Compare staged and streaming installs. |
+| apps.install-record | `apps install-record` | install_coordination_proxy | 17r · R | P installcoordination_proxy/query_app_path | - | partial (app) | offline / no | Compare complete record with path-only reply. |
+| cd.launch-application | `developer core-device launch-application` | @app_service+@open_stdio_socket | K · K | P core_device/app_service+openstdiosocket | Y | offline tested (app) | offline / no | Verify arguments, stdio and process token. |
+| cd.uninstall | `developer core-device uninstall` | @app_service | K · K | C core_device/app_service | - | partial (app) | offline / no | Check app removal and the next inventory. |
+| cd.list-apps | `developer core-device list-apps` | @app_service | K→26a · K | C core_device/app_service | - | offline tested (app) | offline / no | Confirm app identity and end of streamed inventory. |
+| cd.fetch-app-icon | `developer core-device fetch-app-icon` | @icon_service | K · K | C core_device/icon_service | - | partial (app) | offline / no | Check image size and scale. |
+| dev.dvt.applist | `developer dvt applist` | dvt | D · D | C dvt/application_listing | - | partial (app) | offline / no | Compare installed bundle identities and displayed names. |
+| dev.dvt.signal | `developer dvt signal` | dvt | D · D | A | - | partial (app) | offline / no | Check PID, exit and signal delivery against a development app. |
+| dev.dvt.kill | `developer dvt kill` | dvt | D · D | C dvt/process_control/kill_app | - | partial (app) | offline / no | Check PID, exit and signal delivery against a development app. |
+| dev.dvt.pkill | `developer dvt pkill` | dvt | D · D | P dvt/process_control+device_info | - | offline tested (app) | offline / no | Check PID, exit and signal delivery against a development app. |
+| dev.dvt.launch | `developer dvt launch` | dvt | D · D | P dvt/process_control | A | offline tested (app) | offline / no | Verify launch arguments, PID and replacement behavior. |
+| svc.stdio | open_stdio_socket | @open_stdio_socket | K · K | P core_device/openstdiosocket | - | partial (app) | offline / no | Match UUIDs and stream lifetime to child process. |
+| svc.events | app_service.monitor_process_termination | @app_service | K · K | A | - | partial (app) | offline / no | Verify terminal status after process exit. |
+| svc.zip | streaming_zip_conduit.install via apps install | streaming_zip_conduit | ? · PU | A | I | partial (app) | offline / no | Check both app directory and IPA streaming. |
+| flow.launch | apps install → developer dvt launch → proclist | installation_proxy+dvt | D · PU/D | P installation_proxy+dvt/process_control | I+A | partial (app) | offline / no | Verify signed app starts and installed identifier matches PID. |
+| flow.url | developer core-device launch-application and xdev open-url | @app_service | K · K | P core_device/app_service | Y | offline tested (app) | offline / no | Check the target app actually handles the link. Acceptance alone cannot prove navigation. |
 
 ## xdev-device file
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| afc.shell | `afc shell` | afc | ? · PU | P afc | - | planned (file) | none / no | Verify media domain permissions, links and interruption. |
+| afc.shell | `afc shell` | afc | ? · PU | P afc | - | offline tested (file) | offline / no | Verify media domain permissions, links and interruption. |
 | afc.webdav | `afc webdav` | afc | ? · PU | P afc | - | planned (file) | none / no | Verify media domain permissions, links and interruption. |
-| afc.pull | `afc pull` | afc | ? · PU | P afc | - | planned (file) | none / no | Verify media domain permissions, links and interruption. |
-| afc.push | `afc push` | afc | ? · PU | P afc | - | planned (file) | none / no | Verify media domain permissions, links and interruption. |
-| afc.ls | `afc ls` | afc | ? · PU | P afc | - | planned (file) | none / no | Verify media domain permissions, links and interruption. |
-| afc.rm | `afc rm` | afc | ? · PU | P afc | - | planned (file) | none / no | Verify media domain permissions, links and interruption. |
-| apps.afc | `apps afc` | house_arrest+afc | ? · PU | P house_arrest+afc | - | planned (file) | none / no | Distinguish Documents access from full container access. |
+| afc.pull | `afc pull` | afc | ? · PU | P afc | - | offline tested (file) | offline / no | Verify media domain permissions, links and interruption. |
+| afc.push | `afc push` | afc | ? · PU | P afc | - | offline tested (file) | offline / no | Verify media domain permissions, links and interruption. |
+| afc.ls | `afc ls` | afc | ? · PU | P afc | - | offline tested (file) | offline / no | Verify media domain permissions, links and interruption. |
+| afc.rm | `afc rm` | afc | ? · PU | P afc | - | offline tested (file) | offline / no | Verify media domain permissions, links and interruption. |
+| apps.afc | `apps afc` | house_arrest+afc | ? · PU | P house_arrest+afc | - | offline tested (file) | offline / no | Distinguish Documents access from full container access. |
 | apps.webdav | `apps webdav` | house_arrest+afc | ? · PU | P house_arrest+afc | - | planned (file) | none / no | Distinguish Documents access from full container access. |
-| apps.pull | `apps pull` | house_arrest+afc | ? · PU | P house_arrest+afc | - | planned (file) | none / no | Distinguish Documents access from full container access. |
-| apps.push | `apps push` | house_arrest+afc | ? · PU | P house_arrest+afc | - | planned (file) | none / no | Distinguish Documents access from full container access. |
-| apps.rm | `apps rm` | house_arrest+afc | ? · PU | P house_arrest+afc | - | planned (file) | none / no | Distinguish Documents access from full container access. |
-| cd.list-directory | `developer core-device list-directory` | @file_service | K · K | P core_device/file_service | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.read-file | `developer core-device read-file` | @file_service | K · K | P core_device/file_service | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.propose-empty-file | `developer core-device propose-empty-file` | @file_service | K · K | P core_device/file_service | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.create-directory | `developer core-device create-directory` | @file_service | K · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.remove-directory | `developer core-device remove-directory` | @file_service | K · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.remove-file | `developer core-device remove-file` | @file_service | K · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.rename | `developer core-device rename` | @file_service | K · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.create-symlink | `developer core-device create-symlink` | @file_service | K · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.stat | `developer core-device stat` | @file_service | K · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.write-file | `developer core-device write-file` | @file_service | K · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| cd.watch | `developer core-device watch` | @file_service | 27f · K | A | - | planned (file) | none / no | Check domain permissions, data channel and change events. |
-| dev.dvt.ls | `developer dvt ls` | dvt | D · D | C dvt/device_info/directory_listing | - | planned (file) | none / no | Verify allowed directory roots. |
+| apps.pull | `apps pull` | house_arrest+afc | ? · PU | P house_arrest+afc | - | offline tested (file) | offline / no | Distinguish Documents access from full container access. |
+| apps.push | `apps push` | house_arrest+afc | ? · PU | P house_arrest+afc | - | offline tested (file) | offline / no | Distinguish Documents access from full container access. |
+| apps.rm | `apps rm` | house_arrest+afc | ? · PU | P house_arrest+afc | - | offline tested (file) | offline / no | Distinguish Documents access from full container access. |
+| cd.list-directory | `developer core-device list-directory` | @file_service | K · K | P core_device/file_service | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.read-file | `developer core-device read-file` | @file_service | K · K | P core_device/file_service | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.propose-empty-file | `developer core-device propose-empty-file` | @file_service | K · K | P core_device/file_service | - | offline tested (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.create-directory | `developer core-device create-directory` | @file_service | K · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.remove-directory | `developer core-device remove-directory` | @file_service | K · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.remove-file | `developer core-device remove-file` | @file_service | K · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.rename | `developer core-device rename` | @file_service | K · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.create-symlink | `developer core-device create-symlink` | @file_service | K · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.stat | `developer core-device stat` | @file_service | K · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.write-file | `developer core-device write-file` | @file_service | K · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| cd.watch | `developer core-device watch` | @file_service | 27f · K | A | - | partial (file) | offline / no | Check domain permissions, data channel and change events. |
+| dev.dvt.ls | `developer dvt ls` | dvt | D · D | C dvt/device_info/directory_listing | - | offline tested (file) | offline / no | Verify allowed directory roots. |
 | svc.webdav | webdav, webdav_mount | afc+house_arrest+crash_reports | ? · PU | A | - | planned (file) | none / no | Mount a selected domain, browse and unmount after interruption. |
-| flow.files | apps afc or webdav → push → pull → rm | house_arrest+afc | ? · PU | P house_arrest+afc | - | planned (file) | none / no | Verify a disposable file round trip in the authorized domain. |
+| flow.files | apps afc or webdav → push → pull → rm | house_arrest+afc | ? · PU | P house_arrest+afc | - | partial (file) | offline / no | Verify a disposable file round trip in the authorized domain. |
 
 ## xdev-device crash
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| crash.clear | `crash clear` | crash_reports | ? · PU | P crashreportcopymobile | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.parse | `crash parse` | crash_reports | ? · PU | A | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.parse-latest | `crash parse-latest` | crash_reports | ? · PU | A | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.pull | `crash pull` | crash_reports | ? · PU | P crashreportcopymobile | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.shell | `crash shell` | crash_reports | ? · PU | P crashreportcopymobile | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
+| crash.clear | `crash clear` | crash_reports | ? · PU | P crashreportcopymobile | - | partial (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| crash.parse | `crash parse` | crash_reports | ? · PU | A | - | offline tested (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| crash.parse-latest | `crash parse-latest` | crash_reports | ? · PU | A | - | offline tested (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| crash.pull | `crash pull` | crash_reports | ? · PU | P crashreportcopymobile | - | offline tested (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| crash.shell | `crash shell` | crash_reports | ? · PU | P crashreportcopymobile | - | offline tested (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
 | crash.webdav | `crash webdav` | crash_reports | ? · PU | A | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.ls | `crash ls` | crash_reports | ? · PU | P crashreportcopymobile | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.flush | `crash flush` | crash_reports | ? · PU | P crashreportcopymobile | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.watch | `crash watch` | crash_reports | ? · PU | A | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| crash.sysdiagnose | `crash sysdiagnose` | crash_reports+notification_proxy | ? · PU | P crashreportcopymobile | - | planned (crash) | none / no | Check report arrival, retention, symbols and cancellation. |
-| cd.sysdiagnose | `developer core-device sysdiagnose` | @diagnostics_service | K · K | P core_device/diagnosticsservice | - | planned (crash) | none / no | Obtain the complete archive after collection. |
-| flow.report | crash flush → pull → parse-latest → sysdiagnose | crash_reports+notification_proxy+symbols | ?→17s · PU/D | P crashreportcopymobile | - | planned (crash) | none / no | Match report UUIDs to symbols and collect a complete diagnostic archive. Check any physical trigger. |
+| crash.ls | `crash ls` | crash_reports | ? · PU | P crashreportcopymobile | - | offline tested (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| crash.flush | `crash flush` | crash_reports | ? · PU | P crashreportcopymobile | - | offline tested (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| crash.watch | `crash watch` | crash_reports | ? · PU | A | - | partial (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| crash.sysdiagnose | `crash sysdiagnose` | crash_reports+notification_proxy | ? · PU | P crashreportcopymobile | - | partial (crash) | offline / no | Check report arrival, retention, symbols and cancellation. |
+| cd.sysdiagnose | `developer core-device sysdiagnose` | @diagnostics_service | K · K | P core_device/diagnosticsservice | - | partial (crash) | offline / no | Obtain the complete archive after collection. |
+| flow.report | crash flush → pull → parse-latest → sysdiagnose | crash_reports+notification_proxy+symbols | ?→17s · PU/D | P crashreportcopymobile | - | partial (crash) | offline / no | Match report UUIDs to symbols and collect a complete diagnostic archive. Check any physical trigger. |
 
 ## xdev-device log
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| syslog.live-old | `syslog live-old` | syslog | ? · P | C syslog_relay | - | planned (log) | none / no | Check legacy line framing. |
-| syslog.live | `syslog live` | os_trace | ? · P | P os_trace_relay | - | planned (log) | none / no | Validate activity, filters and archive format. |
-| syslog.sandbox | `syslog sandbox` | os_trace+dvt | ? · P/D | P os_trace_relay | - | planned (log) | none / no | Verify sandbox events and optional kernel name resolution. |
-| syslog.collect | `syslog collect` | os_trace | ? · P | P os_trace_relay | - | planned (log) | none / no | Validate activity, filters and archive format. |
-| notification.post | `notification post` | notification_proxy | ? · P | P notification_proxy | - | planned (log) | none / no | Check event delivery, subscription lifetime and service variant. |
-| notification.observe | `notification observe` | notification_proxy | ? · P | P notification_proxy | - | planned (log) | none / no | Check event delivery, subscription lifetime and service variant. |
-| notification.observe-all | `notification observe-all` | notification_proxy | ? · P | P notification_proxy | - | planned (log) | none / no | Check event delivery, subscription lifetime and service variant. |
-| notification.get-state | `notification get-state` | notification_proxy | 27.2n · R | A | - | planned (log) | none / no | Verify remote state and lifetime. |
-| notification.set-state | `notification set-state` | notification_proxy | 27.2n · R | A | - | planned (log) | none / no | Verify remote state and lifetime. |
-| dev.dvt.oslog | `developer dvt oslog` | dvt | D · D | A | - | planned (log) | none / no | Decode activity_trace_tap rows and signposts. |
-| dev.dvt.notifications | `developer dvt notifications` | dvt | D · D | C dvt/notifications | - | planned (log) | none / no | Verify events and unsubscribe. |
-| flow.logs | developer fetch-symbols download → syslog live or sandbox → collect | os_trace+symbols | ?→17s · P/D | P os_trace_relay | - | planned (log) | none / no | Match symbols and device build, filter activities and verify archive completeness. |
+| syslog.live-old | `syslog live-old` | syslog | ? · P | C syslog_relay | - | offline tested (log) | offline / no | Check legacy line framing. |
+| syslog.live | `syslog live` | os_trace | ? · P | P os_trace_relay | - | offline tested (log) | offline / no | Validate activity, filters and archive format. |
+| syslog.sandbox | `syslog sandbox` | os_trace+dvt | ? · P/D | P os_trace_relay | - | partial (log) | offline / no | Verify sandbox events and optional kernel name resolution. |
+| syslog.collect | `syslog collect` | os_trace | ? · P | P os_trace_relay | - | offline tested (log) | offline / no | Validate activity, filters and archive format. |
+| notification.post | `notification post` | notification_proxy | ? · P | P notification_proxy | - | offline tested (log) | offline / no | Check event delivery, subscription lifetime and service variant. |
+| notification.observe | `notification observe` | notification_proxy | ? · P | P notification_proxy | - | offline tested (log) | offline / no | Check event delivery, subscription lifetime and service variant. |
+| notification.observe-all | `notification observe-all` | notification_proxy | ? · P | P notification_proxy | - | partial (log) | offline / no | Check event delivery, subscription lifetime and service variant. |
+| notification.get-state | `notification get-state` | notification_proxy | 27.2n · R | A | - | offline tested (log) | offline / no | Verify remote state and lifetime. |
+| notification.set-state | `notification set-state` | notification_proxy | 27.2n · R | A | - | offline tested (log) | offline / no | Verify remote state and lifetime. |
+| dev.dvt.oslog | `developer dvt oslog` | dvt | D · D | A | - | partial (log) | offline / no | Decode activity_trace_tap rows and signposts. |
+| dev.dvt.notifications | `developer dvt notifications` | dvt | D · D | C dvt/notifications | - | offline tested (log) | offline / no | Verify events and unsubscribe. |
+| flow.logs | developer fetch-symbols download → syslog live or sandbox → collect | os_trace+symbols | ?→17s · P/D | P os_trace_relay | - | partial (log) | offline / no | Match symbols and device build, filter activities and verify archive completeness. |
 
 ## xdev-device network
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| pcap | `pcap` | pcapd | ? · P | P pcapd | - | planned (network) | none / no | Verify link types, timestamps, filters and readable capture. |
-| btlogger | `btlogger` | bt_packet_logger | ? · P | P bt_packet_logger | - | planned (network) | none / no | Verify logging permission and PacketLogger or pcapng output. |
-| dev.dvt.netstat | `developer dvt netstat` | dvt | D · D | C dvt/network_monitor | - | planned (network) | none / no | Compare connection events with known app activity. |
-| dev.dvt.network-statistics | `developer dvt network-statistics` | dvt | D · D | A | - | planned (network) | none / no | Verify per-PID samples from network_statistics. |
+| pcap | `pcap` | pcapd | ? · P | P pcapd | - | offline tested (network) | offline / no | Verify link types, timestamps, filters and readable capture. |
+| btlogger | `btlogger` | bt_packet_logger | ? · P | P bt_packet_logger | - | offline tested (network) | offline / no | Verify logging permission and PacketLogger or pcapng output. |
+| dev.dvt.netstat | `developer dvt netstat` | dvt | D · D | C dvt/network_monitor | - | offline tested (network) | offline / no | Compare connection events with known app activity. |
+| dev.dvt.network-statistics | `developer dvt network-statistics` | dvt | D · D | A | - | offline tested (network) | offline / no | Verify per-PID samples from network_statistics. |
 | dev.dvt.har | `developer dvt har` | dvt | D · D | A | - | planned (network) | none / no | Confirm activity_trace_tap logging and a separate archive consumer. |
-| dev.dvt.condition.list | `developer dvt condition list` | dvt | D · D | C dvt/condition_inducer | - | planned (network) | none / no | Verify profile takes effect and is cleared. |
-| dev.dvt.condition.clear | `developer dvt condition clear` | dvt | D · D | C dvt/condition_inducer | - | planned (network) | none / no | Verify profile takes effect and is cleared. |
-| dev.dvt.condition.set | `developer dvt condition set` | dvt | D · D | C dvt/condition_inducer | - | planned (network) | none / no | Verify profile takes effect and is cleared. |
+| dev.dvt.condition.list | `developer dvt condition list` | dvt | D · D | C dvt/condition_inducer | - | offline tested (network) | offline / no | Verify profile takes effect and is cleared. |
+| dev.dvt.condition.clear | `developer dvt condition clear` | dvt | D · D | C dvt/condition_inducer | - | offline tested (network) | offline / no | Verify profile takes effect and is cleared. |
+| dev.dvt.condition.set | `developer dvt condition set` | dvt | D · D | C dvt/condition_inducer | - | offline tested (network) | offline / no | Verify profile takes effect and is cleared. |
 | flow.har | developer dvt har → exercise test app → stop | dvt | D · D | A | - | planned (network) | none / no | dvt_har enables instrumentation and consumes messages. Verify a separate collector produces a readable HAR. |
-| flow.capture | pcap → capture test traffic → open capture | pcapd | ? · P | P pcapd | - | planned (network) | none / no | Check interface attribution and timestamps in a packet viewer. |
+| flow.capture | pcap → capture test traffic → open capture | pcapd | ? · P | P pcapd | - | partial (network) | offline / no | Check interface attribution and timestamps in a packet viewer. |
 
 ## xdev-device location
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| dev.simulate-location.clear | `developer simulate-location clear` | simulate_location | <17l · D | C simulate_location | - | planned (location) | none / no | Test route timing and reset on legacy devices. |
-| dev.simulate-location.set | `developer simulate-location set` | simulate_location | <17l · D | C simulate_location | - | planned (location) | none / no | Test route timing and reset on legacy devices. |
-| dev.simulate-location.play | `developer simulate-location play` | simulate_location | <17l · D | P simulate_location | - | planned (location) | none / no | Test route timing and reset on legacy devices. |
-| dev.dvt.simulate-location.clear | `developer dvt simulate-location clear` | dvt | 17l · D | C dvt/location_simulation | - | planned (location) | none / no | Test route timing and reset over Instruments. |
-| dev.dvt.simulate-location.set | `developer dvt simulate-location set` | dvt | 17l · D | C dvt/location_simulation | - | planned (location) | none / no | Test route timing and reset over Instruments. |
-| dev.dvt.simulate-location.play | `developer dvt simulate-location play` | dvt | 17l · D | P dvt/location_simulation | - | planned (location) | none / no | Test route timing and reset over Instruments. |
-| cd.location.available-scenarios | `developer core-device location available-scenarios` | @location_service | K · K | C core_device/location_service | - | planned (location) | none / no | Confirm advertised scenarios. |
-| svc.route | dvt/instruments location_simulation_base | dvt+simulate_location | D · D | P dvt/location_simulation | - | planned (location) | none / no | Compare GPX playback timing on both transports. |
-| flow.gpx | developer simulate-location or developer dvt simulate-location set → play → clear | dvt+simulate_location | D · D | P dvt/location_simulation | - | planned (location) | none / no | Verify test app coordinates and restored real location. |
+| dev.simulate-location.clear | `developer simulate-location clear` | simulate_location | <17l · D | C simulate_location | - | offline tested (location) | offline / no | Test route timing and reset on legacy devices. |
+| dev.simulate-location.set | `developer simulate-location set` | simulate_location | <17l · D | C simulate_location | - | offline tested (location) | offline / no | Test route timing and reset on legacy devices. |
+| dev.simulate-location.play | `developer simulate-location play` | simulate_location | <17l · D | P simulate_location | - | offline tested (location) | offline / no | Test route timing and reset on legacy devices. |
+| dev.dvt.simulate-location.clear | `developer dvt simulate-location clear` | dvt | 17l · D | C dvt/location_simulation | - | offline tested (location) | offline / no | Test route timing and reset over Instruments. |
+| dev.dvt.simulate-location.set | `developer dvt simulate-location set` | dvt | 17l · D | C dvt/location_simulation | - | offline tested (location) | offline / no | Test route timing and reset over Instruments. |
+| dev.dvt.simulate-location.play | `developer dvt simulate-location play` | dvt | 17l · D | P dvt/location_simulation | - | offline tested (location) | offline / no | Test route timing and reset over Instruments. |
+| cd.location.available-scenarios | `developer core-device location available-scenarios` | @location_service | K · K | C core_device/location_service | - | offline tested (location) | offline / no | Confirm advertised scenarios. |
+| svc.route | dvt/instruments location_simulation_base | dvt+simulate_location | D · D | P dvt/location_simulation | - | offline tested (location) | offline / no | Compare GPX playback timing on both transports. |
+| flow.gpx | developer simulate-location or developer dvt simulate-location set → play → clear | dvt+simulate_location | D · D | P dvt/location_simulation | - | partial (location) | offline / no | Verify test app coordinates and restored real location. |
 
 ## xdev-device display
 
@@ -503,44 +513,44 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| dev.dvt.xcuitest | `developer dvt xcuitest` | xct+dvt+installation_proxy | X · DX | P dvt/xctest | - | planned (test) | none / no | Require a signed runner, test bundle, results and teardown. |
-| dev.wda.launch | `developer wda launch` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.tap | `developer wda tap` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.press | `developer wda press` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.list-items | `developer wda list-items` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.screenshot | `developer wda screenshot` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.status | `developer wda status` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.type | `developer wda type` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.swipe | `developer wda swipe` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.window-size | `developer wda window-size` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | planned (test) | none / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
-| dev.wda.unlock | `developer wda unlock` | wda+xct | X · DX | C wda/unlock | - | planned (test) | none / no | Only the standard WDA action. A passcode prompt requires the owner. |
-| svc.lifecycle | dvt/testmanaged dtx_services and xctest_types | xct+dvt | X · DX | P dvt/xctest | - | planned (test) | none / no | Confirm callback order, filters, failures and cancellation. |
-| flow.xctest | apps install → developer dvt xcuitest | installation_proxy+xct+dvt | X · DX | P dvt/xctest | - | planned (test) | none / no | Run filtered passing and failing tests. Match results and teardown. |
-| flow.wda | developer wda launch → status → list-items → tap → screenshot | xct+wda | X · DX | P wda_bridge | - | planned (test) | none / no | Validate bridge and session cleanup after interruption. |
+| dev.dvt.xcuitest | `developer dvt xcuitest` | xct+dvt+installation_proxy | X · DX | P dvt/xctest | - | offline tested (test) | offline / no | Require a signed runner, test bundle, results and teardown. |
+| dev.wda.launch | `developer wda launch` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.tap | `developer wda tap` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.press | `developer wda press` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.list-items | `developer wda list-items` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.screenshot | `developer wda screenshot` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.status | `developer wda status` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.type | `developer wda type` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.swipe | `developer wda swipe` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.window-size | `developer wda window-size` | wda+xct | X · DX | P wda+wda_bridge+dvt/xctest | - | offline tested (test) | offline / no | Require signed WebDriverAgent and a live session. Only device-approved actions. |
+| dev.wda.unlock | `developer wda unlock` | wda+xct | X · DX | C wda/unlock | - | offline tested (test) | offline / no | Only the standard WDA action. A passcode prompt requires the owner. |
+| svc.lifecycle | dvt/testmanaged dtx_services and xctest_types | xct+dvt | X · DX | P dvt/xctest | - | offline tested (test) | offline / no | Confirm callback order, filters, failures and cancellation. |
+| flow.xctest | apps install → developer dvt xcuitest | installation_proxy+xct+dvt | X · DX | P dvt/xctest | - | partial (test) | offline / no | Run filtered passing and failing tests. Match results and teardown. |
+| flow.wda | developer wda launch → status → list-items → tap → screenshot | xct+wda | X · DX | P wda_bridge | - | partial (test) | offline / no | Validate bridge and session cleanup after interruption. |
 
 ## xdev-device debug
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| dev.debugserver.applist | `developer debugserver applist` | debugserver_applist | ? · D | A | - | planned (debug) | none / no | Check legacy debug app listing. |
-| dev.debugserver.start-server | `developer debugserver start-server` | dbg | ?→17b · D/K | P debug_proxy | B | planned (debug) | none / no | Confirm endpoint forwarding and clean disconnect. |
-| dev.debugserver.lldb | `developer debugserver lldb` | dbg+dvt+installation_proxy | 17b · K | P debug_proxy | B | planned (debug) | none / no | Verify attach and local executable mapping. |
-| dev.fetch-symbols.list | `developer fetch-symbols list` | symbols | ?→17s · D | A | - | planned (debug) | none / no | Check matching UUIDs, partial downloads and cache reuse. |
-| dev.fetch-symbols.download | `developer fetch-symbols download` | symbols | ?→17s · D | A | - | planned (debug) | none / no | Check matching UUIDs, partial downloads and cache reuse. |
-| flow.lldb | developer debugserver start-server or lldb | dbg+dvt+installation_proxy | 17b · K | P debug_proxy | B | planned (debug) | none / no | Resolve executable, launch suspended, attach LLDB, hit a breakpoint, detach and close proxy. |
+| dev.debugserver.applist | `developer debugserver applist` | debugserver_applist | ? · D | A | - | offline tested (debug) | offline / no | Check legacy debug app listing. |
+| dev.debugserver.start-server | `developer debugserver start-server` | dbg | ?→17b · D/K | P debug_proxy | B | offline tested (debug) | offline / no | Confirm endpoint forwarding and clean disconnect. |
+| dev.debugserver.lldb | `developer debugserver lldb` | dbg+dvt+installation_proxy | 17b · K | P debug_proxy | B | offline tested (debug) | offline / no | Verify attach and local executable mapping. |
+| dev.fetch-symbols.list | `developer fetch-symbols list` | symbols | ?→17s · D | A | - | partial (debug) | offline / no | Check matching UUIDs, partial downloads and cache reuse. |
+| dev.fetch-symbols.download | `developer fetch-symbols download` | symbols | ?→17s · D | A | - | partial (debug) | offline / no | Check matching UUIDs, partial downloads and cache reuse. |
+| flow.lldb | developer debugserver start-server or lldb | dbg+dvt+installation_proxy | 17b · K | P debug_proxy | B | partial (debug) | offline / no | Resolve executable, launch suspended, attach LLDB, hit a breakpoint, detach and close proxy. |
 
 ## xdev-device web
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| webinspector.opened-tabs | `webinspector opened-tabs` | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
-| webinspector.launch | `webinspector launch` | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
-| webinspector.js-shell | `webinspector js-shell` | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
-| webinspector.cdp | `webinspector cdp` | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
-| svc.automation | web_protocol automation_session, driver, element, alert, switch_to, session_protocol, selenium_api | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Exercise page, dialog, frame and element actions with Remote Automation. |
-| svc.inspection | web_protocol inspector_session, cdp_browser, cdp_target, cdp_server, cdp_repl | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Attach to Safari and inspectable web views. Check target changes and evaluation. |
+| webinspector.opened-tabs | `webinspector opened-tabs` | webinspector | ?→18w · PW | A | H | offline tested (web) | offline / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
+| webinspector.launch | `webinspector launch` | webinspector | ?→18w · PW | A | H | offline tested (web) | offline / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
+| webinspector.js-shell | `webinspector js-shell` | webinspector | ?→18w · PW | A | H | offline tested (web) | offline / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
+| webinspector.cdp | `webinspector cdp` | webinspector | ?→18w · PW | A | H | offline tested (web) | offline / no | Check opt-in, target discovery, navigation, disconnect and CDP compatibility. |
+| svc.automation | web_protocol automation_session, driver, element, alert, switch_to, session_protocol, selenium_api | webinspector | ?→18w · PW | A | H | partial (web) | offline / no | Exercise page, dialog, frame and element actions with Remote Automation. |
+| svc.inspection | web_protocol inspector_session, cdp_browser, cdp_target, cdp_server, cdp_repl | webinspector | ?→18w · PW | A | H | partial (web) | offline / no | Attach to Safari and inspectable web views. Check target changes and evaluation. |
 | svc.trace | web_protocol cdp_profiling, cdp_screencast, cdp_trace | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Validate heap and CPU formats, timeline and frame delivery in DevTools. |
-| flow.cdp | webinspector opened-tabs → cdp → select page | webinspector | ?→18w · PW | A | H | planned (web) | none / no | Verify DevTools console, DOM, network and target reconnection. |
+| flow.cdp | webinspector opened-tabs → cdp → select page | webinspector | ?→18w · PW | A | H | partial (web) | offline / no | Verify DevTools console, DOM, network and target reconnection. |
 
 ## xdev-device backup
 
