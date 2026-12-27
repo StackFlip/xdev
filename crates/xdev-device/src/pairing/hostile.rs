@@ -53,10 +53,10 @@ fn changed_identities_and_records_never_panic_or_pass_as_the_peer() {
     assert!(identity::remote(b"session", true, &mut file, &identity).is_ok());
     assert!(records::decode(&record).is_ok());
     for _ in 0..300 {
-        let changed = changes.apply(&identity);
-        drop(Fields::parse(&changed));
+        let altered = changes.apply(&identity);
+        drop(Fields::parse(&altered));
         // The unsigned description may change, the signed name and key may not.
-        if let Ok((_, peer)) = identity::remote(b"session", true, &mut file, &changed) {
+        if let Ok((_, peer)) = identity::remote(b"session", true, &mut file, &altered) {
             assert_eq!(peer.id, name.as_bytes());
             assert_eq!(peer.key, key);
         }
@@ -72,8 +72,8 @@ async fn changed_frames_end_with_an_error_or_a_message() {
     frame.extend(u16::try_from(body.len()).unwrap().to_be_bytes());
     frame.extend(body);
     for _ in 0..300 {
-        let changed = changes.apply(&frame);
-        let mut socket = Checked(RpPairingSocket::new(std::io::Cursor::new(changed)));
+        let altered = changes.apply(&frame);
+        let mut socket = Checked(RpPairingSocket::new(std::io::Cursor::new(altered)));
         drop(socket.recv_plain().await);
     }
 }
