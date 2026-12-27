@@ -403,7 +403,15 @@ pub fn lookup_rn_quirk_with_packages(
         "react-native-gesture-handler" => Some(rn_gesture_handler_quirk(
             installed_packages.contains("react-native-worklets"),
         )),
-        "react-native-uitextview" => Some(rn_uitextview_quirk()),
+        // The Objective-C++ distribution has no Swift target. Its podspec also
+        // lets the normal staging path discard the package's stale ReactCodegen.
+        "react-native-uitextview"
+            if pkg_root
+                .join("ios/RNUITextView-Bridging-Header.h")
+                .is_file() =>
+        {
+            Some(rn_uitextview_quirk())
+        }
         "react-native-keyboard-controller" => Some(rn_keyboard_controller_quirk()),
         "react-native-pager-view" => Some(rn_pager_view_quirk()),
         _ => None,
@@ -890,6 +898,21 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn uitextview_uses_podspec_unless_the_swift_bridge_exists() {
+        let root = TempDir::new().unwrap();
+        let ios = root.path().join("ios");
+        std::fs::create_dir(&ios).unwrap();
+        std::fs::write(ios.join("RNUITextView.mm"), "").unwrap();
+        let lookup = || lookup_rn_quirk("react-native-uitextview", root.path());
+        assert!(lookup().is_none());
+        std::fs::write(ios.join("RNUITextView-Bridging-Header.h"), "").unwrap();
+        std::fs::write(ios.join("Text.swift"), "").unwrap();
+        let product = lookup().unwrap();
+        assert_eq!(product.targets[0].name, "RNUITextViewSwift");
+        assert_eq!(product.targets[1].dependencies, ["RNUITextViewSwift"]);
+    }
 
     #[test]
     fn matches_mmkv_v3_only_when_core_asm_exists_and_resolves_remote_products() {
