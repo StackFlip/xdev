@@ -200,7 +200,7 @@ async fn paired_service() {
         let (_, host) = incoming(&socket)
             .await
             .accept(&mut phone, [9; 16], |pin| async move {
-                tx.send(Some(pin)).unwrap()
+                tx.send(Some(pin)).unwrap();
             })
             .await
             .unwrap();
