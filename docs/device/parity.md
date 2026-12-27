@@ -14,9 +14,9 @@ is a moving index. The pinned handlers control this inventory.
 
 | Status | Rows |
 |---|---:|
-| offline tested | 88 |
-| partial | 42 |
-| planned | 208 |
+| offline tested | 105 |
+| partial | 89 |
+| planned | 144 |
 | excluded | 4 |
 | obsolete | 1 |
 | Python only | 9 |
@@ -29,9 +29,8 @@ verification.
 Offline tested means that a command exists and that tests check its arguments and messages against
 scripted services, after a second review compared them with independent sources. Partial means that
 a command exists but part of the operation or its evidence is missing. The web inspector rows rest
-on a live test against WebKitGTK. Their second review is still open. Pairing, tunnels, images,
-display, profiling, accessibility, management, backup and recovery also have commands. Their rows
-stay planned until their second review ends.
+on a live test against WebKitGTK. Their second review is still open. Images, display, profiling and accessibility also have commands. Their rows stay planned until their second
+review ends. Leaving recovery mode and transferring firmware need a USB backend and stay planned.
 
 ## How to update a row
 
@@ -190,34 +189,34 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| bonjour.remotepairing | `bonjour remotepairing` | mdns | ? · lan | P mdns | - | planned (pair) | none / no | Check discovery separately for each advertised type. |
-| bonjour.remotepairing-manual-pairing | `bonjour remotepairing-manual-pairing` | mdns | ? · lan | P mdns | - | planned (pair) | none / no | Check discovery separately for each advertised type. |
-| bonjour.rsd | `bonjour rsd` | mdns | ? · lan | P mdns | - | planned (pair) | none / no | Check discovery separately for each advertised type. |
-| lockdown.pair | `lockdown pair` | ld | ? · trust | P lockdown/pair | - | planned (pair) | none / no | Check approval and subsequent trusted reconnect. |
-| lockdown.unpair | `lockdown unpair` | ld | ? · P | C lockdown/unpair | - | planned (pair) | none / no | Check revocation and the next Trust prompt. |
-| lockdown.pair-wireless | `lockdown pair-wireless` | ld+mdns | ? · trust | A | - | planned (pair) | none / no | Verify PIN pairing with a device offering wireless lockdown. See lockdown.py pair_cu. |
-| lockdown.pair-supervised | `lockdown pair-supervised` | ld | ? · S | A | - | planned (pair) | none / no | Verify identity and device policy. |
-| lockdown.wifi-connections | `lockdown wifi-connections` | ld | ? · P | P lockdown/set_value | - | planned (pair) | none / no | Verify Wi-Fi discovery after unplugging USB. |
-| lockdown.remotepairing | `lockdown remotepairing` | rp | R · P | P remote_pairing/lockdown | - | planned (pair) | none / no | Verify control channel availability. |
-| remote.pair | `remote pair` | rp | R · trust | P remote_pairing | - | planned (pair) | none / no | Manual PIN availability varies by product. Check host-initiated and responder roles separately. |
-| remote.pair-host | `remote pair-host` | rp | 27h · trust | P remote_pairing/responder | - | planned (pair) | none / no | Verify device-initiated PIN approval. |
-| remote.delete-pair | `remote delete-pair` | host | n/a · host | P remote_pairing/rp_pairing_file | - | planned (pair) | none / no | Confirm local deletion and subsequent reconnect behavior. |
-| flow.wifi | lockdown pair → wifi-connections → bonjour mobdev2 → lockdown info | ld+mdns | ? · trust | P lockdown | L | planned (pair) | none / no | Unplug and reconnect using the trusted network record. PIN-based pair-wireless is a separate product-dependent route. |
-| flow.remote | bonjour remotepairing-manual-pairing → remote pair or pair-host → remote browse | mdns+rp | R · trust | P remote_pairing | - | planned (pair) | none / no | Check PIN approval, reconnect and revocation. Host responder needs 27h. |
+| bonjour.remotepairing | `bonjour remotepairing` | mdns | ? · lan | P mdns | - | partial (pair) | offline / no | Check discovery separately for each advertised type. |
+| bonjour.remotepairing-manual-pairing | `bonjour remotepairing-manual-pairing` | mdns | ? · lan | P mdns | - | partial (pair) | offline / no | Check discovery separately for each advertised type. |
+| bonjour.rsd | `bonjour rsd` | mdns | ? · lan | P mdns | - | partial (pair) | offline / no | Check discovery separately for each advertised type. |
+| lockdown.pair | `lockdown pair` | ld | ? · trust | P lockdown/pair | - | partial (pair) | offline / no | Check approval and subsequent trusted reconnect. |
+| lockdown.unpair | `lockdown unpair` | ld | ? · P | C lockdown/unpair | - | partial (pair) | offline / no | Check revocation and the next Trust prompt. |
+| lockdown.pair-wireless | `lockdown pair-wireless` | ld+mdns | ? · trust | A | - | partial (pair) | offline / no | Verify PIN pairing with a device offering wireless lockdown. See lockdown.py pair_cu. |
+| lockdown.pair-supervised | `lockdown pair-supervised` | ld | ? · S | A | - | partial (pair) | offline / no | Verify identity and device policy. |
+| lockdown.wifi-connections | `lockdown wifi-connections` | ld | ? · P | P lockdown/set_value | - | partial (pair) | offline / no | Verify Wi-Fi discovery after unplugging USB. |
+| lockdown.remotepairing | `lockdown remotepairing` | rp | R · P | P remote_pairing/lockdown | - | partial (pair) | offline / no | Verify control channel availability. |
+| remote.pair | `remote pair` | rp | R · trust | P remote_pairing | - | offline tested (pair) | offline / no | Manual PIN availability varies by product. Check host-initiated and responder roles separately. |
+| remote.pair-host | `remote pair-host` | rp | 27h · trust | P remote_pairing/responder | - | partial (pair) | offline / no | Verify device-initiated PIN approval. |
+| remote.delete-pair | `remote delete-pair` | host | n/a · host | P remote_pairing/rp_pairing_file | - | offline tested (pair) | offline / no | Confirm local deletion and subsequent reconnect behavior. |
+| flow.wifi | lockdown pair → wifi-connections → bonjour mobdev2 → lockdown info | ld+mdns | ? · trust | P lockdown | L | partial (pair) | offline / no | Unplug and reconnect using the trusted network record. PIN-based pair-wireless is a separate product-dependent route. |
+| flow.remote | bonjour remotepairing-manual-pairing → remote pair or pair-host → remote browse | mdns+rp | R · trust | P remote_pairing | - | partial (pair) | offline / no | Check PIN approval, reconnect and revocation. Host responder needs 27h. |
 
 ## xdev-device tunnel
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| usbmux.forward | `usbmux forward` | mux | n/a · host | P usbmuxd/connect_to_device | F | planned (tunnel) | none / no | Sustain duplex traffic and release listener on disconnect. |
-| lockdown.start-tunnel | `lockdown start-tunnel` | proxy | T · T | C core_device_proxy/create_software_tunnel | T | planned (tunnel) | none / no | Verify RSD handshake and cleanup after unplug. |
-| remote.tunneld | `remote tunneld` | rsd | R · R | P rsd+tunneld+remote_pairing | T | planned (tunnel) | none / no | Check discovery, metadata, daemon lifetime and transport selection. |
-| remote.browse | `remote browse` | rsd | R · R | P rsd+tunneld+remote_pairing | T | planned (tunnel) | none / no | Check discovery, metadata, daemon lifetime and transport selection. |
-| remote.rsd-info | `remote rsd-info` | rsd | R · R | P rsd+tunneld+remote_pairing | T | planned (tunnel) | none / no | Check discovery, metadata, daemon lifetime and transport selection. |
-| remote.auxiliary-metadata | `remote auxiliary-metadata` | rsd | R · R | P rsd+tunneld+remote_pairing | T | planned (tunnel) | none / no | Check discovery, metadata, daemon lifetime and transport selection. |
-| remote.start-tunnel | `remote start-tunnel` | rsd | R · R | P rsd+tunneld+remote_pairing | T | planned (tunnel) | none / no | Check discovery, metadata, daemon lifetime and transport selection. |
-| svc.base | lockdown_service and remote/remote_service | ld+rsd | ? · P | P lockdown+rsd | L | planned (tunnel) | none / no | Check lazy start, cancellation and session closure. |
-| flow.tunnel | remote browse → start-tunnel or tunneld → rsd-info | proxy+rsd+rp | R · R | P core_device_proxy+remote_pairing | T | planned (tunnel) | none / no | Test 17.0–17.3 separately from 17.4+ USB. Check wireless and userspace cleanup. |
+| usbmux.forward | `usbmux forward` | mux | n/a · host | P usbmuxd/connect_to_device | F | offline tested (tunnel) | offline / no | Sustain duplex traffic and release listener on disconnect. |
+| lockdown.start-tunnel | `lockdown start-tunnel` | proxy | T · T | C core_device_proxy/create_software_tunnel | T | partial (tunnel) | offline / no | Verify RSD handshake and cleanup after unplug. |
+| remote.tunneld | `remote tunneld` | rsd | R · R | P rsd+tunneld+remote_pairing | T | partial (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
+| remote.browse | `remote browse` | rsd | R · R | P rsd+tunneld+remote_pairing | T | partial (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
+| remote.rsd-info | `remote rsd-info` | rsd | R · R | P rsd+tunneld+remote_pairing | T | offline tested (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
+| remote.auxiliary-metadata | `remote auxiliary-metadata` | rsd | R · R | P rsd+tunneld+remote_pairing | T | partial (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
+| remote.start-tunnel | `remote start-tunnel` | rsd | R · R | P rsd+tunneld+remote_pairing | T | offline tested (tunnel) | offline / no | Check discovery, metadata, daemon lifetime and transport selection. |
+| svc.base | lockdown_service and remote/remote_service | ld+rsd | ? · P | P lockdown+rsd | L | offline tested (tunnel) | offline / no | Check lazy start, cancellation and session closure. |
+| flow.tunnel | remote browse → start-tunnel or tunneld → rsd-info | proxy+rsd+rp | R · R | P core_device_proxy+remote_pairing | T | partial (tunnel) | offline / no | Test 17.0–17.3 separately from 17.4+ USB. Check wireless and userspace cleanup. |
 
 ## xdev-device manage
 
@@ -231,34 +230,34 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | lockdown.language | `lockdown language` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
 | lockdown.locale | `lockdown locale` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
 | lockdown.device-name | `lockdown device-name` | ld | ? · PU | P lockdown/set_value+remove_value | - | planned (manage) | none / no | Verify persisted preferences and refusal of protected keys. |
-| activation.state | `activation state` | mobile_activation | ? · PU | P mobileactivationd | - | planned (manage) | none / no | Verify Apple session and device acceptance with consent. |
-| activation.activate | `activation activate` | mobile_activation | ? · PU | P mobileactivationd | - | planned (manage) | none / no | Verify Apple session and device acceptance with consent. |
-| activation.deactivate | `activation deactivate` | mobile_activation | ? · PU | P mobileactivationd | - | planned (manage) | none / no | Verify Apple session and device acceptance with consent. |
+| activation.state | `activation state` | mobile_activation | ? · PU | P mobileactivationd | - | offline tested (manage) | offline / no | Verify Apple session and device acceptance with consent. |
+| activation.activate | `activation activate` | mobile_activation | ? · PU | P mobileactivationd | - | partial (manage) | offline / no | Verify Apple session and device acceptance with consent. |
+| activation.deactivate | `activation deactivate` | mobile_activation | ? · PU | P mobileactivationd | - | partial (manage) | offline / no | Verify Apple session and device acceptance with consent. |
 | amfi.reveal-developer-mode | `amfi reveal-developer-mode` | amfi | 16m · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
 | amfi.enable-developer-mode | `amfi enable-developer-mode` | amfi | 16m · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
 | amfi.developer-mode-status | `amfi developer-mode-status` | ld | 16m · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
 | amfi.trust-app-signer | `amfi trust-app-signer` | amfi | ? · U | P amfi | - | planned (manage) | none / no | Confirm prompts, reboot, unlock and signer decision. |
-| profile.list | `profile list` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.install | `profile install` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.cloud-configuration | `profile cloud-configuration` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.download-cloud-configuration | `profile download-cloud-configuration` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.store | `profile store` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.remove | `profile remove` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.set-wifi-power | `profile set-wifi-power` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.erase-device | `profile erase-device` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.create-keybag | `profile create-keybag` | host | n/a · host | P ca | - | planned (manage) | none / no | Generate a private supervision identity locally. |
-| profile.supervise | `profile supervise` | mobile_config+mobile_activation | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.install-wifi-profile | `profile install-wifi-profile` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.install-http-proxy | `profile install-http-proxy` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.remove-http-proxy | `profile remove-http-proxy` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.install-restrictions-profile | `profile install-restrictions-profile` | mobile_config | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment, identity, device policy and required confirmations. |
-| profile.security-info | `profile security-info` | mobile_config | ? · PS | A | - | planned (manage) | none / no | Verify supervised identity and permitted response fields. |
-| profile.set-wallpaper | `profile set-wallpaper` | mobile_config | ?→16w · PS | A | - | planned (manage) | none / no | Check home and lock screen behavior after authorization. |
-| provision.install | `provision install` | misagent | ? · PU | P misagent | - | planned (manage) | none / no | Verify identifiers, profile installation and removal without disclosing contents. |
-| provision.remove | `provision remove` | misagent | ? · PU | P misagent | - | planned (manage) | none / no | Verify identifiers, profile installation and removal without disclosing contents. |
-| provision.clear | `provision clear` | misagent | ? · PU | P misagent | - | planned (manage) | none / no | Verify identifiers, profile installation and removal without disclosing contents. |
-| provision.list | `provision list` | misagent | ? · PU | P misagent | - | planned (manage) | none / no | Verify identifiers, profile installation and removal without disclosing contents. |
-| provision.dump | `provision dump` | misagent | ? · PU | P misagent | - | planned (manage) | none / no | Verify identifiers, profile installation and removal without disclosing contents. |
+| profile.list | `profile list` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.install | `profile install` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.cloud-configuration | `profile cloud-configuration` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.download-cloud-configuration | `profile download-cloud-configuration` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.store | `profile store` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.remove | `profile remove` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.set-wifi-power | `profile set-wifi-power` | mobile_config | ? · PU/S | A | - | offline tested (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.erase-device | `profile erase-device` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.create-keybag | `profile create-keybag` | host | n/a · host | P ca | - | offline tested (manage) | offline / no | Generate a private supervision identity locally. |
+| profile.supervise | `profile supervise` | mobile_config+mobile_activation | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.install-wifi-profile | `profile install-wifi-profile` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.install-http-proxy | `profile install-http-proxy` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.remove-http-proxy | `profile remove-http-proxy` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.install-restrictions-profile | `profile install-restrictions-profile` | mobile_config | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment, identity, device policy and required confirmations. |
+| profile.security-info | `profile security-info` | mobile_config | ? · PS | A | - | offline tested (manage) | offline / no | Verify supervised identity and permitted response fields. |
+| profile.set-wallpaper | `profile set-wallpaper` | mobile_config | ?→16w · PS | A | - | partial (manage) | offline / no | Check home and lock screen behavior after authorization. |
+| provision.install | `provision install` | misagent | ? · PU | P misagent | - | partial (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
+| provision.remove | `provision remove` | misagent | ? · PU | P misagent | - | partial (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
+| provision.clear | `provision clear` | misagent | ? · PU | P misagent | - | partial (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
+| provision.list | `provision list` | misagent | ? · PU | P misagent | - | offline tested (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
+| provision.dump | `provision dump` | misagent | ? · PU | P misagent | - | offline tested (manage) | offline / no | Verify identifiers, profile installation and removal without disclosing contents. |
 | idam.configuration-inquiry | `idam configuration-inquiry` | idam | ? · P | A | - | planned (manage) | none / no | Check USB audio configuration and host enumeration. |
 | idam.enable | `idam enable` | idam | ? · P | A | - | planned (manage) | none / no | Check USB audio configuration and host enumeration. |
 | idam.disable | `idam disable` | idam | ? · P | A | - | planned (manage) | none / no | Check USB audio configuration and host enumeration. |
@@ -266,7 +265,7 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 | dev.arbitration.version | `developer arbitration version` | device_arbitration | D · D | A | - | planned (manage) | none / no | Check lease ownership, conflicts and release. |
 | dev.arbitration.check-in | `developer arbitration check-in` | device_arbitration | D · D | A | - | planned (manage) | none / no | Check lease ownership, conflicts and release. |
 | dev.arbitration.check-out | `developer arbitration check-out` | device_arbitration | D · D | A | - | planned (manage) | none / no | Check lease ownership, conflicts and release. |
-| flow.supervise | profile create-keybag → supervise → install → list → remove | mobile_config+mobile_activation | ? · PU/S | A | - | planned (manage) | none / no | Check enrollment eligibility, organization identity, prompts and policy removal. |
+| flow.supervise | profile create-keybag → supervise → install → list → remove | mobile_config+mobile_activation | ? · PU/S | A | - | partial (manage) | offline / no | Check enrollment eligibility, organization identity, prompts and policy removal. |
 
 ## xdev-device image
 
@@ -556,36 +555,36 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| backup2.backup | `backup2 backup` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.restore | `backup2 restore` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.info | `backup2 info` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.list | `backup2 list` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.unback | `backup2 unback` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.extract | `backup2 extract` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.encryption | `backup2 encryption` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.cloud | `backup2 cloud` | mobilebackup2 | ? · PU | A | - | planned (backup) | none / no | Verify cloud backup preference readback. |
-| backup2.change-password | `backup2 change-password` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
-| backup2.erase-device | `backup2 erase-device` | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.backup | `backup2 backup` | mobilebackup2 | ? · PU | P mobilebackup2 | - | offline tested (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.restore | `backup2 restore` | mobilebackup2 | ? · PU | P mobilebackup2 | - | partial (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.info | `backup2 info` | mobilebackup2 | ? · PU | P mobilebackup2 | - | partial (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.list | `backup2 list` | mobilebackup2 | ? · PU | P mobilebackup2 | - | partial (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.unback | `backup2 unback` | mobilebackup2 | ? · PU | P mobilebackup2 | - | offline tested (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.extract | `backup2 extract` | mobilebackup2 | ? · PU | P mobilebackup2 | - | offline tested (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.encryption | `backup2 encryption` | mobilebackup2 | ? · PU | P mobilebackup2 | - | partial (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.cloud | `backup2 cloud` | mobilebackup2 | ? · PU | A | - | partial (backup) | offline / no | Verify cloud backup preference readback. |
+| backup2.change-password | `backup2 change-password` | mobilebackup2 | ? · PU | P mobilebackup2 | - | offline tested (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
+| backup2.erase-device | `backup2 erase-device` | mobilebackup2 | ? · PU | P mobilebackup2 | - | partial (backup) | offline / no | Verify password handling, file set, restore, reboot and user approval. |
 | mobilesync.dump | `mobilesync dump` | mobilesync | ? · PU | A | - | planned (backup) | none / no | Check supported record classes, conflict resolution and deletion. |
 | mobilesync.push | `mobilesync push` | mobilesync | ? · PU | A | - | planned (backup) | none / no | Check supported record classes, conflict resolution and deletion. |
 | mobilesync.delete | `mobilesync delete` | mobilesync | ? · PU | A | - | planned (backup) | none / no | Check supported record classes, conflict resolution and deletion. |
-| svc.link | device_link | mobilebackup2+mobilesync | ? · P | P mobilebackup2/receive_dl_message | - | planned (backup) | none / no | Verify negotiation, status and disconnect for each consumer. |
-| flow.restore | backup2 encryption → backup → info → list → restore | mobilebackup2 | ? · PU | P mobilebackup2 | - | planned (backup) | none / no | Verify a known file after reboot and reject an incorrect password. |
+| svc.link | device_link | mobilebackup2+mobilesync | ? · P | P mobilebackup2/receive_dl_message | - | partial (backup) | offline / no | Verify negotiation, status and disconnect for each consumer. |
+| flow.restore | backup2 encryption → backup → info → list → restore | mobilebackup2 | ? · PU | P mobilebackup2 | - | partial (backup) | offline / no | Verify a known file after reboot and reject an incorrect password. |
 
 ## xdev-device recovery
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| lockdown.recovery | `lockdown recovery` | ld | ? · PU | C lockdown/enter_recovery | - | planned (recovery) | none / no | Observe transition and re-enumeration. |
+| lockdown.recovery | `lockdown recovery` | ld | ? · PU | C lockdown/enter_recovery | - | partial (recovery) | offline / no | Observe transition and re-enumeration. |
 | restore.enter-dfu | `restore enter-dfu` | boot | ? · USB | P restore/state_machine+tss | - | planned (recovery) | none / no | Check hardware identity, mode transitions, signing and boot outcome. |
-| restore.enter | `restore enter` | ld | ? · PU | C lockdown/enter_recovery | - | planned (recovery) | none / no | Observe the recovery transition. |
+| restore.enter | `restore enter` | ld | ? · PU | C lockdown/enter_recovery | - | partial (recovery) | offline / no | Observe the recovery transition. |
 | restore.exit | `restore exit` | boot | ? · USB | P restore/recovery | - | planned (recovery) | none / no | Verify auto-boot and reconnect in normal mode. |
 | restore.restart | `restore restart` | boot | ? · USB | P restore/state_machine+tss | - | planned (recovery) | none / no | Check hardware identity, mode transitions, signing and boot outcome. |
 | restore.tss | `restore tss` | boot | ? · USB | P restore/state_machine+tss | - | planned (recovery) | none / no | Check hardware identity, mode transitions, signing and boot outcome. |
-| restore.preflight | `restore preflight` | ld | ? · USB | P restore/state_machine+tss | - | planned (recovery) | none / no | Check hardware identity, mode transitions, signing and boot outcome. |
+| restore.preflight | `restore preflight` | ld | ? · USB | P restore/state_machine+tss | - | offline tested (recovery) | offline / no | Check hardware identity, mode transitions, signing and boot outcome. |
 | restore.preflight-requests | `restore preflight-requests` | restore_service | R · R | P restore_service | - | planned (recovery) | none / no | Check device-generated requests for each applicable updater. |
 | restore.ramdisk | `restore ramdisk` | boot | ? · USB | P restore/state_machine+tss | - | planned (recovery) | none / no | Check hardware identity, mode transitions, signing and boot outcome. |
-| restore.update | `restore update` | boot | ?→18p · USB | P restore/state_machine+tss | - | planned (recovery) | none / no | Check hardware identity, mode transitions, signing and boot outcome. |
+| restore.update | `restore update` | boot | ?→18p · USB | P restore/state_machine+tss | - | partial (recovery) | offline / no | Check hardware identity, mode transitions, signing and boot outcome. |
 | svc.restore | restore_service recovery, reboot, preflight, nonces, language, validation | restore_service | R · R | P restore_service | - | planned (recovery) | none / no | Verify deferred recovery and command validation as well as mode changes. |
 | flow.ipsw | restore preflight → preflight-requests → tss → update | ld+boot+restore_service | ?→18p · USB/R | P restore/state_machine+tss | - | planned (recovery) | none / no | Match IPSW and device, obtain explicit signing consent, track recovery, transfer and final boot. Distinguish update from erase. |
 
