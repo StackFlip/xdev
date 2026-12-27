@@ -33,7 +33,7 @@ pub(crate) enum Group {
     /// Inspect Safari tabs and inspectable web views
     #[command(name = "web")]
     WebInspector(web_inspector::Command),
-    /// Check, download, and mount developer images
+    /// Check and mount developer images from your own Xcode installation
     #[command(name = "image")]
     Images(images::Command),
     /// Pair with a device over USB or the network
