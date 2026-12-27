@@ -171,6 +171,7 @@ async fn upload(w: &mut Wire, root: &Store) -> Result<()> {
             }
         };
         let mut done = false;
+        let mut received_data = false;
         for _ in 0..16_777_216 {
             let size = usize::try_from(w.number().await?)
                 .map_err(|_| invalid())?
@@ -184,6 +185,12 @@ async fn upload(w: &mut Wire, root: &Store) -> Result<()> {
                 }
                 [12] if size > 0 && size <= 16 * 1024 * 1024 => {
                     receive_chunk(w, &mut out.file, size).await?;
+                    received_data = true;
+                }
+                // libimobiledevice also observes an empty remote marker after file data.
+                [11] if received_data && size == 0 => {
+                    done = true;
+                    break;
                 }
                 [11] => {
                     return Err(DeviceError::new(

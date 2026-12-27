@@ -547,3 +547,35 @@ fn full_backup_option_is_explicit() {
     );
     assert!(!request("id", Action::Incremental, None).contains_key("Options"));
 }
+#[tokio::test]
+async fn end_marker_after_data_is_distinct_from_upload_error() {
+    for marker in [&[0, 0, 0, 1, 11][..], &[0, 0, 0, 2, 11, 42][..]] {
+        let (dir, root) = store();
+        root.put("id/file", b"old").unwrap();
+        let (mut client, mut peer) = pair();
+        let (result, ()) = tokio::join!(
+            link::run(&mut client, Some(&root), Dictionary::new(), |_| Ok(())),
+            async {
+                peer.read().await.unwrap();
+                upload(&mut peer, "id/file").await;
+                peer.write(&[0, 0, 0, 2, 12, 1]).await.unwrap();
+                peer.write(marker).await.unwrap();
+                if marker.len() == 5 {
+                    peer.write(&[0; 4]).await.unwrap();
+                    status(&mut peer, 0).await;
+                    frame(
+                        &mut peer,
+                        vec![
+                            "DLMessageProcessMessage".into(),
+                            dict([("ErrorCode", 0.into())]).into(),
+                        ],
+                    )
+                    .await;
+                }
+            }
+        );
+        assert_eq!(result.is_ok(), marker.len() == 5);
+        let contents = std::fs::read(dir.path().join("private/id/file")).unwrap();
+        assert_eq!(contents, if result.is_ok() { &[1][..] } else { b"old" });
+    }
+}
