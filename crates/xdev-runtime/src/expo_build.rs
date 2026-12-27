@@ -89,7 +89,7 @@ use crate::xtool_preflight::resolve_checked_build_target;
 /// Structured report emitted after a Stage 1 Linux Expo build (and optional USB install).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LinuxExpoBuildReport {
-    /// Target iOS application name (for example `MedMate`).
+    /// Target iOS application name (for example `Harbour`).
     pub app_name: String,
     /// Target iOS bundle identifier.
     pub bundle_identifier: String,

@@ -3,19 +3,21 @@
 Ground-truth native dependency surface audited on **2026-12-08** against two real
 production/prototype Expo apps on Linux:
 
-1. **MedMate** (`Expo 58.0.26`, `React Native 0.88.1`, `deploymentTarget: 16.4`,
+1. **Harbour** (`Expo 58.0.26`, `React Native 0.88.1`, `deploymentTarget: 16.4`,
    `newArchEnabled: true`, pnpm monorepo under `apps/mobile`): **40 Expo pods** (39
    packages; `expo-modules-core` exports 2 pods) + **14 React Native autolinked pods**
-   (71 Fabric UI components linked in the empirical Linux `MedMate.app` build).
-2. **`music-app`** (`Expo 57.0.18`, `React Native 0.86.2`, Nitro Modules + MMKV v4):
+   (71 Fabric UI components linked in the empirical Linux `Harbour.app` build).
+2. **`lakeside`** (`Expo 57.0.18`, `React Native 0.86.2`, Nitro Modules + MMKV v4):
    **17 Expo pods** + **7 React Native autolinked pods**.
+
+Harbour and `lakeside` are code names for private apps.
 
 This inventory drives Stage 1's **Build Graph** compiler (ADR-002) and regression
 fixture coverage.
 
 ## Summary statistics
 
-| Metric | MedMate (SDK 58 / RN 0.88.1) | `music-app` (SDK 57 / RN 0.86.2) |
+| Metric | Harbour (SDK 58 / RN 0.88.1) | `lakeside` (SDK 57 / RN 0.86.2) |
 | :--- | :---: | :---: |
 | Expo autolinked pods | 40 (39 npm packages) | 17 (16 npm packages) |
 | Expo pods with `spm.config.json` | 31 | 13 |
@@ -26,7 +28,7 @@ fixture coverage.
 | Android-only Expo packages skipped on iOS | 2 (`expo-intent-launcher`, `expo-navigation-bar`) | 0 |
 | Nitro Modules (`react-native-nitro-modules`) | No (`mmkv` v3 C++/ObjC++) | Yes (`mmkv` v4 `NitroMmkv`) |
 
-## MedMate: Expo autolinked pods (40)
+## Harbour: Expo autolinked pods (40)
 
 Resolved via `expo-modules-autolinking resolve --json --platform ios`:
 
@@ -73,7 +75,7 @@ Resolved via `expo-modules-autolinking resolve --json --platform ios`:
 | `expo-dev-menu` | `expo-dev-menu` | `58.0.13` | No | No | No | `.m`, `.swift` | `debugOnly: true`; Stage 2 Dev Client |
 | `expo-dev-menu-interface` | `expo-dev-menu-interface` | `58.0.2` | Yes | No | Yes | `.swift` | SPM config |
 
-## MedMate: React Native autolinked pods (14)
+## Harbour: React Native autolinked pods (14)
 
 Resolved via `expo-modules-autolinking react-native-config --json --platform ios` (all
 14 currently lack `spm.config.json` and use the Stage 1 Ruby `Pod::Spec` JSON stub):
@@ -85,7 +87,7 @@ Resolved via `expo-modules-autolinking react-native-config --json --platform ios
 | `react-native-date-picker` | `5.0.12` | `react-native-date-picker.podspec` | `.m`, `.mm` | ObjC + ObjC++ |
 | `react-native-gesture-handler` | `3.3.0` | `RNGestureHandler.podspec` | `.cpp`, `.m`, `.mm` | C++ + ObjC + ObjC++; Fabric component |
 | `react-native-keyboard-controller` | `1.22.7` | `react-native-keyboard-controller.podspec` | `.cpp`, `.m`, `.mm`, `.swift` | **Mixed Swift/ObjC:** split into Swift target (bridging module over non-C++ ObjC headers) + ObjC/C++ target reading generated Swift header |
-| `react-native-mmkv` | `3.3.3` | `react-native-mmkv.podspec` | `.cpp`, `.mm` | C++ + ObjC++ (v3 TurboModule, unlike `music-app`'s Nitro v4) |
+| `react-native-mmkv` | `3.3.3` | `react-native-mmkv.podspec` | `.cpp`, `.mm` | C++ + ObjC++ (v3 TurboModule, unlike `lakeside`'s Nitro v4) |
 | `react-native-pager-view` | `9.0.7` | `react-native-pager-view.podspec` | `.m`, `.mm`, `.swift` | **Mixed Swift/ObjC:** split Swift + ObjC++ targets |
 | `react-native-reanimated` | `4.7.1` | `RNReanimated.podspec` | `.cpp`, `.m`, `.mm`, `.swift` | Requires paired `react-native-worklets` headers & preprocessor flags |
 | `react-native-safe-area-context` | `5.11.1` | `react-native-safe-area-context.podspec` | `.cpp`, `.m`, `.mm`, `.swift` | Fabric component |
@@ -95,9 +97,9 @@ Resolved via `expo-modules-autolinking react-native-config --json --platform ios
 | `react-native-webview` | `14.0.1` | `react-native-webview.podspec` | `.m`, `.mm` | ObjC + ObjC++; Fabric component |
 | `react-native-worklets` | `0.13.0` | `RNWorklets.podspec` | `.cpp`, `.mm`, `.swift` | Shared runtime headers for `react-native-reanimated` |
 
-## Additional pods covered by `music-app` (SDK 57 / RN 0.86.2)
+## Additional pods covered by `lakeside` (SDK 57 / RN 0.86.2)
 
-Packages unique to `music-app` (or meaningfully different major versions) that widen
+Packages unique to `lakeside` (or meaningfully different major versions) that widen
 Stage 1–3 compatibility coverage:
 
 | Package | Version | Podspec / Pod | Source extensions | Build notes |
@@ -110,8 +112,8 @@ Stage 1–3 compatibility coverage:
 
 ## Empirical Linux build lessons (hard invariants for Stage 1+)
 
-Every invariant below was proven directly on MedMate (`Expo 58.0.26` / `RN 0.88.1`) or
-`music-app` (`Expo 57.0.18` / `RN 0.86.2`) using Swift `6.4` and `xtool 1.24.0`:
+Every invariant below was proven directly on Harbour (`Expo 58.0.26` / `RN 0.88.1`) or
+`lakeside` (`Expo 57.0.18` / `RN 0.86.2`) using Swift `6.4` and `xtool 1.24.0`:
 
 1. **RN 0.86 vs RN 0.88 header packaging:** RN 0.86 uses `React-VFS-template.yaml`; RN
    0.88 removes it and ships `ReactNativeHeaders.xcframework` with its own module map
@@ -136,13 +138,13 @@ Every invariant below was proven directly on MedMate (`Expo 58.0.26` / `RN 0.88.
      frameworks to ensure every required framework (e.g. `expo-image`'s 5 prebuilt
      frameworks including `SDWebImage.framework`) is embedded before install, preventing
      `dyld` launch crashes.
-   - Stream symbol table inspection (without small fixed stdout buffers; MedMate's
+   - Stream symbol table inspection (without small fixed stdout buffers; Harbour's
      symbol dump exceeds 1 MiB) to confirm all 71 Fabric components exist in the binary.
 7. **Resumable, file-locked Maven artifact downloads:** React Native core,
    `ReactNativeDependencies`, and Hermes (~172 MB total for RN 0.88.1, Hermes
    `260318099.0.5`) require per-artifact locks, range resume, and SHA-256 verification.
 8. **Monorepo Metro resolution:** Resolve the JS entry point to an absolute path so
-   Metro invoked from a monorepo root (e.g. MedMate) resolves `apps/mobile` correctly.
+   Metro invoked from a monorepo root (e.g. Harbour) resolves `apps/mobile` correctly.
 9. **Free Apple ID signing & `xtool` floor:** Require `xtool >= 1.24.0` (fixes Apple
    GSA 503 sign-in regressions), retry provisioning once on freshly registered team
    devices, and report paid-only entitlements (`aps-environment`) explicitly.

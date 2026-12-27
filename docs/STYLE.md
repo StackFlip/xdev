@@ -13,7 +13,7 @@ builds is rejected.
 
 ## Simplicity and debt
 
-- Spend design time before code. Measure real projects (MedMate, `music-app`, upstream
+- Spend design time before code. Measure real projects (Harbour, `lakeside`, upstream
   Expo) before generalizing an abstraction.
 - No known showstoppers ship: no unbounded loops, no unbounded file reads or downloads,
   no non-atomic cache writes, no mutation of `node_modules/`. Missing features stay
@@ -34,7 +34,7 @@ builds is rejected.
 Everything that can grow has a named cap: CLI argument count (`ARGS_COUNT_MAX`),
 `package.json` size (`PACKAGE_JSON_BYTES_MAX`), podspec/JSON payload size, archive
 entry counts and uncompressed byte ceilings, symlink resolution depth, HTTP timeouts,
-retry counts, and symbol-table output buffer limits (note: real apps like MedMate emit
+retry counts, and symbol-table output buffer limits (note: real apps like Harbour emit
 `> 1 MiB` of Mach-O symbol output, so link-verification readers stream rather than
 capping at fixed small stdout buffers).
 

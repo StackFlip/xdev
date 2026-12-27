@@ -22,7 +22,7 @@ use crate::xtool_install::XtoolInstallContext;
 pub struct DevClientIpaInfo {
     /// Installable IPA or resolved app path (legacy JSON field name).
     pub ipa_path: PathBuf,
-    /// App bundle name inside `Payload/` (for example `MedMate.app`).
+    /// App bundle name inside `Payload/` (for example `Harbour.app`).
     pub app_bundle_name: String,
     /// `CFBundleIdentifier` from `Info.plist`.
     pub bundle_identifier: String,
@@ -262,28 +262,28 @@ mod tests {
     #[test]
     fn inspects_deflated_dev_client_ipa_metadata() {
         let dir = TempDir::new().unwrap();
-        let ipa = dir.path().join("MedMate-DevClient.ipa");
+        let ipa = dir.path().join("Harbour-DevClient.ipa");
         let plist_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-  <key>CFBundleIdentifier</key><string>dev.medmate.client</string>
-  <key>CFBundleExecutable</key><string>MedMate</string>
+  <key>CFBundleIdentifier</key><string>com.example.harbour.client</string>
+  <key>CFBundleExecutable</key><string>Harbour</string>
   <key>CFBundleShortVersionString</key><string>1.4.0</string>
   <key>CFBundleURLTypes</key><array><dict>
-    <key>CFBundleURLSchemes</key><array><string>exp+medmate</string></array>
+    <key>CFBundleURLSchemes</key><array><string>exp+harbour</string></array>
   </dict></array>
 </dict></plist>"#;
         std::fs::write(
             &ipa,
-            build_minimal_zip(&[("Payload/MedMate.app/Info.plist", plist_xml, true)]),
+            build_minimal_zip(&[("Payload/Harbour.app/Info.plist", plist_xml, true)]),
         )
         .unwrap();
 
         let info = inspect_dev_client_ipa(&ipa).unwrap();
-        assert_eq!(info.app_bundle_name, "MedMate.app");
-        assert_eq!(info.bundle_identifier, "dev.medmate.client");
-        assert_eq!(info.executable_name, "MedMate");
+        assert_eq!(info.app_bundle_name, "Harbour.app");
+        assert_eq!(info.bundle_identifier, "com.example.harbour.client");
+        assert_eq!(info.executable_name, "Harbour");
         assert_eq!(info.short_version.as_deref(), Some("1.4.0"));
-        assert_eq!(info.url_schemes, vec!["exp+medmate"]);
+        assert_eq!(info.url_schemes, vec!["exp+harbour"]);
     }
 
     #[test]

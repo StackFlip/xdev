@@ -3,7 +3,7 @@
 //! Supports pure React Native iOS apps without Expo (`ios/<App>.xcodeproj`, `react-native config`,
 //! React Native codegen, Maven XCFrameworks, `SafeOutputRoot` Header Overlays, `xtool dev build`,
 //! Native Fingerprint caching, Mach-O `@rpath` + Fabric Link Verification Gates) and encapsulates
-//! the Swift 6.4 Nitro/MMKV v4 interop pattern proven on `music-app`:
+//! the Swift 6.4 Nitro/MMKV v4 interop pattern proven on `lakeside`:
 //! splitting `<Module>_Cxx` -> `<Module>` (Swift with `-cxx-interoperability-mode=default`) ->
 //! `<Module>Registration` (C++/ObjC++ reading `SwiftInterop/<Module>-Swift.h` with `__OBJC__`
 //! hidden so Clang does not hit Swift 6.4's recursive `Optional` template crash).

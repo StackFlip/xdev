@@ -1964,11 +1964,11 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let unsigned = build_synthetic_segment_macho(CPU_TYPE_X86_64, false);
         let (signed, was_signed, was_thinned) =
-            adhoc_sign_macho_bytes(&unsigned, "MusicApp", Some(CPU_TYPE_X86_64)).unwrap();
+            adhoc_sign_macho_bytes(&unsigned, "Lakeside", Some(CPU_TYPE_X86_64)).unwrap();
         assert!(was_signed);
         assert!(!was_thinned);
 
-        let bin_path = dir.path().join("MusicApp");
+        let bin_path = dir.path().join("Lakeside");
         fs::write(&bin_path, &signed).unwrap();
         let inspected =
             inspect_macho_file_for_cputype(&bin_path, Some(CPU_TYPE_X86_64), false).unwrap();
@@ -1996,7 +1996,7 @@ mod tests {
 
         // Signing an already-signed binary is a no-op.
         let (second, second_signed, _) =
-            adhoc_sign_macho_bytes(&signed, "MusicApp", Some(CPU_TYPE_X86_64)).unwrap();
+            adhoc_sign_macho_bytes(&signed, "Lakeside", Some(CPU_TYPE_X86_64)).unwrap();
         assert!(!second_signed);
         assert_eq!(second, signed);
     }
@@ -2027,12 +2027,12 @@ mod tests {
     #[test]
     fn thins_and_signs_universal_framework_when_target_slice_unsigned() {
         let dir = TempDir::new().unwrap();
-        let app = dir.path().join("MusicApp.app");
+        let app = dir.path().join("Lakeside.app");
         let fws = app.join("Frameworks/hermesvm.framework");
         fs::create_dir_all(&fws).unwrap();
 
         fs::write(
-            app.join("MusicApp"),
+            app.join("Lakeside"),
             build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
         )
         .unwrap();
@@ -2046,7 +2046,7 @@ mod tests {
         let fat_len = fat.len();
         fs::write(fws.join("hermesvm"), &fat).unwrap();
 
-        let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
+        let report = adhoc_sign_app_bundle(&app, "Lakeside", CPU_TYPE_X86_64).unwrap();
         assert_eq!(report.binaries_checked, 2);
         assert_eq!(report.binaries_signed, 2);
         assert_eq!(report.thinned_binaries, 1);
@@ -2063,17 +2063,17 @@ mod tests {
     #[test]
     fn thins_universal_framework_when_both_slices_already_signed() {
         let dir = TempDir::new().unwrap();
-        let app = dir.path().join("MusicApp.app");
+        let app = dir.path().join("Lakeside.app");
         let fws = app.join("Frameworks/React.framework");
         fs::create_dir_all(&fws).unwrap();
 
         let (signed_app, _, _) = adhoc_sign_macho_bytes(
             &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
-            "MusicApp",
+            "Lakeside",
             Some(CPU_TYPE_X86_64),
         )
         .unwrap();
-        fs::write(app.join("MusicApp"), &signed_app).unwrap();
+        fs::write(app.join("Lakeside"), &signed_app).unwrap();
 
         let (signed_arm64, _, _) = adhoc_sign_macho_bytes(
             &build_synthetic_segment_macho(CPU_TYPE_ARM64, false),
@@ -2100,7 +2100,7 @@ mod tests {
         assert!(direct_thinned);
         assert_eq!(direct, signed_x64);
 
-        let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
+        let report = adhoc_sign_app_bundle(&app, "Lakeside", CPU_TYPE_X86_64).unwrap();
         assert_eq!(report.binaries_checked, 2);
         assert_eq!(report.binaries_signed, 0);
         assert_eq!(report.thinned_binaries, 1);
@@ -2142,7 +2142,7 @@ mod tests {
     #[test]
     fn strips_embedded_framework_dev_files_while_preserving_runtime_resources() {
         let dir = TempDir::new().unwrap();
-        let app = dir.path().join("MusicApp.app");
+        let app = dir.path().join("Lakeside.app");
         let fw = app.join("Frameworks/React.framework");
         fs::create_dir_all(fw.join("Headers/nested")).unwrap();
         fs::create_dir_all(fw.join("PrivateHeaders")).unwrap();
@@ -2153,7 +2153,7 @@ mod tests {
 
         let (signed_app, _, _) = adhoc_sign_macho_bytes(
             &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
-            "MusicApp",
+            "Lakeside",
             Some(CPU_TYPE_X86_64),
         )
         .unwrap();
@@ -2163,7 +2163,7 @@ mod tests {
             Some(CPU_TYPE_X86_64),
         )
         .unwrap();
-        fs::write(app.join("MusicApp"), &signed_app).unwrap();
+        fs::write(app.join("Lakeside"), &signed_app).unwrap();
         fs::write(fw.join("React"), &signed_react).unwrap();
         fs::write(fw.join("Info.plist"), b"<plist/>").unwrap();
         fs::write(fw.join("Demo.bundle/data.txt"), b"runtime-asset").unwrap();
@@ -2179,7 +2179,7 @@ mod tests {
         fs::write(fw.join("._Info.plist"), vec![b'a'; 30]).unwrap();
         fs::write(fw.join("._Headers"), vec![b'd'; 15]).unwrap();
 
-        let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
+        let report = adhoc_sign_app_bundle(&app, "Lakeside", CPU_TYPE_X86_64).unwrap();
         assert_eq!(report.binaries_checked, 2);
         assert_eq!(report.binaries_signed, 0);
         assert_eq!(report.thinned_binaries, 0);
@@ -2214,7 +2214,7 @@ mod tests {
         fs::write(outside.join("secret.h"), b"keep-outside-secret").unwrap();
         fs::write(outside.join("Headers/keep.h"), b"keep-outside-fw").unwrap();
 
-        let app = dir.path().join("MusicApp.app");
+        let app = dir.path().join("Lakeside.app");
         let react_fw = app.join("Frameworks/React.framework");
         fs::create_dir_all(react_fw.join("PrivateHeaders")).unwrap();
         fs::write(react_fw.join("Info.plist"), b"<plist/>").unwrap();
@@ -2245,13 +2245,13 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let dir = TempDir::new().unwrap();
-        let app = dir.path().join("MusicApp.app");
+        let app = dir.path().join("Lakeside.app");
         let fw = app.join("Frameworks/React.framework");
         fs::create_dir_all(&fw).unwrap();
 
         let (signed_app, _, _) = adhoc_sign_macho_bytes(
             &build_synthetic_segment_macho(CPU_TYPE_X86_64, false),
-            "MusicApp",
+            "Lakeside",
             Some(CPU_TYPE_X86_64),
         )
         .unwrap();
@@ -2262,7 +2262,7 @@ mod tests {
         )
         .unwrap();
 
-        let app_bin = app.join("MusicApp");
+        let app_bin = app.join("Lakeside");
         let react_bin = fw.join("React");
         fs::write(&app_bin, &signed_app).unwrap();
         fs::write(&react_bin, &signed_react).unwrap();
@@ -2270,7 +2270,7 @@ mod tests {
         fs::set_permissions(&react_bin, fs::Permissions::from_mode(0o644)).unwrap();
 
         let before_meta = fs::metadata(&app_bin).unwrap();
-        let report = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_X86_64).unwrap();
+        let report = adhoc_sign_app_bundle(&app, "Lakeside", CPU_TYPE_X86_64).unwrap();
         assert_eq!(report.binaries_checked, 2);
         assert_eq!(report.binaries_signed, 0);
         assert_eq!(report.thinned_binaries, 0);
@@ -2289,7 +2289,7 @@ mod tests {
         );
         assert_eq!(fs::read(&react_bin).unwrap(), signed_react);
 
-        let wrong_arch_err = adhoc_sign_app_bundle(&app, "MusicApp", CPU_TYPE_ARM64).unwrap_err();
+        let wrong_arch_err = adhoc_sign_app_bundle(&app, "Lakeside", CPU_TYPE_ARM64).unwrap_err();
         assert_eq!(wrong_arch_err.code(), ErrorCode::InvalidManifest);
         assert!(wrong_arch_err.message().contains("architecture mismatch"));
     }
@@ -2359,10 +2359,10 @@ mod tests {
 
     #[test]
     fn simulator_der_entitlements_blob_matches_reference_encoding() {
-        let ent = SimulatorEntitlements::for_bundle_id("com.mednmind.medmate-mobile");
+        let ent = SimulatorEntitlements::for_bundle_id("com.example.harbour-testapp");
         let der = build_entitlement_blobs(&ent.to_dictionary()).unwrap().der;
         let expected = hex_decode(
-            "fade7172000000ac7081a1020101b0819b30400c166170706c69636174696f6e2d6964656e7469666965720c26303030303030303030302e636f6d2e6d65646e6d696e642e6d65646d6174652d6d6f62696c6530130c0e6765742d7461736b2d616c6c6f770101ff30420c166b6579636861696e2d6163636573732d67726f75707330280c26303030303030303030302e636f6d2e6d65646e6d696e642e6d65646d6174652d6d6f62696c65",
+            "fade7172000000ac7081a1020101b0819b30400c166170706c69636174696f6e2d6964656e7469666965720c26303030303030303030302e636f6d2e6578616d706c652e686172626f75722d7465737461707030130c0e6765742d7461736b2d616c6c6f770101ff30420c166b6579636861696e2d6163636573732d67726f75707330280c26303030303030303030302e636f6d2e6578616d706c652e686172626f75722d74657374617070",
         );
         assert_eq!(der, expected);
     }
@@ -2370,10 +2370,10 @@ mod tests {
     #[test]
     fn signs_unsigned_macho_with_xml_and_der_simulator_entitlements() {
         let unsigned = build_synthetic_segment_macho(CPU_TYPE_X86_64, false);
-        let ent = SimulatorEntitlements::for_bundle_id("com.example.medmate");
+        let ent = SimulatorEntitlements::for_bundle_id("com.example.harbour");
         let (signed, was_signed, was_thinned) = adhoc_sign_macho_bytes_with_entitlements(
             &unsigned,
-            "com.example.medmate",
+            "com.example.harbour",
             Some(CPU_TYPE_X86_64),
             Some(&ent),
         )
@@ -2390,7 +2390,7 @@ mod tests {
         assert_eq!(read_be_u32(cd, 24).unwrap(), 7);
         let hash_off = usize::try_from(read_be_u32(cd, 16).unwrap()).unwrap();
         let ident_off = usize::try_from(read_be_u32(cd, 20).unwrap()).unwrap();
-        assert!(cd[ident_off..].starts_with(b"com.example.medmate\0"));
+        assert!(cd[ident_off..].starts_with(b"com.example.harbour\0"));
         assert_eq!(
             &cd[hash_off - 5 * 32..hash_off - 4 * 32],
             Sha256::digest(xml_blob).as_slice()
@@ -2414,17 +2414,17 @@ mod tests {
         let dict = parsed.as_dictionary().unwrap();
         assert_eq!(
             dict["application-identifier"].as_string(),
-            Some("0000000000.com.example.medmate")
+            Some("0000000000.com.example.harbour")
         );
         assert_eq!(dict["get-task-allow"].as_boolean(), Some(true));
         assert_eq!(
             dict["keychain-access-groups"].as_array().unwrap()[0].as_string(),
-            Some("0000000000.com.example.medmate")
+            Some("0000000000.com.example.harbour")
         );
 
         let (second, second_signed, _) = adhoc_sign_macho_bytes_with_entitlements(
             &signed,
-            "com.example.medmate",
+            "com.example.harbour",
             Some(CPU_TYPE_X86_64),
             Some(&ent),
         )
@@ -2435,12 +2435,12 @@ mod tests {
 
     #[test]
     fn replaces_existing_bare_signature_with_entitlements_without_header_padding() {
-        let bare = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
+        let bare = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "Harbour");
         let (orig_ncmds, orig_sizeofcmds, orig_sig_off, _) = find_codesig_cmd(&bare);
-        let ent = SimulatorEntitlements::for_bundle_id("com.mednmind.medmate-mobile");
+        let ent = SimulatorEntitlements::for_bundle_id("com.example.harbour-testapp");
         let (upgraded, was_signed, _) = adhoc_sign_macho_bytes_with_entitlements(
             &bare,
-            "com.mednmind.medmate-mobile",
+            "com.example.harbour-testapp",
             Some(CPU_TYPE_X86_64),
             Some(&ent),
         )
@@ -2475,18 +2475,18 @@ mod tests {
     fn app_bundle_signs_main_executable_with_entitlements_from_xml_or_binary_plist() {
         for binary_plist in [false, true] {
             let dir = TempDir::new().unwrap();
-            let app = dir.path().join("MedMate.app");
+            let app = dir.path().join("Harbour.app");
             let fw = app.join("Frameworks/React.framework");
             fs::create_dir_all(&fw).unwrap();
-            let bare_app = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
+            let bare_app = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "Harbour");
             let bare_fw = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "React");
-            fs::write(app.join("MedMate"), &bare_app).unwrap();
+            fs::write(app.join("Harbour"), &bare_app).unwrap();
             fs::write(fw.join("React"), &bare_fw).unwrap();
 
             let mut dict = plist::Dictionary::new();
             dict.insert(
                 "CFBundleIdentifier".to_owned(),
-                plist::Value::String("com.mednmind.medmate-mobile".to_owned()),
+                plist::Value::String("com.example.harbour-testapp".to_owned()),
             );
             let val = plist::Value::Dictionary(dict);
             let plist_bytes = if binary_plist {
@@ -2496,25 +2496,25 @@ mod tests {
             };
             fs::write(app.join("Info.plist"), plist_bytes).unwrap();
 
-            let first = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+            let first = adhoc_sign_app_bundle(&app, "Harbour", CPU_TYPE_X86_64).unwrap();
             assert_eq!(first.binaries_checked, 2);
             assert_eq!(first.binaries_signed, 1);
 
-            let main_bytes = fs::read(app.join("MedMate")).unwrap();
+            let main_bytes = fs::read(app.join("Harbour")).unwrap();
             let (_, _, sig_off, _) = find_codesig_cmd(&main_bytes);
             assert_eq!(read_be_u32(&main_bytes, sig_off + 8).unwrap(), 3);
             let _ = extract_superblob_slot(&main_bytes, sig_off, CSSLOT_ENTITLEMENTS);
             let _ = extract_superblob_slot(&main_bytes, sig_off, CSSLOT_DER_ENTITLEMENTS);
             assert_eq!(fs::read(fw.join("React")).unwrap(), bare_fw);
 
-            let second = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+            let second = adhoc_sign_app_bundle(&app, "Harbour", CPU_TYPE_X86_64).unwrap();
             assert_eq!(second.binaries_signed, 0);
         }
     }
 
     #[test]
     fn negative_space_rejects_invalid_ident_and_corrupt_existing_codesig() {
-        let bare = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
+        let bare = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "Harbour");
         let ent = SimulatorEntitlements::for_bundle_id("com.example.&<>");
         assert_eq!(
             adhoc_sign_macho_bytes(&bare, "", Some(CPU_TYPE_X86_64))
@@ -2583,28 +2583,28 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let dir = TempDir::new().unwrap();
-        let app = dir.path().join("MedMate.app");
+        let app = dir.path().join("Harbour.app");
         fs::create_dir_all(&app).unwrap();
         let mut dict = plist::Dictionary::new();
         dict.insert(
             "CFBundleIdentifier".to_owned(),
-            plist::Value::String("com.mednmind.medmate-mobile".to_owned()),
+            plist::Value::String("com.example.harbour-testapp".to_owned()),
         );
         fs::write(
             app.join("Info.plist"),
             encode_xml_plist(&plist::Value::Dictionary(dict)).unwrap(),
         )
         .unwrap();
-        let bare_app = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "MedMate");
-        let app_bin = app.join("MedMate");
+        let bare_app = build_tightly_packed_bare_signed(CPU_TYPE_X86_64, "Harbour");
+        let app_bin = app.join("Harbour");
         fs::write(&app_bin, &bare_app).unwrap();
 
-        let first = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+        let first = adhoc_sign_app_bundle(&app, "Harbour", CPU_TYPE_X86_64).unwrap();
         assert_eq!(first.binaries_signed, 1);
 
         fs::set_permissions(&app_bin, fs::Permissions::from_mode(0o644)).unwrap();
         let before = fs::metadata(&app_bin).unwrap();
-        let second = adhoc_sign_app_bundle(&app, "MedMate", CPU_TYPE_X86_64).unwrap();
+        let second = adhoc_sign_app_bundle(&app, "Harbour", CPU_TYPE_X86_64).unwrap();
         assert_eq!(second.binaries_signed, 0);
         let after = fs::metadata(&app_bin).unwrap();
         assert_eq!(before.ino(), after.ino());

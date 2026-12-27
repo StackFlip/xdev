@@ -905,9 +905,9 @@ def run_gate3(xdev_bin: Path, env: dict[str, str], ctx: dict, results: list[dict
     def check_release_ipa_and_get_task_allow() -> str:
         rel_proj = root / "release-proj"
         rel_proj.mkdir(parents=True, exist_ok=True)
-        app_bundle = create_valid_app_bundle(rel_proj, "MedMate", "dev.stackflip.MedMate")
+        app_bundle = create_valid_app_bundle(rel_proj, "Harbour", "dev.stackflip.Harbour")
 
-        _, vb, _ = run_xdev_json(xdev_bin, ["verify-bundle", str(app_bundle), "MedMate", "--json"], env)
+        _, vb, _ = run_xdev_json(xdev_bin, ["verify-bundle", str(app_bundle), "Harbour", "--json"], env)
         if vb.get("ok") is not True:
             raise AssertionError(f"verify-bundle failed: {vb}")
 
@@ -916,7 +916,7 @@ def run_gate3(xdev_bin: Path, env: dict[str, str], ctx: dict, results: list[dict
             'CMS<plist version="1.0"><dict><key>Entitlements</key><dict><key>get-task-allow</key><false/></dict></dict></plist>',
             encoding="utf-8",
         )
-        out_ipa = rel_proj / "dist" / "MedMate-Release.ipa"
+        out_ipa = rel_proj / "dist" / "Harbour-Release.ipa"
         _, build_rep, _ = run_xdev_json(
             xdev_bin,
             [
@@ -952,7 +952,7 @@ def run_gate3(xdev_bin: Path, env: dict[str, str], ctx: dict, results: list[dict
             '<plist version="1.0"><dict><key>Entitlements</key><dict><key>get-task-allow</key><true/></dict></dict></plist>',
             encoding="utf-8",
         )
-        bad_ipa = rel_proj / "dist" / "MedMate-Rejected.ipa"
+        bad_ipa = rel_proj / "dist" / "Harbour-Rejected.ipa"
         _, bad_rep, _ = run_xdev_json(
             xdev_bin,
             [

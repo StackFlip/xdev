@@ -124,7 +124,7 @@ pub struct ReleaseBuildOptions {
 pub struct IpaPackageReport {
     /// Final `.ipa` path on disk.
     pub ipa_path: PathBuf,
-    /// App bundle directory name (for example `MedMate.app`).
+    /// App bundle directory name (for example `Harbour.app`).
     pub app_bundle_name: String,
     /// Total ZIP entries written.
     pub entries_written: usize,
@@ -2706,7 +2706,7 @@ pub struct RemoteCacheManifest {
     pub archive_sha256: String,
     /// Exact compressed `.tar.gz` byte count.
     pub archive_bytes: u64,
-    /// Logical artifact name (for example `MedMate-XCFrameworks`).
+    /// Logical artifact name (for example `Harbour-XCFrameworks`).
     pub artifact_name: String,
     /// `xdev` version that produced the artifact.
     pub xdev_version: String,

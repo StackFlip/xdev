@@ -8,9 +8,9 @@
   Rust `1.100.1` workspace matching `xsim` and `xtoolbox` lints/profiles, `GLOSSARY.md`,
   `docs/STYLE.md`, `docs/dependencies.md`, ADRs `0001`–`0003`, Stage 0 CLI (`detect`,
   `run:ios` & `start` flag parity, `--json` contract), and offline `just check`.
-- **0.2 Empirical inventory:** Verified MedMate (Expo `58.0.26` / RN `0.88.1`) and
-  `music-app` (Expo `57.0.18` / RN `0.86.2`) native pod matrices plus upstream
-  `@expo/cli` flag contracts in [docs/inventory/](inventory/medmate-pods.md).
+- **0.2 Empirical inventory:** Verified Harbour (Expo `58.0.26` / RN `0.88.1`) and
+  `lakeside` (Expo `57.0.18` / RN `0.86.2`) native pod matrices plus upstream
+  `@expo/cli` flag contracts in [docs/inventory/](inventory/expo-app-pods.md).
 
 **Exit gate:** `just check` passes 100% offline with zero warnings; ADRs and inventories
 reflect verified ground truth from both real projects.
@@ -40,7 +40,7 @@ reflect verified ground truth from both real projects.
   to real `expo`, `react-native`, or `nitro-ui` CLI with untouched stdout/exit codes.
 
 **Exit gate:** `xdev run:ios` compiles, verifies, signs, installs, and launches both
-`music-app` (Expo 57 / RN 0.86 / Nitro) and MedMate (Expo 58 / RN 0.88 / 39 Expo + 14
+`lakeside` (Expo 57 / RN 0.86 / Nitro) and Harbour (Expo 58 / RN 0.88 / 39 Expo + 14
 RN pods) on a real USB-connected iOS/iPadOS device from Linux.
 
 ## Stage 2: Live Reload (Metro / NitroUI Dev Server, USB Reverse Tunnel & Dev Client Fast-Path) (Complete)
@@ -56,7 +56,7 @@ RN pods) on a real USB-connected iOS/iPadOS device from Linux.
 - **2.3 `xdev start`:** Full interactive and headless `expo start` parity on Linux and
   macOS passthrough.
 
-**Exit gate:** Editing a React screen in MedMate on Linux triggers sub-second **Fast
+**Exit gate:** Editing a React screen in Harbour on Linux triggers sub-second **Fast
 Refresh** over USB on a real device with zero native rebuild.
 
 ## Stage 3: Native Fingerprint Cache, NitroUI, Bare RN & Nitro Modules (Complete)
@@ -78,8 +78,8 @@ Refresh** over USB on a real device with zero native rebuild.
 - **R1/R2 Audit & Live USB iPad E2E:** Hardened Tier-3 declarative podspec string parsing,
   versioned `ExpoModulesJSI` cache isolation, unsigned build cache separation, `Headers/`
   alias symlinks, Maven version validation, `usbmuxd` connection caps, and `XTOOLBOX_HOME`
-  sibling env forwarding; verified clean live USB iPad builds & installs on both `MedMate`
-  (Expo 58 / RN 0.88.1) and `music-app` (Expo 57 / RN 0.86.2 / `NitroMmkv` / `UITextView`).
+  sibling env forwarding; verified clean live USB iPad builds & installs on both `Harbour`
+  (Expo 58 / RN 0.88.1) and `lakeside` (Expo 57 / RN 0.86.2 / `NitroMmkv` / `UITextView`).
 
 **NitroUI USB iPad verification after Stage 3.** Linux built and installed
 `NitroUI Example` (`C25`) over USB. On the iPad, the app rendered native UIKit tabs,
@@ -116,8 +116,8 @@ installed cleanly on Linux. Repeating `xdev run:ios` after JS edits took under 5
   `--skip-testing`, `--result-bundle`, `SIMCTL_CHILD_LLVM_PROFILE_FILE` coverage, `JUnit` reports,
   and fail-closed zero-event exit `1`, while preserving `xcrun simctl`/`xcodebuild` on macOS),
   and `xdev run:ios --simulator/--os/--arch` routing across all `ProjectKind`s with zero coupling
-  to `xsim` internals (ADR-001). Live E2E `xsim` execution is verified on Expo (`music-app` and
-  `MedMate`, including Metro-before-launch sequencing and Debug `main.jsbundle` stripping for live
+  to `xsim` internals (ADR-001). Live E2E `xsim` execution is verified on Expo (`lakeside` and
+  `Harbour`, including Metro-before-launch sequencing and Debug `main.jsbundle` stripping for live
   HMR); `xdev sim list`, `xdev run:ios --simulator` (`SwiftPackage` `HelloSwift` with live
   `simctl a11y wait` matching `"Hello from SwiftUI on Linux"` in `1.52 s`, `1170x2532` PNG
   screenshot, and `0/0/0` `xsim compat audit --strict` across `26` logs), and `xdev debug
@@ -125,7 +125,7 @@ installed cleanly on Linux. Repeating `xdev run:ios` after JS edits took under 5
   Podman iOS 26.5, while `xdev test` live `xsim` runs and interactive debugging sessions remain
   pending).
 
-**Exit gate (4.2):** Expo (`music-app`, `MedMate`) compiles, installs, boots, and connects to
+**Exit gate (4.2):** Expo (`lakeside`, `Harbour`) compiles, installs, boots, and connects to
 Metro live in `xsim`; `xdev sim`, `xdev test` (`simctl xctest run`), unencrypted `.ipa` install,
 and `xdev run:ios --simulator` across all `ProjectKind`s pass offline hermetic mock `simctl`
 verification across `x86_64` and `arm64` slices (`iOS 26.5` and `arm64`-only `iOS 27`), multi-OS
