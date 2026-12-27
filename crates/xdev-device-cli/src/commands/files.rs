@@ -39,6 +39,9 @@ enum Action {
     Pull {
         path: String,
         output: PathBuf,
+        /// Read twice and compare SHA-256 and metadata before publishing.
+        #[arg(long)]
+        verify: bool,
         #[arg(long,default_value_t=TRANSFER_MAX)]
         max_bytes: u64,
     },
@@ -268,9 +271,14 @@ async fn execute(ctx: &Context<'_>, files: &mut Files, action: Action) -> Result
         Action::Pull {
             path,
             output,
+            verify,
             max_bytes,
         } => {
-            let bytes = Box::pin(files.pull(&path, &output, max_bytes, progress(ctx))).await?;
+            let bytes = if verify {
+                Box::pin(files.pull_verified(&path, &output, max_bytes, progress(ctx))).await?
+            } else {
+                Box::pin(files.pull(&path, &output, max_bytes, progress(ctx))).await?
+            };
             return ctx.emit(&serde_json::json!({"bytes":bytes}), || {
                 format!("Downloaded {bytes} bytes")
             });
@@ -307,7 +315,7 @@ mod tests {
         for args in [
             "ls -rl",
             "stat a",
-            "pull / d --max-bytes 5",
+            "pull / d --max-bytes 5 --verify",
             "push a b",
             "rm -r a",
             "mkdir a",
