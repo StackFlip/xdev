@@ -1,6 +1,6 @@
 //! Physical-device debug sessions. Transport and packet tests use offline peers only.
 mod rsp {
-    //! Packet mode with acknowledgements. All reads are bounded by the caller's deadline.
+    //! Negotiate packet acknowledgements with debugserver. All reads are bounded by the caller's deadline.
     use crate::error::{DeviceError, ErrorCode, Result};
     use idevice::ReadWrite;
     use std::fmt::Write as _;
@@ -80,7 +80,7 @@ mod rsp {
         Ok(out)
     }
 
-    async fn receive(io: &mut dyn ReadWrite) -> Result<Vec<u8>> {
+    async fn receive(io: &mut dyn ReadWrite, ack: bool) -> Result<Vec<u8>> {
         for _ in 0..3 {
             if io.read_u8().await.map_err(lost)? != b'$' {
                 return Err(invalid());
@@ -100,6 +100,13 @@ mod rsp {
             }
             let mut check = [0; 2];
             io.read_exact(&mut check).await.map_err(lost)?;
+            if !ack {
+                let checksum = number(&check)?;
+                if checksum != 0 && checksum != sum {
+                    return Err(invalid());
+                }
+                return expand(&raw);
+            }
             if number(&check)? == sum {
                 io.write_all(b"+").await.map_err(lost)?;
                 return expand(&raw);
@@ -108,10 +115,13 @@ mod rsp {
         }
         Err(invalid())
     }
-    async fn send(io: &mut dyn ReadWrite, command: &str) -> Result<()> {
+    async fn send(io: &mut dyn ReadWrite, ack: bool, command: &str) -> Result<()> {
         let frame = packet(command.as_bytes())?;
         for _ in 0..3 {
             io.write_all(&frame).await.map_err(lost)?;
+            if !ack {
+                return Ok(());
+            }
             match io.read_u8().await.map_err(lost)? {
                 b'+' => return Ok(()),
                 b'-' => (),
@@ -120,12 +130,12 @@ mod rsp {
         }
         Err(invalid())
     }
-    async fn request(io: &mut dyn ReadWrite, command: &str) -> Result<Vec<u8>> {
-        send(io, command).await?;
-        receive(io).await
+    async fn request(io: &mut dyn ReadWrite, ack: bool, command: &str) -> Result<Vec<u8>> {
+        send(io, ack, command).await?;
+        receive(io, ack).await
     }
-    async fn require_ok(io: &mut dyn ReadWrite, command: &str) -> Result<()> {
-        if request(io, command).await? != b"OK" {
+    async fn require_ok(io: &mut dyn ReadWrite, ack: bool, command: &str) -> Result<()> {
+        if request(io, ack, command).await? != b"OK" {
             return Err(DeviceError::new(
                 ErrorCode::Rejected,
                 "the debug server refused to launch the app",
@@ -150,8 +160,8 @@ mod rsp {
     }
 
     // Apple's arm64 register numbers for fp, lr, sp and pc.
-    async fn trace(io: &mut dyn ReadWrite, result: &mut Termination, body: &[u8]) {
-        // Stay in acknowledgement mode. Select the stopped thread with Hg unless
+    async fn trace(io: &mut dyn ReadWrite, ack: bool, result: &mut Termination, body: &[u8]) {
+        // Select the stopped thread with Hg unless
         // debugserver accepts LLVM register packet suffixes.
         let fields = body.get(3..).unwrap_or_default().split(|b| *b == b';');
         let mut suffix = String::new();
@@ -162,12 +172,12 @@ mod rsp {
             else {
                 return;
             };
-            if request(io, "QThreadSuffixSupported")
+            if request(io, ack, "QThreadSuffixSupported")
                 .await
                 .is_ok_and(|v| v == b"OK")
             {
                 suffix = format!(";thread:{tid:x};");
-            } else if require_ok(io, &format!("Hg{tid:x}")).await.is_err() {
+            } else if require_ok(io, ack, &format!("Hg{tid:x}")).await.is_err() {
                 return;
             }
         }
@@ -180,7 +190,7 @@ mod rsp {
             let value = if inline.is_some() {
                 inline
             } else {
-                request(io, &format!("p{id:x}{suffix}"))
+                request(io, ack, &format!("p{id:x}{suffix}"))
                     .await
                     .ok()
                     .and_then(|r| address(&r))
@@ -199,7 +209,7 @@ mod rsp {
             if fp == 0 || !fp.is_multiple_of(8) {
                 break;
             }
-            let Ok(reply) = request(io, &format!("m{fp:x},10")).await else {
+            let Ok(reply) = request(io, ack, &format!("m{fp:x},10")).await else {
                 break;
             };
             let Some((next, lr)) = reply.split_at_checked(16) else {
@@ -235,10 +245,13 @@ mod rsp {
         env: &[String],
         mut output: impl FnMut(&str) -> Result<()>,
     ) -> Result<Termination> {
+        io.write_all(b"+").await.map_err(lost)?;
+        // The OK response itself still needs a checksum and a final ACK.
+        let ack = request(io, true, "QStartNoAckMode").await? != b"OK";
         // LLVM debugserver RNBRemote::HandlePacket_A parses both fields in base ten.
         let (dir, _) = exe.rsplit_once('/').ok_or_else(invalid)?;
         let cwd = if dir.is_empty() { "/" } else { dir };
-        require_ok(io, &format!("QSetWorkingDir:{}", hex(cwd.as_bytes()))).await?;
+        require_ok(io, ack, &format!("QSetWorkingDir:{}", hex(cwd.as_bytes()))).await?;
         for pair in env {
             if pair.split_once('=').is_none_or(|(k, _)| k.is_empty()) || pair.len() > MAX_PACKET / 2
             {
@@ -246,6 +259,7 @@ mod rsp {
             }
             require_ok(
                 io,
+                ack,
                 &format!("QEnvironmentHexEncoded:{}", hex(pair.as_bytes())),
             )
             .await?;
@@ -265,9 +279,9 @@ mod rsp {
                 return Err(DeviceError::invalid("too many launch arguments"));
             }
         }
-        require_ok(io, &launch).await?;
-        require_ok(io, "qLaunchSuccess").await?;
-        let initial = request(io, "?").await?;
+        require_ok(io, ack, &launch).await?;
+        require_ok(io, ack, "qLaunchSuccess").await?;
+        let initial = request(io, ack, "?").await?;
         let mut body = initial;
         for i in 0..MAX_EVENTS {
             if let Some(data) = body.strip_prefix(b"O") {
@@ -282,19 +296,25 @@ mod rsp {
                         });
                     }
                     b'T' | b'S' if i == 0 && matches!(code, 0 | 5 | 17 | 19) => {
-                        send(io, "c").await?;
+                        send(io, ack, "c").await?;
                     }
                     _ => {
-                        return Ok(crash(io, kind, code, &body).await);
+                        return Ok(crash(io, ack, kind, code, &body).await);
                     }
                 }
             }
-            body = receive(io).await?;
+            body = receive(io, ack).await?;
         }
         Err(invalid())
     }
 
-    async fn crash(io: &mut dyn ReadWrite, kind: u8, code: u8, body: &[u8]) -> Termination {
+    async fn crash(
+        io: &mut dyn ReadWrite,
+        ack: bool,
+        kind: u8,
+        code: u8,
+        body: &[u8],
+    ) -> Termination {
         let mut result = Termination {
             signal: Some(code),
             ..Termination::default()
@@ -302,7 +322,7 @@ mod rsp {
         if kind != b'X' {
             let _cleanup = tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                trace(io, &mut result, body),
+                trace(io, ack, &mut result, body),
             )
             .await;
         }
@@ -356,7 +376,7 @@ mod rsp {
             assert!(stop(b"W+0").is_err());
         }
         async fn exchange(server: &mut UnixStream, expected: &[u8], reply: &[u8]) {
-            assert_eq!(receive(server).await.unwrap(), expected);
+            assert_eq!(receive(server, true).await.unwrap(), expected);
             server.write_all(&packet(reply).unwrap()).await.unwrap();
             assert_eq!(server.read_u8().await.unwrap(), b'+');
         }
@@ -366,6 +386,8 @@ mod rsp {
             test_exit(false).await;
         }
         async fn server_exit(mut server: UnixStream, crash: bool) {
+            assert_eq!(server.read_u8().await.unwrap(), b'+');
+            exchange(&mut server, b"QStartNoAckMode", b"").await;
             exchange(&mut server, b"QSetWorkingDir:2f", b"OK").await;
             exchange(&mut server, b"QEnvironmentHexEncoded:413d2324", b"OK").await;
             exchange(&mut server, b"A12,0,2f6170706c65", b"OK").await;
@@ -425,18 +447,47 @@ mod rsp {
                 assert_eq!(end.exit_code, Some(7));
             }
         }
+        async fn no_ack_server(mut server: UnixStream) {
+            assert_eq!(server.read_u8().await.unwrap(), b'+');
+            exchange(&mut server, b"QStartNoAckMode", b"OK").await;
+            for command in [
+                "QSetWorkingDir:2f",
+                "A12,0,2f6170706c65",
+                "qLaunchSuccess",
+                "?",
+            ] {
+                assert_eq!(
+                    receive(&mut server, false).await.unwrap(),
+                    command.as_bytes()
+                );
+                let reply = if command == "?" {
+                    b"$W00#00".as_slice()
+                } else {
+                    b"$OK#00"
+                };
+                server.write_all(reply).await.unwrap();
+            }
+        }
+        #[tokio::test]
+        async fn debugserver_no_ack_transition() {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let stub = no_ack_server(server);
+            let work = execute(&mut client, "/apple", &[], &[], |_| Ok(()));
+            let (result, ()) = tokio::join!(work, stub);
+            assert_eq!(result.unwrap().exit_code, Some(0));
+        }
         #[tokio::test]
         async fn negative_ack_retry_and_disconnect() {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             server.write_all(b"-+$OK#00$OK#9a").await.unwrap();
-            assert_eq!(request(&mut client, "?").await.unwrap(), b"OK");
+            assert_eq!(request(&mut client, true, "?").await.unwrap(), b"OK");
             let mut bytes = [0; 12];
             server.read_exact(&mut bytes).await.unwrap();
             assert_eq!(&bytes, b"$?#3f$?#3f-+");
             server.write_all(b"$OK#00$OK#00$OK#00").await.unwrap();
-            assert!(receive(&mut client).await.is_err());
+            assert!(receive(&mut client, true).await.is_err());
             drop(server);
-            assert!(receive(&mut client).await.is_err());
+            assert!(receive(&mut client, true).await.is_err());
         }
     }
 }

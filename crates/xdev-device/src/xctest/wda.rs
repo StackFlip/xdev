@@ -488,7 +488,7 @@ mod tests {
             match result {
                 Response::File(data) => assert!(data == b"<App/>" || data == b"\x89PNG\r\n\x1a\n"),
                 Response::Json(v) => {
-                    assert!(v["ok"] == true || v["matched"] == 1 || v["height"] == 812)
+                    assert!(v["ok"] == true || v["matched"] == 1 || v["height"] == 812);
                 }
             }
         }
