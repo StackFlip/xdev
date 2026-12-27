@@ -111,7 +111,7 @@ pub fn run_embedded(
     match parsed {
         Ok(cli) => execute(cli, socket, out, err),
         Err(usage) if !usage.use_stderr() => {
-            let stream = if json { err } else { out };
+            let stream: &mut dyn Write = if json { &mut *err } else { &mut *out };
             write!(stream, "{usage}")
                 .map_err(|_| DeviceError::new(ErrorCode::LocalIo, "Could not print help."))
         }
