@@ -1072,41 +1072,44 @@ mod process {
             send_reply(&mut peer, reply, 3).await;
             peer
         }
+        async fn stream_peer(mut peer: UnixStream, finish: bool) {
+            let req = read_request(&mut peer).await;
+            assert_eq!(
+                req["CoreDevice.featureIdentifier"].as_string(),
+                Some("com.apple.coredevice.feature.streamapplist")
+            );
+            let input = req["CoreDevice.input"].as_dictionary().unwrap();
+            let side = input["streamProxy"].as_dictionary().unwrap()["sideChannel"].clone();
+            assert!(matches!(side, XPCObject::Uuid(_)));
+            let app = idevice::xpc!({"bundleIdentifier":"org.example","name":"Demo"});
+            send_reply(&mut peer,idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side.clone(),
+                        "CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[app]}}}),1).await;
+            if finish {
+                let end = XPCObject::Dictionary(xpc::Dictionary::new());
+                send_reply(
+                    &mut peer,
+                    idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side,
+                            "CoreDevice.XPCMessageKey.sideChannelStatus":{"finishStreaming":end}}),
+                    1,
+                )
+                .await;
+            }
+        }
         #[tokio::test]
         async fn app_list_waits_for_finish_and_rejects_partial_streams() {
-            for finish in [true, false] {
-                let (host, mut peer) = UnixStream::pair().unwrap();
-                let server = async move {
-                    let req = read_request(&mut peer).await;
-                    assert_eq!(
-                        req["CoreDevice.featureIdentifier"].as_string(),
-                        Some("com.apple.coredevice.feature.streamapplist")
-                    );
-                    let input = req["CoreDevice.input"].as_dictionary().unwrap();
-                    let side = input["streamProxy"].as_dictionary().unwrap()["sideChannel"].clone();
-                    assert!(matches!(side, XPCObject::Uuid(_)));
-                    let app = idevice::xpc!({"bundleIdentifier":"org.example","name":"Demo"});
-                    send_reply(&mut peer,idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side.clone(),
-                        "CoreDevice.XPCMessageKey.sideChannelStatus":{"pushing":{"elements":[app]}}}),1).await;
-                    if finish {
-                        let end = XPCObject::Dictionary(xpc::Dictionary::new());
-                        send_reply(
-                            &mut peer,
-                            idevice::xpc!({"XPCSideChannel.uniqueIdentifier":side,
-                            "CoreDevice.XPCMessageKey.sideChannelStatus":{"finishStreaming":end}}),
-                            1,
-                        )
-                        .await;
-                    }
-                };
-                let ((), result) = tokio::join!(
-                    server,
-                    within(Duration::from_secs(2), inventory(Box::new(host), true))
-                );
-                assert_eq!(result.is_ok(), finish);
-                if finish {
-                    assert_eq!(result.unwrap()[0].bundle_id, "org.example");
-                }
+            inventory_reply(true).await;
+            inventory_reply(false).await;
+        }
+        async fn inventory_reply(finish: bool) {
+            let (host, peer) = UnixStream::pair().unwrap();
+            let server = stream_peer(peer, finish);
+            let ((), result) = tokio::join!(
+                server,
+                within(Duration::from_secs(2), inventory(Box::new(host), true))
+            );
+            assert_eq!(result.is_ok(), finish);
+            if finish {
+                assert_eq!(result.unwrap()[0].bundle_id, "org.example");
             }
         }
         #[tokio::test]
@@ -1228,40 +1231,41 @@ mod tests {
         assert_eq!(apps[0].static_bytes, Some(34));
         assert!(!serde_json::to_string(&apps).unwrap().contains("discard"));
     }
+    async fn install_peer(mut peer: UnixStream, case: u8) {
+        let req = read_plist(&mut peer).await.unwrap();
+        assert_eq!(req["PackagePath"].as_string(), Some("/PublicStaging/a.ipa"));
+        write_plist(
+            &mut peer,
+            &plist::plist!({"Status":"Installing","PercentComplete":50}),
+        )
+        .await;
+        match case {
+            0 => write_plist(&mut peer, &plist::plist!({"Status":"Complete"})).await,
+            1 => write_plist(&mut peer, &plist::plist!({"Error":"private"})).await,
+            2 => peer.write_u32(u32::MAX).await.unwrap(),
+            3 => write_plist(&mut peer, &plist::plist!({"Status":42})).await,
+            4 => {
+                write_plist(
+                    &mut peer,
+                    &plist::plist!({"Status":"Complete","ErrorDetail":42}),
+                )
+                .await;
+            }
+            5 => {
+                write_plist(
+                    &mut peer,
+                    &plist::plist!({"Status":"Complete","ErrorCode":42}),
+                )
+                .await;
+            }
+            _ => (),
+        }
+    }
     #[tokio::test]
     async fn installation_progress_and_failures() {
         for case in 0..7 {
-            let (mut device, mut peer) = pair();
-            let server = async move {
-                let req = read_plist(&mut peer).await.unwrap();
-                assert_eq!(req["PackagePath"].as_string(), Some("/PublicStaging/a.ipa"));
-                write_plist(
-                    &mut peer,
-                    &plist::plist!({"Status":"Installing","PercentComplete":50}),
-                )
-                .await;
-                match case {
-                    0 => write_plist(&mut peer, &plist::plist!({"Status":"Complete"})).await,
-                    1 => write_plist(&mut peer, &plist::plist!({"Error":"private"})).await,
-                    2 => peer.write_u32(u32::MAX).await.unwrap(),
-                    3 => write_plist(&mut peer, &plist::plist!({"Status":42})).await,
-                    4 => {
-                        write_plist(
-                            &mut peer,
-                            &plist::plist!({"Status":"Complete","ErrorDetail":42}),
-                        )
-                        .await
-                    }
-                    5 => {
-                        write_plist(
-                            &mut peer,
-                            &plist::plist!({"Status":"Complete","ErrorCode":42}),
-                        )
-                        .await
-                    }
-                    _ => (),
-                }
-            };
+            let (mut device, peer) = pair();
+            let server = install_peer(peer, case);
             let mut progress = Vec::new();
             let req = plist::plist_dict! {"Command":"Install","PackagePath":"/PublicStaging/a.ipa"};
             let ((), result) = tokio::join!(

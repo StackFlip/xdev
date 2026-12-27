@@ -659,6 +659,13 @@ mod core {
         Ok(X::Int64(i64::try_from(fd).map_err(|_| malformed())?))
     }
 
+    fn proposal(p: &str, seconds: i64) -> X {
+        idevice::xpc!({
+            "Cmd":"ProposeEmptyFile","Path":path(p),"FileCreationTime":X::Int64(seconds),
+            "FileLastModificationTime":X::Int64(seconds),"FilePermissions":X::Int64(0o600),
+            "FileOwnerUserID":X::Int64(501),"FileOwnerGroupID":X::Int64(501)
+        })
+    }
     fn create_session(domain: super::Domain<'_>) -> Result<X> {
         use super::Domain;
         let (number, id) = match domain {
@@ -673,27 +680,6 @@ mod core {
         Ok(
             idevice::xpc!({"Cmd":"CreateSession","Domain":X::UInt64(number),"Identifier":id,"Session":"","User":"mobile"}),
         )
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::super::Domain;
-        use super::{X, create_session};
-        #[test]
-        fn domain_and_identifier_are_scoped() {
-            for (domain, number, id) in [
-                (Domain::App("id"), 1, "id"),
-                (Domain::Group("group.id"), 2, "group.id"),
-                (Domain::Temporary, 3, ""),
-                (Domain::CrashLogs, 5, ""),
-            ] {
-                let request = create_session(domain).unwrap().to_dictionary().unwrap();
-                assert_eq!(request["Domain"], X::UInt64(number));
-                assert_eq!(request["Identifier"], X::String(id.into()));
-                assert_eq!(request["Cmd"], X::String("CreateSession".into()));
-                assert!(!request.contains_key("CoreDevice.input"));
-            }
-            assert!(create_session(Domain::App("")).is_err());
-        }
     }
     impl Core {
         pub(super) async fn connect(
@@ -727,6 +713,14 @@ mod core {
                 .ok_or_else(malformed)?;
             id.clone_into(&mut this.id);
             Ok(this)
+        }
+        pub(super) async fn propose(&mut self, p: &str) -> Result<()> {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| DeviceError::invalid("Check the host clock"))?;
+            let seconds = i64::try_from(now.as_secs()).map_err(|_| malformed())?;
+            self.call(proposal(p, seconds)).await?;
+            Ok(())
         }
         async fn call(&mut self, request: X) -> Result<plist::Dictionary> {
             self.remaining.store(REPLY_MAX, Ordering::Relaxed);
@@ -886,6 +880,35 @@ mod core {
             )
             .await?;
             Ok(())
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::super::Domain;
+        use super::{X, create_session};
+        #[test]
+        fn empty_file_uses_relative_paths_and_signed_metadata() {
+            let d = super::proposal("/out", 42).to_dictionary().unwrap();
+            assert_eq!(d["Cmd"], X::String("ProposeEmptyFile".into()));
+            assert_eq!(d["Path"], X::String("out".into()));
+            assert_eq!(d["FilePermissions"], X::Int64(0o600));
+            assert_eq!(d["FileLastModificationTime"], X::Int64(42));
+        }
+        #[test]
+        fn domain_and_identifier_are_scoped() {
+            for (domain, number, id) in [
+                (Domain::App("id"), 1, "id"),
+                (Domain::Group("group.id"), 2, "group.id"),
+                (Domain::Temporary, 3, ""),
+                (Domain::CrashLogs, 5, ""),
+            ] {
+                let request = create_session(domain).unwrap().to_dictionary().unwrap();
+                assert_eq!(request["Domain"], X::UInt64(number));
+                assert_eq!(request["Identifier"], X::String(id.into()));
+                assert_eq!(request["Cmd"], X::String("CreateSession".into()));
+                assert!(!request.contains_key("CoreDevice.input"));
+            }
+            assert!(create_session(Domain::App("")).is_err());
         }
     }
 }
@@ -1062,38 +1085,6 @@ mod transfer {
             tokio::task::spawn_blocking(move || self.publish())
                 .await
                 .map_err(|_| regular())?
-        }
-    }
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        #[test]
-        fn swapped_temp_is_neither_published_nor_removed() {
-            let t = tempfile::tempdir().unwrap();
-            let target = t.path().join("file");
-            let pending = Pending::new(&target).unwrap();
-            let temp = t.path().join(&pending.temp);
-            fs::remove_file(&temp).unwrap();
-            std::os::unix::fs::symlink("other", &temp).unwrap();
-            assert!(pending.publish().is_err());
-            assert!(temp.is_symlink());
-            assert!(!target.is_symlink());
-        }
-        #[test]
-        fn changing_parent_does_not_redirect_publish_or_cleanup() {
-            let t = tempfile::tempdir().unwrap();
-            let old = t.path().join("old");
-            let dir = t.path().join("out");
-            let mut p = Pending::new(&dir.join("a")).unwrap();
-            p.file.write_all(b"data").unwrap();
-            fs::rename(&dir, &old).unwrap();
-            std::os::unix::fs::symlink(t.path(), &dir).unwrap();
-            fs::write(t.path().join(&p.temp), b"other").unwrap();
-            let temp = p.temp.clone();
-            p.publish().unwrap();
-            assert_eq!(fs::read(old.join("a")).unwrap(), b"data");
-            assert!(!t.path().join("a").exists());
-            assert_eq!(fs::read(t.path().join(temp)).unwrap(), b"other");
         }
     }
     /// Saves bytes without replacing an existing file.
@@ -1362,6 +1353,9 @@ mod transfer {
         /// Rejects existing destinations and file service refusals.
         pub async fn create_empty(&mut self, path: &str) -> Result<()> {
             self.require_new(path).await?;
+            if let Backend::Core(c) = &mut self.backend {
+                return within(self.timeout, c.propose(path)).await;
+            }
             let fd = self.open(path, true).await?;
             self.close(fd).await
         }
@@ -1375,7 +1369,6 @@ mod transfer {
             max: u64,
             mut progress: impl FnMut(u64) -> Result<()>,
         ) -> Result<u64> {
-            self.require_new(path).await?;
             let mut todo = vec![(source.to_owned(), path.to_owned())];
             let mut total = 0_u64;
             for count in 1..=ENTRIES_MAX {
@@ -1383,10 +1376,8 @@ mod transfer {
                     return Ok(total);
                 };
                 let meta = fs::symlink_metadata(&local).map_err(|e| io(&e))?;
+                self.require_new(&remote).await?;
                 if meta.is_dir() {
-                    if count > 1 {
-                        self.require_new(&remote).await?;
-                    }
                     self.mkdir(&remote).await?;
                     enqueue(&mut todo, count, &local, &remote)?;
                     continue;
@@ -1398,9 +1389,7 @@ mod transfer {
                 if total.saturating_add(size) > max.min(TRANSFER_MAX) {
                     return Err(limit());
                 }
-                if count > 1 {
-                    self.require_new(&remote).await?;
-                }
+
                 let file = open_regular(&local)?;
                 let fd = self.open(&remote, true).await?;
                 let done = self
@@ -1417,6 +1406,38 @@ mod transfer {
             } else {
                 Err(limit())
             }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn swapped_temp_is_neither_published_nor_removed() {
+            let t = tempfile::tempdir().unwrap();
+            let target = t.path().join("file");
+            let pending = Pending::new(&target).unwrap();
+            let temp = t.path().join(&pending.temp);
+            fs::remove_file(&temp).unwrap();
+            std::os::unix::fs::symlink("other", &temp).unwrap();
+            assert!(pending.publish().is_err());
+            assert!(temp.is_symlink());
+            assert!(!target.is_symlink());
+        }
+        #[test]
+        fn changing_parent_does_not_redirect_publish_or_cleanup() {
+            let t = tempfile::tempdir().unwrap();
+            let old = t.path().join("old");
+            let dir = t.path().join("out");
+            let mut p = Pending::new(&dir.join("a")).unwrap();
+            p.file.write_all(b"data").unwrap();
+            fs::rename(&dir, &old).unwrap();
+            std::os::unix::fs::symlink(t.path(), &dir).unwrap();
+            fs::write(t.path().join(&p.temp), b"other").unwrap();
+            let temp = p.temp.clone();
+            p.publish().unwrap();
+            assert_eq!(fs::read(old.join("a")).unwrap(), b"data");
+            assert!(!t.path().join("a").exists());
+            assert_eq!(fs::read(t.path().join(temp)).unwrap(), b"other");
         }
     }
 }
@@ -1554,36 +1575,37 @@ mod tests {
         assert_eq!(tree[1].link_target.as_deref(), Some("../../outside"));
         assert_eq!(tree[2].path, "/dir/file");
     }
+    async fn verified_peer(mut peer: UnixStream, changed: bool) {
+        let meta = b"st_ifmt\0S_IFREG\0st_size\0\x33\0";
+        request(&mut peer, 0, Op::GetFileInfo).await;
+        reply(&mut peer, 0, Op::Data, meta).await;
+        for seq in [1, 4] {
+            let open = request(&mut peer, seq, Op::FileOpen).await;
+            assert_eq!(&open[..8], &1_u64.to_le_bytes());
+            reply(&mut peer, seq, Op::FileOpenRes, &1_u64.to_le_bytes()).await;
+            request(&mut peer, seq + 1, Op::Read).await;
+            reply(
+                &mut peer,
+                seq + 1,
+                Op::Data,
+                if changed && seq == 4 { b"bad" } else { b"ips" },
+            )
+            .await;
+            request(&mut peer, seq + 2, Op::FileClose).await;
+            reply(&mut peer, seq + 2, Op::Status, &0_u64.to_le_bytes()).await;
+        }
+        if !changed {
+            request(&mut peer, 7, Op::GetFileInfo).await;
+            reply(&mut peer, 7, Op::Data, meta).await;
+        }
+    }
     #[tokio::test]
     async fn verified_pull_rejects_changed_bytes_before_publication() {
         for changed in [true, false] {
-            let (mut files, mut peer) = pair();
+            let (mut files, peer) = pair();
             let t = tempfile::tempdir().unwrap();
             let dest = t.path().join("report");
-            let server = async {
-                let meta = b"st_ifmt\0S_IFREG\0st_size\0\x33\0";
-                request(&mut peer, 0, Op::GetFileInfo).await;
-                reply(&mut peer, 0, Op::Data, meta).await;
-                for seq in [1, 4] {
-                    let open = request(&mut peer, seq, Op::FileOpen).await;
-                    assert_eq!(&open[..8], &1_u64.to_le_bytes());
-                    reply(&mut peer, seq, Op::FileOpenRes, &1_u64.to_le_bytes()).await;
-                    request(&mut peer, seq + 1, Op::Read).await;
-                    reply(
-                        &mut peer,
-                        seq + 1,
-                        Op::Data,
-                        if changed && seq == 4 { b"bad" } else { b"ips" },
-                    )
-                    .await;
-                    request(&mut peer, seq + 2, Op::FileClose).await;
-                    reply(&mut peer, seq + 2, Op::Status, &0_u64.to_le_bytes()).await;
-                }
-                if !changed {
-                    request(&mut peer, 7, Op::GetFileInfo).await;
-                    reply(&mut peer, 7, Op::Data, meta).await;
-                }
-            };
+            let server = verified_peer(peer, changed);
             let ((), result) =
                 tokio::join!(server, files.pull_verified("/a", &dest, 3, |_| Ok(())));
             assert_eq!(result.is_err(), changed);
@@ -1591,6 +1613,44 @@ mod tests {
             if !changed {
                 assert_eq!(fs::read(dest).unwrap(), b"ips");
             }
+        }
+    }
+    async fn report_peer(
+        peer: &mut UnixStream,
+        changed: bool,
+        original: &[u8],
+        dest: &std::path::Path,
+    ) {
+        for seq in 0..=9 {
+            match seq {
+                2 | 5 => {
+                    request(peer, seq, Op::FileOpen).await;
+                    reply(peer, seq, Op::FileOpenRes, &1_u64.to_le_bytes()).await;
+                }
+                3 | 6 => {
+                    request(peer, seq, Op::Read).await;
+                    reply(peer, seq, Op::Data, original).await;
+                }
+                4 | 7 => {
+                    request(peer, seq, Op::FileClose).await;
+                    reply(peer, seq, Op::Status, &0_u64.to_le_bytes()).await;
+                }
+                _ => {
+                    request(peer, seq, Op::GetFileInfo).await;
+                    let stamp = if changed && seq == 9 { 124 } else { 123 };
+                    let meta = format!(
+                        "st_ifmt\0S_IFREG\0st_size\0{}\0st_mtime\0{stamp}\0",
+                        original.len()
+                    );
+                    reply(peer, seq, Op::Data, meta.as_bytes()).await;
+                }
+            }
+        }
+        if !changed {
+            let path = request(peer, 10, Op::RemovePath).await;
+            assert_eq!(path, b"/nested/demo.ips\0");
+            assert_eq!(fs::read(dest).unwrap(), original);
+            reply(peer, 10, Op::Status, &0_u64.to_le_bytes()).await;
         }
     }
     #[tokio::test]
@@ -1607,39 +1667,7 @@ mod tests {
                 modified_ns: Some(123),
                 link_target: None,
             };
-            let server = async {
-                for seq in 0..=9 {
-                    match seq {
-                        2 | 5 => {
-                            request(&mut peer, seq, Op::FileOpen).await;
-                            reply(&mut peer, seq, Op::FileOpenRes, &1_u64.to_le_bytes()).await;
-                        }
-                        3 | 6 => {
-                            request(&mut peer, seq, Op::Read).await;
-                            reply(&mut peer, seq, Op::Data, original).await;
-                        }
-                        4 | 7 => {
-                            request(&mut peer, seq, Op::FileClose).await;
-                            reply(&mut peer, seq, Op::Status, &0_u64.to_le_bytes()).await;
-                        }
-                        _ => {
-                            request(&mut peer, seq, Op::GetFileInfo).await;
-                            let stamp = if changed && seq == 9 { 124 } else { 123 };
-                            let meta = format!(
-                                "st_ifmt\0S_IFREG\0st_size\0{}\0st_mtime\0{stamp}\0",
-                                original.len()
-                            );
-                            reply(&mut peer, seq, Op::Data, meta.as_bytes()).await;
-                        }
-                    }
-                }
-                if !changed {
-                    let path = request(&mut peer, 10, Op::RemovePath).await;
-                    assert_eq!(path, b"/nested/demo.ips\0");
-                    assert_eq!(fs::read(&dest).unwrap(), original);
-                    reply(&mut peer, 10, Op::Status, &0_u64.to_le_bytes()).await;
-                }
-            };
+            let server = report_peer(&mut peer, changed, original, &dest);
             let reports = [entry];
             let ((), result) = tokio::join!(
                 server,
