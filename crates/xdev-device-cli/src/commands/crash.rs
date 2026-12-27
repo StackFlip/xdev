@@ -17,6 +17,8 @@ pub(crate) struct Command {
 #[derive(Debug, Subcommand)]
 enum Action {
     List,
+    /// Open the file shell in the reports folder.
+    Shell,
     /// Show a parsed IPS report by name, or the latest by modification time.
     Show {
         #[arg(default_value = "latest")]
@@ -92,6 +94,9 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     }
     let mut files = Box::pin(Files::connect(&mut session, Root::Reports)).await?;
     match command.action {
+        Action::Shell => {
+            tokio::select! {r=Box::pin(super::files::shell(ctx,&mut files))=>r,_=tokio::signal::ctrl_c()=>Ok(())}
+        }
         Action::Watch => tokio::select! {
         r=Box::pin(crash::watch(&mut files,|e|ctx.emit(e,||describe(e))))=>r,
         _=tokio::signal::ctrl_c()=>Ok(())
@@ -112,8 +117,7 @@ async fn collect(
         ctx.note("Starting a sysdiagnose on the device. This can take several minutes.")?;
         Box::pin(crash::capture(session, output, timeout, progress)).await?
     } else {
-        let mut files = Box::pin(Files::connect(session, Root::Reports)).await?;
-        Box::pin(crash::sysdiagnose(&mut files, output, timeout, |n| {
+        Box::pin(crash::sysdiagnose(session, output, timeout, |n| {
             if n == 0 {
                 ctx.note("Start a sysdiagnose on the device now. Waiting for a new archive.")
             } else {
@@ -212,6 +216,7 @@ mod tests {
     fn arguments() {
         for args in [
             "list",
+            "shell",
             "show",
             "show a.ips",
             "pull --output d",

@@ -10,6 +10,10 @@ use idevice::{Idevice, afc::opcode::AfcOpcode as Op};
 use plist::{Dictionary, Value};
 use serde::Serialize;
 use std::{collections::BTreeMap, time::Duration};
+pub(crate) use transfer::{Pending, open_regular};
+pub(crate) fn missing(e: &DeviceError) -> bool {
+    e.code() == ErrorCode::Rejected && e.message().ends_with("(status 8)")
+}
 pub use transfer::{TRANSFER_MAX, save};
 
 const ENTRIES_MAX: usize = 16_384;
@@ -19,9 +23,18 @@ const PATH_MAX: usize = 4096;
 #[derive(Debug, Clone, Copy)]
 pub enum Root<'a> {
     Media,
+    Core(Domain<'a>),
     Documents(&'a str),
     Container(&'a str),
     Reports,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Domain<'a> {
+    App(&'a str),
+    Group(&'a str),
+    Temporary,
+    CrashLogs,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq, Clone, Copy)]
@@ -113,6 +126,7 @@ pub(crate) async fn receive(device: &mut Idevice) -> Result<Dictionary> {
         return Err(DeviceError::protocol("Invalid property list size"));
     }
     let data = device.read_raw(len as usize).await?;
+    crate::diagnostics::wire::preflight(&data).ok_or_else(malformed)?;
     plist::from_bytes(&data).map_err(|_| DeviceError::protocol("Malformed property list"))
 }
 
@@ -135,6 +149,40 @@ async fn vend(mut device: Idevice, id: &str, command: &str) -> Result<Idevice> {
     Ok(device)
 }
 
+async fn instrument_names(client: &mut crate::network::Server, path: &str) -> Result<Vec<String>> {
+    use idevice::dvt::message::AuxValue;
+    let mut channel = client
+        .make_channel("com.apple.instruments.server.services.deviceinfo")
+        .await?;
+    channel
+        .call_method(
+            Some("directoryListingForPath:"),
+            Some(vec![AuxValue::archived_value(path)]),
+            true,
+        )
+        .await?;
+    let items = channel
+        .read_message()
+        .await?
+        .data
+        .and_then(Value::into_array)
+        .filter(|a| a.len() <= ENTRIES_MAX)
+        .ok_or_else(|| {
+            DeviceError::new(
+                ErrorCode::Rejected,
+                "Instruments cannot list this directory",
+            )
+        })?;
+    items
+        .into_iter()
+        .map(|item| {
+            let name = item.into_string().ok_or_else(malformed)?;
+            validate_name(&name)?;
+            Ok(name)
+        })
+        .collect()
+}
+
 impl Files {
     fn wire_path(&self, path: &str) -> String {
         if !self.documents {
@@ -146,12 +194,34 @@ impl Files {
             format!("/Documents/{}", path.trim_start_matches('/'))
         }
     }
+    /// List the absolute device path visible to Instruments.
+    /// # Errors
+    /// Fails if the path is invalid, inaccessible, or the reply is too large.
+    pub async fn instruments_list(session: &mut Session, path: &str) -> Result<Vec<String>> {
+        validate_path(path)?;
+        if !path.starts_with('/') {
+            return Err(DeviceError::invalid("Use an absolute device path"));
+        }
+        let mut client = Box::pin(crate::network::instruments(session)).await?;
+        within(session.timeout(), instrument_names(&mut client, path)).await
+    }
+
     /// Opens the requested file service.
     /// # Errors
     /// Returns an error when iOS denies access or a service is missing.
     pub async fn connect(session: &mut Session, root: Root<'_>) -> Result<Self> {
         let timeout = session.timeout();
         let result = match root {
+            Root::Core(domain) => {
+                session
+                    .require_version(crate::version::OsVersion::new(17, 0), "CoreDevice files")?;
+                let core = within(timeout, Core::connect(session, domain)).await?;
+                return Ok(Self {
+                    documents: false,
+                    backend: Backend::Core(Box::new(core)),
+                    timeout,
+                });
+            }
             Root::Media => session.raw_service("com.apple.afc").await,
             Root::Reports => session.raw_service("com.apple.crashreportcopymobile").await,
             Root::Documents(id) | Root::Container(id) => {
@@ -175,7 +245,9 @@ impl Files {
                         ErrorCode::Rejected | ErrorCode::ServiceUnavailable
                     ) =>
             {
-                Backend::Core(Box::new(within(timeout, Core::connect(session, id)).await?))
+                Backend::Core(Box::new(
+                    within(timeout, Core::connect(session, Domain::App(id))).await?,
+                ))
             }
             (Err(err), _) => return Err(err),
         };
@@ -215,10 +287,11 @@ impl Files {
             Backend::Afc(a) => within(self.timeout, a.names(&wire)).await?,
             Backend::Core(c) => within(self.timeout, c.names(&wire)).await?,
         };
-        names.sort();
-        if names.windows(2).any(|w| w.first() == w.last()) {
+        let mut keys = std::collections::BTreeSet::new();
+        if names.iter().any(|name| !keys.insert(name.to_lowercase())) {
             return Err(malformed());
         }
+        names.sort();
         Ok(names)
     }
     /// # Errors
@@ -323,7 +396,7 @@ impl Files {
         }
         self.unlink(&root).await
     }
-    async fn unlink(&mut self, entry: &Entry) -> Result<()> {
+    pub(crate) async fn unlink(&mut self, entry: &Entry) -> Result<()> {
         let op = if entry.kind == Kind::Directory {
             "RemoveDirectory"
         } else {
@@ -453,6 +526,8 @@ mod afc {
                 };
                 let value = items.next().ok_or_else(malformed)?;
                 if key.is_empty()
+                    || key.contains("://")
+                    || value.contains("://")
                     || key.chars().chain(value.chars()).any(char::is_control)
                     || fields.insert(key.to_owned(), value.to_owned()).is_some()
                 {
@@ -474,6 +549,12 @@ mod afc {
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(malformed)?;
             let modified_ns = fields.get("st_mtime").and_then(|s| s.parse().ok());
+            if fields
+                .get("LinkTarget")
+                .is_some_and(|s| s.len() > super::PATH_MAX || s.contains("://"))
+            {
+                return Err(malformed());
+            }
             Ok(Entry {
                 path: path.to_owned(),
                 kind,
@@ -595,8 +676,33 @@ mod core {
         Ok(X::Int64(i64::try_from(fd).map_err(|_| malformed())?))
     }
 
+    fn proposal(p: &str, seconds: i64) -> X {
+        idevice::xpc!({
+            "Cmd":"ProposeEmptyFile","Path":path(p),"FileCreationTime":X::Int64(seconds),
+            "FileLastModificationTime":X::Int64(seconds),"FilePermissions":X::Int64(0o600),
+            "FileOwnerUserID":X::Int64(501),"FileOwnerGroupID":X::Int64(501)
+        })
+    }
+    fn create_session(domain: super::Domain<'_>) -> Result<X> {
+        use super::Domain;
+        let (number, id) = match domain {
+            Domain::App(id) => (1, id),
+            Domain::Group(id) => (2, id),
+            Domain::Temporary => (3, ""),
+            Domain::CrashLogs => (5, ""),
+        };
+        if number <= 2 {
+            validate_name(id)?;
+        }
+        Ok(
+            idevice::xpc!({"Cmd":"CreateSession","Domain":X::UInt64(number),"Identifier":id,"Session":"","User":"mobile"}),
+        )
+    }
     impl Core {
-        pub(super) async fn connect(session: &mut Session, bundle: &str) -> Result<Self> {
+        pub(super) async fn connect(
+            session: &mut Session,
+            domain: super::Domain<'_>,
+        ) -> Result<Self> {
             let stream = session
                 .raw_tunnel_service("com.apple.coredevice.fileservice.control")
                 .await?;
@@ -615,10 +721,7 @@ mod core {
                 id: String::new(),
                 sequence: 0,
             };
-            let request = idevice::xpc!({
-                "Cmd":"CreateSession","Domain":X::UInt64(1),
-                "Identifier":bundle,"Session":"","User":"mobile"
-            });
+            let request = create_session(domain)?;
             let reply = this.call(request).await?;
             let id = reply
                 .get("NewSessionID")
@@ -627,6 +730,14 @@ mod core {
                 .ok_or_else(malformed)?;
             id.clone_into(&mut this.id);
             Ok(this)
+        }
+        pub(super) async fn propose(&mut self, p: &str) -> Result<()> {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| DeviceError::invalid("Check the host clock"))?;
+            let seconds = i64::try_from(now.as_secs()).map_err(|_| malformed())?;
+            self.call(proposal(p, seconds)).await?;
+            Ok(())
         }
         async fn call(&mut self, request: X) -> Result<plist::Dictionary> {
             self.remaining.store(REPLY_MAX, Ordering::Relaxed);
@@ -642,7 +753,10 @@ mod core {
                 .map_err(|_| rejected())?
                 .into_dictionary()
                 .ok_or_else(malformed)?;
-            if reply.contains_key("EncodedError") || reply.contains_key("Error") {
+            if reply.contains_key("CoreDevice.error")
+                || reply.contains_key("EncodedError")
+                || reply.contains_key("Error")
+            {
                 return Err(rejected());
             }
             Ok(reply)
@@ -704,7 +818,11 @@ mod core {
                 Some(
                     r.get("TargetPath")
                         .and_then(Value::as_string)
-                        .filter(|s| !s.chars().any(char::is_control))
+                        .filter(|s| {
+                            s.len() <= super::PATH_MAX
+                                && !s.contains("://")
+                                && !s.chars().any(char::is_control)
+                        })
                         .ok_or_else(malformed)?
                         .to_owned(),
                 )
@@ -715,7 +833,11 @@ mod core {
                 path: p.into(),
                 kind,
                 size,
-                modified_ns: None,
+                modified_ns: fields
+                    .get("modificationTime")
+                    .and_then(serde_json::Value::as_f64)
+                    .and_then(|t| std::time::Duration::try_from_secs_f64(t + 978_307_200.0).ok())
+                    .and_then(|t| u64::try_from(t.as_nanos()).ok()),
                 link_target,
             })
         }
@@ -777,6 +899,35 @@ mod core {
             Ok(())
         }
     }
+    #[cfg(test)]
+    mod tests {
+        use super::super::Domain;
+        use super::{X, create_session};
+        #[test]
+        fn empty_file_uses_relative_paths_and_signed_metadata() {
+            let d = super::proposal("/out", 42).to_dictionary().unwrap();
+            assert_eq!(d["Cmd"], X::String("ProposeEmptyFile".into()));
+            assert_eq!(d["Path"], X::String("out".into()));
+            assert_eq!(d["FilePermissions"], X::Int64(0o600));
+            assert_eq!(d["FileLastModificationTime"], X::Int64(42));
+        }
+        #[test]
+        fn domain_and_identifier_are_scoped() {
+            for (domain, number, id) in [
+                (Domain::App("id"), 1, "id"),
+                (Domain::Group("group.id"), 2, "group.id"),
+                (Domain::Temporary, 3, ""),
+                (Domain::CrashLogs, 5, ""),
+            ] {
+                let request = create_session(domain).unwrap().to_dictionary().unwrap();
+                assert_eq!(request["Domain"], X::UInt64(number));
+                assert_eq!(request["Identifier"], X::String(id.into()));
+                assert_eq!(request["Cmd"], X::String("CreateSession".into()));
+                assert!(!request.contains_key("CoreDevice.input"));
+            }
+            assert!(create_session(Domain::App("")).is_err());
+        }
+    }
 }
 
 mod transfer {
@@ -787,9 +938,9 @@ mod transfer {
         session::within,
     };
     use std::{
+        ffi::OsString,
         fs::{self, File},
         io::{Read, Write},
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
         path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -811,23 +962,51 @@ mod transfer {
             "Only regular files and directories can be copied. Links are not followed.",
         )
     }
-    fn ensure_dir(path: &Path) -> Result<()> {
-        let mut dir = PathBuf::new();
-        for part in path.components() {
-            dir.push(part);
-            match fs::symlink_metadata(&dir) {
-                Ok(m) if m.is_dir() => {}
-                Ok(_) => return Err(regular()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    fs::DirBuilder::new()
-                        .mode(0o700)
-                        .create(&dir)
-                        .map_err(|e| io(&e))?;
-                }
-                Err(e) => return Err(io(&e)),
-            }
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, mkdirat, openat, unlinkat};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::MetadataExt;
+
+    fn os(e: rustix::io::Errno) -> DeviceError {
+        io(&e.into())
+    }
+
+    // Resolve one component at a time. Keep the descriptor through publication and cleanup.
+    fn ensure_dir(path: &Path) -> Result<File> {
+        walk(path, true)
+    }
+    pub(crate) fn open_regular(path: &Path) -> Result<File> {
+        let dir = walk(path.parent().ok_or_else(regular)?, false)?;
+        let file = File::from(
+            openat(
+                &dir,
+                path.file_name().ok_or_else(regular)?,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+            .map_err(os)?,
+        );
+        if !file.metadata().map_err(|e| io(&e))?.is_file() {
+            return Err(regular());
         }
-        Ok(())
+        Ok(file)
+    }
+    fn walk(path: &Path, create: bool) -> Result<File> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = File::from(openat(CWD, ".", flags, Mode::empty()).map_err(os)?);
+        for component in path.components() {
+            let name = component.as_os_str();
+            let fd = match openat(&dir, name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) if create => {
+                    mkdirat(&dir, name, Mode::RWXU).map_err(os)?;
+                    dir.sync_all().map_err(|e| io(&e))?;
+                    openat(&dir, name, flags, Mode::empty()).map_err(os)?
+                }
+                Err(e) => return Err(os(e)),
+            };
+            dir = File::from(fd);
+        }
+        Ok(dir)
     }
 
     fn enqueue(
@@ -846,35 +1025,83 @@ mod transfer {
         }
         Ok(())
     }
-    struct Pending {
-        path: PathBuf,
+    pub(crate) struct Pending {
+        dir: File,
+        name: OsString,
+        temp: String,
         file: File,
     }
     impl Drop for Pending {
         fn drop(&mut self) {
-            drop(fs::remove_file(&self.path));
+            if self.owns_temp() {
+                let _cleanup = unlinkat(&self.dir, self.temp.as_str(), AtFlags::empty());
+            }
         }
     }
     impl Pending {
-        fn new(target: &Path) -> Result<Self> {
-            let parent = target.parent().ok_or_else(regular)?;
-            ensure_dir(parent)?;
-            let path = parent.join(format!(
+        pub(crate) fn new(target: &Path) -> Result<Self> {
+            let name = target.file_name().ok_or_else(regular)?.to_owned();
+            let dir = ensure_dir(target.parent().ok_or_else(regular)?)?;
+            let temp = format!(
                 ".xdev-{}-{}.part",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            let file = File::options()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|e| io(&e))?;
-            Ok(Self { path, file })
+            );
+            if name == temp.as_str() {
+                return Err(regular());
+            }
+            let flags =
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+            let file = File::from(
+                openat(&dir, temp.as_str(), flags, Mode::RUSR | Mode::WUSR).map_err(os)?,
+            );
+            Ok(Self {
+                dir,
+                name,
+                temp,
+                file,
+            })
         }
-        fn publish(self, target: &Path) -> Result<()> {
+        fn owns_temp(&self) -> bool {
+            let Ok(m) = self.file.metadata() else {
+                return false;
+            };
+            rustix::fs::statat(&self.dir, self.temp.as_str(), AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|s| s.st_ino == m.ino())
+        }
+        pub(crate) fn writer(&self) -> Result<tokio::fs::File> {
+            Ok(tokio::fs::File::from_std(
+                self.file.try_clone().map_err(|e| io(&e))?,
+            ))
+        }
+        fn publish(self) -> Result<()> {
             self.file.sync_all().map_err(|e| io(&e))?;
-            fs::hard_link(&self.path, target).map_err(|e| io(&e))
+            if !self.owns_temp() {
+                return Err(regular());
+            }
+            linkat(
+                &self.dir,
+                self.temp.as_str(),
+                &self.dir,
+                &self.name,
+                AtFlags::empty(),
+            )
+            .map_err(os)?;
+
+            let published =
+                rustix::fs::statat(&self.dir, &self.name, AtFlags::SYMLINK_NOFOLLOW).map_err(os)?;
+            if published.st_ino != self.file.metadata().map_err(|e| io(&e))?.ino() {
+                return Err(regular());
+            }
+            self.dir.sync_all().map_err(|e| io(&e))
+        }
+        pub(crate) async fn finish(self, mut writer: tokio::fs::File) -> Result<()> {
+            tokio::io::AsyncWriteExt::flush(&mut writer)
+                .await
+                .map_err(|e| io(&e))?;
+            tokio::task::spawn_blocking(move || self.publish())
+                .await
+                .map_err(|_| regular())?
         }
     }
     /// Saves bytes without replacing an existing file.
@@ -883,7 +1110,7 @@ mod transfer {
     pub fn save(target: &Path, data: &[u8]) -> Result<()> {
         let mut pending = Pending::new(target)?;
         pending.file.write_all(data).map_err(|e| io(&e))?;
-        pending.publish(target)
+        pending.publish()
     }
 
     impl Files {
@@ -906,6 +1133,7 @@ mod transfer {
             fd: u64,
             size: u64,
             mut sink: impl FnMut(&[u8]) -> Result<()>,
+            mut writer: Option<&mut tokio::fs::File>,
         ) -> Result<()> {
             let mut offset = 0;
             for _ in 0..REQUESTS_MAX {
@@ -920,6 +1148,11 @@ mod transfer {
                 if data.is_empty() || data.len() as u64 > len {
                     return Err(DeviceError::protocol("Unexpected file chunk length"));
                 }
+                if let Some(out) = writer.as_mut() {
+                    tokio::io::AsyncWriteExt::write_all(*out, &data)
+                        .await
+                        .map_err(|e| io(&e))?;
+                }
                 sink(&data)?;
                 offset = offset.saturating_add(data.len() as u64);
             }
@@ -929,9 +1162,10 @@ mod transfer {
             &mut self,
             entry: &Entry,
             sink: impl FnMut(&[u8]) -> Result<()>,
+            writer: Option<&mut tokio::fs::File>,
         ) -> Result<()> {
             let fd = self.open(&entry.path, false).await?;
-            let done = self.download(fd, entry.size, sink).await;
+            let done = self.download(fd, entry.size, sink, writer).await;
             let close = self.close(fd).await;
             done.and(close)
         }
@@ -947,10 +1181,14 @@ mod transfer {
                 return Err(limit());
             }
             let mut data = Vec::new();
-            self.copy(&entry, |bytes| {
-                data.extend_from_slice(bytes);
-                Ok(())
-            })
+            self.copy(
+                &entry,
+                |bytes| {
+                    data.extend_from_slice(bytes);
+                    Ok(())
+                },
+                None,
+            )
             .await?;
             Ok(data)
         }
@@ -963,6 +1201,30 @@ mod transfer {
             target: &Path,
             max: u64,
             mut progress: impl FnMut(u64) -> Result<()>,
+        ) -> Result<u64> {
+            self.pull_inner(path, target, max, false, &mut progress)
+                .await
+        }
+        /// Compare two independent reads with SHA-256 before publishing each file.
+        /// # Errors
+        /// Rejects a changed file, metadata mismatch, or transfer failure.
+        pub async fn pull_verified(
+            &mut self,
+            path: &str,
+            target: &Path,
+            max: u64,
+            mut progress: impl FnMut(u64) -> Result<()>,
+        ) -> Result<u64> {
+            self.pull_inner(path, target, max, true, &mut progress)
+                .await
+        }
+        async fn pull_inner(
+            &mut self,
+            path: &str,
+            target: &Path,
+            max: u64,
+            verify: bool,
+            progress: &mut impl FnMut(u64) -> Result<()>,
         ) -> Result<u64> {
             let root = self.stat(path).await?;
             let entries = if root.kind == Kind::Directory {
@@ -996,21 +1258,58 @@ mod transfer {
                 if total.saturating_add(entry.size) > max.min(TRANSFER_MAX) {
                     return Err(limit());
                 }
-                let mut pending = Pending::new(&local)?;
-                self.copy(&entry, |data| {
-                    pending.file.write_all(data).map_err(|e| io(&e))?;
-                    total = total.saturating_add(data.len() as u64);
-                    progress(total)
-                })
-                .await?;
-                pending.publish(&local)?;
+                self.pull_file(&entry, &local, verify, &mut total, progress)
+                    .await?;
             }
             Ok(total)
+        }
+        async fn pull_file(
+            &mut self,
+            entry: &Entry,
+            local: &Path,
+            verify: bool,
+            total: &mut u64,
+            progress: &mut impl FnMut(u64) -> Result<()>,
+        ) -> Result<()> {
+            let pending = Pending::new(local)?;
+            let mut writer = pending.writer()?;
+            let mut hash = Sha256::new();
+            self.copy(
+                entry,
+                |data| {
+                    if verify {
+                        hash.update(data);
+                    }
+                    *total = total.saturating_add(data.len() as u64);
+                    progress(*total)
+                },
+                Some(&mut writer),
+            )
+            .await?;
+            if verify {
+                let mut check = Sha256::new();
+                self.copy(
+                    entry,
+                    |data| {
+                        check.update(data);
+                        Ok(())
+                    },
+                    None,
+                )
+                .await?;
+                if hash.finalize() != check.finalize() || self.stat(&entry.path).await? != *entry {
+                    return Err(DeviceError::protocol(
+                        "The file changed or failed SHA-256 verification",
+                    ));
+                }
+            }
+
+            pending.finish(writer).await
         }
         async fn upload(
             &mut self,
             fd: u64,
-            file: &mut impl Read,
+            mut file: impl Read + Send + 'static,
             size: u64,
             mut progress: impl FnMut(u64) -> Result<()>,
         ) -> Result<()> {
@@ -1022,8 +1321,14 @@ mod transfer {
                 }
                 let len = usize::try_from(size.saturating_sub(offset).min(CHUNK as u64))
                     .map_err(|_| limit())?;
-                let bytes = buf.get_mut(..len).ok_or_else(limit)?;
-                file.read_exact(bytes).map_err(|e| io(&e))?;
+                (file, buf) = tokio::task::spawn_blocking(move || {
+                    file.read_exact(buf.get_mut(..len).ok_or_else(limit)?)
+                        .map_err(|e| io(&e))?;
+                    Ok::<_, DeviceError>((file, buf))
+                })
+                .await
+                .map_err(|_| regular())??;
+                let bytes = buf.get(..len).ok_or_else(limit)?;
                 match &mut self.backend {
                     Backend::Afc(a) => within(self.timeout, a.write(fd, bytes)).await?,
                     Backend::Core(c) => within(self.timeout, c.write(fd, offset, bytes)).await?,
@@ -1036,7 +1341,7 @@ mod transfer {
         pub(crate) async fn stage(
             &mut self,
             path: &str,
-            reader: &mut impl Read,
+            reader: impl Read + Send + 'static,
             len: u64,
             progress: impl FnMut(u64) -> Result<()>,
         ) -> Result<()> {
@@ -1049,7 +1354,13 @@ mod transfer {
             validate_path(path)?;
             let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
             let parent = if parent.is_empty() { "/" } else { parent };
-            if name.is_empty() || self.names(parent).await?.iter().any(|n| n == name) {
+            if name.is_empty()
+                || self
+                    .names(parent)
+                    .await?
+                    .iter()
+                    .any(|n| n.to_lowercase() == name.to_lowercase())
+            {
                 return Err(DeviceError::invalid("Choose a new destination name"));
             }
             Ok(())
@@ -1059,6 +1370,9 @@ mod transfer {
         /// Rejects existing destinations and file service refusals.
         pub async fn create_empty(&mut self, path: &str) -> Result<()> {
             self.require_new(path).await?;
+            if let Backend::Core(c) = &mut self.backend {
+                return within(self.timeout, c.propose(path)).await;
+            }
             let fd = self.open(path, true).await?;
             self.close(fd).await
         }
@@ -1072,7 +1386,6 @@ mod transfer {
             max: u64,
             mut progress: impl FnMut(u64) -> Result<()>,
         ) -> Result<u64> {
-            self.require_new(path).await?;
             let mut todo = vec![(source.to_owned(), path.to_owned())];
             let mut total = 0_u64;
             for count in 1..=ENTRIES_MAX {
@@ -1080,6 +1393,7 @@ mod transfer {
                     return Ok(total);
                 };
                 let meta = fs::symlink_metadata(&local).map_err(|e| io(&e))?;
+                self.require_new(&remote).await?;
                 if meta.is_dir() {
                     self.mkdir(&remote).await?;
                     enqueue(&mut todo, count, &local, &remote)?;
@@ -1092,10 +1406,11 @@ mod transfer {
                 if total.saturating_add(size) > max.min(TRANSFER_MAX) {
                     return Err(limit());
                 }
-                let mut file = File::open(local).map_err(|e| io(&e))?;
+
+                let file = open_regular(&local)?;
                 let fd = self.open(&remote, true).await?;
                 let done = self
-                    .upload(fd, &mut file, size, |bytes| {
+                    .upload(fd, file, size, |bytes| {
                         progress(total.saturating_add(bytes))
                     })
                     .await;
@@ -1108,6 +1423,38 @@ mod transfer {
             } else {
                 Err(limit())
             }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn swapped_temp_is_neither_published_nor_removed() {
+            let t = tempfile::tempdir().unwrap();
+            let target = t.path().join("file");
+            let pending = Pending::new(&target).unwrap();
+            let temp = t.path().join(&pending.temp);
+            fs::remove_file(&temp).unwrap();
+            std::os::unix::fs::symlink("other", &temp).unwrap();
+            assert!(pending.publish().is_err());
+            assert!(temp.is_symlink());
+            assert!(!target.is_symlink());
+        }
+        #[test]
+        fn changing_parent_does_not_redirect_publish_or_cleanup() {
+            let t = tempfile::tempdir().unwrap();
+            let old = t.path().join("old");
+            let dir = t.path().join("out");
+            let mut p = Pending::new(&dir.join("a")).unwrap();
+            p.file.write_all(b"data").unwrap();
+            fs::rename(&dir, &old).unwrap();
+            std::os::unix::fs::symlink(t.path(), &dir).unwrap();
+            fs::write(t.path().join(&p.temp), b"other").unwrap();
+            let temp = p.temp.clone();
+            p.publish().unwrap();
+            assert_eq!(fs::read(old.join("a")).unwrap(), b"data");
+            assert!(!t.path().join("a").exists());
+            assert_eq!(fs::read(t.path().join(temp)).unwrap(), b"other");
         }
     }
 }
@@ -1123,6 +1470,43 @@ mod tests {
         net::UnixStream,
     };
 
+    async fn listing_peer(mut peer: UnixStream, name: &str) {
+        use idevice::dvt::message::{AuxValue, Message};
+        for id in [1_u32, 2] {
+            let req = Message::from_reader(&mut peer).await.unwrap();
+            let data = if id == 1 {
+                Vec::new()
+            } else {
+                assert_eq!(
+                    req.data.unwrap().as_string(),
+                    Some("directoryListingForPath:")
+                );
+                let AuxValue::Array(bytes) =
+                    AuxValue::archived_value(Value::Array(vec![name.into()]))
+                else {
+                    panic!()
+                };
+                bytes
+            };
+            let n = u32::try_from(data.len()).unwrap();
+            for v in [0x1f3d_5b79, 32, 65536, n + 16, id, 1, id - 1, 0, 3, 0, n, 0] {
+                peer.write_u32_le(v).await.unwrap();
+            }
+            peer.write_all(&data).await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn instruments_lists_absolute_directories_and_rejects_unsafe_names() {
+        for name in ["Demo.app", "../outside", "bad\nname"] {
+            let (host, peer) = UnixStream::pair().unwrap();
+            let mut client = crate::network::Server::new(host);
+            let ((), names) = tokio::join!(
+                listing_peer(peer, name),
+                instrument_names(&mut client, "/Applications")
+            );
+            assert_eq!(names.is_ok(), name == "Demo.app");
+        }
+    }
     fn pair() -> (Files, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();
         (
@@ -1135,9 +1519,12 @@ mod tests {
         )
     }
     async fn request(peer: &mut UnixStream, seq: u64, op: Op) -> Vec<u8> {
-        assert_eq!(peer.read_u64_le().await.unwrap(), MAGIC);
+        assert_eq!(peer.read_u64_le().await.unwrap(), 0x4141_504c_3641_4643);
         let n = peer.read_u64_le().await.unwrap();
-        assert!(peer.read_u64_le().await.unwrap() <= n);
+        assert_eq!(
+            peer.read_u64_le().await.unwrap(),
+            if op as u64 == 0x10 { 48 } else { n }
+        );
         assert_eq!(peer.read_u64_le().await.unwrap(), seq);
         assert_eq!(peer.read_u64_le().await.unwrap(), op as u64);
         let mut data = vec![0; usize::try_from(n - 40).unwrap()];
@@ -1168,6 +1555,7 @@ mod tests {
             assert_eq!(request(&mut peer, 0, Op::ReadDir).await, b"/Documents\0");
             reply(&mut peer, 0, Op::Data, b".\0..\0").await;
             let open = request(&mut peer, 1, Op::FileOpen).await;
+            assert_eq!(&open[..8], &3_u64.to_le_bytes());
             assert_eq!(&open[8..], b"/Documents/demo\0");
             reply(&mut peer, 1, Op::FileOpenRes, &5_u64.to_le_bytes()).await;
             for (seq, n) in [(2, 65_536), (3, 3)] {
@@ -1241,6 +1629,114 @@ mod tests {
         assert_eq!(tree[1].link_target.as_deref(), Some("../../outside"));
         assert_eq!(tree[2].path, "/dir/file");
     }
+    async fn verified_peer(mut peer: UnixStream, changed: bool) {
+        let meta = b"st_ifmt\0S_IFREG\0st_size\0\x33\0";
+        request(&mut peer, 0, Op::GetFileInfo).await;
+        reply(&mut peer, 0, Op::Data, meta).await;
+        for seq in [1, 4] {
+            let open = request(&mut peer, seq, Op::FileOpen).await;
+            assert_eq!(&open[..8], &1_u64.to_le_bytes());
+            reply(&mut peer, seq, Op::FileOpenRes, &1_u64.to_le_bytes()).await;
+            request(&mut peer, seq + 1, Op::Read).await;
+            reply(
+                &mut peer,
+                seq + 1,
+                Op::Data,
+                if changed && seq == 4 { b"bad" } else { b"ips" },
+            )
+            .await;
+            request(&mut peer, seq + 2, Op::FileClose).await;
+            reply(&mut peer, seq + 2, Op::Status, &0_u64.to_le_bytes()).await;
+        }
+        if !changed {
+            request(&mut peer, 7, Op::GetFileInfo).await;
+            reply(&mut peer, 7, Op::Data, meta).await;
+        }
+    }
+    #[tokio::test]
+    async fn verified_pull_rejects_changed_bytes_before_publication() {
+        for changed in [true, false] {
+            let (mut files, peer) = pair();
+            let t = tempfile::tempdir().unwrap();
+            let dest = t.path().join("report");
+            let server = verified_peer(peer, changed);
+            let ((), result) =
+                tokio::join!(server, files.pull_verified("/a", &dest, 3, |_| Ok(())));
+            assert_eq!(result.is_err(), changed);
+            assert_eq!(dest.exists(), !changed);
+            if !changed {
+                assert_eq!(fs::read(dest).unwrap(), b"ips");
+            }
+        }
+    }
+    async fn report_peer(
+        peer: &mut UnixStream,
+        changed: bool,
+        original: &[u8],
+        dest: &std::path::Path,
+    ) {
+        for seq in 0..=9 {
+            match seq {
+                2 | 5 => {
+                    request(peer, seq, Op::FileOpen).await;
+                    reply(peer, seq, Op::FileOpenRes, &1_u64.to_le_bytes()).await;
+                }
+                3 | 6 => {
+                    request(peer, seq, Op::Read).await;
+                    reply(peer, seq, Op::Data, original).await;
+                }
+                4 | 7 => {
+                    request(peer, seq, Op::FileClose).await;
+                    reply(peer, seq, Op::Status, &0_u64.to_le_bytes()).await;
+                }
+                _ => {
+                    request(peer, seq, Op::GetFileInfo).await;
+                    let stamp = if changed && seq == 9 { 124 } else { 123 };
+                    let meta = format!(
+                        "st_ifmt\0S_IFREG\0st_size\0{}\0st_mtime\0{stamp}\0",
+                        original.len()
+                    );
+                    reply(peer, seq, Op::Data, meta.as_bytes()).await;
+                }
+            }
+        }
+        if !changed {
+            let path = request(peer, 10, Op::RemovePath).await;
+            assert_eq!(path, b"/nested/demo.ips\0");
+            assert_eq!(fs::read(dest).unwrap(), original);
+            reply(peer, 10, Op::Status, &0_u64.to_le_bytes()).await;
+        }
+    }
+    #[tokio::test]
+    async fn report_is_preserved_byte_for_byte_before_unlink() {
+        let original=b"{\"app_name\":\"Demo\"}\n{\"procName\":\"Demo\",\"usedImages\":[{\"uuid\":\"a-b-c\",\"base\":123}],\"private\":true}\n";
+        for changed in [false, true] {
+            let (mut files, mut peer) = pair();
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("nested/demo.ips");
+            let entry = Entry {
+                path: "/nested/demo.ips".into(),
+                kind: Kind::File,
+                size: original.len() as u64,
+                modified_ns: Some(123),
+                link_target: None,
+            };
+            let server = report_peer(&mut peer, changed, original, &dest);
+            let reports = [entry];
+            let ((), result) = tokio::join!(
+                server,
+                crate::crash::pull(&mut files, &reports, dir.path(), true, |_| Ok(()))
+            );
+            assert_eq!(result.is_err(), changed);
+            assert_eq!(fs::read(dest).unwrap(), original);
+            if changed {
+                assert_eq!(
+                    peer.try_read(&mut [0]).unwrap_err().kind(),
+                    std::io::ErrorKind::WouldBlock
+                );
+            }
+        }
+    }
     async fn chunks(mut peer: UnixStream, interrupt: bool) {
         request(&mut peer, 0, Op::GetFileInfo).await;
         reply(
@@ -1286,7 +1782,15 @@ mod tests {
     }
     #[tokio::test]
     async fn rejects_unsafe_names_bad_lengths_and_refusals() {
-        for name in ["../x", "/abs", "foo/bar", "a\r", "a\u{1b}", "a\\b"] {
+        for name in [
+            "File\0file\0",
+            "../x",
+            "/abs",
+            "foo/bar",
+            "a\r",
+            "a\u{1b}",
+            "a\\b",
+        ] {
             let (mut files, mut peer) = pair();
             let server = async {
                 request(&mut peer, 0, Op::ReadDir).await;
