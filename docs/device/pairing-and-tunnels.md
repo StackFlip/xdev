@@ -79,7 +79,8 @@ xdev-device --udid UDID --pairing-dir ~/.xdev-pairing pair verify-remote '[fe80:
 
 The first command needs the trusted USB remote pairing service. The second
 uses the manual pairing endpoint. Read the six digits on the device and type
-them in the terminal. The last command checks an existing record against the
+them in the terminal. Over a cable a tap on the device can replace the code. Over the network the
+code is required, because without it another machine could pose as your device. The last command checks an existing record against the
 regular remote pairing endpoint. It reports the domain count and Web Inspector
 setting when available. Other preference values stay private. Substitute the
 actual advertised ports.
