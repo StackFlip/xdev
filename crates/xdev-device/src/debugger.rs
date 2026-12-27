@@ -569,6 +569,7 @@ impl App {
 fn safe(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 4096
+        && !s.contains("://")
         && !s.contains(['`', '"', '\\'])
         && !s.chars().any(char::is_control)
         && !s.split('/').any(|p| p == "..")
@@ -664,9 +665,18 @@ pub fn commands(app: &App, local: &str, port: u16, pid: Option<u32>) -> Result<V
     if !safe(local) || !safe(&remote) || local.starts_with('-') || port == 0 {
         return Err(DeviceError::invalid("invalid LLDB target or port"));
     }
+    // LLVM CommandObjectTarget::DoExecute can transfer a file when both
+    // positional and --remote-file arguments are present. Map images locally.
+    let create = if pid.is_some() {
+        format!("target create \"{local}\"")
+    } else {
+        format!("target create --remote-file \"{remote}\"")
+    };
     Ok(vec![
         "platform select remote-ios".into(),
-        format!("target create --remote-file \"{remote}\" \"{local}\""),
+        create,
+        format!("target modules search-paths add \"{remote}\" \"{local}\""),
+        "settings set target.inherit-env false".into(),
         format!("process connect connect://127.0.0.1:{port}"),
         pid.map_or_else(
             || "process launch".into(),
@@ -758,8 +768,18 @@ mod tests {
             assert!(commands(&app, local, 42, None).is_err());
         }
         let lines = commands(&app, "/tmp/local executable", 42, Some(123)).unwrap();
-        assert_eq!(lines[3], "process attach --pid 123");
-        assert!(lines[1].contains("/Test.app/Test"));
+        assert_eq!(lines[5], "process attach --pid 123");
+        assert_eq!(lines[1], r#"target create "/tmp/local executable""#);
+        assert_eq!(
+            lines[2],
+            r#"target modules search-paths add "/Test.app/Test" "/tmp/local executable""#
+        );
+        let launch = commands(&app, "/tmp/Test", 42, None).unwrap();
+        assert_eq!(launch[1], r#"target create --remote-file "/Test.app/Test""#);
+        assert_eq!(launch[3], "settings set target.inherit-env false");
+        assert_eq!(launch[4], "process connect connect://127.0.0.1:42");
+        assert_eq!(launch[5], "process launch");
+
         assert_eq!(diagnostic("token hidden"), "[redacted]");
     }
 }
@@ -933,7 +953,9 @@ pub mod legacy {
             assert_eq!(applist(&mut client).await.unwrap(), ["org.example"]);
             let bytes=br#"<plist version="1.0"><dict><key>files</key><array><string>/cache</string></array></dict></plist>"#;
             peer.write_all(b"0000").await.unwrap();
-            peer.write_u32(bytes.len() as u32).await.unwrap();
+            peer.write_u32(u32::try_from(bytes.len()).unwrap())
+                .await
+                .unwrap();
             peer.write_all(bytes).await.unwrap();
             assert_eq!(list(&mut client).await.unwrap(), ["/cache"]);
             assert_eq!(peer.read_u32().await.unwrap(), 0x3030_3030);
