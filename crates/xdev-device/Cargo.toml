@@ -10,7 +10,11 @@ description = "Native Rust access to the developer services of iPhones and iPads
 # This crate must not depend on `xdev-core` or `xdev-runtime` (ADR-0005).
 [dependencies]
 idevice = { workspace = true }
-plist = { workspace = true }
+flate2 = { workspace = true }
+sha2 = { workspace = true }
+plist = { workspace = true, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
+rustix = { workspace = true }
+ureq = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
