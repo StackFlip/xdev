@@ -35,12 +35,15 @@ xdev-device --udid UDID --timeout 90 pair usb
 xdev-device --udid UDID pair validate
 ```
 
-USB pairing uses OpenSSL 3 for certificate generation and usbmuxd for storage.
+USB pairing generates certificates in Rust and stores them with usbmuxd.
+The supported device key is a PKCS#1 RSA-2048 public key with exponent 65537.
 A supervised device can authorize the organization through its own supervision
 certificate and matching unencrypted PEM key. Run
 `xdev-device --udid UDID pair usb --certificate org.pem --key org.key --yes`
-only with the organization's permission. That authorization can replace the
-Trust prompt. The key stays local. Protect it with file permissions.
+only with the organization’s permission. Supervised CMS signing uses
+`/usr/bin/openssl` by default. Pass `--openssl /absolute/path/to/openssl` to
+choose another OpenSSL 3 installation. That authorization can replace the
+Trust prompt. The key stays local. Use mode 0600 for the key.
 
 To enable Wi-Fi sync, run `xdev-device --udid UDID pair wifi on` while
 connected. Unplug the cable and repeat validation with the advertised address.
@@ -53,6 +56,11 @@ xdev-device --udid UDID --address '[fe80::1%3]:62078' pair validate
 This route uses the computer's usbmuxd pairing record. Reconnect the cable
 before running `pair wifi off`. To end USB trust and delete the local record,
 use `xdev-device --udid UDID pair remove --yes`.
+
+For products that offer a lockdown PIN, such as Apple TV, run
+`xdev-device --timeout 90 pair wireless 192.0.2.10:62078`. Enter the four or
+six digits at the terminal. The device must offer CUPairingCreate. This creates
+a lockdown record, separate from a developer tunnel pairing.
 
 ## Remote pairing
 
@@ -73,8 +81,28 @@ them in the terminal. The last command checks an existing record against the
 regular remote pairing endpoint. It reports the domain count and Web Inspector
 setting when available. Other preference values stay private. Substitute the
 actual advertised ports.
-Use only known endpoints. The pinned client cannot safely handle every malformed
-encrypted response. A bad identity message can terminate the process.
+Omit the endpoint from `pair verify-remote` to use the trusted USB remote
+pairing service instead.
+
+The record now includes the other device’s signing key. Pair again to replace
+old records that lack this key. A failed verification never initiates pairing.
+A failed setup leaves the previous file in place.
+
+After pairing, open a fresh developer tunnel for a command with `--wireless`.
+Use the regular remote pairing endpoint, separate from the manual PIN endpoint.
+
+```sh
+xdev-device --udid UDID --pairing-dir ~/.xdev-pairing --wireless tunnel services
+xdev-device --udid UDID --pairing-dir ~/.xdev-pairing --wireless=192.0.2.10:49152 tunnel info
+```
+
+The first form searches IPv4 Bonjour. The second also accepts scoped IPv6.
+Opening makes at most three rounds of attempts, with 200 and 500 ms between rounds,
+inside the command timeout. Each round tries up to 16 addresses.
+A dropped service call is never replayed.
+The same selection applies to session commands. Commands that specifically
+need usbmuxd or hardware still require their original connection. Choose only
+one of `--wireless`, `--address`, `--rsd` and `--usb-network`.
 
 For iOS 27's device-initiated flow, install `avahi-publish-service` and run
 `xdev-device --timeout 90 --pairing-dir ~/.xdev-pairing pair host --bind 192.0.2.5:0`.
@@ -85,6 +113,9 @@ The listener accepts one connection. To forget a local record, run
 This does not revoke trust on the device.
 
 ## Developer services and forwarding
+
+Run `xdev-device --timeout 4 tunnel browse` to list the regular remote pairing
+and remoted endpoints. Add `--interface 3` to search IPv6 on interface 3.
 
 For iOS 17.4 and later, the default developer tunnel uses CoreDeviceProxy
 through usbmuxd and an in-process TCP stack. No root or TUN device is needed.
@@ -104,7 +135,9 @@ port. In another terminal run `curl http://127.0.0.1:8080/` to check the
 service directory captured at startup. Forwarding carries raw TCP. The other
 program must speak the service protocol, including any check-in. Any local
 process can use the listeners. Stop with Ctrl-C. Restart after loss of the
-connection or the heartbeat.
+connection or the heartbeat. Only GET / with a loopback Host and the bound
+port is accepted. Browser requests must use the same origin. USB forwards
+stop when the selected device disappears, even while idle.
 
 For an already routed, trusted wireless or USB network tunnel, pass its RSD
 address to any session command. For example, run
@@ -112,17 +145,72 @@ address to any session command. For example, run
 The route must reach the advertised service ports too. RSD does not authenticate
 the endpoint by itself. Only use a tunnel whose peer you have verified.
 
-On iOS 17.0 through 17.3, the USB network interface must already be configured.
-The initial remoted directory can expose only the pairing service. An authenticated
-tunnel still needs a RemoteXPC pairing exchange and a tunnel transport. This CLI
-cannot create that route or start a fresh wireless tunnel from a record.
-The pinned native TLS-PSK client continues after failed server verification.
-A verified TLS-PSK implementation is needed before using that path. Older
-devices offering only QUIC need a QUIC datagram implementation, absent from
-the dependency set. The protocol reference reports QUIC removed in iOS 18.2.
-The exact earlier TCP cutoff has not been verified. A system TUN interface
-would also need network administration privileges or prior configuration.
+## USB network and version limits
 
-These steps are a manual test plan. Automated checks use simulated peers and
-loopback only. Protocol references include the MIT idevice 0.1.69 clients and
-the pymobiledevice3 11.84.0 command and wire-format inventory.
+On Linux, an already configured USB network interface can reach the initial
+link-local directory without administrator privileges. Use the numeric scope
+of the USB interface and the address and port from the remoted advertisement.
+
+```sh
+xdev-device --timeout 4 pair browse --interface 3
+xdev-device --timeout 90 --udid UDID --pairing-dir ~/.xdev-pairing --usb-network '[fe80::1%3]:58783' pair remote
+xdev-device --udid UDID --pairing-dir ~/.xdev-pairing --usb-network '[fe80::1%3]:58783' tunnel services
+```
+
+The first directory is untrusted. The client checks the UDID, opens
+`com.apple.internal.dt.coredevice.untrusted.tunnelservice` over RemoteXPC,
+and verifies the stored device key before requesting a TCP listener. Pairing
+requires explicit consent. The TCP stack operates in the process. Bringing
+up the USB interface or configuring host routes can still require an
+administrator. This path needs testing on hardware.
+
+| Version | Transport evidence |
+|---|---|
+| Before 17 | Use lockdown. Developer tunnels require iOS 17 or later. |
+| 17.0–17.3 | No CoreDeviceProxy. Try remote pairing over Bonjour or the configured USB interface. An authenticated TCP listener must be available. |
+| 17.4–18.1 | CoreDeviceProxy is the default over USB. Remote pairing can request TCP. QUIC is an alternative on some releases. |
+| 18.2 and later | CoreDeviceProxy over USB or remote TCP. The protocol reference reports that Apple removed QUIC. |
+
+The [11.84.0 userspace transport selection](https://github.com/doronz88/pymobiledevice3/blob/v11.84.0/pymobiledevice3/remote/userspace_tunnel.py)
+tries remote pairing before 17.4. Its [tunnel protocol](https://github.com/doronz88/pymobiledevice3/blob/v11.84.0/pymobiledevice3/remote/tunnel_service.py)
+describes both transports. [go-ios](https://github.com/danielpaulus/go-ios/blob/main/ios/tunnel/tunnel.go)
+uses QUIC for the older USB network route. These sources do not establish
+a release-by-release TCP listener cutoff. The CLI requires iOS 17 or later
+and a valid TCP listener response. No fallback to a weaker cipher or QUIC
+is attempted.
+
+QUIC would help users on 17.0–17.3 with only a QUIC listener, and users
+on 17.4–18.1 who need wireless access and lack a TCP listener. It would
+require a new dependency such as `quinn`, authenticated certificate setup,
+listener negotiation, a control stream, an IPv6 datagram adapter with MTU
+handling, cancellation and interop tests. Estimate one to two engineer-weeks
+plus device qualification. It would not help on 18.2 or newer.
+
+## Verification
+
+Offline tests exercise PIN setup, signed peer verification, an encrypted
+listener request, TLS, CDTunnel, IPv6/TCP, a RemoteXPC directory and one
+echo service. Separate tests cover refusal, malformed input, private files,
+loopback forwarding, half-close and rejection of cross-origin HTTP requests.
+OpenSSL 3.0.13 (30 Jan 2024) passed the ignored TLS 1.2 loopback test with
+`PSK-AES256-CBC-SHA384`, including the application data round trip.
+
+```sh
+cargo test --offline -p xdev-device --lib tunnels::tls::tests::openssl -- --ignored
+```
+
+The TLS client follows [RFC 5246](https://www.rfc-editor.org/rfc/rfc5246),
+[RFC 4279](https://www.rfc-editor.org/rfc/rfc4279) and
+[RFC 5487](https://www.rfc-editor.org/rfc/rfc5487). Discovery uses
+[RFC 6762](https://www.rfc-editor.org/rfc/rfc6762) and
+[RFC 6763](https://www.rfc-editor.org/rfc/rfc6763).
+The USB exchange uses idevice 0.1.69 for certificate generation. It keeps
+private fields out of the device request as in
+[libimobiledevice](https://github.com/libimobiledevice/libimobiledevice/blob/master/src/lockdown.c).
+After successful unpairing it requests
+[usbmuxd record deletion](https://github.com/libimobiledevice/usbmuxd/blob/master/src/client.c).
+
+No physical device was used. Actual OS compatibility, USB network setup,
+supervision, PIN prompts, discovery and service availability need hardware
+qualification. The local client accepts flat OPACK identity dictionaries
+and the standard signed pair-verify exchange. It rejects unsupported formats.
