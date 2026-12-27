@@ -7,10 +7,12 @@ use std::path::Path;
 
 use crate::error::{DeviceError, ErrorCode, Result};
 use crate::session::Session;
+mod identity;
 pub use activation::{Activation, activation};
+pub use identity::create_identity;
 use plist::{Dictionary, Value};
 pub(crate) use profiles::uuid;
-pub use profiles::{Profile, profile, supervise};
+pub use profiles::{Profile, profile, profile_local, supervise};
 use serde_json::{Value as Json, json};
 use wire::{Wire, dict, invalid, parse};
 

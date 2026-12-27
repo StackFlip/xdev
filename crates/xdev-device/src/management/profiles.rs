@@ -54,7 +54,11 @@ fn read_certificate(path: &Path) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-async fn authenticate(w: &mut Wire, cert: Vec<u8>, signer: &mut Wire) -> Result<()> {
+enum Signer<'a> {
+    Socket(&'a mut Wire),
+    Local(&'a super::identity::Identity),
+}
+async fn authenticate(w: &mut Wire, cert: Vec<u8>, signer: Signer<'_>) -> Result<()> {
     let reply = mc(
         w,
         "Escalate",
@@ -68,8 +72,15 @@ async fn authenticate(w: &mut Wire, cert: Vec<u8>, signer: &mut Wire) -> Result<
                 .is_some_and(|b| !b.is_empty() && b.len() <= 65536)
         })
         .ok_or_else(invalid)?;
-    signer.send(challenge).await?;
-    let signature = signer.read().await?;
+    let signature = match signer {
+        Signer::Socket(wire) => {
+            wire.send(challenge).await?;
+            wire.read().await?
+        }
+        Signer::Local(identity) => {
+            Value::Data(identity.sign(challenge.as_data().ok_or_else(invalid)?)?)
+        }
+    };
     if !signature
         .as_data()
         .is_some_and(|b| !b.is_empty() && b.len() <= 65536)
@@ -101,9 +112,23 @@ pub async fn profile(
             device: Idevice::new(Box::new(stream), "signer"),
             timeout: w.timeout,
         };
-        authenticate(&mut w, read_certificate(cert)?, &mut signer).await?;
+        authenticate(&mut w, read_certificate(cert)?, Signer::Socket(&mut signer)).await?;
     }
     apply(&mut w, action, identity.is_some()).await
+}
+/// Authenticate with a local supervision directory and apply a profile request.
+///
+/// # Errors
+/// Returns errors for mismatched keys, device refusals or invalid input.
+pub async fn profile_local(
+    session: &mut Session,
+    action: Profile<'_>,
+    folder: &Path,
+) -> Result<Json> {
+    let id = super::identity::Identity::load(folder)?;
+    let mut wire = open(session).await?;
+    authenticate(&mut wire, id.certificate()?, Signer::Local(&id)).await?;
+    apply(&mut wire, action, true).await
 }
 async fn apply(w: &mut Wire, action: Profile<'_>, silent: bool) -> Result<Json> {
     let empty = Dictionary::new();
@@ -386,7 +411,7 @@ mod tests {
         };
         let (result, (), ()) = tokio::join!(
             async {
-                authenticate(&mut w, vec![8], &mut signer).await?;
+                authenticate(&mut w, vec![8], Signer::Socket(&mut signer)).await?;
                 apply(&mut w, Profile::Security, true).await
             },
             async {
