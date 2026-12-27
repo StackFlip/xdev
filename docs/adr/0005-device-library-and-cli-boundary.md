@@ -1,6 +1,6 @@
 # ADR-0005: Device features live in a separate library and command line
 
-- **Status:** Accepted in part. The owner chose to ship the device commands inside `xdev` (2026-12-27). Crate names and a separate repository remain open.
+- **Status:** Accepted in part. The owner chose to ship the device commands inside `xdev` (2026-12-27). The crate names stay. A separate repository remains open.
 - **Date:** 2026-12-27
 
 ## Context
@@ -35,14 +35,14 @@ Option 3:
   selects the same WebKit group. Both run locally on Linux and macOS without project
   detection or upstream passthrough. The host resolves the socket and renders errors.
   Device commands keep the library's device-specific error codes.
-- These names and packaging are provisional. To split distribution again, remove the
+- The packaging is provisional. To split distribution again, remove the
   dispatch in the binary, its path dependency and the help entries, then point the pairing
   hints back to the standalone program. The standalone parser and handlers remain usable.
 - WebKit inspection stays apart from the Hermes and Metro debugger in `xdev debug`. They speak
   different protocols to different programs.
 - `xsim` keeps its own web inspector. The two share no code, only the names of similar commands.
 
-The crate and binary names are placeholders. `publish = false` stays set.
+The owner kept the crate names (2026-12-27). `publish = false` stays set.
 
 ## Consequences
 
