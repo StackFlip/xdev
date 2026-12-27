@@ -127,3 +127,14 @@ impl<R: RpPairingSocketProvider> Wire<R> {
         Ok(peer)
     }
 }
+
+#[test]
+fn setup_encryption_key_matches_openssl() {
+    // OpenSSL 3 HKDF, SHA-512, 32 bytes of 0x42 and the Pair-Setup-Encrypt labels.
+    let result = key(&[0x42; 32]).unwrap();
+    assert_eq!(
+        &*result,
+        b"\x48\xec\xfd\xfd\x57\x60\x4b\x29\x3c\xe3\x40\x06\x52\xb8\x9a\x63\
+            \x5b\xca\x5f\x38\x19\xf8\xad\x11\xad\xe7\xbf\x9a\x03\x1c\xac\x2b"
+    );
+}

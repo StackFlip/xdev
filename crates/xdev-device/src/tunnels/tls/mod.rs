@@ -1,12 +1,13 @@
 //! TLS 1.2 with PSK-AES256-CBC-SHA384 only (RFCs 4279, 5246 and 5487).
 //! One full handshake. No resumption, compression or renegotiation.
 mod record;
+mod stream;
 use hmac::{Hmac, Mac as _};
 use record::Direction;
 use sha2::{Digest as _, Sha384};
 use std::io::{Error, ErrorKind, Result};
 use subtle::ConstantTimeEq as _;
-use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use zeroize::Zeroizing;
 
 fn invalid() -> Error {
@@ -211,29 +212,55 @@ async fn read_data(
 pub(crate) async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     psk: &[u8; 32],
-) -> Result<DuplexStream> {
+) -> Result<stream::Stream> {
     let (mut tx, rx) = handshake(&mut stream, psk).await?;
     let (client, local) = tokio::io::duplex(65536);
     let (input, mut output) = tokio::io::split(stream);
-    let (mut from_client, to_client) = tokio::io::split(local);
+    let (mut from_client, mut to_client) = tokio::io::split(local);
+    let status = stream::Status::default();
+    let terminal = std::sync::Arc::clone(&status);
     tokio::spawn(async move {
-        let reader = read_data(rx, input, to_client);
+        let reader = async move {
+            let result = read_data(rx, input, &mut to_client).await;
+            // Publish the result before dropping the write end of the pipe.
+            terminal
+                .set(result.as_ref().copied().map_err(Error::kind))
+                .map_err(|_| invalid())?;
+            result
+        };
         tokio::pin!(reader);
         let mut buf = vec![0; record::LIMIT];
         loop {
-            tokio::select! {
-                result=&mut reader=>{result?;break;}
-                n=from_client.read(&mut buf)=>{
-                    let n=n?;
-                    if n==0{break;}
-                    tx.send(&mut output,23,buf.get(..n).ok_or_else(invalid)?).await?;
+            let n = tokio::select! {
+                result = &mut reader => {
+                    result?;
+                    break;
                 }
+                n = from_client.read(&mut buf) => n?,
+            };
+            if n == 0 {
+                break;
+            }
+            let write = tx.send(&mut output, 23, buf.get(..n).ok_or_else(invalid)?);
+            tokio::pin!(write);
+            // Keep receiving while the socket is full. A close alert cannot
+            // interrupt a record already on the wire.
+            tokio::select! {
+                result = &mut reader => {
+                    result?;
+                    tokio::time::timeout(std::time::Duration::from_secs(2), write).await??;
+                    break;
+                }
+                result = &mut write => result?,
             }
         }
         tx.send(&mut output, 21, &[1, 0]).await?;
         output.shutdown().await
     });
-    Ok(client)
+    Ok(stream::Stream {
+        pipe: client,
+        status,
+    })
 }
 #[cfg(test)]
 pub(crate) mod tests;
