@@ -211,20 +211,48 @@ fn objects(v: &mut Value) -> Result<&mut Vec<Value>> {
         .and_then(Value::as_array_mut)
         .ok_or_else(invalid)
 }
+// Handshake arguments must contain only their own object graph. In particular
+// the daemon does not need the target environment when it receives the UUID.
+fn copy_refs(value: &mut Value, src: &[Value], dest: &mut Vec<Value>, depth: u8) -> Result<()> {
+    let next = depth.checked_sub(1).ok_or_else(invalid)?;
+    match value {
+        Value::Uid(uid) if uid.get() != 0 => {
+            let index = usize::try_from(uid.get()).map_err(|_| invalid())?;
+            let mut obj = src.get(index).ok_or_else(invalid)?.clone();
+            copy_refs(&mut obj, src, dest, next)?;
+            *value = push(dest, obj);
+        }
+        Value::Array(items) => {
+            for item in items {
+                copy_refs(item, src, dest, next)?;
+            }
+        }
+        Value::Dictionary(dict) => {
+            for item in dict.values_mut() {
+                copy_refs(item, src, dest, next)?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
 fn subarchive(v: &Value, key: &str) -> Result<Vec<u8>> {
     let obj = field(v, "$objects")
         .and_then(Value::as_array)
         .and_then(|a| a.get(root(v).ok()?))
         .ok_or_else(invalid)?;
-    let reference = field(obj, key).ok_or_else(invalid)?;
-    let mut copy = v.clone();
-    let top = copy
-        .as_dictionary_mut()
-        .and_then(|d| d.get_mut("$top"))
-        .and_then(Value::as_dictionary_mut)
+    let mut reference = field(obj, key).ok_or_else(invalid)?.clone();
+    let mut dest = vec!["$null".into()];
+    let src = field(v, "$objects")
+        .and_then(Value::as_array)
         .ok_or_else(invalid)?;
-    top.insert("root".into(), reference.clone());
-    binary(&copy)
+    copy_refs(&mut reference, src, &mut dest, 16)?;
+    binary(&crate::debugger::dict([
+        ("$version", 100000u32.into()),
+        ("$archiver", "NSKeyedArchiver".into()),
+        ("$objects", Value::Array(dest)),
+        ("$top", crate::debugger::dict([("root", reference)])),
+    ]))
 }
 
 // Use NSSet for filters, even on versions where the runner accepts NSArray.
@@ -279,6 +307,22 @@ fn session_id() -> Result<[u8; 16]> {
         (number & !(0xf000_u128 << 64) & !(3_u128 << 62)) | (4_u128 << 76) | (2_u128 << 62);
     Ok(masked.to_be_bytes())
 }
+fn settings(plan: &Plan, runner: &App, target: Option<&App>) -> TestConfig {
+    TestConfig {
+        runner_bundle_id: runner.bundle.clone(),
+        runner_app_path: runner.path.clone(),
+        runner_app_container: runner.container.clone(),
+        runner_bundle_executable: runner.executable.clone(),
+        target_bundle_id: plan.target.clone(),
+        target_app_path: target.map(|a| a.path.clone()),
+        target_app_env: Some(plan.target_env.clone()),
+        target_app_args: Some(plan.target_args.clone()),
+        tests_to_run: (!plan.only.is_empty()).then(|| plan.only.clone()),
+        tests_to_skip: (!plan.skip.is_empty()).then(|| plan.skip.clone()),
+        runner_env: None,
+        runner_args: None,
+    }
+}
 pub(super) fn build(plan: &Plan, apps: &[App], version: u32) -> Result<Config> {
     let find = |id: &str| {
         apps.iter()
@@ -308,20 +352,7 @@ pub(super) fn build(plan: &Plan, apps: &[App], version: u32) -> Result<Config> {
         return Err(DeviceError::protocol("the runner has no data container"));
     }
     let random = session_id()?;
-    let cfg = TestConfig {
-        runner_bundle_id: runner.bundle.clone(),
-        runner_app_path: runner.path.clone(),
-        runner_app_container: runner.container.clone(),
-        runner_bundle_executable: runner.executable.clone(),
-        target_bundle_id: plan.target.clone(),
-        target_app_path: target.map(|a| a.path.clone()),
-        target_app_env: Some(plan.target_env.clone()),
-        target_app_args: Some(plan.target_args.clone()),
-        tests_to_run: (!plan.only.is_empty()).then(|| plan.only.clone()),
-        tests_to_skip: (!plan.skip.is_empty()).then(|| plan.skip.clone()),
-        runner_env: None,
-        runner_args: None,
-    };
+    let cfg = settings(plan, runner, target);
     let mut xc = cfg.build_xctest_configuration(
         format!("{:032x}", u128::from_be_bytes(random))
             .parse()
@@ -358,8 +389,8 @@ pub(super) fn build(plan: &Plan, apps: &[App], version: u32) -> Result<Config> {
         path,
         bytes: binary(&archive)?,
         uuid: subarchive(&archive, "sessionIdentifier")?,
-        control: subarchive(&empty, "IDECapabilities")?,
         caps: subarchive(&archive, "IDECapabilities")?,
+        control: subarchive(&empty, "IDECapabilities")?,
         launch,
     })
 }
@@ -397,7 +428,9 @@ fn launch(plan: &Plan, app: &App, version: u32, id: &str, path: &str, plugin: &s
     }
     let mut libraries = "/Developer/usr/lib/libMainThreadChecker.dylib".to_owned();
     if plan.kind == Kind::Hosted {
-        libraries.push_str(&format!(":{prefix}/usr/lib/libXCTestBundleInject.dylib"));
+        libraries.push(':');
+        libraries.push_str(prefix);
+        libraries.push_str("/usr/lib/libXCTestBundleInject.dylib");
         env.insert("XCInjectBundleInto".into(), app.binary().into());
     }
     env.insert("DYLD_INSERT_LIBRARIES".into(), libraries.into());

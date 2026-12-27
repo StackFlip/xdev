@@ -199,6 +199,9 @@ async fn handshake(
     if outcome == Outcome::Refuse {
         return;
     }
+    reverse_channel(main, version).await;
+}
+async fn reverse_channel(main: &mut Peer, version: u32) {
     main.send(
         0,
         CHANNEL,
@@ -543,4 +546,12 @@ fn missing_callbacks_cannot_turn_a_partial_run_green() {
     assert!(report.junit().contains("<error "));
     report.cases[0].name = "\0\u{b}\u{fffe}ok".into();
     assert!(report.junit().contains("name=\"ok\""));
+}
+
+#[test]
+fn handshake_omits_test_selection() {
+    let cfg = config(17);
+    for data in [&cfg.uuid, &cfg.caps, &cfg.control] {
+        assert!(!data.windows(6).any(|v| v == b"A/test"));
+    }
 }

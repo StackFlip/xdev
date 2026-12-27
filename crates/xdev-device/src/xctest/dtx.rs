@@ -186,9 +186,9 @@ pub(super) struct Peer {
 impl Peer {
     pub fn new(io: Socket) -> Self {
         Self {
+            partial: std::collections::BTreeMap::new(),
             io,
             next: 0,
-            partial: std::collections::BTreeMap::new(),
         }
     }
     fn begin(&mut self, key: (u32, u32, i32), count: u32, len: usize, wants: bool) -> Result<()> {

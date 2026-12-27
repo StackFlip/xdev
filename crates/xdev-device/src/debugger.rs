@@ -240,8 +240,7 @@ mod rsp {
         let cwd = if dir.is_empty() { "/" } else { dir };
         require_ok(io, &format!("QSetWorkingDir:{}", hex(cwd.as_bytes()))).await?;
         for pair in env {
-            if !pair.split_once('=').is_some_and(|(k, _)| !k.is_empty())
-                || pair.len() > MAX_PACKET / 2
+            if pair.split_once('=').is_none_or(|(k, _)| k.is_empty()) || pair.len() > MAX_PACKET / 2
             {
                 return Err(DeviceError::invalid("use KEY=VALUE for launch variables"));
             }
@@ -914,7 +913,7 @@ pub mod legacy {
     ) -> Result<u64> {
         let mut io = open(session, SYMBOLS).await?;
         within(
-            std::time::Duration::from_secs(1800),
+            std::time::Duration::from_mins(30),
             fetch(&mut *io, index, out),
         )
         .await
