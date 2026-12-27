@@ -155,7 +155,7 @@ async fn interact(client: &WdaClient<'_>, action: Action<'_>) -> Result<Value> {
         Action::WindowSize => {
             let size = client.window_size(None).await.map_err(|_| rejected())?;
             return Ok(
-                json!({"width":size.get("width").and_then(Value::as_f64),"height":size.get("height").and_then(Value::as_f64)}),
+                json!({"width":size.get("width").and_then(Value::as_f64).ok_or_else(invalid)?,"height":size.get("height").and_then(Value::as_f64).ok_or_else(invalid)?}),
             );
         }
         Action::ListItems | Action::Find { .. } => {
@@ -404,14 +404,25 @@ mod tests {
                 json!({"value":{"sessionId":"private"}})
             }
             "POST /session/private/elements" => {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&body).unwrap(),
-                    json!({"using":"accessibility id","value":"login"})
+                let v = serde_json::from_slice::<Value>(&body).unwrap();
+                assert!(
+                    v == json!({"using":"accessibility id","value":"login"})
+                        || v == json!({"using":"predicate string","value":"visible == 1"})
                 );
+
                 json!({"value":[{"element-6066-11e4-a52e-4f735466cecf":"e1"}]})
             }
             "GET /session/private/element/e1/attribute/name" => json!({"value":"Sign in"}),
-            "DELETE /session/private" | "POST /wda/unlock" => json!({"value":null}),
+            "GET /source" => json!({"value":"<App/>"}),
+            "GET /screenshot" => json!({"value":"iVBORw0KGgo="}),
+            "GET /session/private/window/size" => json!({"value":{"width":375,"height":812}}),
+            "POST /session/private/element" => json!({"value":{"ELEMENT":"e1"}}),
+            "POST /session/private/element/e1/click"
+            | "POST /session/private/wda/pressButton"
+            | "POST /session/private/wda/keys"
+            | "POST /session/private/wda/dragfromtoforduration"
+            | "DELETE /session/private"
+            | "POST /wda/unlock" => json!({"value":null}),
             _ => panic!(),
         }
         .to_string();
@@ -448,6 +459,39 @@ mod tests {
             panic!()
         };
         assert_eq!(result, json!({"items":["Sign in"],"matched":1}));
+    }
+    #[tokio::test]
+    async fn agent_http_routes() {
+        let provider = Limited(Arc::new(Fake));
+        for action in [
+            Action::ListItems,
+            Action::Tap("login"),
+            Action::Press("home"),
+            Action::Type("ok"),
+            Action::Swipe([1, 2, 3, 4]),
+            Action::WindowSize,
+            Action::Source,
+            Action::Screenshot,
+        ] {
+            let mut client = WdaClient::new(&provider).with_ports(WdaPorts {
+                http: 8102,
+                mjpeg: 9100,
+            });
+            let result = request(
+                &mut client,
+                action,
+                Some("org.example"),
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            match result {
+                Response::File(data) => assert!(data == b"<App/>" || data == b"\x89PNG\r\n\x1a\n"),
+                Response::Json(v) => {
+                    assert!(v["ok"] == true || v["matched"] == 1 || v["height"] == 812)
+                }
+            }
+        }
     }
     async fn verify_port(port: u16, suffix: &str) {
         let mut conn = tokio::net::TcpStream::connect(("127.0.0.1", port))
