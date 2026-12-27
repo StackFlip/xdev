@@ -1,4 +1,6 @@
 //! Lockdown settings, diagnostics relay and companion services. Tested with offline peers.
+mod controls;
+pub use controls::{Control, control};
 mod files;
 pub use files::bundle;
 mod remote;
@@ -227,6 +229,14 @@ fn hidden(key: &str, show: bool) -> bool {
         "profilesigning",
         "profilecontent",
         "activationrecord",
+        "activationinfo",
+        "activationticket",
+        "hostid",
+        "systembuid",
+        "pairingdata",
+        "pairingidentity",
+        "pairingcertificate",
+        "pairingkey",
         "password",
         "token",
         "credential",
@@ -242,38 +252,40 @@ fn hidden(key: &str, show: bool) -> bool {
     ]
     .iter()
     .any(|part| name.contains(part))
-        || (!show
-            && [
-                "ecid",
-                "uuid",
-                "wifimac",
-                "bluetoothmac",
-                "bssid",
-                "ssid",
-                "mobileequipmentidentity",
-                "boardid",
-                "euicc",
-                "serial",
-                "imei",
-                "imsi",
-                "iccid",
-                "phonenumber",
-                "identifier",
-                "udid",
-                "unique",
-                "address",
-                "equipmentidentity",
-                "subscriber",
-                "integratedcircuit",
-                "meid",
-                "paireddevices",
-                "chipid",
-                "deviceid",
-                "macaddr",
-                "eid",
-            ]
-            .iter()
-            .any(|part| name.contains(part)))
+        || (!show && identifier(&name))
+}
+fn identifier(name: &str) -> bool {
+    [
+        "ecid",
+        "uuid",
+        "wifimac",
+        "bluetoothmac",
+        "bssid",
+        "ssid",
+        "mobileequipmentidentity",
+        "boardid",
+        "euicc",
+        "serial",
+        "imei",
+        "imsi",
+        "iccid",
+        "phonenumber",
+        "identifier",
+        "udid",
+        "unique",
+        "address",
+        "equipmentidentity",
+        "subscriber",
+        "integratedcircuit",
+        "meid",
+        "paireddevices",
+        "chipid",
+        "deviceid",
+        "macaddr",
+        "eid",
+    ]
+    .iter()
+    .any(|part| name.contains(part))
 }
 /// Strip binary blobs, secrets and (by default) hardware identifiers before rendering.
 #[must_use]
@@ -291,20 +303,110 @@ pub fn display(value: &Value, show: bool) -> Json {
         _ => serde_json::to_value(value).unwrap_or(Json::Null),
     }
 }
-/// Read, replace or remove a lockdown value.
+fn protected(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    hidden(name, true)
+        || normalized.is_empty()
+        || name.len() > 256
+        || !name.is_ascii()
+        || [
+            "activation",
+            "pair",
+            "hostid",
+            "buid",
+            "key",
+            "ticket",
+            "signing",
+            "trust",
+            "security",
+            "auth",
+            "account",
+            "pass",
+            "profile",
+            "identity",
+            "supervision",
+            "developermode",
+        ]
+        .iter()
+        .any(|part| normalized.contains(part))
+}
+
+/// Validate a preference before reading its previous value or writing it.
+/// # Errors
+/// Trust material and compound values cannot be edited as preferences.
+fn validate_setting(key: &str, domain: Option<&str>, value: &Json) -> Result<()> {
+    if protected(key)
+        || domain.is_some_and(protected)
+        || value.is_object()
+        || value.is_array()
+        || value.as_str().is_some_and(|v| v.len() > 4096)
+    {
+        return Err(DeviceError::invalid(
+            "Choose an unprotected preference and a scalar value of at most 4096 bytes.",
+        ));
+    }
+    Ok(())
+}
+
+/// Preview the existing value and update it on the same trusted connection.
+/// A failed preview aborts the change.
+/// # Errors
+/// Returns an error on protected settings, failed output, or device refusal.
+pub async fn change_setting(
+    session: &mut Session,
+    key: &str,
+    domain: Option<&str>,
+    value: Json,
+    show: bool,
+    preview: impl FnOnce(&Json) -> Result<()>,
+) -> Result<Json> {
+    validate_setting(key, domain, &value)?;
+    let mut client = session.lockdown().await?;
+    within(
+        session.timeout(),
+        replace(&mut client.idevice, key, domain, value, show, preview),
+    )
+    .await
+}
+async fn replace(
+    device: &mut Idevice,
+    key: &str,
+    domain: Option<&str>,
+    value: Json,
+    show: bool,
+    preview: impl FnOnce(&Json) -> Result<()>,
+) -> Result<Json> {
+    let previous = setting_request(device, Some(key), domain, None, show).await?;
+    if previous.is_array()
+        || previous.is_object()
+        || previous
+            .as_str()
+            .is_some_and(|s| s.len() > 4096 || s == "[binary]" || s == "[hidden]")
+    {
+        return Err(DeviceError::invalid("Choose a readable scalar preference."));
+    }
+    preview(&previous)?;
+    setting_request(device, Some(key), domain, Some(value), show).await?;
+    Ok(json!({"changed":true,"previous":previous}))
+}
+
+/// Read a lockdown value.
 /// # Errors
 /// The device can reject a key or a domain.
 pub async fn setting(
     session: &mut Session,
     key: Option<&str>,
     domain: Option<&str>,
-    change: Option<Json>,
     show: bool,
 ) -> Result<Json> {
     let mut client = session.lockdown().await?;
     within(
         session.timeout(),
-        setting_request(&mut client.idevice, key, domain, change, show),
+        setting_request(&mut client.idevice, key, domain, None, show),
     )
     .await
 }
@@ -315,6 +417,9 @@ async fn setting_request(
     change: Option<Json>,
     show: bool,
 ) -> Result<Json> {
+    if let Some(value) = &change {
+        validate_setting(key.unwrap_or_default(), domain, value)?;
+    }
     let mut request = json!({"Label":"xdev-device","Request":"GetValue"});
     let fields = request
         .as_object_mut()
@@ -338,11 +443,21 @@ async fn setting_request(
     }
     let reply = exchange(device, &request).await?;
     if request.get("Request") != Some(&json!("GetValue")) {
+        if field(&reply, "Request").and_then(Value::as_string)
+            != request.get("Request").and_then(Json::as_str)
+        {
+            return Err(DeviceError::protocol(
+                "The device did not acknowledge the setting change.",
+            ));
+        }
         return Ok(json!({"changed":true}));
     }
     let value = field(&reply, "Value")
         .ok_or_else(|| DeviceError::protocol("the setting is unavailable"))?;
-    if key.is_some_and(|k| hidden(k, show)) {
+    if key.is_some_and(|k| {
+        hidden(k, show) || protected(k) && !matches!(k, "DeveloperModeStatus" | "PasswordProtected")
+    }) || domain.is_some_and(|d| protected(d) && d != "com.apple.security.mac.amfi")
+    {
         return Ok(json!("[hidden]"));
     }
     Ok(display(value, show))
@@ -359,7 +474,7 @@ async fn relay(device: &mut Idevice, request: &Json) -> Result<Value> {
             ErrorCode::ServiceUnavailable,
             "MobileGestalt is deprecated on iOS 17.4 and later",
         )
-        .with_hint("try info device"));
+        .with_hint("Run `xdev-device info device`."));
     }
     if field(&reply, "Status").and_then(Value::as_string) != Some("Success")
         || mg.is_some_and(|s| s != "Success")
@@ -453,7 +568,7 @@ pub async fn heartbeat(device: &mut Idevice) -> Result<u64> {
 /// Reports a failed directory request.
 pub async fn services(session: &mut Session, tunnel: bool) -> Result<Json> {
     if !tunnel {
-        return setting(session, Some("Services"), None, None, false).await;
+        return setting(session, Some("Services"), None, false).await;
     }
     let directory = &session.tunnel().await?.directory;
     let mut rows = std::collections::BTreeMap::new();
@@ -551,7 +666,6 @@ pub async fn health(session: &mut Session) -> Json {
         session,
         Some("DeveloperModeStatus"),
         Some("com.apple.security.mac.amfi"),
-        None,
         false,
     )
     .await
@@ -662,6 +776,74 @@ mod tests {
         tokio::join!(work, script);
     }
     #[tokio::test]
+    async fn settings_and_developer_status_follow_lockdown_domains() {
+        for (key, domain) in [
+            ("DeviceName", None),
+            ("Language", Some("com.apple.international")),
+            ("Locale", Some("com.apple.international")),
+            ("DeveloperModeStatus", Some("com.apple.security.mac.amfi")),
+        ] {
+            check_preference(key, domain).await;
+        }
+    }
+    async fn check_preference(key: &str, domain: Option<&str>) {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut client = Idevice::new(Box::new(stream), "test");
+        let script = async {
+            let request = read_plist(&mut peer).await.unwrap();
+            assert_eq!(request["Request"].as_string(), Some("GetValue"));
+            assert_eq!(request["Key"].as_string(), Some(key));
+            assert_eq!(request.get("Domain").and_then(Value::as_string), domain);
+            if key == "DeveloperModeStatus" {
+                write_plist(&mut peer, &plist::plist!({"Value":false})).await;
+                return;
+            }
+            write_plist(&mut peer, &plist::plist!({"Value":"old"})).await;
+            let change = read_plist(&mut peer).await.unwrap();
+            assert_eq!(change["Request"].as_string(), Some("SetValue"));
+            assert_eq!(change["Key"].as_string(), Some(key));
+            assert_eq!(change.get("Domain").and_then(Value::as_string), domain);
+            assert_eq!(change["Value"].as_string(), Some("new"));
+            write_plist(&mut peer, &plist::plist!({"Request":"SetValue"})).await;
+        };
+        let work = async {
+            if key == "DeveloperModeStatus" {
+                assert_eq!(
+                    setting_request(&mut client, Some(key), domain, None, false)
+                        .await
+                        .unwrap(),
+                    json!(false)
+                );
+                return;
+            }
+            let result = replace(&mut client, key, domain, json!("new"), false, |old| {
+                assert_eq!(old, "old");
+                Ok(())
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, json!({"previous":"old","changed":true}));
+        };
+        tokio::join!(script, work);
+    }
+    #[tokio::test]
+    async fn failed_preview_never_writes() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut device = Idevice::new(Box::new(stream), "test");
+        write_plist(&mut peer, &plist::plist!({"Value":"old"})).await;
+        let result = replace(&mut device, "DeviceName", None, Json::Null, false, |_| {
+            Err(DeviceError::protocol("output failed"))
+        })
+        .await;
+        assert!(result.is_err());
+        drop(device);
+        assert_eq!(
+            read_plist(&mut peer).await.unwrap()["Request"].as_string(),
+            Some("GetValue")
+        );
+        assert!(read_plist(&mut peer).await.is_none());
+    }
+    #[tokio::test]
     async fn confirms_settings_watch_and_assertion_wire_keys() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let mut client = Idevice::new(Box::new(stream), "test");
@@ -671,7 +853,11 @@ mod tests {
                 assert_eq!(msg["Request"].as_string(), Some(command));
                 assert_eq!(msg["Domain"].as_string(), Some("test"));
                 assert_eq!(msg.contains_key("Value"), command == "SetValue");
-                write_plist(&mut peer, &plist::plist!({"Value":"private"})).await;
+                write_plist(
+                    &mut peer,
+                    &plist::plist!({"Request":command,"Value":"private"}),
+                )
+                .await;
             }
             for command in [
                 "GetDeviceRegistry",
@@ -769,5 +955,48 @@ mod tests {
         assert_eq!(display(&data, false)["SIM"][0], json!({}));
         assert_eq!(display(&data, true)["SIM"][0]["IMEI"], "abc");
         assert!(!display(&data, true).to_string().contains("secret"));
+    }
+}
+/// Scripted `RemoteXPC` peer. Checks the request independently of reply encoding.
+#[cfg(test)]
+pub(crate) mod xpc_peer {
+    use idevice::xpc::{XPCMessage, XPCObject};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::UnixStream,
+    };
+    pub(crate) async fn request(peer: &mut UnixStream, first: bool) -> plist::Value {
+        if first {
+            let mut preface = [0; 24];
+            peer.read_exact(&mut preface).await.unwrap();
+            assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        }
+        for i in 0..12 {
+            let header = peer.read_u32().await.unwrap();
+            let _flags = peer.read_u8().await.unwrap();
+            let channel = peer.read_u32().await.unwrap();
+            let mut body = vec![0; usize::try_from(header >> 8).unwrap()];
+            peer.read_exact(&mut body).await.unwrap();
+            if (first && i < 7) || channel != 1 || header & 255 != 0 {
+                continue;
+            }
+            return XPCMessage::decode(&body)
+                .unwrap()
+                .message
+                .unwrap()
+                .to_plist();
+        }
+        panic!("missing root channel request")
+    }
+    pub(crate) async fn respond(peer: &mut UnixStream, reply: plist::Value) {
+        let data = XPCMessage::new(None, Some(XPCObject::from(reply)), Some(1))
+            .encode(1)
+            .unwrap();
+        peer.write_u32(u32::try_from(data.len()).unwrap() << 8)
+            .await
+            .unwrap();
+        peer.write_u8(0).await.unwrap();
+        peer.write_u32(3).await.unwrap();
+        peer.write_all(&data).await.unwrap();
     }
 }
