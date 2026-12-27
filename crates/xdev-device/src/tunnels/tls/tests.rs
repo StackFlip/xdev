@@ -5,7 +5,11 @@ use std::time::Duration;
 #[test]
 fn rfc4231_case_one() {
     let tag = mac(&[0x0b; 20], &[b"Hi There"]).unwrap();
-    let hex: String = tag.iter().map(|v| format!("{v:02x}")).collect();
+    use std::fmt::Write as _;
+    let mut hex = String::new();
+    for byte in tag {
+        write!(hex, "{byte:02x}").unwrap();
+    }
     assert_eq!(
         hex,
         "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6"
@@ -152,7 +156,7 @@ async fn rejects_wrong_finished_renegotiation_and_alerts() {
             } else {
                 let mut data = Vec::new();
                 stream.unwrap().read_to_end(&mut data).await.unwrap();
-                assert!(data.is_empty());
+                assert_eq!(data, Vec::<u8>::new());
             }
         };
         tokio::join!(peer, client);

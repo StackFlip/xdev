@@ -155,7 +155,7 @@ mod tests {
     #[test]
     fn rejects_mac_padding_replay_and_exhaustion() {
         let new = || Direction::new([1; 48], [2; 32]);
-        let buf = new().seal(23, b"hello world").unwrap();
+        let mut buf = new().seal(23, b"hello world").unwrap();
         for at in [0, 16, buf.len() - 17] {
             let mut bad = buf.clone();
             bad[at] ^= 1;
@@ -166,7 +166,7 @@ mod tests {
         }
         let mut rx = new();
         assert_eq!(rx.unseal(23, &mut buf.clone()).unwrap(), 11);
-        assert!(rx.unseal(23, &mut buf.clone()).is_err());
+        assert!(rx.unseal(23, &mut buf).is_err());
         rx.seq = u64::MAX;
         assert!(rx.seal(23, b"").is_err());
     }

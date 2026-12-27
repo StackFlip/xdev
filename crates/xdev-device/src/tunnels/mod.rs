@@ -216,6 +216,10 @@ pub async fn heartbeat(mut client: idevice::heartbeat::HeartbeatClient) -> Resul
     }
 }
 
+pub(crate) mod tls;
+mod wireless;
+pub(crate) use wireless::wireless;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,6 +333,3 @@ mod tests {
         assert!(TcpStream::connect(local).await.is_err());
     }
 }
-pub(crate) mod tls;
-mod wireless;
-pub(crate) use wireless::wireless;

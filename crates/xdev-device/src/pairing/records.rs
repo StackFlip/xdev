@@ -197,54 +197,6 @@ pub fn delete(options: &ConnectOptions) -> Result<()> {
         .map_err(|e| DeviceError::local_io(&file, &e))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::symlink;
-    #[test]
-    fn private_round_trip_and_refuse_links() {
-        let fake = tempfile::tempdir().unwrap();
-        let dir = fake.path().join("private");
-        let mut options = ConnectOptions {
-            address: None,
-            rsd: None,
-            pairing_dir: Some(dir.clone()),
-            usbmuxd_socket: fake.path().join("unused"),
-            udid: Some("AB".into()),
-            label: "test".into(),
-            timeout: std::time::Duration::from_secs(1),
-        };
-        let record = RpPairingFile::generate("test");
-        let peer = Peer {
-            id: vec![1],
-            key: record.e_public_key,
-        };
-        directory(&options, true).unwrap();
-        save(&dir, "AB", &record, &peer).unwrap();
-        assert_eq!(
-            load(&options, "AB").unwrap().0.identifier(),
-            record.identifier()
-        );
-        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
-        let file = path(&dir, "AB").unwrap();
-        let held = lock(&dir).unwrap();
-        assert!(delete(&options).is_err());
-        assert!(save(&dir, "AB", &record, &peer).is_err());
-        drop(held);
-        assert!(decode(&record.to_bytes()).is_err());
-        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
-        delete(&options).unwrap();
-        symlink("elsewhere", &file).unwrap();
-        assert!(save(&dir, "AB", &record, &peer).is_err());
-        assert!(delete(&options).is_err());
-        assert!(load(&options, "../bad").is_err());
-        let link = fake.path().join("link");
-        symlink(&dir, &link).unwrap();
-        options.pairing_dir = Some(link);
-        assert!(directory(&options, true).is_err());
-    }
-}
-
 fn decode(bytes: &[u8]) -> Result<(RpPairingFile, Peer)> {
     let bad = || {
         DeviceError::new(
@@ -304,4 +256,52 @@ fn lock(dir: &Path) -> Result<File> {
         )
     })?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    #[test]
+    fn private_round_trip_and_refuse_links() {
+        let fake = tempfile::tempdir().unwrap();
+        let dir = fake.path().join("private");
+        let mut options = ConnectOptions {
+            address: None,
+            rsd: None,
+            pairing_dir: Some(dir.clone()),
+            usbmuxd_socket: fake.path().join("unused"),
+            udid: Some("AB".into()),
+            label: "test".into(),
+            timeout: std::time::Duration::from_secs(1),
+        };
+        let record = RpPairingFile::generate("test");
+        let peer = Peer {
+            id: vec![1],
+            key: record.e_public_key,
+        };
+        directory(&options, true).unwrap();
+        save(&dir, "AB", &record, &peer).unwrap();
+        assert_eq!(
+            load(&options, "AB").unwrap().0.identifier(),
+            record.identifier()
+        );
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        let file = path(&dir, "AB").unwrap();
+        let held = lock(&dir).unwrap();
+        assert!(delete(&options).is_err());
+        assert!(save(&dir, "AB", &record, &peer).is_err());
+        drop(held);
+        assert!(decode(&record.to_bytes()).is_err());
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+        delete(&options).unwrap();
+        symlink("elsewhere", &file).unwrap();
+        assert!(save(&dir, "AB", &record, &peer).is_err());
+        assert!(delete(&options).is_err());
+        assert!(load(&options, "../bad").is_err());
+        let link = fake.path().join("link");
+        symlink(&dir, &link).unwrap();
+        options.pairing_dir = Some(link);
+        assert!(directory(&options, true).is_err());
+    }
 }

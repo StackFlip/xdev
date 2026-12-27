@@ -1,4 +1,4 @@
-//! Offline accessory, TLS endpoint, IPv6 peer and minimal RemoteXPC directory.
+//! Offline accessory, TLS endpoint, IPv6 peer and minimal `RemoteXPC` directory.
 use super::{
     framing::Checked,
     identity::{self, Peer},
