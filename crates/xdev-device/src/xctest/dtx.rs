@@ -75,7 +75,7 @@ fn collection(mut d: Dictionary) -> Result<Value> {
         .or_else(|| d.remove("NS.string"))
         .unwrap_or(Value::Dictionary(d)))
 }
-pub(super) fn archive(data: &[u8]) -> Result<Value> {
+pub(super) fn archive(data: &[u8], budget: &mut usize) -> Result<Value> {
     let v = Value::from_reader(std::io::Cursor::new(data)).map_err(|_| invalid())?;
     let objects = field(&v, "$objects")
         .and_then(Value::as_array)
@@ -83,7 +83,7 @@ pub(super) fn archive(data: &[u8]) -> Result<Value> {
     let root = field(&v, "$top")
         .and_then(|v| field(v, "root"))
         .ok_or_else(invalid)?;
-    resolve(root, objects, 48, &mut (MAX_BYTES * 2))
+    resolve(root, objects, 48, budget)
 }
 
 fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
@@ -96,12 +96,14 @@ fn word(bytes: &mut &[u8]) -> Result<u32> {
         take(bytes, 4)?.try_into().map_err(|_| invalid())?,
     ))
 }
-fn arguments(mut bytes: &[u8]) -> Result<Vec<Value>> {
+fn arguments(mut bytes: &[u8], budget: &mut usize) -> Result<Vec<Value>> {
     let mut args = Vec::new();
     if bytes.is_empty() {
         return Ok(args);
     }
-    take(&mut bytes, 8)?;
+    if !matches!(word(&mut bytes)?, 0x1f0 | 0xf0) || word(&mut bytes)? != 0 {
+        return Err(invalid());
+    }
     let size = word(&mut bytes)? as usize;
     if word(&mut bytes)? != 0 || size != bytes.len() {
         return Err(invalid());
@@ -119,7 +121,7 @@ fn arguments(mut bytes: &[u8]) -> Result<Vec<Value>> {
                 if kind == 1 {
                     Value::String(std::str::from_utf8(raw).map_err(|_| invalid())?.into())
                 } else {
-                    archive(raw)?
+                    archive(raw, budget)?
                 }
             }
             3 | 5 => Value::from(word(&mut bytes)?),
@@ -161,23 +163,56 @@ fn payload(mut bytes: &[u8]) -> Result<(Vec<Value>, Option<Value>)> {
     if kind == 4 {
         return Err(rejected());
     }
-    let args = arguments(take(&mut bytes, aux)?)?;
-    let data = (!bytes.is_empty()).then(|| archive(bytes)).transpose()?;
+    let mut budget = MAX_BYTES * 2;
+    let args = arguments(take(&mut bytes, aux)?, &mut budget)?;
+    let data = (!bytes.is_empty())
+        .then(|| archive(bytes, &mut budget))
+        .transpose()?;
     Ok((args, data))
 }
 
+struct Parts {
+    count: u32,
+    next: u32,
+    total: usize,
+    wants: bool,
+    bytes: Vec<u8>,
+}
 pub(super) struct Peer {
+    partial: std::collections::BTreeMap<(u32, u32, i32), Parts>,
     pub io: Socket,
     next: u32,
 }
 impl Peer {
     pub fn new(io: Socket) -> Self {
-        Self { io, next: 0 }
+        Self {
+            io,
+            next: 0,
+            partial: std::collections::BTreeMap::new(),
+        }
+    }
+    fn begin(&mut self, key: (u32, u32, i32), count: u32, len: usize, wants: bool) -> Result<()> {
+        let reserved = self
+            .partial
+            .values()
+            .fold(len, |n, p| n.saturating_add(p.total));
+        if reserved > MAX_BYTES || self.partial.len() >= 16 || self.partial.contains_key(&key) {
+            return Err(invalid());
+        }
+        self.partial.insert(
+            key,
+            Parts {
+                count,
+                next: u32::from(count > 1),
+                total: len,
+                wants,
+                bytes: Vec::new(),
+            },
+        );
+        Ok(())
     }
     pub async fn read(&mut self) -> Result<Frame> {
-        let mut body = Vec::new();
-        let mut first = None;
-        for index in 0..1024u32 {
+        for _ in 0..8192 {
             let mut header = [0; 32];
             self.io
                 .read_exact(&mut header)
@@ -193,30 +228,46 @@ impl Peer {
             let id = word(&mut h)?;
             let conversation = word(&mut h)?;
             let channel = word(&mut h)?.cast_signed();
-            let wants = word(&mut h)? != 0;
-            let meta = (count, id, conversation, channel, wants);
-            if *first.get_or_insert(meta) != meta
-                || fragment & 0xffff != index
-                || count == 0
-                || count > 1024
+            let wants = word(&mut h)? & 1 != 0;
+            let index = fragment & 0xffff;
+            let key = (id, conversation, channel);
+            if count > 1024
+                || index >= count
                 || len > MAX_BYTES
+                || conversation > 1
+                || (conversation == 1 && wants)
             {
                 return Err(invalid());
             }
-            if count > 1 && index == 0 {
-                continue;
+            // Fragment zero announces the aggregate length without a body.
+            // Independent conversations can interleave on the same socket.
+            if index == 0 {
+                self.begin(key, count, len, wants)?;
+                if count > 1 {
+                    continue;
+                }
             }
-            let offset = body.len();
+            let part = self.partial.get_mut(&key).ok_or_else(invalid)?;
+            if (index, count, wants) != (part.next, part.count, part.wants) {
+                return Err(invalid());
+            }
+            let offset = part.bytes.len();
             let end = offset
                 .checked_add(len)
-                .filter(|n| *n <= MAX_BYTES)
+                .filter(|n| *n <= part.total)
                 .ok_or_else(invalid)?;
-            body.resize(end, 0);
+            part.bytes.resize(end, 0);
             self.io
-                .read_exact(body.get_mut(offset..).ok_or_else(invalid)?)
+                .read_exact(part.bytes.get_mut(offset..).ok_or_else(invalid)?)
                 .await
                 .map_err(disconnected)?;
-            if index.saturating_add(1) == count {
+            part.next = part.next.saturating_add(1);
+            if part.next == count {
+                if end != part.total {
+                    return Err(invalid());
+                }
+                let body = self.partial.remove(&key).ok_or_else(invalid)?.bytes;
+                self.next = self.next.max(id);
                 let (args, data) = payload(&body)?;
                 return Ok(Frame {
                     id,
@@ -254,7 +305,7 @@ impl Peer {
         Ok(self.next)
     }
     pub async fn answer(&mut self, f: &Frame, data: &[u8]) -> Result<()> {
-        if !f.wants {
+        if f.reply || !f.wants {
             return Ok(());
         }
         let n = u32::try_from(data.len()).map_err(|_| invalid())?;

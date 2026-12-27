@@ -79,7 +79,7 @@ async fn afc(mut server: UnixStream) {
                 assert!(path.ends_with(b".xctestconfiguration\0"));
             }
             16 => {
-                let cfg = dtx::archive(&body[8..]).unwrap();
+                let cfg = dtx::archive(&body[8..], &mut 1_000_000).unwrap();
                 assert_eq!(
                     field(&cfg, "testsToRun").unwrap().as_array().unwrap()[0].as_string(),
                     Some("A/test")
@@ -455,4 +455,44 @@ async fn invalid_frames() {
         server.io.write_all(&header).await.unwrap();
         assert!(client.read().await.is_err());
     }
+}
+
+// Raw Appium DTXMessage header offsets and go-ios fragment layout.
+// Deliberately independent of idevice's serializer and our reply builder.
+#[tokio::test]
+async fn interleaved_reverse_calls_preserve_wire_identity() {
+    let (mut peer, mut stub) = pair();
+    for (id, fragment, length, body) in [
+        (80, 0x30000, 16, 0),
+        (81, 0x10000, 16, 16),
+        (80, 0x30001, 5, 5),
+        (80, 0x30002, 11, 11),
+    ] {
+        for word in [0x1f3d5b79, 32, fragment, length, id, 0, 0xffff_fffe, 1] {
+            stub.io.write_u32_le(word).await.unwrap();
+        }
+        stub.io.write_all(&vec![0; body]).await.unwrap();
+    }
+    for id in [81, 80] {
+        let f = peer.read().await.unwrap();
+        assert_eq!((f.channel, f.id), (-2, id));
+        peer.answer(&f, &[]).await.unwrap();
+        for word in [
+            0x1f3d5b79,
+            32,
+            0x10000,
+            16,
+            id,
+            1,
+            0xffff_fffe,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            assert_eq!(stub.io.read_u32_le().await.unwrap(), word);
+        }
+    }
+    assert_eq!(peer.send(1, "test", vec![], false).await.unwrap(), 82);
 }
