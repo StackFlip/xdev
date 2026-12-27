@@ -10,6 +10,8 @@ description = "Command line for the developer services of iPhones and iPads"
 [[bin]]
 name = "xdev-device"
 path = "src/main.rs"
+# The library `xdev_device` already documents this name.
+doc = false
 
 # This crate must not depend on `xdev-core` or `xdev-runtime` (ADR-0005).
 [dependencies]

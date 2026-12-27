@@ -3,7 +3,7 @@ use crate::context::Context;
 use clap::{Args, Subcommand};
 use std::{io::IsTerminal as _, path::PathBuf};
 use xdev_device::{
-    error::Result,
+    error::{DeviceError, Result},
     logs::{self, Entry},
     session::Session,
 };
@@ -15,7 +15,14 @@ pub(crate) struct Command {
 }
 #[derive(Debug, Subcommand)]
 enum Action {
+    /// Stream unified logs, activities and legacy trace messages
     Stream(Filter),
+    /// Stream kernel sandbox violation reports
+    Sandbox,
+    /// Stream Instruments log templates and signpost metadata
+    Oslog,
+    /// Stream Instruments application and memory state changes
+    Notifications,
     Syslog {
         #[arg(long)]
         text: Option<String>,
@@ -44,13 +51,18 @@ enum Notify {
     SetState {
         name: String,
         #[arg(allow_negative_numbers = true)]
-        state: i64,
+        state: i128,
     },
     Post {
         name: String,
     },
     Observe {
         name: String,
+    },
+    /// Observe the built-in names and optionally add one notification name per line
+    ObserveAll {
+        #[arg(long)]
+        names_file: Option<PathBuf>,
     },
     ObserveMany {
         #[arg(required = true)]
@@ -60,7 +72,13 @@ enum Notify {
 #[derive(Debug, Args)]
 struct Filter {
     #[arg(long)]
+    /// Match an executable name. Quote * to match any sequence
     process: Option<String>,
+    /// Match the app directory name without .app, including * wildcards
+    #[arg(long)]
+    app: Option<String>,
+    #[arg(long)]
+    category: Option<String>,
     #[arg(long)]
     pid: Option<u32>,
     #[arg(long)]
@@ -75,9 +93,23 @@ struct Filter {
 impl Filter {
     fn matches(&self, e: &Entry) -> bool {
         self.invert
-            != (self.process.as_ref().is_none_or(|s| s == &e.process)
+            != (self
+                .process
+                .as_ref()
+                .is_none_or(|s| logs::matches_name(s, &e.process))
+                && self
+                    .app
+                    .as_ref()
+                    .is_none_or(|s| e.app.as_ref().is_some_and(|app| logs::matches_name(s, app)))
+                && self
+                    .category
+                    .as_ref()
+                    .is_none_or(|s| logs::matches_name(s, &e.category))
                 && self.pid.is_none_or(|n| n == e.pid)
-                && self.subsystem.as_ref().is_none_or(|s| s == &e.subsystem)
+                && self
+                    .subsystem
+                    .as_ref()
+                    .is_none_or(|s| logs::matches_name(s, &e.subsystem))
                 && self
                     .level
                     .as_ref()
@@ -87,6 +119,28 @@ impl Filter {
 }
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     let mut session = ctx.session().await?;
+    let source = match command.action {
+        Action::Notifications => Some(logs::Source::State),
+        Action::Oslog => Some(logs::Source::Activity),
+        _ => None,
+    };
+    if let Some(source) = source {
+        let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+            .map_err(|_| DeviceError::protocol("could not listen for Ctrl-C"))?;
+        let wait = async {
+            signal
+                .recv()
+                .await
+                .ok_or_else(|| DeviceError::protocol("interrupt listener closed"))
+        };
+        return Box::pin(logs::events(
+            &mut session,
+            source,
+            |v| ctx.emit(v, || v.to_string()),
+            wait,
+        ))
+        .await;
+    }
     tokio::select! {
         _=tokio::signal::ctrl_c()=>Ok(()),
         result=Box::pin(dispatch(ctx,&mut session,command.action))=>result,
@@ -94,6 +148,9 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
 }
 async fn dispatch(ctx: &Context<'_>, session: &mut Session, action: Action) -> Result<()> {
     match action {
+        Action::Notifications | Action::Oslog => {
+            Err(DeviceError::invalid("use the Instruments stream"))
+        }
         Action::Processes => {
             let result = logs::processes(session).await?;
             ctx.emit(&result, || format!("{result:#}"))
@@ -119,12 +176,18 @@ async fn dispatch(ctx: &Context<'_>, session: &mut Session, action: Action) -> R
             }
             Ok(())
         }
-        Action::Stream(filter) => {
+        Action::Stream(_) | Action::Sandbox => {
             let mut device = logs::start(session).await?;
             let color = std::io::stdout().is_terminal();
             for _ in 0..u64::MAX {
                 if let Some(e) = logs::next(&mut device).await?
-                    && filter.matches(&e)
+                    && match &action {
+                        Action::Stream(filter) => filter.matches(&e),
+                        _ => {
+                            e.subsystem == "com.apple.sandbox.reporting"
+                                && e.category == "violation"
+                        }
+                    }
                 {
                     ctx.emit(&e, || render(&e, color))?;
                 }
@@ -145,11 +208,19 @@ async fn notify(
     let names = match action {
         Notify::Post { name } | Notify::Observe { name } => vec![name],
         Notify::ObserveMany { names } => names,
+        Notify::ObserveAll { names_file } => {
+            Box::pin(logs::known_names(names_file.as_deref())).await?
+        }
         Notify::GetState { ref name } | Notify::SetState { ref name, .. } => {
             session.require_version(
                 xdev_device::version::OsVersion::new(27, 2),
                 "notification state",
             )?;
+            if insecure {
+                return Err(DeviceError::invalid(
+                    "notification state requires the secure tunnel proxy",
+                ));
+            }
             let value = if let Notify::SetState { state, .. } = action {
                 Some(state)
             } else {
@@ -167,7 +238,9 @@ async fn notify(
             ctx.emit(&result, || result.to_string())?;
             if value.is_some() {
                 ctx.note("Press Ctrl-C to release the state.")?;
-                std::future::pending::<()>().await;
+                for _ in 0..u64::MAX {
+                    Box::pin(proxy.receive()).await?;
+                }
             }
             return Ok(());
         }
@@ -221,11 +294,19 @@ mod tests {
         for example in [
             "stream --pid 7 --process App --subsystem test --level error --text failure --invert",
             "syslog --text test",
+            "sandbox",
+            "notifications",
+            "oslog",
+            "notify observe-all",
+            "notify observe-all --names-file names.txt",
+            "stream --app My* --category C*",
+            "notify set-state a -1",
             "processes",
             "collect --output test.logarchive",
             "notify post a",
             "notify get-state a",
             "notify set-state a 1",
+            "notify set-state a 18446744073709551615",
             "notify --tunnel observe b",
             "notify observe a --insecure",
             "notify observe-many a b",
