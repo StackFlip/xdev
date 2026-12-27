@@ -25,6 +25,8 @@ pub struct RemoteSpmProduct {
     /// Optional `(relative_path, content)` header shim written under a `-iquote` compat directory
     /// when CocoaPods consumers use quoted imports that differ from SwiftPM's public header layout.
     pub quoted_header_shim: Option<(&'static str, &'static str)>,
+    /// Forward a namespaced CocoaPods import to a flat SwiftPM public header.
+    pub namespaced_header_shim: Option<(&'static str, &'static str)>,
     /// Optional `(relative_path, content)` prefix header written under `Headers/QuotedCompat` and
     /// passed via `-include` when a CocoaPods subspec exposes symbols that SwiftPM places in an
     /// explicit submodule (such as `Sentry/HybridSDK` -> `Sentry._Hybrid`).
@@ -68,6 +70,7 @@ const fn remote_spm(
         product_clause,
         min_spm_version: None,
         quoted_header_shim: None,
+        namespaced_header_shim: None,
         prefix_header_shim: None,
     }
 }
@@ -95,17 +98,19 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
             ".product(name: \"Lottie\", package: \"lottie-spm\")",
         )),
-        "TOCropViewController" => Some(remote_spm(
-            ".package(url: \"https://github.com/TimOliver/TOCropViewController.git\", .upToNextMinor(from: \"2.8.0\"))",
-            ".product(name: \"TOCropViewController\", package: \"TOCropViewController\")",
-        )),
+        "TOCropViewController" => Some(RemoteSpmProduct {
+            namespaced_header_shim: Some((
+                "TOCropViewController/TOCropViewController.h",
+                "#import <TOCropViewController.h>\n",
+            )),
+            ..remote_spm(
+                ".package(url: \"https://github.com/TimOliver/TOCropViewController.git\", .upToNextMinor(from: \"2.8.0\"))",
+                ".product(name: \"TOCropViewController\", package: \"TOCropViewController\")",
+            )
+        }),
         "Mantis" => Some(remote_spm(
             ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")",
             ".product(name: \"Mantis\", package: \"Mantis\")",
-        )),
-        "BitdriftCapture" => Some(remote_spm(
-            ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
-            ".product(name: \"Capture\", package: \"capture-ios\")",
         )),
         "MCEmojiPicker" => Some(remote_spm(
             ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
@@ -144,6 +149,10 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
 
 fn lookup_service_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
     match product_name {
+        "BitdriftCapture" => Some(remote_spm(
+            ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
+            ".product(name: \"Capture\", package: \"capture-ios\")",
+        )),
         "JOSESwift" => Some(remote_spm(
             ".package(url: \"https://github.com/airsidemobile/JOSESwift.git\", from: \"2.3.0\")",
             ".product(name: \"JOSESwift\", package: \"JOSESwift\")",

@@ -4899,6 +4899,12 @@ fn stage_remote_compat_shims(
     remote: &crate::pod_quirks::RemoteSpmProduct,
     deps: &mut PodspecRemoteDeps,
 ) -> Result<(), XdevError> {
+    if let Some((rel_path, content)) = remote.namespaced_header_shim {
+        ctx.app_root.write_regenerable_if_changed(
+            &ctx.app_root.path().join("Headers").join(rel_path),
+            content.as_bytes(),
+        )?;
+    }
     if let Some((rel_path, content)) = remote.quoted_header_shim {
         ctx.app_root.write_regenerable_if_changed(
             &ctx.app_root
@@ -11618,6 +11624,28 @@ let package = Package(
                 ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: {version:?})"
             )));
         }
+    }
+
+    #[test]
+    fn crop_picker_can_import_the_namespaced_cocoapods_header() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let ctx = h.ctx();
+        let spec = PodSpec {
+            name: "RNImageCropPicker".to_owned(),
+            dependencies: vec!["TOCropViewController".to_owned()],
+            ..Default::default()
+        };
+        let mut out = GeneratedTargetSet::default();
+        let deps = collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
+        assert!(!deps.has_quoted_shims);
+        let header = ctx
+            .app_root
+            .path()
+            .join("Headers/TOCropViewController/TOCropViewController.h");
+        assert_eq!(
+            fs::read_to_string(header).unwrap(),
+            "#import <TOCropViewController.h>\n"
+        );
     }
 
     #[test]
