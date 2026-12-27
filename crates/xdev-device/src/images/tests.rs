@@ -1221,3 +1221,24 @@ async fn cryptex_probe_reports_only_identifier_count_and_nonce_size() {
     .await
     .unwrap();
 }
+
+#[test]
+fn malformed_restore_rules_cannot_change_trust_or_replace_the_device_nonce() {
+    let ids = plist_dict!({"BoardId":2,"ChipID":3});
+    for action in [
+        plist!({"Digest":false}),
+        plist!({"Trusted":false}),
+        plist!({"EPRO":[true]}),
+    ] {
+        let identity = plist_dict!({"Manifest":{
+            "LoadableTrustCache":{"Trusted":true,"Info":{"RestoreRequestRules":[{"Conditions":{},"Actions":action}]}},
+            "PersonalizedDMG":component("disk",b"data")
+        }});
+        assert!(signing::personalized(&identity, &ids, 1, vec![2]).is_err());
+    }
+    let identity = plist_dict!({"Manifest":{
+        "LoadableTrustCache":component("cache",b"t"),"PersonalizedDMG":component("disk",b"data"),
+        "ApNonce":component("extra",b"other")
+    }});
+    assert!(signing::personalized(&identity, &ids, 1, vec![2]).is_err());
+}
