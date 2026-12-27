@@ -41,7 +41,7 @@ enum Action {
     Unmount,
     /// Mount a local image if needed and check again for developer services
     Ensure {
-        /// Use Xcode.app, Xcode.xip, iOS_DDI.dmg (archives need 7-Zip), DeviceSupport or Restore
+        /// Use Xcode.app, Xcode.xip, `iOS_DDI.dmg` (archives need 7-Zip), `DeviceSupport` or Restore
         #[arg(long)]
         image: Option<PathBuf>,
         /// Look here before the standard Xcode locations
@@ -251,19 +251,31 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             personalize,
         },
     };
-    let prepare = async {
+    prepare(ctx, &mut session, &options, explicit).await
+}
+
+async fn prepare(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    options: &Options,
+    explicit: bool,
+) -> Result<()> {
+    let work = async {
         if explicit {
-            Box::pin(images::mount_local(&mut session, &options)).await
+            Box::pin(images::mount_local(session, options)).await
         } else {
-            Box::pin(images::ensure(&mut session, &options)).await
+            Box::pin(images::ensure(session, options)).await
         }
     };
     tokio::select! {
-        result=Box::pin(prepare)=>{
-            let report=result?;
-            ctx.emit(&report, ||report.to_string())
+        result = Box::pin(work) => {
+            let report = result?;
+            ctx.emit(&report, || report.to_string())
         }
-        Ok(())=tokio::signal::ctrl_c()=>ctx.emit(&serde_json::json!({"cancelled":true}), ||"Interrupted. Check image status before retrying.".into()),
+        Ok(()) = tokio::signal::ctrl_c() => ctx.emit(
+            &serde_json::json!({"cancelled":true}),
+            || "Interrupted. Check image status before retrying.".into(),
+        ),
     }
 }
 
