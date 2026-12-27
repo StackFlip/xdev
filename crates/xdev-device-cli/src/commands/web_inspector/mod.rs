@@ -70,6 +70,12 @@ enum Action {
     Highlight { page: String },
     /// Open a Safari automation tab. Enable Remote Automation first.
     Launch { url: String },
+    /// Print the Chrome DevTools address for a page. Omit PAGE if only one is open.
+    Inspect {
+        page: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// Offer local Chrome `DevTools` and `WebKit` sockets.
     Serve {
         #[arg(long, default_value_t = 9222)]
@@ -100,8 +106,12 @@ async fn execute(
         Action::List { watch, full_urls } => {
             return list(ctx, &mut client, *watch, *full_urls).await;
         }
+        Action::Inspect { page, port } => {
+            let id = choose(ctx, &client, page.as_deref())?;
+            return Box::pin(bridge::serve(ctx, source, client, *port, false, Some(id))).await;
+        }
         Action::Serve { port, full_urls } => {
-            return Box::pin(bridge::serve(ctx, source, client, *port, *full_urls)).await;
+            return Box::pin(bridge::serve(ctx, source, client, *port, *full_urls, None)).await;
         }
         Action::Launch { url } => {
             source.require_automation()?;
@@ -244,4 +254,30 @@ async fn shell(ctx: &Context<'_>, client: &mut Inspector) -> Result<()> {
 
 fn navigation(url: &str) -> Value {
     json!({"expression":format!("window.location.assign({})",json!(url)),"returnByValue":true})
+}
+
+fn choose(ctx: &Context<'_>, client: &Inspector, id: Option<&str>) -> Result<String> {
+    let pages = client.pages();
+    let page = match (id, pages.as_slice()) {
+        (_, []) => return Err(DeviceError::invalid(NO_PAGE)),
+        (Some(id), _) => pages
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| DeviceError::invalid("Page not found.").with_hint(NO_PAGE))?,
+        (None, [only]) => only,
+        (None, _) => {
+            if ctx.format() == Format::Text {
+                for page in &pages {
+                    ctx.note(&terminal(&format!(
+                        "{}  {}  {}",
+                        page.id, page.app, page.title
+                    )))?;
+                }
+            }
+            return Err(DeviceError::invalid("Several pages are open.")
+                .with_hint("Choose a page ID from web list and run web inspect PAGE."));
+        }
+    };
+    page.ensure_available()?;
+    Ok(page.id.clone())
 }

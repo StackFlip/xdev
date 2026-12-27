@@ -4,15 +4,18 @@ Use a paired device you control. Unlock it, trust this computer and turn on **We
 in **Settings > Apps > Safari > Advanced**. On older versions use **Settings > Safari >
 Advanced**. Open a tab and keep Safari in the foreground. No developer image is needed.
 
-Use `xdev-device web` for WebKit. The Hermes and Metro debugger has its own `xdev debug` command.
-The examples assume one connected device. Add `--udid UDID` if several are connected.
+Use `xdev web` for WebKit. The Hermes and Metro debugger has its own `xdev debug` command.
+The examples assume one connected device. Add `--device UDID` or `--udid UDID` if several are connected.
+Use `xdev device list` for identifiers. For a previously paired tunnel, add
+`--device UDID --pairing-dir DIR` and either `--wireless` or `--usb-network [IPv6]:PORT`.
+USB through usbmuxd remains the default. The standalone CLI still accepts `xdev-device web`.
 
 ## Pick a page
 
 ```sh
-xdev-device web list
-xdev-device web list --watch --json
-xdev-device web list --full-urls
+xdev web list
+xdev web list --watch --json
+xdev web list --full-urls
 ```
 
 Each row gives a page ID, host app, bundle ID, type, title and URL path. The JSON stream
@@ -20,15 +23,15 @@ contains a new array when the listing changes. Copy the ID from your device into
 
 ```sh
 PAGE='PID:123.7'
-xdev-device web highlight "$PAGE"
-xdev-device web eval "$PAGE" 'document.title'
-xdev-device web eval --await "$PAGE" 'Promise.resolve({answer: 42})'
-xdev-device web dom "$PAGE"
-xdev-device web console "$PAGE" --network
-xdev-device web shell "$PAGE"
-xdev-device web navigate "$PAGE" https://example.org/
-xdev-device web reload "$PAGE"
-xdev-device web screenshot "$PAGE" --output viewport.png
+xdev web highlight "$PAGE"
+xdev web eval "$PAGE" 'document.title'
+xdev web eval --await "$PAGE" 'Promise.resolve({answer: 42})'
+xdev web dom "$PAGE"
+xdev web console "$PAGE" --network
+xdev web shell "$PAGE"
+xdev web navigate "$PAGE" https://example.org/
+xdev web reload "$PAGE"
+xdev web screenshot "$PAGE" --output viewport.png
 ```
 
 The ID combines the reporting application's identifier and its page number. It survives
@@ -49,17 +52,18 @@ Console output includes arguments, source locations, repeats, traces and uncaugh
 Network summaries match requests with responses, including status, MIME type, size and
 the request URL without credentials, query or fragment. DOM prints the document element's outer HTML. Screenshots require a new path
 and support the visible viewport only. Treat evaluation, console output, HTML, screenshots
-and debugger traffic as private. Evaluation, console and DOM results preserve requested URLs, including in JSON. Text
+and debugger traffic as private. JSON omits URL credentials, queries and fragments in
+evaluation, console and DOM results. Text
 output replaces terminal controls except tabs and newlines. The default list, watch and HTTP
 discovery views omit URL credentials, query strings and fragments. Add `--full-urls` to
-`list` or `serve` only when those fields are needed. There is no cookie export.
+`list` (text only) or `serve` only when those fields are needed. There is no cookie export.
 
 ## Open an automation tab
 
 Enable **Remote Automation** in Safari's Advanced settings, open Safari and run
 
 ```sh
-xdev-device web launch https://example.org/
+xdev web launch https://example.org/
 ```
 
 Allow the automation request if prompted. This creates a new browsing context and waits for
@@ -69,8 +73,16 @@ bring Safari to the foreground and close any competing automation session.
 
 ## Attach a debugger
 
+Run `xdev web inspect` and paste the address it prints into Chrome. This starts a loopback
+bridge on an available port and exposes just the selected page. If several pages are open,
+use `xdev web inspect PAGE`. Pass `--port PORT` to choose a port. No browser opens automatically.
+Closing the selected tab ends inspection. Press Ctrl-C to stop the bridge.
+
+To serve all pages for multiple clients, run
+
+
 ```sh
-xdev-device web serve --port 9222
+xdev web serve --port 9222
 ```
 
 Open `http://127.0.0.1:9222/json/list` and paste the selected entry's
@@ -83,8 +95,12 @@ appear and disappear. Connect one debugger per page.
   such as `{"id":1,"method":"Runtime.evaluate","params":{"expression":"6*7"}}`. The bridge
   handles the outer Target envelope and maps replies to the client's numeric IDs.
 - Only IPv4 loopback is bound. Use `127.0.0.1:PORT` or `localhost:PORT` for Host. Clients must omit Origin
-  or use `devtools://devtools` or `chrome-devtools://devtools`. Local processes can control the
-  page. Stop the bridge with Ctrl-C when finished. Do not expose it through a proxy.
+  or use `devtools://devtools` or `chrome-devtools://devtools`. The Host check rejects other DNS names even
+  when they resolve to loopback. Ordinary web pages cannot supply an allowed WebSocket Origin.
+  A browser may send a read-only GET without Origin, but there is no cross-origin read permission.
+  The bridge has no authentication. Other users and processes on this host can read discovery
+  and control exposed pages. Use a trusted single-user host and stop the bridge with Ctrl-C.
+  Do not expose it through a proxy.
 
 ### CDP coverage
 
@@ -118,19 +134,28 @@ plists and sends those wrappers before iOS 11. The client gates inspection at iO
 target routing at 12.2 and automation at 13. These are protocol assumptions, not a tested
 device compatibility matrix.
 
+## If the page is missing
+
+- Unlock the device. If Trust is missing, run `xdev device pair usb` and tap Trust.
+- Check **Settings > Apps > Safari > Advanced > Web Inspector**. On older systems omit Apps.
+  A silent service or an empty listing cannot identify the setting conclusively.
+- Keep Safari or the app in front. Wait for the page in `xdev web list --watch`.
+- Close any other inspector before attaching. After closing a tab, get a fresh page ID.
+- If disconnected, reconnect the cable, unlock the device and restart the command.
+
 ## Short iPad check
 
 1. Enable Web Inspector, open `https://example.org/` in Safari, then run
-   `xdev-device web list`. Expect a Safari row for Example Domain. Set `PAGE` to its ID.
-2. Run `xdev-device web eval "$PAGE" '6*7'`. Expect `42`. Run
-   `xdev-device web dom "$PAGE"` and look for `Example Domain`.
-3. Run `xdev-device web screenshot "$PAGE" --output ipad.png`. Open the new PNG and
+   `xdev web list`. Expect a Safari row for Example Domain. Set `PAGE` to its ID.
+2. Run `xdev web eval "$PAGE" '6*7'`. Expect `42`. Run
+   `xdev web dom "$PAGE"` and look for `Example Domain`.
+3. Run `xdev web screenshot "$PAGE" --output ipad.png`. Open the new PNG and
    check that it shows the viewport.
-4. Run `xdev-device web serve --port 9222`. Open the discovery address above, paste
+4. Run `xdev web serve --port 9222`. Open the discovery address above, paste
    the Chrome URL and evaluate `console.log("ipad-check")`. Expect a console entry.
    Reload in Safari, evaluate `document.title` again, then close the tab. Expect the
    debugger to disconnect and the row to disappear on refreshing discovery. Press Ctrl-C.
-5. With Remote Automation enabled, run `xdev-device web launch https://example.org/`.
+5. With Remote Automation enabled, run `xdev web launch https://example.org/`.
    Check that Safari opens a new automation tab and loads Example Domain.
 
 ## Live WebKitGTK check
@@ -162,3 +187,46 @@ Protocol references include [ios-webkit-debug-proxy framing](https://github.com/
 [Appium messages](https://github.com/appium/appium-remote-debugger/blob/master/lib/rpc/remote-messages.ts),
 [Appium automation](https://github.com/appium/appium-remote-debugger/blob/master/lib/rpc/automation/session.ts)
 and the [WebKit Inspector domains](https://github.com/WebKit/WebKit/tree/main/Source/JavaScriptCore/inspector/protocol).
+
+## Protocol review
+
+The following compares outgoing plists with
+[ios-webkit-debug-proxy](https://github.com/google/ios-webkit-debug-proxy/blob/master/src/rpc.c),
+[Appium](https://github.com/appium/appium-remote-debugger/blob/master/lib/rpc/remote-messages.ts)
+and [go-ios](https://github.com/danielpaulus/go-ios/blob/main/ios/webinspector/webinspector.go).
+The pinned idevice 0.1.69 has no Web Inspector client. It supplies service transport only.
+Each selector is a string under `__selector` and its arguments form a dictionary under
+`__argument`. C, A and S below mean string keys `WIRConnectionIdentifierKey`,
+`WIRApplicationIdentifierKey` and `WIRSenderKey`. P is an integer `WIRPageIdentifierKey`.
+
+| Selector | Sent fields and comparison |
+| --- | --- |
+| `_rpc_reportIdentifier:` | C. All three agree. |
+| `_rpc_getConnectedApplications:` | C. The proxy and go-ios define this request. Appium can use the unsolicited listing. |
+| `_rpc_forwardGetListing:` | C, A. All three agree. |
+| `_rpc_forwardSocketSetup:` | C, A, P, S. Boolean `WIRAutomaticallyPause` false as in the proxy and go-ios. Integer `WIRMessageDataTypeChunkSupportedKey` zero as in Appium and go-ios. |
+| `_rpc_forwardSocketData:` | C, A, P, S and `WIRSocketDataKey` containing UTF-8 JSON as plist data. Add string `WIRSessionIdentifierKey` for automation. go-ios also sends it for ordinary pages. The proxy and Appium support omitting it there. |
+| `_rpc_forwardIndicateWebView:` | C, A, P and boolean `WIRIndicateEnabledKey`, matching the proxy and Appium. |
+| `_rpc_forwardDidClose:` | C, A, P, S as in the proxy and Appium. |
+| `_rpc_requestApplicationLaunch:` | String `WIRApplicationBundleIdentifierKey` as in Appium. go-ios also includes C. |
+| `_rpc_forwardAutomationSessionRequest:` | C, A, string `WIRSessionIdentifierKey` and dictionary `WIRSessionCapabilitiesKey`. Appium and go-ios request two WebRTC preferences. We leave the dictionary empty to keep Safari defaults. Acceptance on iPadOS 27.2.1 remains unverified. |
+
+The transport determines the service even on iOS 17 and later. A lockdown provider starts
+`com.apple.webinspector`. A remote service directory uses `com.apple.webinspector.shim.remote`
+with an RSD check-in, as in go-ios. No physical iPadOS 27.2.1 exchange was captured.
+
+### Chrome attach review
+
+The [DevTools SDK](https://github.com/ChromeDevTools/devtools-frontend/tree/main/front_end/core/sdk)
+starts several models concurrently. The calls depend on panel, settings and browser version.
+
+| Model | What the bridge can do | Remaining limits |
+| --- | --- | --- |
+| Target and Page | Acknowledge auto-attach and discovery, describe the target, enable Page and fetch the resource tree. | Only the selected page has a session. |
+| Elements | Enable DOM and Overlay locally, return the document and children, enable CSS, read matched and computed styles and highlight nodes. | No full CSS editing, viewport overlay or inspected-node history. |
+| Console | Enable Runtime and Log, identify the isolate, report contexts, evaluate expressions and deliver messages. | No violation reports. |
+| Sources | Enable Debugger, return an ID, set exception handling, async depth and breakpoint state, retrieve source, pause, step and resume. | No blackboxing, instrumentation breakpoints or skip-all-pauses. |
+| Network | Enable Network, read request and response events and bodies and change caching. | No attached debug stack, service-worker bypass or interception. |
+
+Unsupported calls receive a protocol error. The live test drives a CDP client and checks selected
+replies and events. A complete Chrome UI session and version-specific panel behavior remain unverified.

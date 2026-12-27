@@ -34,6 +34,8 @@ fn actions() {
         "highlight PID:1.7",
         "launch about:blank",
         "serve --port 0",
+        "inspect",
+        "inspect PID:1.7 --port 9222",
     ] {
         assert!(
             TestArgs::try_parse_from(std::iter::once("web").chain(args.split_whitespace())).is_ok(),
@@ -390,4 +392,110 @@ fn console_does_not_emit_private_urls_in_json() {
     let message: Value = serde_json::from_slice(&out).unwrap();
     assert!(!message.to_string().contains("private"));
     assert_eq!(message["params"]["message"]["url"], "https://site/page");
+}
+#[tokio::test]
+async fn inspect_selects_only_one_page_and_stops_when_it_closes() {
+    let (a, mut peer) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(async move {
+        read(&mut peer, "_rpc_reportIdentifier:").await;
+        read(&mut peer, "_rpc_getConnectedApplications:").await;
+        write(&mut peer, "_rpc_reportConnectedApplicationList:", json!({"WIRApplicationDictionaryKey":{"PID:1":{"WIRApplicationIdentifierKey":"PID:1"}}}), None).await;
+        read(&mut peer, "_rpc_forwardGetListing:").await;
+        for pages in [json!({"7":{"WIRPageIdentifierKey":7}}), json!({})] {
+            write(
+                &mut peer,
+                "_rpc_applicationSentListing:",
+                json!({"WIRApplicationIdentifierKey":"PID:1","WIRListingKey":pages}),
+                None,
+            )
+            .await;
+        }
+    });
+    let inspector = Inspector::open(
+        Idevice::new(Box::new(a), "test"),
+        OsVersion::new(27, 2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let (mut out, mut err) = (vec![], vec![]);
+    let ctx = super::Context::new(
+        xdev_device::session::ConnectOptions::usb(
+            "/unused".into(),
+            "test",
+            "test",
+            Duration::from_secs(2),
+        ),
+        super::Format::Json,
+        false,
+        &mut out,
+        &mut err,
+    );
+    let (_tx, rx) = tokio::sync::mpsc::channel(1);
+    let cmd = TestArgs::try_parse_from(["web", "inspect"]).unwrap();
+    let failure = super::execute(&ctx, cmd.web, inspector, bridge::Source::Adapter(rx))
+        .await
+        .unwrap_err();
+    assert!(failure.message().contains("closed"), "{failure}");
+    let payload: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(payload["id"], "PID:1.7");
+    let url = payload["devtoolsFrontendUrl"].as_str().unwrap();
+    assert!(url.starts_with("devtools://devtools/bundled/inspector.html?ws=127.0.0.1:"));
+    assert!(url.ends_with("/devtools/page/PID:1.7"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn inspect_requires_a_choice_when_multiple_pages_are_open() {
+    let (a, mut peer) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(async move {
+        read(&mut peer, "_rpc_reportIdentifier:").await;
+        read(&mut peer, "_rpc_getConnectedApplications:").await;
+        write(&mut peer, "_rpc_reportConnectedApplicationList:", json!({"WIRApplicationDictionaryKey":{"PID:1":{"WIRApplicationIdentifierKey":"PID:1"}}}), None).await;
+        read(&mut peer, "_rpc_forwardGetListing:").await;
+        let pages = json!({"7":{"WIRPageIdentifierKey":7},"8":{"WIRPageIdentifierKey":8,"WIRConnectionIdentifierKey":"other"}});
+        write(
+            &mut peer,
+            "_rpc_applicationSentListing:",
+            json!({"WIRApplicationIdentifierKey":"PID:1","WIRListingKey":pages}),
+            None,
+        )
+        .await;
+    });
+    let inspector = Inspector::open(
+        Idevice::new(Box::new(a), "test"),
+        OsVersion::new(27, 2),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    task.await.unwrap();
+    let (mut out, mut err) = (vec![], vec![]);
+    let ctx = super::Context::new(
+        xdev_device::session::ConnectOptions::usb(
+            "/unused".into(),
+            "test",
+            "test",
+            Duration::from_secs(2),
+        ),
+        super::Format::Text,
+        false,
+        &mut out,
+        &mut err,
+    );
+    assert!(super::choose(&ctx, &inspector, None).is_err());
+    assert_eq!(
+        super::choose(&ctx, &inspector, Some("PID:1.7")).unwrap(),
+        "PID:1.7"
+    );
+    assert!(
+        super::choose(&ctx, &inspector, Some("PID:1.8"))
+            .unwrap_err()
+            .message()
+            .contains("another inspector")
+    );
+    assert!(super::choose(&ctx, &inspector, Some("PID:1.9")).is_err());
+    let choices = String::from_utf8(err).unwrap();
+    assert!(choices.contains("PID:1.7") && choices.contains("PID:1.8"));
+    assert!(out.is_empty());
 }

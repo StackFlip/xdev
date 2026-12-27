@@ -4,6 +4,21 @@ use super::{
 };
 use serde_json::json;
 
+impl Page {
+    /// Checks whether another inspector already owns this page.
+    /// # Errors
+    /// Returns a rejection if the listing reports a competing connection.
+    pub fn ensure_available(&self) -> Result<()> {
+        if self.connected {
+            return Err(DeviceError::new(
+                ErrorCode::Rejected,
+                "Page is in use by another inspector. Close it before attaching.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Inspector {
     fn address(&self, page: &Page) -> Dictionary {
         let mut args = self.args(Some(&page.application));
@@ -32,12 +47,7 @@ impl Inspector {
     /// Fails if busy, unavailable, or the target is late.
     pub async fn attach(&mut self, id: &str) -> Result<()> {
         let page = self.page(id)?;
-        if page.connected {
-            return Err(DeviceError::new(
-                ErrorCode::Rejected,
-                "Page is in use by another inspector. Close it before attaching.",
-            ));
-        }
+        page.ensure_available()?;
         let routed =
             self.modern && matches!(page.kind.as_str(), "WIRTypeWebPage" | "WIRTypePage" | "");
         self.setup(page).await?;

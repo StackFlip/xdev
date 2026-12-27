@@ -56,6 +56,7 @@ pub(super) async fn serve(
     mut inspector: Inspector,
     port: u16,
     full_urls: bool,
+    selected: Option<String>,
 ) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.map_err(|_| {
         DeviceError::invalid("Cannot bind the debugger port. Choose another --port.")
@@ -64,18 +65,26 @@ pub(super) async fn serve(
     let session = Arc::new(Mutex::new(session));
     let mut tasks = JoinSet::new();
     let (stop, stopping) = watch::channel(());
-    let (tx, rx) = watch::channel(inspector.list(full_urls));
-    let url = format!("http://{address}/json/list");
-    ctx.emit(&json!({"discovery":url}), || {
-        format!("Open {url} and copy a devtoolsFrontendUrl into Chrome.")
-    })?;
+    let (tx, rx) = watch::channel(visible(&inspector, full_urls, selected.as_deref())?);
+    if let Some(id) = &selected {
+        let url = frontend(&address, id);
+        ctx.emit(&json!({"devtoolsFrontendUrl":url,"id":id}), || {
+            format!("Open in Chrome: {url}\nPress Ctrl-C to stop inspection.")
+        })?;
+    } else {
+        let url = format!("http://{address}/json/list");
+        ctx.emit(&json!({"discovery":url}), || {
+            format!("Open {url} and copy a devtoolsFrontendUrl into Chrome.")
+        })?;
+    }
+
     for _ in 0..u32::MAX {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
             result = inspector.ready() => {
                 result?;
                 inspector.next().await?;
-                tx.send_replace(inspector.list(full_urls));
+                tx.send_replace(visible(&inspector, full_urls, selected.as_deref())?);
             }
             Some(done) = tasks.join_next() => {
                 if let Ok(Err(error)) = done {
@@ -97,13 +106,31 @@ pub(super) async fn serve(
     }
     Ok(())
 }
+fn visible(inspector: &Inspector, full_urls: bool, selected: Option<&str>) -> Result<Vec<Page>> {
+    let mut pages = inspector.list(full_urls);
+    if let Some(id) = selected {
+        pages.retain(|p| p.id == id);
+        if pages.is_empty() {
+            return Err(DeviceError::new(
+                xdev_device::error::ErrorCode::ConnectionLost,
+                "The inspected page closed. Open a tab and run web inspect again.",
+            ));
+        }
+    }
+    Ok(pages)
+}
+
+fn frontend(host: &str, id: &str) -> String {
+    format!("devtools://devtools/bundled/inspector.html?ws={host}/devtools/page/{id}")
+}
+
 fn discovery(host: &str, pages: &[Page]) -> Value {
     Value::Array(pages.iter().map(|p|{
         let path=format!("{host}/devtools/page/{}",p.id);
         json!({"id":p.id,"type":"page","title":p.title,"url":p.url,"description":p.bundle_id,
             "webSocketDebuggerUrl":format!("ws://{path}"),
             "webKitDebuggerUrl":format!("ws://{host}/webkit/{}",p.id),
-            "devtoolsFrontendUrl":format!("devtools://devtools/bundled/inspector.html?ws={path}")})
+            "devtoolsFrontendUrl":frontend(host, &p.id)})
     }).collect())
 }
 fn trusted(req: &Request, host: &str) -> bool {
