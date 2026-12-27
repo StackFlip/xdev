@@ -669,3 +669,98 @@ async fn check_bridge_request(stream: &mut UnixStream, name: &str) {
     }
     assert!(found);
 }
+
+fn check_tags(mut request: Dictionary, expected: Dictionary) {
+    let uuid = request.remove("@UUID").unwrap().into_string().unwrap();
+    assert_eq!(uuid.len(), 36);
+    assert_eq!(
+        request.remove("@HostPlatformInfo").unwrap().as_string(),
+        Some("mac")
+    );
+    assert_eq!(
+        request.remove("@VersionInfo").unwrap().as_string(),
+        Some("libauthinstall-1033.0.2")
+    );
+    assert_eq!(request, expected);
+}
+
+#[test]
+fn only_trust_cache_rules_apply_to_the_entire_personalized_request() {
+    let ids = plist_dict!({"BoardId":7,"ChipID":9,"Ap,Sample":true,"Other":8});
+    let digest = Value::Data(vec![1; 48]);
+    let rule = plist!({"Conditions":{"ApRawSecurityMode":true,"ApRequiresImage4":true},
+        "Actions":{"EPRO":true,"ESEC":true,"Ignored":255}});
+    for apply in [false, true] {
+        let mut cache = component("cache", b"cache");
+        if apply {
+            cache
+                .as_dictionary_mut()
+                .unwrap()
+                .get_mut("Info")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap()
+                .insert(
+                    "RestoreRequestRules".into(),
+                    Value::Array(vec![rule.clone()]),
+                );
+        }
+        let image = plist!({"Trusted":true,"Digest":digest.clone(),"Info":{"RestoreRequestRules":[rule.clone()]}});
+        let identity = plist_dict!({"Manifest":{"PersonalizedDMG":image,"LoadableTrustCache":cache,
+            "Untrusted":{"Info":{},"Trusted":false},"Extra":{"Info":{},"Trusted":true}}});
+        let mut expected = plist_dict!({
+            "@ApImg4Ticket":true,"@BBTicket":true,"Ap,Sample":true,
+            "ApBoardID":7,"ApChipID":9,"ApECID":11,"ApNonce":Value::Data(vec![3;32]),
+            "ApProductionMode":true,"ApSecurityDomain":1,"ApSecurityMode":true,
+            "UID_MODE":false,"SepNonce":Value::Data(vec![0;20])
+        });
+        for (key, hash) in [
+            ("PersonalizedDMG", digest.clone()),
+            (
+                "LoadableTrustCache",
+                Value::Data(Sha384::digest(b"cache").to_vec()),
+            ),
+            ("Extra", Value::Data(Vec::new())),
+        ] {
+            let mut item = plist_dict!({"Trusted":true,"Digest":hash});
+            if apply {
+                item.insert("EPRO".into(), true.into());
+                item.insert("ESEC".into(), true.into());
+            }
+            expected.insert(key.into(), Value::Dictionary(item));
+        }
+        check_tags(
+            signing::personalized(&identity, &ids, 11, vec![3; 32]).unwrap(),
+            expected,
+        );
+    }
+}
+
+#[test]
+fn cryptex_ticket_signs_only_personalized_digests_and_uses_binary_udid() {
+    let identity = plist_dict!({
+        "Cryptex1,ChipID":"0x10","Cryptex1,ProductClass":"0x21","Cryptex1,Type":3,
+        "Cryptex1,SubType":2,"Cryptex1,UseProductClass":true,"Cryptex1,NonceDomain":7,
+        "Cryptex1,Version":"1.2","Cryptex1,PreauthorizationVersion":"1.0",
+        "Manifest":{"Cryptex1,GenericDmg":{"Info":{"Personalize":false}},
+            "Cryptex1,GenericTrustCache":component("t",b"t"),
+            "Cryptex1,GenericVolume":component("v",b"v"),
+            "Cryptex1,CryptexInfoPlist":component("i",b"i")}
+    });
+    let ids = plist_dict!({"img4_chip_chip":258,"img4_chip_ecid":772,"img4_chip_clas":33,"img4_chip_cpro":1});
+    let expected = plist_dict!({
+        "@Cryptex1,Ticket":true,"Cryptex1,ChipID":16,"Cryptex1,ProductClass":33,
+        "Cryptex1,Type":3,"Cryptex1,SubType":2,"Cryptex1,UseProductClass":true,
+        "Cryptex1,NonceDomain":7,"Cryptex1,Version":"1.2","Cryptex1,PreauthorizationVersion":"1.0",
+        "Cryptex1,ProductionMode":true,"Cryptex1,Nonce":Value::Data(vec![8;48]),
+        "Cryptex1,UDID":Value::Data(vec![0,0,0,0,0,0,1,2,0,0,0,0,0,0,3,4]),
+        "Cryptex1,UniqueTagList":Value::Data(Vec::new()),
+        "Cryptex1,GenericTrustCache":{"Digest":Value::Data(Sha384::digest(b"t").to_vec())},
+        "Cryptex1,GenericVolume":{"Digest":Value::Data(Sha384::digest(b"v").to_vec())},
+        "Cryptex1,CryptexInfoPlist":{"Digest":Value::Data(Sha384::digest(b"i").to_vec())}
+    });
+    check_tags(
+        signing::cryptex(&identity, &ids, &[8; 48]).unwrap(),
+        expected,
+    );
+}

@@ -40,7 +40,11 @@ pub(super) fn personalized(
         .and_then(|info| info.get("RestoreRequestRules"))
         .and_then(Value::as_array);
     request
-        .populate_from_manifest(identity, &parameters, rules.map(Vec::as_slice))
+        .populate_from_manifest(
+            identity,
+            &parameters,
+            Some(rules.map_or(&[], Vec::as_slice)),
+        )
         .map_err(|_| invalid())?;
     let mut result = tags(
         request,
