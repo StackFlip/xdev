@@ -4,14 +4,20 @@ use std::path::Path;
 use std::time::Duration;
 
 use idevice::IdeviceError;
-use xdev_core::model::DeviceSelector;
+use xdev_core::error::{ErrorCode, XdevError};
+use xdev_core::model::{DeviceSelector, HostPlatform};
 
-use crate::build_common::{UsbLaunchOutcome, try_xtool_launch_quiet};
-use crate::dvt_launch::{DvtLaunchError, DvtLauncher, DvtTarget, launch_over_dvt};
-use crate::toolchain::{EnvSnapshot, resolve_usbmuxd_socket};
-use crate::usbmux::list_usb_devices;
+use crate::build_common::{
+    UsbLaunchOutcome, prepend_swift_path, resolve_xtool_bundle_identifier, try_xtool_launch_quiet,
+};
+use crate::dvt_launch::{
+    DvtLaunchError, DvtLauncher, DvtTarget, launch_over_dvt, open_url_over_tunnel,
+};
+use crate::toolchain::{EnvSnapshot, probe_toolchain, resolve_usbmuxd_socket};
+use crate::usbmux::{UsbDevice, list_usb_devices, same_udid};
 use crate::xtool_install::redact_xtool_output;
 
+pub(crate) const EXPO_GO_BUNDLE_ID: &str = "host.exp.Exponent";
 const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const SUMMARY_CHARS_MAX: usize = 200;
 
@@ -31,6 +37,121 @@ const TRUST_HINT: &str = "trust the developer in Settings > General > VPN & Devi
 const DISK_IMAGE_HINT: &str = "the Developer Disk Image is not mounted on the device; unlock the device, mount the image (connecting the device to Xcode on a Mac does this), then try again";
 const TUNNEL_HINT: &str =
     "launching automatically on iOS 17 needs iOS 17.4 or newer; update the device, then try again";
+
+/// Open a deep link in an installed app on the specified or only attached USB device.
+///
+/// # Errors
+///
+/// Returns an error for invalid input, ambiguous devices, or an unconfirmed launch.
+pub fn open_usb_url(
+    env: &EnvSnapshot,
+    udid: Option<&str>,
+    app_id: &str,
+    url: &str,
+) -> Result<(), XdevError> {
+    validate_url_target(app_id, url)?;
+    let socket = resolve_usbmuxd_socket(env);
+    let devices = list_usb_devices(&socket)?;
+    let device = select_url_device(&devices, udid)?;
+    let bundle_id = installed_url_bundle_id(app_id, env);
+    let target = DvtTarget {
+        usbmuxd_socket: &socket,
+        udid: &device.udid,
+        bundle_identifier: &bundle_id,
+        launch_args: &[],
+        timeout: LAUNCH_TIMEOUT,
+    };
+    open_url_over_tunnel(&target, url).map_err(|err| url_launch_failure(&err, &bundle_id))
+}
+
+fn select_url_device<'a>(
+    devices: &'a [UsbDevice],
+    udid: Option<&str>,
+) -> Result<&'a UsbDevice, XdevError> {
+    let mut matches = devices.iter().filter(|device| {
+        device.connection_type.eq_ignore_ascii_case("USB")
+            && udid.is_none_or(|id| same_udid(id, &device.udid))
+    });
+    match (matches.next(), matches.next()) {
+        (Some(device), None) => Ok(device),
+        _ => Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "could not select one connected USB device",
+        )
+        .with_hint("run `xdev devices` and specify `--device <udid>`")),
+    }
+}
+
+fn installed_url_bundle_id(app_id: &str, env: &EnvSnapshot) -> String {
+    if app_id == EXPO_GO_BUNDLE_ID || app_id.starts_with("XTL-") {
+        return app_id.to_owned();
+    }
+    let probe = probe_toolchain(HostPlatform::Linux, env);
+    let Some(xtool) = probe.xtool_bin.as_deref() else {
+        return app_id.to_owned();
+    };
+    let path = probe.swift_bin.as_deref().map_or_else(
+        || env.path.clone(),
+        |swift| prepend_swift_path(swift, &env.path),
+    );
+    usb_launch_bundle_id(xtool, app_id, &path)
+}
+
+/// Expo Go keeps its App Store identifier. Project apps use xtool's signing prefix.
+pub(crate) fn usb_launch_bundle_id(xtool: &Path, app_id: &str, path: &str) -> String {
+    if app_id == EXPO_GO_BUNDLE_ID {
+        return app_id.to_owned();
+    }
+    resolve_xtool_bundle_identifier(xtool, app_id, path)
+}
+
+fn validate_url_target(app_id: &str, url: &str) -> Result<(), XdevError> {
+    const URL_BYTES_MAX: usize = 16 * 1024;
+    if app_id.is_empty()
+        || !app_id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+    {
+        return Err(XdevError::new(
+            ErrorCode::InvalidArgument,
+            "opening a USB URL requires --app-id <bundle-id>",
+        ));
+    }
+    if url.len() <= URL_BYTES_MAX
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && let Some((scheme, rest)) = url.split_once(':')
+        && !rest.is_empty()
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    {
+        return Ok(());
+    }
+    Err(XdevError::new(
+        ErrorCode::InvalidArgument,
+        "expected an absolute URL without spaces or control characters",
+    ))
+}
+
+fn url_launch_failure(err: &DvtLaunchError, bundle_id: &str) -> XdevError {
+    let message = XdevError::new(
+        ErrorCode::IoError,
+        "could not open the URL on the USB device",
+    );
+    if matches!(
+        err,
+        DvtLaunchError::LegacyDevice | DvtLaunchError::TunnelUnsupported
+    ) {
+        return message.with_hint(
+            "USB URL delivery needs iOS 17.4 or newer. Open the link manually on this device",
+        );
+    }
+    match explain_failure(err, bundle_id) {
+        UsbLaunchOutcome::UnavailableWithGuidance(hint) => message.with_hint(hint),
+        _ => message.with_hint("check that the app is installed and the bundle ID is correct"),
+    }
+}
 
 /// App and device to launch, with the tools to do it with.
 pub(crate) struct UsbLaunchRequest<'a> {
@@ -254,6 +375,59 @@ mod tests {
             let found = resolve_usb_launch_udid(&DeviceSelector::Ask, &env_for(&socket));
             assert_eq!(found.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn url_device_must_be_connected_over_usb_and_unambiguous() {
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("mux.sock");
+        serve_usbmuxd(
+            &socket,
+            &[
+                attached("USB-A", "USB"),
+                attached("USB-B", "USB"),
+                attached("NET-C", "Network"),
+            ],
+        );
+        let devices = list_usb_devices(&socket).unwrap();
+        assert!(select_url_device(&devices, None).is_err());
+        assert!(select_url_device(&devices, Some("NET-C")).is_err());
+        assert_eq!(
+            select_url_device(&devices, Some("usba")).unwrap().udid,
+            "USB-A"
+        );
+    }
+
+    #[test]
+    fn url_delivery_does_not_fall_back_to_plain_launch_on_a_legacy_device() {
+        let dir = TempDir::new().unwrap();
+        let env = env_with_ios16_device(dir.path(), "USB-1");
+        let err =
+            open_usb_url(&env, None, EXPO_GO_BUNDLE_ID, "exp://host/?token=private").unwrap_err();
+        assert!(err.hint().unwrap().contains("17.4"), "{err}");
+        assert!(!err.to_string().contains("private"));
+    }
+
+    #[test]
+    fn url_validation_handles_custom_schemes_and_limits() {
+        for url in [
+            "alby://onboarding",
+            "exp+demo://expo-development-client/?url=http%3A%2F%2Fexample.org",
+            "demo:route",
+        ] {
+            validate_url_target("com.example.app", url).unwrap();
+        }
+        for url in [
+            "1app://a",
+            "relative/path",
+            "demo:",
+            "demo://a b",
+            "demo://a\nb",
+            &format!("demo:{}", "a".repeat(16384)),
+        ] {
+            assert!(validate_url_target("com.example.app", url).is_err());
+        }
+        assert!(validate_url_target("", "demo://route").is_err());
     }
 
     const URL_ARGS: &[&str] = &["--initialUrl", "http://192.168.1.2:8081"];

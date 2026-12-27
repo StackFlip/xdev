@@ -58,6 +58,17 @@ and an app cannot load its JavaScript, shut it down and run `xdev run:ios --simu
 
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
+To open a deep link in an installed app on a USB device running iOS or iPadOS 17.4 or newer,
+use the project's bundle identifier or its `XTL-` signed identifier. With multiple USB devices,
+add `--device <udid>` using the identifier from `xdev devices`.
+
+```bash
+xdev open-url 'demo://welcome' --app-id com.example.demo
+```
+
+iOS receives the URL without forcing the app to restart. Success means iOS accepted the
+launch request. Check the destination screen in the app to confirm routing.
+
 ### Release builds
 
 React Native and Expo apps are compiled to Hermes bytecode when the installed `hermesc` matches the

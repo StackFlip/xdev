@@ -40,6 +40,19 @@ pub const EXIT_OK: u8 = 0;
 /// Exit code indicating user/argument/project error or unimplemented stage.
 pub const EXIT_ERROR: u8 = 1;
 
+/// Arguments for sending a deep link to one USB device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenUrlOptions {
+    /// Deep link to deliver.
+    pub url: String,
+    /// Bundle identifier before or after xdev signing.
+    pub app_id: String,
+    /// Select this USB device instead of the only attached one.
+    pub udid: Option<String>,
+    /// Human or JSON output mode.
+    pub output_format: OutputFormat,
+}
+
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -66,6 +79,8 @@ pub enum Command {
         /// Human or JSON output mode.
         output_format: OutputFormat,
     },
+    /// Send a URL to a USB-connected iOS app through `CoreDevice`.
+    OpenUrl(OpenUrlOptions),
     /// Compute the deterministic Native Fingerprint and check build-cache hit status.
     Fingerprint {
         /// Project root path.
@@ -189,6 +204,7 @@ fn parse_subcommand(
         "-V" | "--version" | "version" => Ok(Command::Version),
         "detect" => parse_detect_args(rest, default_dir),
         "doctor" => parse_doctor_args(rest),
+        "open-url" => parse_open_url(rest),
         "devices" => parse_format_only_args("devices", rest, |fmt| Command::Devices { output_format: fmt }),
         "fingerprint" => parse_dir_and_config_args("fingerprint", rest, default_dir, false),
         "plan" => parse_dir_and_config_args("plan", rest, default_dir, true),
@@ -224,7 +240,7 @@ fn parse_subcommand(
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
+            "expected one of: detect, doctor, devices, open-url, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
         )),
     }
 }
@@ -288,6 +304,7 @@ fn resolve_paths(command: &mut Command, cwd: &Path) {
         Command::Help
         | Command::Version
         | Command::Devices { .. }
+        | Command::OpenUrl(_)
         | Command::VerifyBundle { .. }
         | Command::Sim(_)
         | Command::Xcodebuild { .. }
@@ -377,6 +394,53 @@ fn parse_dir_and_config_args(
             output_format,
         })
     }
+}
+
+fn parse_open_url(args: &[String]) -> Result<Command, XdevError> {
+    if has_help_flag(args) {
+        return Ok(Command::Help);
+    }
+    // Never repeat an argument here. Even malformed links can contain tokens.
+    let usage = || {
+        XdevError::new(
+            ErrorCode::InvalidArgument,
+            "usage: xdev open-url <url> --app-id <bundle-id> [--device <udid>] [--json]",
+        )
+    };
+    let mut url = None;
+    let mut app_id = None;
+    let mut udid = None;
+    let mut output_format = OutputFormat::Human;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => output_format = OutputFormat::Json,
+            "--app-id" if app_id.is_none() => {
+                app_id = Some(
+                    args.next()
+                        .filter(|id| !id.starts_with('-'))
+                        .ok_or_else(usage)?
+                        .clone(),
+                );
+            }
+            "-d" | "--device" if udid.is_none() => {
+                udid = Some(
+                    args.next()
+                        .filter(|id| !id.is_empty() && !id.starts_with('-'))
+                        .ok_or_else(usage)?
+                        .clone(),
+                );
+            }
+            value if !value.starts_with('-') && url.is_none() => url = Some(arg.clone()),
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command::OpenUrl(OpenUrlOptions {
+        url: url.ok_or_else(usage)?,
+        app_id: app_id.ok_or_else(usage)?,
+        udid,
+        output_format,
+    }))
 }
 
 fn parse_doctor_args(args: &[String]) -> Result<Command, XdevError> {
@@ -659,6 +723,7 @@ fn execute_runtime_or_stage_gated(
 fn runtime_only_subcommand_info(command: &Command) -> Option<(&'static str, OutputFormat)> {
     match command {
         Command::Doctor { output_format, .. } => Some(("doctor", *output_format)),
+        Command::OpenUrl(options) => Some(("open-url", options.output_format)),
         Command::Devices { output_format } => Some(("devices", *output_format)),
         Command::Sim(sim_cmd) => Some(("sim", sim_cmd.output_format())),
         Command::Test(TestOptions { output_format, .. }) => Some(("test", *output_format)),
@@ -1002,6 +1067,7 @@ USAGE:\n\
   xdev detect [dir] [--json]\n\
   xdev doctor [dir] [--json]\n\
   xdev devices [--json]\n\
+  xdev open-url <url> --app-id <bundle-id> [--device <udid>] [--json]\n\
   xdev fingerprint [dir] [--configuration Debug|Release] [--json]\n\
   xdev plan [dir] [--configuration Debug|Release] [--json]\n\
   xdev verify-bundle <app.app> [executable] [--provider <mm>] [--json]\n\

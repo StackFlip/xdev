@@ -48,7 +48,9 @@
                         return;
                     }
                     const status = typeof error.code === 'number' ? error.code : 1;
-                    const err = new Error(errText.trim() || error.message || `xdev __expo-shim exited with ${status}`);
+                    // execFile's default failure message includes every argument, including the link.
+                    const detail = args[0] === 'open-url' ? '' : error.message;
+                    const err = new Error(errText.trim() || detail || `xdev __expo-shim exited with ${status}`);
                     err.status = status;
                     err.stdout = outText;
                     err.stderr = errText;
@@ -220,7 +222,7 @@
         }
 
         AppleDeviceManager.prototype.openUrlAsync = async function xdevOpenUrlAsync(url, options = {}) {
-            if (typeof url !== 'string' || !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) {
+            if (typeof url !== 'string' || !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) {
                 return await this.launchApplicationIdAsync(url);
             }
             const args = ['open-url', this.device.udid, url];
@@ -234,7 +236,7 @@
                     throw makeExpoError(
                         errorsMod,
                         'APP_NOT_INSTALLED',
-                        `Device ${this.device.name} (${this.device.udid}) has no app to handle the URI: ${url}`
+                        `Device ${this.device.name} (${this.device.udid}) has no app to handle this URI`
                     );
                 }
                 throw error;

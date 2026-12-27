@@ -19,18 +19,18 @@ use xdev_core::simctl::{SimctlExitClass, args_boot, args_launch, args_openurl};
 
 use crate::build_common::{
     UsbLaunchOutcome, prepend_swift_path, probe_usb_devices_best_effort, resolve_build_root,
-    resolve_xtool_bundle_identifier,
 };
 use crate::nitro_shim::{exec_simctl_backend, forward_process_output, resolve_abs_path};
 use crate::simctl::SimctlBackend;
 use crate::toolchain::{EnvSnapshot, probe_toolchain};
-use crate::usb_launch::{UsbLaunchRequest, launch_usb_app_with_fallback};
+use crate::usb_launch::{
+    UsbLaunchRequest, launch_usb_app_with_fallback, open_usb_url, usb_launch_bundle_id,
+};
 use crate::usbmux::UsbDevice;
 
 /// Synthetic `UDID` prefix identifying a USB-attached iOS device in Expo shim device lists.
 pub const EXPO_USB_UDID_PREFIX: &str = "xdev-usb:";
 
-const EXPO_GO_BUNDLE_ID: &str = "host.exp.Exponent";
 const EXPO_DEV_SHIMS_SUBDIR: &str = "expo-dev";
 const EXPO_BRIDGE_FILENAME: &str = "expo-ios-bridge.cjs";
 const USB_RUNTIME_KEY: &str = "com.apple.CoreSimulator.SimRuntime.iOS-USB";
@@ -485,7 +485,7 @@ fn parse_open_url_args(args: &[String]) -> Result<OpenUrlRequest<'_>, String> {
             app_id = Some(val);
             idx += 1;
         } else if tok.starts_with('-') {
-            return Err(format!("unknown flag '{tok}'"));
+            return Err("unknown open-url flag".to_owned());
         } else if udid.is_none() {
             udid = Some(tok.as_str());
             idx += 1;
@@ -493,7 +493,7 @@ fn parse_open_url_args(args: &[String]) -> Result<OpenUrlRequest<'_>, String> {
             url = Some(tok.as_str());
             idx += 1;
         } else {
-            return Err(format!("unexpected positional argument '{tok}'"));
+            return Err("unexpected extra open-url argument".to_owned());
         }
     }
 
@@ -517,15 +517,18 @@ fn run_expo_open_url(
     };
 
     if let Some(real_udid) = req.udid.strip_prefix(EXPO_USB_UDID_PREFIX) {
-        let usb_devices = probe_usb_devices_best_effort(env);
-        return open_usb_expo_target_with_devices(
-            real_udid,
-            Some(req.url),
-            req.app_id,
+        return match open_usb_url(
             env,
-            &usb_devices,
-            stderr,
-        );
+            Some(real_udid),
+            req.app_id.unwrap_or_default(),
+            req.url,
+        ) {
+            Ok(()) => 0,
+            Err(err) => {
+                drop(writeln!(stderr, "[xdev] {err}"));
+                1
+            }
+        };
     }
 
     let Ok(backend) = SimctlBackend::discover(HostPlatform::Linux, env) else {
@@ -612,14 +615,7 @@ fn run_expo_launch_app(
 
     if let Some(real_udid) = udid.strip_prefix(EXPO_USB_UDID_PREFIX) {
         let usb_devices = probe_usb_devices_best_effort(env);
-        return open_usb_expo_target_with_devices(
-            real_udid,
-            None,
-            Some(bundle_id),
-            env,
-            &usb_devices,
-            stderr,
-        );
+        return launch_usb_expo_app_with_devices(real_udid, bundle_id, env, &usb_devices, stderr);
     }
 
     let Ok(backend) = SimctlBackend::discover(HostPlatform::Linux, env) else {
@@ -652,10 +648,9 @@ fn check_usb_connected(devices: &[UsbDevice], real_udid: &str, stderr: &mut dyn 
     1
 }
 
-fn open_usb_expo_target_with_devices(
+fn launch_usb_expo_app_with_devices(
     real_udid: &str,
-    url: Option<&str>,
-    app_id: Option<&str>,
+    bundle_id: &str,
     env: &EnvSnapshot,
     usb_devices: &[UsbDevice],
     stderr: &mut dyn Write,
@@ -665,23 +660,17 @@ fn open_usb_expo_target_with_devices(
     }
     let probe = probe_toolchain(HostPlatform::Linux, env);
     let Some(xtool_bin) = probe.xtool_bin.as_deref() else {
-        emit_usb_fallback_note(real_udid, app_id, url, "xtool not found", stderr);
+        drop(writeln!(
+            stderr,
+            "[xdev] note: xtool not found. Open {bundle_id} manually on the device."
+        ));
         return 0;
     };
-    let Some(bundle_id) = app_id.map(str::trim).filter(|id| !id.is_empty()) else {
-        emit_usb_fallback_note(real_udid, None, url, "bundle identifier missing", stderr);
-        return 0;
-    };
-
     let swift_path = probe.swift_bin.as_deref().map_or_else(
         || env.path.clone(),
         |swift| prepend_swift_path(swift, &env.path),
     );
-    let launch_bundle_id = if bundle_id == EXPO_GO_BUNDLE_ID {
-        bundle_id.to_owned()
-    } else {
-        resolve_xtool_bundle_identifier(xtool_bin, bundle_id, &swift_path)
-    };
+    let launch_bundle_id = usb_launch_bundle_id(xtool_bin, bundle_id, &swift_path);
 
     match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
         xtool_bin,
@@ -698,10 +687,10 @@ fn open_usb_expo_target_with_devices(
             ));
         }
         UsbLaunchOutcome::UnavailableExpected => {
-            emit_usb_launch_unavailable(real_udid, &launch_bundle_id, url, None, stderr);
+            emit_usb_launch_unavailable(real_udid, &launch_bundle_id, None, stderr);
         }
         UsbLaunchOutcome::UnavailableWithGuidance(guidance) => {
-            emit_usb_launch_unavailable(real_udid, &launch_bundle_id, url, Some(&guidance), stderr);
+            emit_usb_launch_unavailable(real_udid, &launch_bundle_id, Some(&guidance), stderr);
         }
         UsbLaunchOutcome::FailedUnexpected(detail) => {
             drop(writeln!(
@@ -716,43 +705,15 @@ fn open_usb_expo_target_with_devices(
 fn emit_usb_launch_unavailable(
     real_udid: &str,
     bundle_id: &str,
-    url: Option<&str>,
     guidance: Option<&str>,
     stderr: &mut dyn Write,
 ) {
-    let suffix = url.map_or_else(
-        || "select this dev server via Bonjour".to_owned(),
-        |u| format!("select this dev server via Bonjour or open {u}"),
-    );
     drop(writeln!(
         stderr,
-        "[xdev] note: automatic USB launch unavailable for {real_udid}; open {bundle_id} on your device and {suffix}."
+        "[xdev] note: automatic USB launch unavailable for {real_udid}; open {bundle_id} on your device and select this dev server via Bonjour."
     ));
     if let Some(hint) = guidance {
         drop(writeln!(stderr, "[xdev] hint: {hint}"));
-    }
-}
-
-fn emit_usb_fallback_note(
-    real_udid: &str,
-    app_id: Option<&str>,
-    url: Option<&str>,
-    reason: &str,
-    stderr: &mut dyn Write,
-) {
-    let target = app_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("the app");
-    match url {
-        Some(u) => drop(writeln!(
-            stderr,
-            "[xdev] note: {reason} for USB device {real_udid}; open {target} on your device and connect via Bonjour or {u}."
-        )),
-        None => drop(writeln!(
-            stderr,
-            "[xdev] note: {reason} for USB device {real_udid}; open {target} manually on your device."
-        )),
     }
 }
 
@@ -764,6 +725,7 @@ mod tests {
 
     use super::*;
     use crate::mock_usbmuxd::env_with_ios16_device;
+    use crate::usb_launch::EXPO_GO_BUNDLE_ID;
 
     fn test_env(dir: &Path, bin_dir: Option<&Path>) -> EnvSnapshot {
         EnvSnapshot {
@@ -1069,7 +1031,7 @@ exit 0
 
     #[cfg(unix)]
     #[test]
-    fn open_url_usb_resolves_xtl_prefix_for_custom_app_and_skips_for_expo_go() {
+    fn plain_usb_launch_resolves_xtl_prefix_and_skips_it_for_expo_go() {
         let dir = TempDir::new().unwrap();
         let bin_dir = dir.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -1106,10 +1068,9 @@ exit 0
         let usb = [sample_usb("00008132-IPAD")];
 
         let mut custom_err = Vec::new();
-        let custom_code = open_usb_expo_target_with_devices(
+        let custom_code = launch_usb_expo_app_with_devices(
             "00008132-IPAD",
-            Some("exp+app://dev"),
-            Some("com.example.app"),
+            "com.example.app",
             &env,
             &usb,
             &mut custom_err,
@@ -1121,10 +1082,9 @@ exit 0
         );
 
         let mut go_err = Vec::new();
-        let go_code = open_usb_expo_target_with_devices(
+        let go_code = launch_usb_expo_app_with_devices(
             "00008132-IPAD",
-            Some("exp://192.168.1.2:8081"),
-            Some(EXPO_GO_BUNDLE_ID),
+            EXPO_GO_BUNDLE_ID,
             &env,
             &usb,
             &mut go_err,
@@ -1133,7 +1093,7 @@ exit 0
         let go_msg = String::from_utf8_lossy(&go_err);
         assert!(go_msg.contains("automatic USB launch unavailable"));
         assert!(go_msg.contains(EXPO_GO_BUNDLE_ID));
-        assert!(go_msg.contains("open exp://192.168.1.2:8081"));
+        assert!(go_msg.contains("Bonjour"));
         assert!(!go_msg.contains("XTL-67Y3DWNY2B.host.exp.Exponent"));
 
         let trace = fs::read_to_string(&log_file).unwrap();
@@ -1144,28 +1104,23 @@ exit 0
 
     #[cfg(unix)]
     #[test]
-    fn open_url_usb_explains_how_to_fix_an_unavailable_launch() {
+    fn usb_url_failure_never_reports_a_plain_launch_or_echoes_the_url() {
         let dir = TempDir::new().unwrap();
-        let bin_dir = dir.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        write_exec(&bin_dir.join("xtool"), "#!/bin/sh\necho '1.24.0'\n");
-        let env = test_env(dir.path(), Some(&bin_dir));
-        let mut hint_err = Vec::new();
-        let hint_code = open_usb_expo_target_with_devices(
-            "00008132-IPAD",
-            Some("exp://192.168.1.2:8081"),
-            Some(EXPO_GO_BUNDLE_ID),
-            &env,
-            &[sample_usb("00008132-IPAD")],
-            &mut hint_err,
-        );
-        assert_eq!(hint_code, 0);
-        let hint = String::from_utf8_lossy(&hint_err);
-        assert!(hint.contains("open exp://192.168.1.2:8081"), "{hint}");
-        assert!(
-            hint.contains("[xdev] hint: could not connect to `usbmuxd`"),
-            "{hint}"
-        );
+        let env = test_env(dir.path(), None);
+        let mut stderr = Vec::new();
+        let args = [
+            "xdev-usb:00008132-IPAD",
+            "exp://example.test/?token=private",
+            "--app-id",
+            EXPO_GO_BUNDLE_ID,
+        ]
+        .map(str::to_owned);
+        let code = run_expo_open_url(&args, &env, &mut Vec::new(), &mut stderr);
+        assert_eq!(code, 1);
+        let message = String::from_utf8(stderr).unwrap();
+        assert!(message.contains("usbmuxd"), "{message}");
+        assert!(!message.contains("private"));
+        assert!(!message.contains("launched"));
     }
 
     #[cfg(target_os = "linux")]
@@ -1233,6 +1188,9 @@ case "$sub" in
     exit 0
     ;;
   open-url)
+    if [ "$2" = "demo:private" ]; then
+      exit 1
+    fi
     echo "[xdev] note: opened $* on target" >&2
     exit 0
     ;;
@@ -1365,6 +1323,10 @@ const {{ AppleDeviceManager }} = admMod;
   assert.strictEqual(await usbMgr.ensureExpoGoAsync('58.0.0'), undefined);
   assert.strictEqual(admMod.getExpoGoCalls(), 1);
   await usbMgr.openUrlAsync('exp+test://open', {{ appId: 'com.test.app' }});
+  await assert.rejects(
+    () => usbMgr.openUrlAsync('demo:private', {{ appId: 'com.test.app' }}),
+    (error) => error.message === 'xdev __expo-shim exited with 1'
+  );
 
   process.env.XDEV_TEST_EMPTY_DEVICES = '1';
   await assert.rejects(() => AppleDeviceManager.resolveAsync({{ shouldPrompt: false }}), /No iOS simulators or connected USB iOS devices found/);

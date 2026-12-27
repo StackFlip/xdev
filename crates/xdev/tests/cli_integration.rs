@@ -29,6 +29,40 @@ fn isolated(root: &std::path::Path) -> Command {
 }
 
 #[test]
+fn open_url_reports_usb_and_input_errors_without_repeating_private_links() {
+    let dir = TempDir::new().unwrap();
+    let url = "demo://welcome?token=SECRET_MARKER";
+    for (args, code) in [
+        (vec![url, "--app-id", "com.demo.app"], "io_error"),
+        (
+            vec!["-d", "USB-1", "--app-id", "com.demo.app", url],
+            "io_error",
+        ),
+        (vec![url], "invalid_argument"),
+        (
+            vec!["bad url", "--app-id", "com.demo.app"],
+            "invalid_argument",
+        ),
+        (
+            vec![url, "--app-id", "com.demo.app", url],
+            "invalid_argument",
+        ),
+    ] {
+        let output = isolated(dir.path())
+            .arg("open-url")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["code"], code, "{result}");
+        assert!(!result.to_string().contains("SECRET_MARKER"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("SECRET_MARKER"));
+    }
+}
+
+#[test]
 fn help_and_version_succeed_with_clean_stderr() {
     let help = Command::new(xdev_bin()).arg("--help").output().unwrap();
     assert!(help.status.success());

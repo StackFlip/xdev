@@ -15,7 +15,7 @@ use std::io::{self, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, execute, parse_command};
+use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, OpenUrlOptions, execute, parse_command};
 use xdev_core::detect::detect_project;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{NativeBuildCache, compute_native_fingerprint};
@@ -386,6 +386,7 @@ fn dispatch_core_command(
             stderr,
         ),
         Command::Devices { output_format: fmt } => run_devices(ctx.env, *fmt, stdout, stderr),
+        Command::OpenUrl(options) => run_open_url(ctx.env, options, stdout, stderr),
         Command::Fingerprint {
             project_dir,
             configuration,
@@ -739,6 +740,32 @@ fn build_cli_fingerprint_context(
 ) -> xdev_core::fingerprint::FingerprintContext {
     let probe = probe_toolchain(host, env);
     default_fingerprint_context(project_dir, kind, configuration, &probe, env)
+}
+
+fn run_open_url(
+    env: &EnvSnapshot,
+    options: &OpenUrlOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let format = options.output_format;
+    if let Err(err) = xdev_runtime::usb_launch::open_usb_url(
+        env,
+        options.udid.as_deref(),
+        &options.app_id,
+        &options.url,
+    ) {
+        return emit_error(&err, format, stdout, stderr);
+    }
+    let message = match format {
+        OutputFormat::Human => "iOS accepted the URL launch request.",
+        OutputFormat::Json => r#"{"ok":true}"#,
+    };
+    if writeln!(stdout, "{message}").is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    }
 }
 
 fn run_devices(
