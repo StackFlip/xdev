@@ -14,9 +14,9 @@ is a moving index. The pinned handlers control this inventory.
 
 | Status | Rows |
 |---|---:|
-| offline tested | 125 |
-| partial | 143 |
-| planned | 70 |
+| offline tested | 143 |
+| partial | 146 |
+| planned | 49 |
 | excluded | 4 |
 | obsolete | 1 |
 | Python only | 9 |
@@ -29,7 +29,8 @@ verification.
 Offline tested means that a command exists and that tests check its arguments and messages against
 scripted services, after a second review compared them with independent sources. Partial means that
 a command exists but part of the operation or its evidence is missing. The web inspector rows rest
-on a live test against WebKitGTK. Their second review is still open. Image commands also exist. Their rows stay planned until their second review ends. Leaving recovery mode and transferring firmware need a USB backend and stay planned.
+on a live test against WebKitGTK. Their second review is still open. Leaving recovery mode and
+transferring firmware need a USB backend and stay planned.
 
 ## How to update a row
 
@@ -270,28 +271,28 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| mounter.list | `mounter list` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.lookup | `mounter lookup` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.umount-developer | `mounter umount-developer` | mobile_image_mounter | 14u · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.umount-personalized | `mounter umount-personalized` | mobile_image_mounter | 14u · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.mount-developer | `mounter mount-developer` | mobile_image_mounter | <17i · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.mount-personalized | `mounter mount-personalized` | mobile_image_mounter | 17i · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.auto-mount | `mounter auto-mount` | mobile_image_mounter+cryptexd | I · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.query-developer-mode-status | `mounter query-developer-mode-status` | mobile_image_mounter | 16m · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.query-nonce | `mounter query-nonce` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.query-personalization-identifiers | `mounter query-personalization-identifiers` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.query-personalization-manifest | `mounter query-personalization-manifest` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.roll-personalization-nonce | `mounter roll-personalization-nonce` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| mounter.roll-cryptex-nonce | `mounter roll-cryptex-nonce` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | planned (image) | none / no | Verify signed image compatibility, personalization and mount state. |
-| cryptex.list | `cryptex list` | cryptexd | R · R/M | P cryptexd | - | planned (image) | none / no | Check signing, persistence and actual installed state. |
-| cryptex.auto-install | `cryptex auto-install` | cryptexd | 26.4c · R/M | P cryptexd/install_ddi (68 bug, 69 fixed) | - | planned (image) | none / no | Check signing, persistence and actual installed state. |
-| cryptex.personalization-identifiers | `cryptex personalization-identifiers` | cryptexd | R · R/M | P cryptexd | - | planned (image) | none / no | Check signing, persistence and actual installed state. |
-| cryptex.nonce | `cryptex nonce` | cryptexd | R · R/M | P cryptexd | - | planned (image) | none / no | Check signing, persistence and actual installed state. |
-| cryptex.roll-nonce | `cryptex roll-nonce` | cryptexd | R · R/M | P cryptexd | - | planned (image) | none / no | Check signing, persistence and actual installed state. |
-| cryptex.uninstall | `cryptex uninstall` | cryptexd | R · R/M | P cryptexd | - | planned (image) | none / no | Check signing, persistence and actual installed state. |
-| svc.storage | storage_mounter_bridge queries | storage_mounter_bridge | R · R | A | - | planned (image) | none / no | Check mounted images, Developer Mode, identity and nonce responses. |
+| mounter.list | `mounter list` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.lookup | `mounter lookup` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.umount-developer | `mounter umount-developer` | mobile_image_mounter | 14u · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.umount-personalized | `mounter umount-personalized` | mobile_image_mounter | 14u · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.mount-developer | `mounter mount-developer` | mobile_image_mounter | <17i · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.mount-personalized | `mounter mount-personalized` | mobile_image_mounter | 17i · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.auto-mount | `mounter auto-mount` | mobile_image_mounter+cryptexd | I · P/M | P mobile_image_mounter | - | partial (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.query-developer-mode-status | `mounter query-developer-mode-status` | mobile_image_mounter | 16m · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.query-nonce | `mounter query-nonce` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.query-personalization-identifiers | `mounter query-personalization-identifiers` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.query-personalization-manifest | `mounter query-personalization-manifest` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.roll-personalization-nonce | `mounter roll-personalization-nonce` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| mounter.roll-cryptex-nonce | `mounter roll-cryptex-nonce` | mobile_image_mounter | ? · P/M | P mobile_image_mounter | - | offline tested (image) | offline / no | Verify signed image compatibility, personalization and mount state. |
+| cryptex.list | `cryptex list` | cryptexd | R · R/M | P cryptexd | - | offline tested (image) | offline / no | Check signing, persistence and actual installed state. |
+| cryptex.auto-install | `cryptex auto-install` | cryptexd | 26.4c · R/M | P cryptexd/install_ddi (68 bug, 69 fixed) | - | partial (image) | offline / no | Check signing, persistence and actual installed state. |
+| cryptex.personalization-identifiers | `cryptex personalization-identifiers` | cryptexd | R · R/M | P cryptexd | - | offline tested (image) | offline / no | Check signing, persistence and actual installed state. |
+| cryptex.nonce | `cryptex nonce` | cryptexd | R · R/M | P cryptexd | - | offline tested (image) | offline / no | Check signing, persistence and actual installed state. |
+| cryptex.roll-nonce | `cryptex roll-nonce` | cryptexd | R · R/M | P cryptexd | - | offline tested (image) | offline / no | Check signing, persistence and actual installed state. |
+| cryptex.uninstall | `cryptex uninstall` | cryptexd | R · R/M | P cryptexd | - | offline tested (image) | offline / no | Check signing, persistence and actual installed state. |
+| svc.storage | storage_mounter_bridge queries | storage_mounter_bridge | R · R | A | - | offline tested (image) | offline / no | Check mounted images, Developer Mode, identity and nonce responses. |
 | svc.preboard | preboard.create_stashbag, commit | preboard | ? · P | C preboard_service | - | planned (image) | none / no | Check manifest acceptance and commit during update. |
-| flow.mount | amfi developer-mode-status → enable-developer-mode → mounter auto-mount → list | amfi+mobile_image_mounter+cryptexd | I · PU/M | P mobile_image_mounter+cryptexd | - | planned (image) | none / no | Verify post-reboot approval, signing consent, cached image and repeat mount. |
+| flow.mount | amfi developer-mode-status → enable-developer-mode → mounter auto-mount → list | amfi+mobile_image_mounter+cryptexd | I · PU/M | P mobile_image_mounter+cryptexd | - | partial (image) | offline / no | Verify post-reboot approval, signing consent, cached image and repeat mount. |
 
 ## xdev-device app
 
