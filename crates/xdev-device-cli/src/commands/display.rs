@@ -303,11 +303,14 @@ fn image_path(path: &Path, bytes: &[u8]) -> Result<PathBuf> {
     Ok(path.with_extension(extension))
 }
 fn save(ctx: &Context<'_>, path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new(path, bytes)?;
+    show(ctx, &json!({"output":path,"bytes":bytes.len()}))
+}
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create(path)?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| DeviceError::local_io(path, &e))?;
-    show(ctx, &json!({"output":path,"bytes":bytes.len()}))
+        .map_err(|e| DeviceError::local_io(path, &e))
 }
 async fn manage_layout(ctx: &Context<'_>, s: &mut Session, layout: Layout) -> Result<()> {
     let old = springboard(s, SpringBoard::Layout).await?;
@@ -327,15 +330,30 @@ async fn manage_layout(ctx: &Context<'_>, s: &mut Session, layout: Layout) -> Re
             if data.len() > 8_388_608 {
                 return Err(DeviceError::invalid("Layout exceeds 8 MiB."));
             }
-            let new = plist::from_bytes(&data)
+            let new: plist::Value = plist::from_bytes(&data)
                 .map_err(|_| DeviceError::invalid("Expected a layout plist."))?;
-            save(ctx, &backup, &bytes)?;
+            let confirmed = replace_after_backup(&backup, &bytes, async || {
+                springboard(s, SpringBoard::Replace(new.clone())).await?;
+                Ok(springboard(s, SpringBoard::Layout)
+                    .await
+                    .ok()
+                    .map(|read| read == new))
+            })
+            .await?;
             show(
                 ctx,
-                &public_data(&springboard(s, SpringBoard::Replace(new)).await?),
+                &json!({"backup":backup,"submitted":true,"matchesReadback":confirmed}),
             )
         }
     }
+}
+async fn replace_after_backup(
+    path: &Path,
+    bytes: &[u8],
+    submit: impl AsyncFnOnce() -> Result<Option<bool>>,
+) -> Result<Option<bool>> {
+    write_new(path, bytes)?;
+    submit().await
 }
 async fn stream(
     ctx: &Context<'_>,
@@ -395,6 +413,22 @@ async fn stream(
 mod tests {
     use super::{Path, image_path};
     use clap::Parser;
+    #[tokio::test]
+    async fn backup_precedes_submission_and_never_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("before.plist");
+        let mut calls = 0;
+        for attempt in 0..2 {
+            let result = super::replace_after_backup(&path, b"before", async || {
+                calls += 1;
+                assert_eq!(std::fs::read(&path).unwrap(), b"before");
+                Ok(Some(false))
+            })
+            .await;
+            assert_eq!(result.is_ok(), attempt == 0);
+        }
+        assert_eq!(calls, 1);
+    }
     #[test]
     fn image_suffix_follows_magic() {
         assert_eq!(

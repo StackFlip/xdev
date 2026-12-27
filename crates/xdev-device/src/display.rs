@@ -1003,7 +1003,7 @@ async fn configure_inner(session: &mut Session, option: Setting) -> Result<Value
                 Box::pin(session.tunnel_service::<PasteboardServiceClient<Socket>>()).await?;
             if let Some(text) = text {
                 Box::pin(board.set_text(&text, GENERAL_PASTEBOARD)).await?;
-                return Ok("Clipboard updated.".into());
+                return Ok("Clipboard write submitted.".into());
             }
             Box::pin(board.get(GENERAL_PASTEBOARD))
                 .await?
@@ -1045,7 +1045,7 @@ async fn appearance(session: &mut Session, option: Setting) -> Result<Value> {
         }
         _ => return Err(invalid()),
     }
-    Ok("Setting changed.".into())
+    Ok("Setting write submitted.".into())
 }
 impl std::fmt::Debug for SpringBoard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
