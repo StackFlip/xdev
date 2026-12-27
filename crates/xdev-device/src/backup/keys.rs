@@ -143,6 +143,23 @@ fn unwrap_key(key: &Key, bytes: &[u8]) -> Result<Key> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_stage_derivation_matches_openssl() {
+        // OpenSSL 3 PBKDF2 with the first 32-byte result passed as raw bytes to SHA-1.
+        let params = Parameters {
+            salt: Some(b"second"),
+            rounds: NonZeroU32::new(3),
+            extra_salt: Some(b"salt"),
+            extra_rounds: NonZeroU32::new(2),
+        };
+        assert_eq!(
+            params.derive(b"password").unwrap().as_slice(),
+            b"\x4a\x50\x9d\x27\x58\x3a\xc0\x3b\xaf\x1c\xf0\x89\x6b\x5b\x75\xf5\
+              \x93\xaa\xec\x14\x83\x47\x97\x0c\x95\xa9\x83\xb3\x46\xec\xf9\x25"
+        );
+    }
+
     #[test]
     fn rfc3394_section_4_6() {
         let key = Key::new(std::array::from_fn(|i| u8::try_from(i).unwrap()));

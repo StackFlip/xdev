@@ -159,4 +159,17 @@ mod tests {
         assert!(remote(b"session", true, &mut file, &bad).is_err());
         assert!(super::super::wire::crypt(&[0; 32], b"\0\0\0\0PS-Msg06", &[0; 16], false).is_err());
     }
+
+    #[test]
+    fn signed_bytes_match_openssl_prefix_then_identifier_and_key() {
+        // OpenSSL 3 HKDF, SHA-512, 32 bytes of 0x42 and the two Pair-Setup-*-Sign labels.
+        let controller = b"\xe8\x05\xa7\x19\xb4\x36\xc7\x94\x0a\x8c\xd4\x45\x4a\x48\xd2\xae\
+            \xab\x64\x08\x17\x1a\x3b\x85\xeb\x7c\xaa\xb0\x37\x53\x0f\x9d\xa4";
+        let accessory = b"\x01\x12\x18\x05\xb5\xa5\x7a\x6b\x86\x91\xbf\x35\xf3\x4d\x6c\x82\
+            \x93\x7b\xf9\x68\x3f\x2d\x54\x5e\xfb\x2c\xf2\x74\x19\xc1\xf1\xb4";
+        for (role, prefix) in [(false, controller), (true, accessory)] {
+            let bytes = signed(&[0x42; 32], role, b"id", &[7; 32]).unwrap();
+            assert_eq!(*bytes, [prefix.as_slice(), b"id", &[7; 32]].concat());
+        }
+    }
 }

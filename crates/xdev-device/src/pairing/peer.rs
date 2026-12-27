@@ -1,8 +1,8 @@
 //! Offline accessory, TLS endpoint, IPv6 peer and minimal `RemoteXPC` directory.
 use super::{
     framing::Checked,
-    identity::{self, Peer},
-    wire::{Fields, Wire, crypt, derive, field, tlv},
+    identity::Peer,
+    wire::{Fields, Wire, field, tlv},
 };
 use crate::session::{Network, Session};
 use ed25519_dalek::Signer as _;
@@ -11,11 +11,39 @@ use idevice::{
     tcp::packets::{Ipv6Packet, ProtocolNumber, TcpFlags, TcpPacket},
     xpc::XPCMessage,
 };
+use ring::{aead, agreement, hkdf, rand, signature};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream},
     net::{TcpListener, TcpStream},
 };
-use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
+
+// Use a different implementation from the client for verification and listener traffic.
+fn derive(secret: &[u8], salt: &[u8], info: &[u8]) -> aead::LessSafeKey {
+    let prk = hkdf::Salt::new(hkdf::HKDF_SHA512, salt).extract(secret);
+    let context = [info];
+    let okm = prk.expand(&context, &aead::CHACHA20_POLY1305).unwrap();
+    aead::LessSafeKey::new(okm.into())
+}
+
+fn seal(key: &aead::LessSafeKey, nonce: [u8; 12], mut data: Vec<u8>) -> Vec<u8> {
+    key.seal_in_place_append_tag(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::empty(),
+        &mut data,
+    )
+    .unwrap();
+    data
+}
+
+fn open(key: &aead::LessSafeKey, nonce: [u8; 12], mut data: Vec<u8>) -> Vec<u8> {
+    key.open_in_place(
+        aead::Nonce::assume_unique_for_key(nonce),
+        aead::Aad::empty(),
+        &mut data,
+    )
+    .unwrap()
+    .to_vec()
+}
 
 type Socket = Checked<TcpStream>;
 async fn incoming(listener: &TcpListener) -> Wire<Socket> {
@@ -50,50 +78,60 @@ async fn verify(wire: &mut Wire<Socket>, phone: &RpPairingFile, host: &Peer) -> 
     .unwrap();
     let fields = wire.data(1).await.unwrap();
     let client = fields.get(3).unwrap();
-    let public = x25519([13; 32], X25519_BASEPOINT_BYTES);
-    let secret = x25519([13; 32], client.try_into().unwrap());
+    let private =
+        agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rand::SystemRandom::new())
+            .unwrap();
+    let public = private.compute_public_key().unwrap();
+    let public = public.as_ref();
+    let remote = agreement::UnparsedPublicKey::new(&agreement::X25519, client);
+    let secret: [u8; 32] =
+        agreement::agree_ephemeral(private, &remote, |raw| raw.try_into().unwrap()).unwrap();
     let key = derive(
         &secret,
         b"Pair-Verify-Encrypt-Salt",
         b"Pair-Verify-Encrypt-Info",
-    )
-    .unwrap();
+    );
     let id = phone.identifier.as_bytes();
-    let sig = phone
-        .e_private_key
-        .sign(&[public.as_slice(), id, client].concat());
+    let sig = phone.e_private_key.sign(&[public, id, client].concat());
     let data = tlv(&[(1, id), (10, &sig.to_bytes())]).unwrap();
-    let payload = crypt(&key, b"\0\0\0\0PV-Msg02", &data, true).unwrap();
-    wire.send_data(true, 2, &[(3, &public), (5, &payload)])
+    let payload = seal(&key, *b"\0\0\0\0PV-Msg02", data);
+    wire.send_data(true, 2, &[(3, public), (5, &payload)])
         .await
         .unwrap();
     let response = wire.data(3).await.unwrap();
-    let plain = crypt(&key, b"\0\0\0\0PV-Msg03", response.get(5).unwrap(), false).unwrap();
+    let plain = open(
+        &key,
+        *b"\0\0\0\0PV-Msg03",
+        response.get(5).unwrap().to_vec(),
+    );
     let identity = Fields::parse(&plain).unwrap();
     identity.check(1, &host.id).unwrap();
-    identity::verify(&host.key, &[client, &host.id, &public].concat(), &identity).unwrap();
+    signature::UnparsedPublicKey::new(&signature::ED25519, host.key.as_bytes())
+        .verify(
+            &[client, &host.id, public].concat(),
+            identity.get(10).unwrap(),
+        )
+        .unwrap();
     wire.send_data(true, 4, &[]).await.unwrap();
     secret
 }
 async fn listener(wire: &mut Wire<Socket>, secret: &[u8], port: u16) {
     let msg = wire.recv().await.unwrap();
     let data = field(&msg, &["message", "streamEncrypted", "_0"]).unwrap();
-    let key = derive(secret, b"", b"ClientEncrypt-main").unwrap();
-    let bytes = crypt(
+    let key = derive(secret, b"", b"ClientEncrypt-main");
+    let bytes = open(
         &key,
-        &[0; 12],
-        &Socket::deserialize_bytes(data.clone()).unwrap(),
-        false,
-    )
-    .unwrap();
+        [0; 12],
+        Socket::deserialize_bytes(data.clone()).unwrap(),
+    );
     let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         request["request"]["_0"]["createListener"]["transportProtocolType"],
         "tcp"
     );
     let response = serde_json::json!({"response":{"_1":{"createListener":{"port":port}}}});
-    let key = derive(secret, b"", b"ServerEncrypt-main").unwrap();
-    let encrypted = crypt(&key, &[0; 12], response.to_string().as_bytes(), true).unwrap();
+    let key = derive(secret, b"", b"ServerEncrypt-main");
+    let encrypted = seal(&key, [0; 12], response.to_string().into_bytes());
     wire.io.send_encrypted(encrypted, 3).await.unwrap();
 }
 fn directory(id: &str) -> Vec<u8> {

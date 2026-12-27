@@ -210,6 +210,29 @@ async fn reads_while_a_large_write_is_pending() {
     .unwrap();
 }
 
+// IETF TLS list, SHA-384 PRF vector, also used by rustls 0.23.49.
+// https://mailarchive.ietf.org/arch/msg/tls/fzVCzk-z3FShgGJ6DOXqM1ydxms/
+#[test]
+fn sha384_prf_spans_multiple_blocks() {
+    let secret = b"\xb8\x0b\x73\x3d\x6c\xee\xfc\xdc\x71\x56\x6e\xa4\x8e\x55\x67\xdf";
+    let seed = b"\xcd\x66\x5c\xf6\xa8\x44\x7d\xd6\xff\x8b\x27\x55\x5e\xdb\x74\x65";
+    let result = prf::<148>(secret, b"test label", seed).unwrap();
+    let mut hex = String::new();
+    for byte in result.iter() {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    assert_eq!(
+        hex,
+        concat!(
+            "7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cd",
+            "e9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd",
+            "8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d918425",
+            "9b5bf8cd4d90fa0d31e2dec479e4f1a26066f2eea9a69236a3e52655c9e9aee6",
+            "91c8f3a26854308d5eaa3be85e0990703d73e56f"
+        )
+    );
+}
+
 #[tokio::test]
 async fn reports_transport_eof_after_delivering_complete_records() {
     let (a, mut b) = tokio::io::duplex(4096);
