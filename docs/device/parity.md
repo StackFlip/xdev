@@ -14,9 +14,9 @@ is a moving index. The pinned handlers control this inventory.
 
 | Status | Rows |
 |---|---:|
-| offline tested | 105 |
-| partial | 89 |
-| planned | 144 |
+| offline tested | 125 |
+| partial | 143 |
+| planned | 70 |
 | excluded | 4 |
 | obsolete | 1 |
 | Python only | 9 |
@@ -29,8 +29,7 @@ verification.
 Offline tested means that a command exists and that tests check its arguments and messages against
 scripted services, after a second review compared them with independent sources. Partial means that
 a command exists but part of the operation or its evidence is missing. The web inspector rows rest
-on a live test against WebKitGTK. Their second review is still open. Images, display, profiling and accessibility also have commands. Their rows stay planned until their second
-review ends. Leaving recovery mode and transferring firmware need a USB backend and stay planned.
+on a live test against WebKitGTK. Their second review is still open. Image commands also exist. Their rows stay planned until their second review ends. Leaving recovery mode and transferring firmware need a USB backend and stay planned.
 
 ## How to update a row
 
@@ -415,98 +414,98 @@ The reference reports a refusal on 27.2 for the excluded restrictions operation 
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| dev.screenshot | `developer screenshot` | screenshot | D · D | C screenshotr | - | planned (display) | none / no | Deprecated. Probe availability before use. |
-| dev.dvt.screenshot | `developer dvt screenshot` | dvt | D · D | C dvt/screenshot | - | planned (display) | none / no | Decode a complete frame with correct orientation. |
-| springboard.state.get | `springboard state get` | springboard | ? · P | C springboardservices/get_icon_state | - | planned (display) | none / no | Verify folders and pages. |
-| springboard.icon | `springboard icon` | springboard | ? · P | P springboardservices | - | planned (display) | none / no | Check PNG variants, layout and orientation. |
-| springboard.orientation | `springboard orientation` | springboard | ? · P | P springboardservices | - | planned (display) | none / no | Check PNG variants, layout and orientation. |
-| springboard.wallpaper-home-screen | `springboard wallpaper-home-screen` | springboard | ? · P | P springboardservices | - | planned (display) | none / no | Check PNG variants, layout and orientation. |
-| springboard.wallpaper-preview-image | `springboard wallpaper-preview-image` | springboard | ? · P | P springboardservices | - | planned (display) | none / no | Check PNG variants, layout and orientation. |
-| springboard.homescreen-icon-metrics | `springboard homescreen-icon-metrics` | springboard | ? · P | P springboardservices | - | planned (display) | none / no | Check PNG variants, layout and orientation. |
-| cd.get-display-info | `developer core-device get-display-info` | @device_info | K · K | A | - | planned (display) | none / no | Validate display and standby event transitions. |
-| cd.monitor-display-info | `developer core-device monitor-display-info` | @device_info | K · K | A | - | planned (display) | none / no | Validate display and standby event transitions. |
+| dev.screenshot | `developer screenshot` | screenshot | D · D | C screenshotr | - | offline tested (display) | offline / no | Deprecated. Probe availability before use. |
+| dev.dvt.screenshot | `developer dvt screenshot` | dvt | D · D | C dvt/screenshot | - | partial (display) | offline / no | Decode a complete frame with correct orientation. |
+| springboard.state.get | `springboard state get` | springboard | ? · P | C springboardservices/get_icon_state | - | offline tested (display) | offline / no | Verify folders and pages. |
+| springboard.icon | `springboard icon` | springboard | ? · P | P springboardservices | - | partial (display) | offline / no | Check PNG variants, layout and orientation. |
+| springboard.orientation | `springboard orientation` | springboard | ? · P | P springboardservices | - | partial (display) | offline / no | Check PNG variants, layout and orientation. |
+| springboard.wallpaper-home-screen | `springboard wallpaper-home-screen` | springboard | ? · P | P springboardservices | - | partial (display) | offline / no | Check PNG variants, layout and orientation. |
+| springboard.wallpaper-preview-image | `springboard wallpaper-preview-image` | springboard | ? · P | P springboardservices | - | partial (display) | offline / no | Check PNG variants, layout and orientation. |
+| springboard.homescreen-icon-metrics | `springboard homescreen-icon-metrics` | springboard | ? · P | P springboardservices | - | partial (display) | offline / no | Check PNG variants, layout and orientation. |
+| cd.get-display-info | `developer core-device get-display-info` | @device_info | K · K | A | - | partial (display) | offline / no | Validate display and standby event transitions. |
+| cd.monitor-display-info | `developer core-device monitor-display-info` | @device_info | K · K | A | - | partial (display) | offline / no | Validate display and standby event transitions. |
 | cd.monitor-standby-state | `developer core-device monitor-standby-state` | @device_info | K · K | A | - | planned (display) | none / no | Validate display and standby event transitions. |
-| cd.paste | `developer core-device paste` | @pasteboard_service | K · K | P core_device/pasteboard_service | - | planned (display) | none / no | Check consent and promised items. |
-| cd.copy | `developer core-device copy` | @pasteboard_service | K · K | P core_device/pasteboard_service | - | planned (display) | none / no | Check consent and promised items. |
-| cd.rotate | `developer core-device rotate` | @orientation_service | K · K | C core_device/orientation_service | - | planned (display) | none / no | Check rotation lock. |
-| cd.user-interface-style | `developer core-device user-interface-style` | @configuration_service | K · K | C core_device/configuration_service | - | planned (display) | none / no | Check appearance readback. |
-| cd.screen-capture.screenshot | `developer core-device screen-capture screenshot` | @screen_capture_service | K · K | P core_device/screencaptureservices | - | planned (display) | none / no | Verify display selection and codec support. |
-| cd.screen-capture.record | `developer core-device screen-capture record` | @screen_capture_service | K · K | A | - | planned (display) | none / no | Verify display selection and codec support. |
-| cd.hid.button | `developer core-device hid button` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Confirm button and touch coordinates. Always release input. |
-| cd.hid.raw-button | `developer core-device hid raw-button` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Confirm button and touch coordinates. Always release input. |
-| cd.hid.tap | `developer core-device hid tap` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Confirm button and touch coordinates. Always release input. |
-| cd.hid.drag | `developer core-device hid drag` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Confirm button and touch coordinates. Always release input. |
+| cd.paste | `developer core-device paste` | @pasteboard_service | K · K | P core_device/pasteboard_service | - | partial (display) | offline / no | Check consent and promised items. |
+| cd.copy | `developer core-device copy` | @pasteboard_service | K · K | P core_device/pasteboard_service | - | partial (display) | offline / no | Check consent and promised items. |
+| cd.rotate | `developer core-device rotate` | @orientation_service | K · K | C core_device/orientation_service | - | partial (display) | offline / no | Check rotation lock. |
+| cd.user-interface-style | `developer core-device user-interface-style` | @configuration_service | K · K | C core_device/configuration_service | - | partial (display) | offline / no | Check appearance readback. |
+| cd.screen-capture.screenshot | `developer core-device screen-capture screenshot` | @screen_capture_service | K · K | P core_device/screencaptureservices | - | partial (display) | offline / no | Verify display selection and codec support. |
+| cd.screen-capture.record | `developer core-device screen-capture record` | @screen_capture_service | K · K | A | - | partial (display) | offline / no | Verify display selection and codec support. |
+| cd.hid.button | `developer core-device hid button` | @hid_service | K · K | P core_device/hid | - | offline tested (display) | offline / no | Confirm button and touch coordinates. Always release input. |
+| cd.hid.raw-button | `developer core-device hid raw-button` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Confirm button and touch coordinates. Always release input. |
+| cd.hid.tap | `developer core-device hid tap` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Confirm button and touch coordinates. Always release input. |
+| cd.hid.drag | `developer core-device hid drag` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Confirm button and touch coordinates. Always release input. |
 | cd.universal-hid-service.list-connected | `developer core-device universal-hid-service list-connected` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.send-report | `developer core-device universal-hid-service send-report` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.tap | `developer core-device universal-hid-service tap` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.drag | `developer core-device universal-hid-service drag` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.tap | `developer core-device universal-hid-service tap` | @hid_service | K · K | P core_device/hid | - | offline tested (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.drag | `developer core-device universal-hid-service drag` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.multi-tap | `developer core-device universal-hid-service multi-tap` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.multi-drag | `developer core-device universal-hid-service multi-drag` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.swipe | `developer core-device universal-hid-service swipe` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.multi-drag | `developer core-device universal-hid-service multi-drag` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.swipe | `developer core-device universal-hid-service swipe` | @hid_service | K · K | P core_device/hid | - | offline tested (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
 | cd.universal-hid-service.session | `developer core-device universal-hid-service session` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.type | `developer core-device universal-hid-service type` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.universal-hid-service.key | `developer core-device universal-hid-service key` | @hid_service | K · K | P core_device/hid | - | planned (display) | none / no | Check report descriptors, keyboard layout and simultaneous touches. |
-| cd.display.get-media-support-info | `developer core-device display get-media-support-info` | @display_service | K · K | P core_device/display_stream | - | planned (display) | none / no | Check format negotiation, stream teardown, audio sync and client rendering. |
-| cd.display.get-media-stream-server-status | `developer core-device display get-media-stream-server-status` | @display_service | K · K | P core_device/display_stream | - | planned (display) | none / no | Check format negotiation, stream teardown, audio sync and client rendering. |
-| cd.display.start-video-stream | `developer core-device display start-video-stream` | @display_service | 27v · K | P core_device/display_stream | - | planned (display) | none / no | Check format negotiation, stream teardown, audio sync and client rendering. |
-| cd.display.start-audio-stream | `developer core-device display start-audio-stream` | @display_service | K · K | P core_device/display_stream | - | planned (display) | none / no | Check format negotiation, stream teardown, audio sync and client rendering. |
-| cd.display.serve-web | `developer core-device display serve-web` | @display_service | 27v · K | A | - | planned (display) | none / no | Check format negotiation, stream teardown, audio sync and client rendering. |
+| cd.universal-hid-service.type | `developer core-device universal-hid-service type` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.universal-hid-service.key | `developer core-device universal-hid-service key` | @hid_service | K · K | P core_device/hid | - | partial (display) | offline / no | Check report descriptors, keyboard layout and simultaneous touches. |
+| cd.display.get-media-support-info | `developer core-device display get-media-support-info` | @display_service | K · K | P core_device/display_stream | - | partial (display) | offline / no | Check format negotiation, stream teardown, audio sync and client rendering. |
+| cd.display.get-media-stream-server-status | `developer core-device display get-media-stream-server-status` | @display_service | K · K | P core_device/display_stream | - | partial (display) | offline / no | Check format negotiation, stream teardown, audio sync and client rendering. |
+| cd.display.start-video-stream | `developer core-device display start-video-stream` | @display_service | 27v · K | P core_device/display_stream | - | offline tested (display) | offline / no | Check format negotiation, stream teardown, audio sync and client rendering. |
+| cd.display.start-audio-stream | `developer core-device display start-audio-stream` | @display_service | K · K | P core_device/display_stream | - | offline tested (display) | offline / no | Check format negotiation, stream teardown, audio sync and client rendering. |
+| cd.display.serve-web | `developer core-device display serve-web` | @display_service | 27v · K | A | - | offline tested (display) | offline / no | Check format negotiation, stream teardown, audio sync and client rendering. |
 | cd.display.serve-vnc | `developer core-device display serve-vnc` | @display_service | 27v · K | A | - | planned (display) | none / no | Check format negotiation, stream teardown, audio sync and client rendering. |
-| svc.media | remote/core_device screen_stream, media_stream_offer, rtp, hevc_av, hevc_rps, vt_jpeg, aac_eld, audio_player, vnc_server, rfb_clipboard | @display_service | 27v · K | P core_device/display_stream | - | planned (display) | none / no | Check video recovery, synchronized audio and authorized clipboard transfer. |
-| flow.mirror | developer core-device display serve-web or serve-vnc → control → stop | @display_service+@hid_service | 27v · K | P core_device/display_stream+hid | - | planned (display) | none / no | Verify rendering, coordinate mapping and listener shutdown. |
+| svc.media | remote/core_device screen_stream, media_stream_offer, rtp, hevc_av, hevc_rps, vt_jpeg, aac_eld, audio_player, vnc_server, rfb_clipboard | @display_service | 27v · K | P core_device/display_stream | - | offline tested (display) | offline / no | Check video recovery, synchronized audio and authorized clipboard transfer. |
+| flow.mirror | developer core-device display serve-web or serve-vnc → control → stop | @display_service+@hid_service | 27v · K | P core_device/display_stream+hid | - | partial (display) | offline / no | Verify rendering, coordinate mapping and listener shutdown. |
 
 ## xdev-device profile
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| processes.ps | `processes ps` | os_trace | ? · P | P os_trace_relay/get_pid_list | - | planned (profile) | none / no | Match names and PIDs through process churn. |
-| processes.pgrep | `processes pgrep` | os_trace | ? · P | P os_trace_relay/get_pid_list | - | planned (profile) | none / no | Match names and PIDs through process churn. |
-| cd.list-processes | `developer core-device list-processes` | @app_service | K · K | C core_device/app_service | - | planned (profile) | none / no | Validate visibility and signal permissions. |
-| cd.send-signal-to-process | `developer core-device send-signal-to-process` | @app_service | K · K | C core_device/app_service | - | planned (profile) | none / no | Validate visibility and signal permissions. |
-| cd.stream-processes | `developer core-device stream-processes` | @app_service | K · K | A | - | planned (profile) | none / no | Validate visibility and signal permissions. |
-| dev.dvt.proclist | `developer dvt proclist` | dvt | D · D | P dvt/device_info | Q | planned (profile) | none / no | Check field availability, units and process identity. |
-| dev.dvt.is-running-pid | `developer dvt is-running-pid` | dvt | D · D | C dvt/device_info/is_running_pid | - | planned (profile) | none / no | Check field availability, units and process identity. |
-| dev.dvt.process-id-for-bundle-id | `developer dvt process-id-for-bundle-id` | dvt | D · D | A | - | planned (profile) | none / no | Check process_control bundle lookup with a stopped app. |
-| dev.dvt.device-information | `developer dvt device-information` | dvt | D · D | P dvt/device_info | - | planned (profile) | none / no | Check field availability, units and process identity. |
-| dev.dvt.vm-regions | `developer dvt vm-regions` | dvt | D · D | A | - | planned (profile) | none / no | Check vm_tracking region ranges and protections. |
+| processes.ps | `processes ps` | os_trace | ? · P | P os_trace_relay/get_pid_list | - | partial (profile) | offline / no | Match names and PIDs through process churn. |
+| processes.pgrep | `processes pgrep` | os_trace | ? · P | P os_trace_relay/get_pid_list | - | partial (profile) | offline / no | Match names and PIDs through process churn. |
+| cd.list-processes | `developer core-device list-processes` | @app_service | K · K | C core_device/app_service | - | partial (profile) | offline / no | Validate visibility and signal permissions. |
+| cd.send-signal-to-process | `developer core-device send-signal-to-process` | @app_service | K · K | C core_device/app_service | - | partial (profile) | offline / no | Validate visibility and signal permissions. |
+| cd.stream-processes | `developer core-device stream-processes` | @app_service | K · K | A | - | partial (profile) | offline / no | Validate visibility and signal permissions. |
+| dev.dvt.proclist | `developer dvt proclist` | dvt | D · D | P dvt/device_info | Q | partial (profile) | offline / no | Check field availability, units and process identity. |
+| dev.dvt.is-running-pid | `developer dvt is-running-pid` | dvt | D · D | C dvt/device_info/is_running_pid | - | partial (profile) | offline / no | Check field availability, units and process identity. |
+| dev.dvt.process-id-for-bundle-id | `developer dvt process-id-for-bundle-id` | dvt | D · D | A | - | partial (profile) | offline / no | Check process_control bundle lookup with a stopped app. |
+| dev.dvt.device-information | `developer dvt device-information` | dvt | D · D | P dvt/device_info | - | partial (profile) | offline / no | Check field availability, units and process identity. |
+| dev.dvt.vm-regions | `developer dvt vm-regions` | dvt | D · D | A | - | partial (profile) | offline / no | Check vm_tracking region ranges and protections. |
 | dev.dvt.memgraph | `developer dvt memgraph` | dvt | D · D | A | - | planned (profile) | none / no | Validate leaks.memory_graph output against the selected PID. |
-| dev.dvt.dyld-metrics | `developer dvt dyld-metrics` | dvt | D · D | A | - | planned (profile) | none / no | Compare dyld_metrics values across cold starts. |
+| dev.dvt.dyld-metrics | `developer dvt dyld-metrics` | dvt | D · D | A | - | partial (profile) | offline / no | Compare dyld_metrics values across cold starts. |
 | dev.dvt.allocations | `developer dvt allocations` | dvt | D · D | A | - | planned (profile) | none / no | Validate allocations event decoding and lost samples. |
-| dev.dvt.trace-codes | `developer dvt trace-codes` | dvt | D · D | A | - | planned (profile) | none / no | Check device_info.trace_codes against the matching kernel build. |
-| dev.dvt.name-for-uid | `developer dvt name-for-uid` | dvt | D · D | C dvt/device_info/name_for_uid | - | planned (profile) | none / no | Check field availability, units and process identity. |
-| dev.dvt.name-for-gid | `developer dvt name-for-gid` | dvt | D · D | C dvt/device_info/name_for_gid | - | planned (profile) | none / no | Check field availability, units and process identity. |
-| dev.dvt.energy | `developer dvt energy` | dvt | D · D | C dvt/energy_monitor | - | planned (profile) | none / no | Check energy sampling start, values and stop. |
-| dev.dvt.graphics | `developer dvt graphics` | dvt | D · D | P dvt/graphics | - | planned (profile) | none / no | Validate graphics sample keys and timing. |
-| dev.dvt.fps | `developer dvt fps` | dvt | D · D | P dvt/graphics | - | planned (profile) | none / no | Compare sampled frame rate during animation and idle. |
-| dev.dvt.core-profile-session.live | `developer dvt core-profile-session live` | dvt | D · D | A | - | planned (profile) | none / no | Validate kernel event IDs, timing, symbols and dropped records. |
-| dev.dvt.core-profile-session.save | `developer dvt core-profile-session save` | dvt | D · D | A | - | planned (profile) | none / no | Validate kernel event IDs, timing, symbols and dropped records. |
-| dev.dvt.core-profile-session.stackshot | `developer dvt core-profile-session stackshot` | dvt | D · D | A | - | planned (profile) | none / no | Validate kernel event IDs, timing, symbols and dropped records. |
-| dev.dvt.core-profile-session.parse-live | `developer dvt core-profile-session parse-live` | dvt | D · D | A | - | planned (profile) | none / no | Validate kernel event IDs, timing, symbols and dropped records. |
-| dev.dvt.core-profile-session.events | `developer dvt core-profile-session events` | dvt | D · D | A | - | planned (profile) | none / no | Validate kernel event IDs, timing, symbols and dropped records. |
-| dev.dvt.core-profile-session.callstacks-live | `developer dvt core-profile-session callstacks-live` | dvt | D · D | A | - | planned (profile) | none / no | Validate kernel event IDs, timing, symbols and dropped records. |
-| dev.dvt.sysmon.system | `developer dvt sysmon system` | dvt | D · D | P dvt/sysmontap | - | planned (profile) | none / no | Verify system counters and sample period. |
-| dev.dvt.sysmon.process.single | `developer dvt sysmon process single` | dvt | D · D | P dvt/sysmontap | - | planned (profile) | none / no | Match process attributes to schema. |
-| dev.dvt.sysmon.process.monitor.threshold | `developer dvt sysmon process monitor threshold` | dvt | D · D | P dvt/sysmontap | - | planned (profile) | none / no | Verify sampling, thresholds and stop conditions. |
-| dev.dvt.sysmon.process.monitor.process | `developer dvt sysmon process monitor process` | dvt | D · D | P dvt/sysmontap | - | planned (profile) | none / no | Verify sampling, thresholds and stop conditions. |
-| dev.dvt.memlimitoff | `developer dvt memlimitoff` | dvt | D · D | C dvt/process_control/disable_memory_limit | - | planned (profile) | none / no | Only the supported process-control request on an authorized test app. Respect denial. |
-| svc.taps | dvt/instruments tap, core_profile_session_tap, stackshot | dvt | D · D | P dvt/sysmontap | - | planned (profile) | none / no | Compare trace timing, image UUIDs and reconstructed frames. |
-| flow.trace | developer dvt core-profile-session live, events, callstacks-live or save | dvt | D · D | A | - | planned (profile) | none / no | Compare syscall names, filters and stack symbols against a controlled test process. |
+| dev.dvt.trace-codes | `developer dvt trace-codes` | dvt | D · D | A | - | partial (profile) | offline / no | Check device_info.trace_codes against the matching kernel build. |
+| dev.dvt.name-for-uid | `developer dvt name-for-uid` | dvt | D · D | C dvt/device_info/name_for_uid | - | partial (profile) | offline / no | Check field availability, units and process identity. |
+| dev.dvt.name-for-gid | `developer dvt name-for-gid` | dvt | D · D | C dvt/device_info/name_for_gid | - | partial (profile) | offline / no | Check field availability, units and process identity. |
+| dev.dvt.energy | `developer dvt energy` | dvt | D · D | C dvt/energy_monitor | - | offline tested (profile) | offline / no | Check energy sampling start, values and stop. |
+| dev.dvt.graphics | `developer dvt graphics` | dvt | D · D | P dvt/graphics | - | offline tested (profile) | offline / no | Validate graphics sample keys and timing. |
+| dev.dvt.fps | `developer dvt fps` | dvt | D · D | P dvt/graphics | - | offline tested (profile) | offline / no | Compare sampled frame rate during animation and idle. |
+| dev.dvt.core-profile-session.live | `developer dvt core-profile-session live` | dvt | D · D | A | - | partial (profile) | offline / no | Validate kernel event IDs, timing, symbols and dropped records. |
+| dev.dvt.core-profile-session.save | `developer dvt core-profile-session save` | dvt | D · D | A | - | partial (profile) | offline / no | Validate kernel event IDs, timing, symbols and dropped records. |
+| dev.dvt.core-profile-session.stackshot | `developer dvt core-profile-session stackshot` | dvt | D · D | A | - | offline tested (profile) | offline / no | Validate kernel event IDs, timing, symbols and dropped records. |
+| dev.dvt.core-profile-session.parse-live | `developer dvt core-profile-session parse-live` | dvt | D · D | A | - | partial (profile) | offline / no | Validate kernel event IDs, timing, symbols and dropped records. |
+| dev.dvt.core-profile-session.events | `developer dvt core-profile-session events` | dvt | D · D | A | - | offline tested (profile) | offline / no | Validate kernel event IDs, timing, symbols and dropped records. |
+| dev.dvt.core-profile-session.callstacks-live | `developer dvt core-profile-session callstacks-live` | dvt | D · D | A | - | offline tested (profile) | offline / no | Validate kernel event IDs, timing, symbols and dropped records. |
+| dev.dvt.sysmon.system | `developer dvt sysmon system` | dvt | D · D | P dvt/sysmontap | - | offline tested (profile) | offline / no | Verify system counters and sample period. |
+| dev.dvt.sysmon.process.single | `developer dvt sysmon process single` | dvt | D · D | P dvt/sysmontap | - | offline tested (profile) | offline / no | Match process attributes to schema. |
+| dev.dvt.sysmon.process.monitor.threshold | `developer dvt sysmon process monitor threshold` | dvt | D · D | P dvt/sysmontap | - | offline tested (profile) | offline / no | Verify sampling, thresholds and stop conditions. |
+| dev.dvt.sysmon.process.monitor.process | `developer dvt sysmon process monitor process` | dvt | D · D | P dvt/sysmontap | - | offline tested (profile) | offline / no | Verify sampling, thresholds and stop conditions. |
+| dev.dvt.memlimitoff | `developer dvt memlimitoff` | dvt | D · D | C dvt/process_control/disable_memory_limit | - | partial (profile) | offline / no | Only the supported process-control request on an authorized test app. Respect denial. |
+| svc.taps | dvt/instruments tap, core_profile_session_tap, stackshot | dvt | D · D | P dvt/sysmontap | - | partial (profile) | offline / no | Compare trace timing, image UUIDs and reconstructed frames. |
+| flow.trace | developer dvt core-profile-session live, events, callstacks-live or save | dvt | D · D | A | - | partial (profile) | offline / no | Compare syscall names, filters and stack symbols against a controlled test process. |
 
 ## xdev-device accessibility
 
 | ID | Reference operation | Service | iOS · needs | idevice | xdev | Status | Tests / device | Remaining check or reason |
 |---|---|---|---|---|---|---|---|---|
-| lockdown.assistive-touch | `lockdown assistive-touch` | ld | ? · PU | P lockdown/set_value | - | planned (accessibility) | none / no | Verify accessibility preference readback. |
-| lockdown.auto-answer | `lockdown auto-answer` | ld | ? · PU | P lockdown/set_value | - | planned (accessibility) | none / no | Verify accessibility preference readback. |
-| dev.accessibility.run-audit | `developer accessibility run-audit` | accessibilityaudit | ?→15x · D | A | - | planned (accessibility) | none / no | Check audit identifiers, focus events and element attributes. |
-| dev.accessibility.supported-audit-types | `developer accessibility supported-audit-types` | accessibilityaudit | ?→15x · D | A | - | planned (accessibility) | none / no | Check audit identifiers, focus events and element attributes. |
-| dev.accessibility.capabilities | `developer accessibility capabilities` | accessibilityaudit | ?→15x · D | A | - | planned (accessibility) | none / no | Check audit identifiers, focus events and element attributes. |
-| dev.accessibility.notifications | `developer accessibility notifications` | accessibilityaudit | ?→15x · D | A | - | planned (accessibility) | none / no | Check audit identifiers, focus events and element attributes. |
-| dev.accessibility.list-items | `developer accessibility list-items` | accessibilityaudit | ?→15x · D | A | - | planned (accessibility) | none / no | Check audit identifiers, focus events and element attributes. |
-| dev.accessibility.element-attributes | `developer accessibility element-attributes` | accessibilityaudit | ?→15x · D | A | - | planned (accessibility) | none / no | Check audit identifiers, focus events and element attributes. |
-| dev.accessibility.settings.show | `developer accessibility settings show` | accessibilityaudit | D · D | A | - | planned (accessibility) | none / no | Verify setting changes and reset. |
-| dev.accessibility.settings.set | `developer accessibility settings set` | accessibilityaudit | D · D | A | - | planned (accessibility) | none / no | Verify setting changes and reset. |
-| dev.accessibility.settings.reset | `developer accessibility settings reset` | accessibilityaudit | D · D | A | - | planned (accessibility) | none / no | Verify setting changes and reset. |
+| lockdown.assistive-touch | `lockdown assistive-touch` | ld | ? · PU | P lockdown/set_value | - | partial (accessibility) | offline / no | Verify accessibility preference readback. |
+| lockdown.auto-answer | `lockdown auto-answer` | ld | ? · PU | P lockdown/set_value | - | partial (accessibility) | offline / no | Verify accessibility preference readback. |
+| dev.accessibility.run-audit | `developer accessibility run-audit` | accessibilityaudit | ?→15x · D | A | - | offline tested (accessibility) | offline / no | Check audit identifiers, focus events and element attributes. |
+| dev.accessibility.supported-audit-types | `developer accessibility supported-audit-types` | accessibilityaudit | ?→15x · D | A | - | partial (accessibility) | offline / no | Check audit identifiers, focus events and element attributes. |
+| dev.accessibility.capabilities | `developer accessibility capabilities` | accessibilityaudit | ?→15x · D | A | - | partial (accessibility) | offline / no | Check audit identifiers, focus events and element attributes. |
+| dev.accessibility.notifications | `developer accessibility notifications` | accessibilityaudit | ?→15x · D | A | - | partial (accessibility) | offline / no | Check audit identifiers, focus events and element attributes. |
+| dev.accessibility.list-items | `developer accessibility list-items` | accessibilityaudit | ?→15x · D | A | - | partial (accessibility) | offline / no | Check audit identifiers, focus events and element attributes. |
+| dev.accessibility.element-attributes | `developer accessibility element-attributes` | accessibilityaudit | ?→15x · D | A | - | partial (accessibility) | offline / no | Check audit identifiers, focus events and element attributes. |
+| dev.accessibility.settings.show | `developer accessibility settings show` | accessibilityaudit | D · D | A | - | partial (accessibility) | offline / no | Verify setting changes and reset. |
+| dev.accessibility.settings.set | `developer accessibility settings set` | accessibilityaudit | D · D | A | - | partial (accessibility) | offline / no | Verify setting changes and reset. |
+| dev.accessibility.settings.reset | `developer accessibility settings reset` | accessibilityaudit | D · D | A | - | partial (accessibility) | offline / no | Verify setting changes and reset. |
 
 ## xdev-device test
 
