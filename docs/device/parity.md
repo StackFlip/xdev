@@ -28,9 +28,9 @@ verification.
 
 Offline tested means that a command exists and that tests check its arguments and messages against
 scripted services, after a second review compared them with independent sources. Partial means that
-a command exists but part of the operation or its evidence is missing. The web inspector rows rest
-on a live test against WebKitGTK. Their second review is still open. Leaving recovery mode and
-transferring firmware need a USB backend and stay planned.
+a command exists but part of the operation or its evidence is missing. The web inspector
+was also tested live against WebKitGTK. Leaving recovery mode and transferring firmware need a USB
+backend and stay planned.
 
 ## How to update a row
 

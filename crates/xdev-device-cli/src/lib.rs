@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod commands;
-pub mod context;
+mod context;
 
 use std::ffi::OsString;
 use std::io::Write;
