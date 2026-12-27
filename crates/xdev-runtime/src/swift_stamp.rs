@@ -1,6 +1,8 @@
 //! `SwiftBuild` omits `XCODE_EXTRA_PLATFORM_FOLDERS` from its cached build description.
 //! Keep overlay and tool changes visible even if `SwiftBuild` would reuse stale tasks.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,10 +11,11 @@ use sha2::{Digest, Sha256};
 use crate::build_common::{is_regular_non_symlink_file, read_bounded_bytes};
 use crate::darwin_tools::swift_shim_header;
 use crate::swift_sdk_compat::collect_sdk_root_candidates;
-use crate::toolchain::find_in_dirs;
+use crate::toolchain::{executable, find_in_dirs};
 
 const MAX_SWIFT_WRAPPER_STAMP_BYTES: u64 = 16 * 1024;
 const MAX_SEARCH_DIRS: usize = 256;
+const MAX_SEARCH_ENTRIES: usize = 200_000;
 const BUILD_TOOLS: &[&str] = &[
     "swift",
     "swift-build",
@@ -94,27 +97,67 @@ fn hash_sdk(hash: &mut Sha256, root: &Path) -> Option<()> {
     Some(())
 }
 
-// Retain the ordered search directories for arbitrary plugin tools. Missing or empty
-// directories cannot shadow anything. Per-shell aliases to the same bin directory
-// (e.g. fnm) contribute the same directory, even if yesterday's alias is gone.
+// Plugins may run any tool, so every directory counts, but its position only matters for names
+// that another directory also provides. Missing or empty directories cannot shadow anything.
+// Per-shell aliases to the same bin directory (e.g. fnm) contribute the same directory, even if
+// yesterday's alias is gone.
 fn search_dirs(hash: &mut Sha256, path: &str) -> Option<Vec<PathBuf>> {
     let mut dirs = Vec::new();
+    let mut resolved = Vec::new();
+    let mut sdks = BTreeSet::new();
     for (index, dir) in std::env::split_paths(path).enumerate() {
         if index >= MAX_SEARCH_DIRS || !dir.is_absolute() {
             return None;
         }
         if dir.ends_with("toolset/bin") {
-            hash_sdk(hash, dir.parent()?.parent()?)?;
+            sdks.insert(dir.parent()?.parent()?.to_path_buf());
         }
         if !dir.try_exists().ok()? || fs::read_dir(&dir).ok()?.next().transpose().ok()?.is_none() {
             continue;
         }
-        hash_path(hash, &fs::canonicalize(&dir).ok()?);
-        if !dirs.contains(&dir) {
+        let real = fs::canonicalize(&dir).ok()?;
+        if !resolved.contains(&real) {
+            resolved.push(real);
             dirs.push(dir);
         }
     }
+    for sdk in &sdks {
+        hash_sdk(hash, sdk)?;
+    }
+    let mut sorted = resolved.clone();
+    sorted.sort_unstable();
+    for dir in &sorted {
+        hash_path(hash, dir);
+    }
+    hash_shared_tools(hash, &resolved)?;
     Some(dirs)
+}
+
+/// Hashes which directory provides each tool that several of the ordered `dirs` contain.
+fn hash_shared_tools(hash: &mut Sha256, dirs: &[PathBuf]) -> Option<()> {
+    let mut owners: BTreeMap<OsString, Vec<&Path>> = BTreeMap::new();
+    let mut entries = 0usize;
+    for dir in dirs {
+        for entry in fs::read_dir(dir).ok()? {
+            entries += 1;
+            if entries > MAX_SEARCH_ENTRIES {
+                return None;
+            }
+            owners.entry(entry.ok()?.file_name()).or_default().push(dir);
+        }
+    }
+    hash.update(b"shared\0");
+    for (name, dirs) in owners.iter().filter(|(_, dirs)| dirs.len() > 1) {
+        let mut tools = dirs
+            .iter()
+            .map(|dir| dir.join(name))
+            .filter(|tool| executable(tool));
+        if let (Some(winner), Some(_)) = (tools.next(), tools.next()) {
+            hash_path(hash, &winner);
+        }
+    }
+    hash.update([0]);
+    Some(())
 }
 
 fn hash_wrappers<'a>(hash: &mut Sha256, path: &'a str) -> Option<&'a str> {
@@ -194,7 +237,7 @@ pub(crate) fn compute_xcbuilddata_stamp(
     platforms: Option<&Path>,
 ) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"xdev-xcbuilddata-v3\0");
+    hash.update(b"xdev-xcbuilddata-v4\0");
     hash.update(cfg);
     hash.update([0]);
     hash.update(triple.unwrap_or("arm64-apple-ios"));
@@ -209,7 +252,7 @@ pub(crate) fn compute_xcbuilddata_stamp(
     } else {
         hash_text(&mut hash, swift_path);
     }
-    format!("v3:{:x}\n", hash.finalize())
+    format!("v4:{:x}\n", hash.finalize())
 }
 
 #[cfg(all(test, unix))]
@@ -229,7 +272,7 @@ mod tests {
 
     fn stamp(path: &str) -> String {
         let result = compute_xcbuilddata_stamp(path, "debug", None, None);
-        assert!(result.starts_with("v3:"));
+        assert!(result.starts_with("v4:"));
         result
     }
 
@@ -289,6 +332,32 @@ mod tests {
         tool(&first, "swiftly").unwrap();
         symlink("swiftly", first.join("swift")).unwrap();
         assert!(hash_environment(&mut Sha256::new(), &path).is_none());
+    }
+
+    #[test]
+    fn search_order_only_counts_for_tools_that_several_directories_provide() {
+        let tmp = TempDir::new().unwrap();
+        let [a, b, c] = ["a", "b", "c"].map(|name| tmp.path().join(name));
+        for (dir, name) in [(&a, "one"), (&b, "two"), (&c, "clang")] {
+            fs::create_dir(dir).unwrap();
+            tool(dir, name).unwrap();
+        }
+        let compute =
+            |dirs: &[&PathBuf]| stamp(std::env::join_paths(dirs).unwrap().to_str().unwrap());
+        let original = compute(&[&a, &b, &c]);
+        assert_eq!(original, compute(&[&c, &b, &a]));
+        assert_eq!(original, compute(&[&b, &a, &b, &c, &a]));
+        assert_ne!(original, compute(&[&a, &c]));
+
+        // A file that cannot run shadows nothing.
+        fs::write(a.join("plugin-tool"), b"notes").unwrap();
+        tool(&b, "plugin-tool").unwrap();
+        assert_eq!(compute(&[&a, &b, &c]), compute(&[&b, &a, &c]));
+        // A tool that xdev does not know still decides the order of its directories.
+        tool(&a, "plugin-tool").unwrap();
+        let first = compute(&[&a, &b, &c]);
+        assert_ne!(first, compute(&[&b, &a, &c]));
+        assert_eq!(first, compute(&[&c, &a, &b]));
     }
 
     #[test]
