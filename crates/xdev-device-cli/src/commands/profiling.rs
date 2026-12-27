@@ -102,6 +102,10 @@ enum Action {
     },
     /// Enable HTTP instrumentation without printing request contents.
     Har(Live),
+    /// Sample running threads every millisecond. Show addresses grouped by thread.
+    Time(Live),
+    /// Report the initial task and thread snapshot and user return addresses.
+    Stackshot,
     /// Save raw kdebug data and count recognized event names.
     Trace {
         #[arg(short, long)]
@@ -190,6 +194,20 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             .await;
         }
         Action::Har(live) => return sample(ctx, &mut s, Source::Har, live, None).await,
+        Action::Time(live) => return sample(ctx, &mut s, Source::Time, live, None).await,
+        Action::Stackshot => {
+            return sample(
+                ctx,
+                &mut s,
+                Source::Stackshot,
+                Live {
+                    count: Some(1),
+                    interval: 100,
+                },
+                None,
+            )
+            .await;
+        }
         Action::Trace { output, live } => {
             return sample(ctx, &mut s, Source::Trace, live, Some(output)).await;
         }
@@ -298,6 +316,8 @@ mod tests {
             "notifications",
             "notifications --pid 42 --count 1",
             "har",
+            "time --count 2",
+            "stackshot",
             "trace -o raw",
             "symbols list",
             "symbols fetch -o folder",

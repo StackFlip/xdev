@@ -1,5 +1,6 @@
 //! List processes and record performance data.
 //! Protocol tests use scripted peers, never attached devices.
+mod trace;
 use crate::dtx;
 mod symbols {
     //! Symbol downloads use the original service order as the file index.
@@ -415,6 +416,8 @@ pub enum Source {
     Notifications,
     Observe(u32),
     Trace,
+    Time,
+    Stackshot,
     Har,
 }
 /// A sampler with one open channel.
@@ -424,6 +427,7 @@ pub struct Monitor {
     system: Vec<String>,
     process: Vec<String>,
     codes: BTreeMap<u32, String>,
+    trace: trace::Decoder,
 }
 impl std::fmt::Debug for Monitor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -456,7 +460,9 @@ impl Monitor {
     /// The service did not accept this configuration.
     pub async fn start(session: &mut Session, source: Source, interval: u32) -> Result<Self> {
         let service = match source {
-            Source::System { .. } | Source::Trace => "deviceinfo",
+            Source::System { .. } | Source::Trace | Source::Time | Source::Stackshot => {
+                "deviceinfo"
+            }
             Source::Graphics => "graphics.opengl",
             Source::Energy(_) => "com.apple.xcode.debug-gauge-data-providers.Energy",
             Source::Network => "networking",
@@ -471,6 +477,7 @@ impl Monitor {
             system: vec![],
             process: vec![],
             codes: BTreeMap::new(),
+            trace: trace::Decoder::default(),
         };
         out.begin(interval).await?;
         Ok(out)
@@ -489,12 +496,11 @@ impl Monitor {
                 c.open("sysmontap").await?;
                 json!({"procAttrs":self.process,"sysAttrs":self.system,"ur":interval,"bm":0,"cpuUsage":true,"physFootprint":true,"sampleInterval":u64::from(interval).saturating_mul(1_000_000)})
             }
-            Source::Trace => {
+            Source::Trace | Source::Time | Source::Stackshot => {
                 let table = c.call("traceCodesFile", vec![]).await?;
                 c.open("coreprofilesessiontap").await?;
                 self.codes = parse_codes(table.as_string().ok_or_else(bad)?);
-                let uuid = idevice::xpc::default_handshake_uuid().to_string();
-                json!({"tc":[{"kdf2":[u32::MAX],"tk":3,"ta":[[0],[2]],"uuid":uuid}],"rp":100,"bm":0,"ur":interval})
+                trace::settings(interval, matches!(self.source, Source::Time))?
             }
             Source::Har => {
                 json!({"enableHTTPArchiveLogging":true,"signpostsAndLogs":1,"trackPidToExecNameMapping":true,"targetPID":-3,"ur":interval,"bm":0,"onlySignposts":0,"trackExpiredPIDs":1})
@@ -531,7 +537,11 @@ impl Monitor {
     /// The service disconnected before receiving the request.
     pub async fn stop(&mut self) -> Result<()> {
         let (name, args) = match self.source {
-            Source::System { .. } | Source::Trace | Source::Har => ("stop", vec![]),
+            Source::System { .. }
+            | Source::Trace
+            | Source::Time
+            | Source::Stackshot
+            | Source::Har => ("stop", vec![]),
             Source::Energy(pid) => ("stopSamplingForPIDs:", vec![pids(pid)]),
             Source::Network => ("stopMonitoring", vec![]),
             Source::Observe(pid) => ("stopObservingPid:", vec![arg(pid)]),
@@ -569,11 +579,30 @@ impl Monitor {
                     vec![],
                 ));
             }
-            if matches!(self.source, Source::Trace) {
-                if let Value::Data(bytes) = event.name {
-                    return Ok((trace_summary(&bytes, &self.codes), bytes));
+            if matches!(
+                self.source,
+                Source::Trace | Source::Time | Source::Stackshot
+            ) {
+                let Value::Data(bytes) = event.name else {
+                    continue;
+                };
+                let sample =
+                    self.trace
+                        .decode(&bytes, &self.codes, matches!(self.source, Source::Time))?;
+                if matches!(self.source, Source::Stackshot) && sample.get("stackshot").is_none() {
+                    return Err(DeviceError::protocol(
+                        "The device sent trace events without an initial stackshot.",
+                    ));
                 }
-                continue;
+                if matches!(self.source, Source::Time)
+                    && sample
+                        .get("samples")
+                        .and_then(Json::as_array)
+                        .is_none_or(Vec::is_empty)
+                {
+                    continue;
+                }
+                return Ok((sample, bytes));
             }
             let mut sample = public_data(&event.name);
             if let Source::System {
