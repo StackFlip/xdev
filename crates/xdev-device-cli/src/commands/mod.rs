@@ -3,6 +3,8 @@
 pub(crate) mod accessibility;
 pub(crate) mod apps;
 pub(crate) mod backup;
+#[cfg(test)]
+mod contract;
 pub(crate) mod crash;
 pub(crate) mod debugger;
 pub(crate) mod diagnostics;
