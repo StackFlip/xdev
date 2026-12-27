@@ -20,6 +20,7 @@ replaced by `std` without undue risk or complexity.
 | `tar` | `=0.4.46` | `xdev-runtime` | Streaming `.tar` archive extraction with explicit path-traversal and symlink containment validation. |
 | `tempfile` | `=3.27.0` | Dev-only (`[dev-dependencies]`) | Hermetic temporary directories with guaranteed cleanup for offline unit and CLI integration tests. |
 | `tokio` | `=1.55.0` | `xdev-runtime`, `xdev-device`, `xdev-device-cli` (no default features; `fs`, `io-std`, `io-util`, `macros`, `net`, `rt`, `signal`, `sync`, `time`) | `idevice` is async only. In `xdev`, one single-threaded runtime lives for the duration of a USB launch, with a time limit; everything else stays synchronous. The device command line runs one single-threaded runtime per command and stops streams on Ctrl-C. |
+| `tokio-tungstenite` | `=0.28.0` | `xdev-device-cli` (handshake only, default features off) | WebSocket handshakes and frame validation for local Web Inspector clients. |
 | `ureq` | `=3.4.0` | `xdev-runtime` (`rustls`, `gzip`) | Minimal, synchronous, pure-Rust TLS HTTPS client for resumable Maven Central artifact downloads. |
 
 ## Deferred candidates (not yet added; require Stage PR approval)
