@@ -37,6 +37,7 @@ enum ProvisionAction {
 #[derive(Debug, Subcommand)]
 enum ActivationAction {
     State,
+    /// Send the device handshake and activation data, including identifiers, to Apple.
     Activate {
         #[arg(long, required = true)]
         contact_apple: bool,
@@ -209,6 +210,9 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
                     (Activation::Deactivate, false)
                 }
                 ActivationAction::Activate { contact_apple } => {
+                    let message = "Activation sends the device’s handshake and activation data, which can include device and cellular identifiers, to Apple.";
+                    ctx.confirm(message)?;
+                    ctx.note(message)?;
                     (Activation::Activate, contact_apple)
                 }
             };
@@ -308,6 +312,7 @@ mod tests {
             "manage provision remove id",
             "manage profile remove id",
             "manage activation deactivate",
+            "manage activation activate --contact-apple",
             "manage supervise org cert",
             "manage erase",
             "manage erase --yes",
