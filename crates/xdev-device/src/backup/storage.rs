@@ -89,6 +89,19 @@ impl Store {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         fs::flock(&dir, fs::FlockOperation::NonBlockingLockExclusive)?;
+        match fs::statat(
+            &dir,
+            format!(".xdev-{id}.incomplete"),
+            AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+            Ok(_) => {
+                return Err(io::Error::other(
+                    "An interrupted backup may be incomplete. Use a verified copy or start in a new folder.",
+                ));
+            }
+        }
         Ok(Self {
             dir,
             id: Some(id.to_owned()),
@@ -102,6 +115,28 @@ impl Store {
             return Err(bad());
         }
         Ok(Self { dir, id: None })
+    }
+    // Keep this outside the namespace being changed by the backup service.
+    pub(super) fn mark_incomplete(&self) -> io::Result<()> {
+        let id = self.id.as_deref().ok_or_else(bad)?;
+        let marker: File = fs::openat(
+            &self.dir,
+            format!(".xdev-{id}.incomplete"),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::RUSR | Mode::WUSR,
+        )?
+        .into();
+        marker.sync_all()?;
+        self.dir.sync_all()
+    }
+    pub(super) fn mark_complete(&self) -> io::Result<()> {
+        let id = self.id.as_deref().ok_or_else(bad)?;
+        fs::unlinkat(
+            &self.dir,
+            format!(".xdev-{id}.incomplete"),
+            AtFlags::empty(),
+        )?;
+        self.dir.sync_all()
     }
     pub(super) fn space(&self) -> io::Result<u64> {
         let stats = fs::fstatvfs(&self.dir)?;

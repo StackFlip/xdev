@@ -581,3 +581,23 @@ async fn end_marker_after_data_is_distinct_from_upload_error() {
         assert_eq!(contents, if result.is_ok() { &[1][..] } else { b"old" });
     }
 }
+
+#[test]
+fn interrupted_update_prevents_reusing_stale_finished_status() {
+    let (dir, root) = store();
+    drop(root);
+    let folder = dir.path().join("private");
+    std::fs::write(folder.join(".xdev-id.incomplete"), []).unwrap();
+    assert!(Store::open(&folder, "id", false).is_err());
+    assert!(Store::open(&folder, "other", false).is_ok());
+}
+#[test]
+fn completed_update_removes_private_marker() {
+    let (dir, root) = store();
+    root.mark_incomplete().unwrap();
+    let path = dir.path().join("private/.xdev-id.incomplete");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(root.remove(".xdev-id.incomplete").is_err());
+    root.mark_complete().unwrap();
+    assert!(!path.exists());
+}

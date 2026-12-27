@@ -227,18 +227,27 @@ pub async fn execute(
         None
     };
     let request = request(&id, action, password);
-    let result = Box::pin(link::run(&mut wire, store.as_ref(), request, progress)).await;
+    let result = async {
+        if create {
+            store
+                .as_ref()
+                .ok_or_else(crate::management::wire::invalid)?
+                .mark_incomplete()
+                .map_err(|e| storage_error(&e))?;
+        }
+        Box::pin(link::run(&mut wire, store.as_ref(), request, progress)).await
+    }
+    .await;
     if let Some(sync) = lock {
         sync.finish().await?;
     }
     let content = result?;
     if create {
-        existing(
-            store
-                .as_ref()
-                .ok_or_else(|| DeviceError::invalid("Choose a backup folder."))?,
-            &id,
-        )?;
+        let root = store
+            .as_ref()
+            .ok_or_else(crate::management::wire::invalid)?;
+        existing(root, &id)?;
+        root.mark_complete().map_err(|e| storage_error(&e))?;
     }
     Ok(content)
 }
