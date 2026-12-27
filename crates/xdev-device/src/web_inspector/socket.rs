@@ -276,7 +276,7 @@ impl Inspector {
             self.send("_rpc_requestApplicationLaunch:", launch).await?;
         }
         within(self.timeout, self.automation()).await.map_err(|e| {
-            e.with_hint("Open Safari and enable Remote Automation in Safari's Advanced settings.")
+            e.with_hint("Open Safari and enable Remote Automation in Settings > Apps > Safari > Advanced (older versions: Settings > Safari > Advanced).")
         })?;
         let context = self
             .call(

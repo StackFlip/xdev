@@ -359,3 +359,32 @@ async fn busy_page_and_private_urls() {
     assert!(e.message().contains("in use"));
     task.await.unwrap();
 }
+#[tokio::test]
+async fn unpaired_device_explains_trust_before_safari_settings() {
+    let mux = crate::fake::FakeUsbmuxd::start(&[crate::fake::FakeDevice::new("ABCD", "27.2.1")]);
+    let mut session = crate::session::Session::open(&mux.options()).await.unwrap();
+    let error = Inspector::connect(&mut session).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::NotPaired);
+    let hint = error.hint().unwrap();
+    assert!(
+        hint.contains("Trust") && hint.contains("pair usb"),
+        "{hint}"
+    );
+}
+
+#[test]
+fn empty_listing_covers_the_setting_and_foreground() {
+    assert!(super::NO_PAGE.contains("Settings > Apps > Safari > Advanced"));
+    assert!(super::NO_PAGE.contains("foreground"));
+}
+
+#[test]
+fn device_lock_and_disconnect_keep_their_own_instructions() {
+    for (kind, message) in [
+        (ErrorCode::DeviceLocked, "Unlock this device."),
+        (ErrorCode::ConnectionLost, "Reconnect the cable."),
+    ] {
+        let error = DeviceError::new(kind, "Unavailable").with_hint(message);
+        assert_eq!(super::service_error(error).hint(), Some(message));
+    }
+}
