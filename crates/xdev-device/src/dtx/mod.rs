@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, VecDeque};
 type Key = (i32, u32, u32);
 struct Partial {
     first: Header,
-    next: u16,
-    body: Vec<u8>,
+    received: usize,
+    pieces: BTreeMap<u16, Vec<u8>>,
 }
 use crate::{
     error::{DeviceError, ErrorCode, Result},
@@ -52,7 +52,7 @@ pub(crate) struct Event {
     id: u32,
     reply: bool,
     channel: i32,
-    rejected: bool,
+    kind: u32,
     wants: bool,
     present: bool,
     cost: usize,
@@ -430,7 +430,7 @@ impl Peer {
                 if h.fragments == 1 {
                     let mut body = Vec::new();
                     self.append(&mut body, h.size).await?;
-                    return self.parse(body, h).await;
+                    return self.parse(&body, h);
                 }
                 if self.partial.len() >= 32 {
                     return Err(bad());
@@ -439,23 +439,30 @@ impl Peer {
                     k,
                     Partial {
                         first: h,
-                        next: 1,
-                        body: Vec::new(),
+                        received: 0,
+                        pieces: BTreeMap::new(),
                     },
                 );
             } else {
                 let mut p = self.partial.remove(&k).ok_or_else(bad)?;
-                if h.index != p.next
+                if h.size == 0
+                    || p.pieces.contains_key(&h.index)
                     || h.fragments != p.first.fragments
                     || (h.ack && !p.first.ack)
-                    || p.body.len().saturating_add(h.size) > p.first.size
+                    || p.received.saturating_add(h.size) > p.first.size
                 {
                     return Err(bad());
                 }
-                self.append(&mut p.body, h.size).await?;
-                p.next = p.next.saturating_add(1);
-                if p.next == h.fragments {
-                    return self.parse(p.body, p.first).await;
+                let mut bytes = Vec::new();
+                self.append(&mut bytes, h.size).await?;
+                p.received = p.received.saturating_add(h.size);
+                p.pieces.insert(h.index, bytes);
+                if p.pieces.len() == usize::from(h.fragments.saturating_sub(1)) {
+                    let mut body = Vec::with_capacity(p.received);
+                    for piece in p.pieces.into_values() {
+                        body.extend(piece);
+                    }
+                    return self.parse(&body, p.first);
                 }
                 self.partial.insert(k, p);
             }
@@ -463,11 +470,11 @@ impl Peer {
         }
         Err(bad())
     }
-    async fn parse(&mut self, body: Vec<u8>, first: Header) -> Result<Event> {
+    fn parse(&mut self, body: &[u8], first: Header) -> Result<Event> {
         if first.index != 0 || body.len() != first.size {
             return Err(bad());
         }
-        let mut data = body.as_slice();
+        let mut data = body;
         let kind = word(&mut data)?;
         let aux = length(&mut data)?;
         let total = length(&mut data)?;
@@ -501,7 +508,7 @@ impl Peer {
             } else {
                 first.channel.checked_neg().ok_or_else(bad)?
             },
-            rejected: kind & 0xff == 4,
+            kind: kind & 0xff,
             wants: first.ack,
             present: !data.is_empty(),
             cost: first.size.max(data.len().saturating_add(budget.cost())),
@@ -555,7 +562,7 @@ impl Peer {
 }
 impl Event {
     fn check(self) -> Result<Self> {
-        if self.rejected {
+        if self.kind == 4 {
             return Err(DeviceError::new(
                 ErrorCode::Rejected,
                 "The device refused the DTX request.",
@@ -889,6 +896,18 @@ mod tests {
                 .channel,
             -2
         );
+    }
+    #[tokio::test]
+    async fn reordered_fragments_use_their_ordinal() {
+        let (mut c, mut peer) = pair();
+        peer.write_all(&header(0, 3, 17, 1, 0)).await.unwrap();
+        peer.write_all(&header(2, 3, 1, 1, 0)).await.unwrap();
+        peer.write_all(&[42]).await.unwrap();
+        peer.write_all(&header(1, 3, 16, 1, 0)).await.unwrap();
+        peer.write_all(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        assert_eq!(c.next().await.unwrap().name, Value::Data(vec![42]));
     }
     #[tokio::test]
     async fn global_application_push_reaches_selected_monitor() {
