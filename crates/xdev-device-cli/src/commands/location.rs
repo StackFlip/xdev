@@ -14,8 +14,11 @@ pub(crate) struct Command {
 }
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Hold a fixed location until Ctrl-C
+    /// Hold a fixed location until Ctrl-C or the time limit
     Set {
+        /// Seconds to hold the fix. Omit to wait for Ctrl-C
+        #[arg(long,value_parser=clap::value_parser!(u64).range(1..=86400))]
+        duration: Option<u64>,
         #[arg(allow_negative_numbers = true)]
         lat: f64,
         #[arg(allow_negative_numbers = true)]
@@ -50,9 +53,12 @@ enum Action {
     Scenarios,
 }
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
-    let hold = matches!(command.action, Action::Set { .. });
+    let hold = matches!(command.action, Action::Set { duration: None, .. });
     let steps = match command.action {
-        Action::Set { lat, lon } => vec![Point::new(lat, lon)?.now()],
+        Action::Set { lat, lon, duration } => vec![
+            Point::new(lat, lon)?
+                .hold_for(std::time::Duration::from_secs(duration.unwrap_or_default())),
+        ],
         Action::Clear => Vec::new(),
         Action::Play {
             gpx,
@@ -105,6 +111,7 @@ mod tests {
     fn actions_parse() {
         for example in [
             "set -1.5 -23",
+            "set 1 2 --duration 30",
             "clear",
             "route -10 20 20 -40 --duration 5 --steps 2",
             "play a.gpx --speed 4 --interval 2",

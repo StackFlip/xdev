@@ -750,6 +750,31 @@ mod tests {
         assert!(server.frame().await.is_err());
     }
     #[tokio::test]
+    async fn fixed_location_expires_and_sends_reset() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut server = Server::new(stream);
+        let script = async {
+            dtx(&mut peer, "LocationSimulation", true).await;
+            dtx(&mut peer, "simulateLocationWithLatitude:longitude:", true).await;
+            dtx(&mut peer, "stopLocationSimulation", false).await;
+        };
+        let steps = [crate::location::Point::new(2.0, 3.0)
+            .unwrap()
+            .hold_for(Duration::from_millis(1))];
+        let work = crate::location::modern(
+            &mut server,
+            Duration::from_secs(2),
+            &steps,
+            false,
+            std::future::pending(),
+        );
+        let ((), result) =
+            tokio::time::timeout(Duration::from_secs(4), async { tokio::join!(script, work) })
+                .await
+                .unwrap();
+        result.unwrap();
+    }
+    #[tokio::test]
     async fn location_interrupt_sends_stop_without_waiting_for_a_reply() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let mut server = Server::new(stream);
