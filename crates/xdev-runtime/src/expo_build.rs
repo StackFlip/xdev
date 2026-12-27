@@ -936,7 +936,7 @@ fn stage_all_expo_manifests(
     js_stage: &PreparedJsAndCodegen,
     core_frameworks: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    merged: GeneratedTargetSet,
+    mut merged: GeneratedTargetSet,
     node_bin: &Path,
     target: LinuxBuildTarget,
     packager_host: Option<&str>,
@@ -945,6 +945,14 @@ fn stage_all_expo_manifests(
 ) -> Result<(), XdevError> {
     let dev_launcher_autoconnect =
         copy_app_swift_sources(app_root, app_ios_src, app_name, options, target, js_stage)?;
+    crate::metro_startup::stage(
+        app_root,
+        &mut merged,
+        target,
+        should_embed_js_bundle(options, target),
+        options.port,
+        Some(&js_stage.expo_manifest),
+    )?;
     let expo_updates_root =
         resolve_node_package_root(node_bin, expo_root, "expo-updates/package.json").ok();
     let mut staged = stage_expo_app_resources(

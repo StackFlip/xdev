@@ -31,6 +31,7 @@ pub mod hermes;
 mod install_stall;
 pub mod lazy_toolchain;
 pub mod metro;
+mod metro_startup;
 #[cfg(test)]
 mod mock_usbmuxd;
 mod native_cache;
