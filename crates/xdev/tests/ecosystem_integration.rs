@@ -994,6 +994,47 @@ PLIST
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn anisette_failover_is_scoped_to_install_and_respects_a_pinned_default() {
+        let env = HermeticEnv::new();
+        let dir = swift_package_fixture(&env);
+        let sock = env.root.path().join("usbmuxd.sock");
+        spawn_usb_device(&sock, "USB-1");
+        set_xtool_behavior(
+            &env,
+            "1.26.0",
+            r#"  "install "*)
+    case "${XTL_OMNISETTE_URL-unset}" in
+      unset) echo 'Error: DeveloperAPIXcodeAuthMiddleware: POST https://ani.sidestore.io/v3/get_headers failed: HTTP 502' >&2; exit 1 ;;
+      https://ani.sidestore.app) echo 'POST https://ani.sidestore.app/v3/get_headers failed: HTTP 504' >&2; exit 1 ;;
+      https://ani.sidestore.zip) exit 0 ;;
+      https://ani.sidestore.io)
+        if [ -f "$0.pinned" ]; then exit 0; fi
+        touch "$0.pinned"
+        echo 'POST https://ani.sidestore.io/v3/get_headers failed: HTTP 503' >&2; exit 1 ;;
+      *) exit 1 ;;
+    esac ;;"#,
+        );
+        for pinned in [false, true] {
+            let mut extra = vec![("USBMUXD_SOCKET_ADDRESS", sock.to_str().unwrap())];
+            if pinned {
+                extra.push(("XTL_OMNISETTE_URL", "https://ani.sidestore.io"));
+            }
+            let run = env.cmd_with_env(
+                &["run:ios", dir.to_str().unwrap(), "-d", "USB-1", "--json"],
+                &extra,
+            );
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            let report: Value = serde_json::from_slice(&run.stdout).unwrap();
+            assert!(run.status.success(), "{report} {stderr}");
+            assert_eq!(report["installed"], true);
+            for host in ["ani.sidestore.app", "ani.sidestore.zip"] {
+                assert_eq!(stderr.contains(host), !pinned, "{stderr}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn failed_device_install_keeps_the_verified_build_for_the_next_run() {
         let env = HermeticEnv::new();
         let dir = swift_package_fixture(&env);
