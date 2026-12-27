@@ -122,6 +122,9 @@ mod gpx {
         if xml.len() > 4_194_304 {
             return Err(invalid());
         }
+        if interval <= 0.0 {
+            return Err(invalid());
+        }
         delay(interval, speed)?;
         let mut previous = None;
         let mut steps = Vec::new();
@@ -134,6 +137,7 @@ mod gpx {
             steps.push(Step {
                 point,
                 wait: delay(seconds, speed)?,
+                hold: std::time::Duration::ZERO,
             });
             previous = time;
         }
@@ -171,9 +175,14 @@ impl Point {
     }
     #[must_use]
     pub const fn now(self) -> Step {
+        self.hold_for(Duration::ZERO)
+    }
+    #[must_use]
+    pub const fn hold_for(self, hold: Duration) -> Step {
         Step {
             point: self,
             wait: Duration::ZERO,
+            hold,
         }
     }
 }
@@ -181,6 +190,7 @@ impl Point {
 pub struct Step {
     point: Point,
     wait: Duration,
+    hold: Duration,
 }
 fn delay(seconds: f64, speed: f64) -> Result<Duration> {
     let scaled = seconds / speed;
@@ -209,9 +219,17 @@ pub fn route(a: Point, b: Point, count: u32, seconds: f64) -> Result<Vec<Step>> 
             a.lat + (b.lat - a.lat) * t,
             (a.lon + delta * t + 180.0).rem_euclid(360.0) - 180.0,
         )?;
-        steps.push(Step { point, wait });
+        steps.push(Step {
+            point,
+            wait,
+            hold: Duration::ZERO,
+        });
     }
-    steps.push(Step { point: b, wait });
+    steps.push(Step {
+        point: b,
+        wait,
+        hold: Duration::ZERO,
+    });
     Ok(steps)
 }
 /// # Errors
@@ -274,6 +292,20 @@ async fn update(channel: &mut Service<'_>, point: Option<Point>) -> Result<()> {
     }
     Ok(())
 }
+async fn legacy_wait(
+    client: &mut LocationSimulationService,
+    delay: Option<Duration>,
+) -> Result<()> {
+    use idevice::IdeviceService as _;
+    use tokio::io::AsyncReadExt as _;
+    let lost = || DeviceError::new(ErrorCode::ConnectionLost, "location service disconnected");
+    let socket = client.get_socket().ok_or_else(lost)?;
+    let mut byte = [0];
+    tokio::select! {
+    _=socket.read(&mut byte)=>Err(lost()),
+    ()=async{match delay{Some(value)=>tokio::time::sleep(value).await,None=>std::future::pending().await}}=>Ok(()),
+    }
+}
 /// An empty route resets the location. A single fixed location lasts until cancellation.
 /// # Errors
 /// Returns a service error after attempting to restore the real position.
@@ -288,11 +320,13 @@ pub async fn simulate(
         let result = tokio::select! {
             done=stop=>done,
             done=async{
-                for step in steps{
-                    tokio::time::sleep(step.wait).await;
-                    active=Some(legacy(session,Some(step.point)).await?);
+                for step in steps {
+                    if let Some(client)=active.as_mut(){legacy_wait(client,Some(step.wait)).await?;}
+                    let mut client=legacy(session, Some(step.point)).await?;
+                    if !step.hold.is_zero(){legacy_wait(&mut client,Some(step.hold)).await?;}
+                    active=Some(client);
                 }
-                if hold{std::future::pending::<()>().await;}
+                if hold && let Some(client)=active.as_mut(){legacy_wait(client,None).await?;}
                 Ok(())
             }=>done,
         };
@@ -315,20 +349,33 @@ pub(crate) async fn modern(
         server.make_channel("com.apple.instruments.server.services.LocationSimulation"),
     )
     .await?;
-    let result = tokio::select! {
-        done=stop=>done,
-        done=async{
-            for step in steps{
-                tokio::time::sleep(step.wait).await;
-                within(timeout,update(&mut channel,Some(step.point))).await?;
+    tokio::pin!(stop);
+    let result = async {
+        for step in steps {
+            tokio::select! {
+                biased;
+                done=&mut stop=>return done,
+                ()=tokio::time::sleep(step.wait)=>{}
             }
-            if hold{
-                channel.read_message().await?;
-                return Err(DeviceError::protocol("location service interrupted"))
+            // Finish writing the command before sending a reset on the same stream.
+            within(timeout, update(&mut channel, Some(step.point))).await?;
+            if !step.hold.is_zero() {
+                tokio::select!{
+                    done=&mut stop=>return done,
+                    ()=tokio::time::sleep(step.hold)=>{},
+                    _=channel.read_message()=>return Err(DeviceError::protocol("location service interrupted")),
+                }
             }
-            Ok(())
-        }=>done,
-    };
+        }
+        if hold {
+            return tokio::select!{
+                biased;
+                done=&mut stop=>done,
+                _=channel.read_message()=>Err(DeviceError::protocol("location service interrupted")),
+            };
+        }
+        Ok(())
+    }.await;
     result.and(within(timeout, update(&mut channel, None)).await)
 }
 #[cfg(test)]
@@ -358,12 +405,17 @@ mod tests {
         ] {
             let (stream, mut peer) = UnixStream::pair().unwrap();
             let device = idevice::Idevice::new(Box::new(stream), "test");
-            let _held = legacy_command(device, point, Duration::from_secs(1))
+            let mut held = legacy_command(device, point, Duration::from_secs(1))
                 .await
                 .unwrap();
             let mut data = vec![0; expected.len()];
             peer.read_exact(&mut data).await.unwrap();
             assert_eq!(data, expected);
+            drop(peer);
+            assert_eq!(
+                legacy_wait(&mut held, None).await.unwrap_err().code(),
+                ErrorCode::ConnectionLost
+            );
         }
     }
     #[test]
@@ -376,6 +428,7 @@ mod tests {
             load(&path, 2.0, 1.0).unwrap()[1].wait,
             Duration::from_secs(3)
         );
+        assert!(load(&path, 1.0, 0.0).is_err());
         for bad in [
             "<!DOCTYPE gpx>",
             "<link href='file:///private'/>",

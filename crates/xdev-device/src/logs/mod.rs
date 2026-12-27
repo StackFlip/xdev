@@ -1,4 +1,6 @@
 //! Unified log and notification relays. Protocol tests use scripted peers only.
+mod instruments;
+pub use instruments::{Source, events};
 mod archive {
     //! Extract only regular files and directories from the relay's tar stream.
     use super::{chunk, request};
@@ -48,6 +50,9 @@ mod archive {
         }
         let prefix = name(block.get(345..500).ok_or_else(invalid)?)?;
         let filename = name(block.get(..100).ok_or_else(invalid)?)?;
+        if prefix.chars().chain(filename.chars()).any(char::is_control) {
+            return Err(invalid());
+        }
         let mut path = root.to_owned();
         for part in [prefix, filename] {
             for component in Path::new(part).components() {
@@ -64,6 +69,22 @@ mod archive {
             Some(0 | b'0') if path != root => Ok((path, size, false)),
             _ => Err(invalid()),
         }
+    }
+    fn parents(root: &Path, parent: &Path) -> Result<()> {
+        let relative = parent.strip_prefix(root).map_err(|_| invalid())?;
+        let mut dir = root.to_owned();
+        for component in relative.components() {
+            dir.push(component);
+            match std::fs::symlink_metadata(&dir) {
+                Ok(info) if info.is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirBuilder::new()
+                    .mode(0o700)
+                    .create(&dir)
+                    .map_err(|e| DeviceError::local_io(root, &e))?,
+                _ => return Err(invalid()),
+            }
+        }
+        Ok(())
     }
     #[derive(Default)]
     struct Extract {
@@ -111,14 +132,15 @@ mod archive {
                 } else {
                     path.parent().ok_or_else(invalid)?
                 };
-                std::fs::create_dir_all(parent).map_err(|e| DeviceError::local_io(parent, &e))?;
+                parents(root, parent)?;
+
                 if !dir {
                     let file = OpenOptions::new()
                         .create_new(true)
                         .write(true)
                         .mode(0o600)
                         .open(&path)
-                        .map_err(|e| DeviceError::local_io(&path, &e))?;
+                        .map_err(|e| DeviceError::local_io(root, &e))?;
                     self.file = (size > 0).then_some(file);
                     self.remaining = size;
                 }
@@ -146,23 +168,32 @@ mod archive {
             .mode(0o700)
             .create(root)
             .map_err(|e| DeviceError::local_io(root, &e))?;
-        let mut guard = Partial(Some(root));
+        let mut guard = Partial(Some(root.to_owned()));
         let mut output = Extract::default();
         let mut budget = 4_u64 << 30;
         for _ in 0..1_000_000 {
             let bytes = within(Duration::from_secs(120), chunk(&mut device, 3)).await?;
             budget = budget.checked_sub(bytes.len() as u64).ok_or_else(invalid)?;
-            if output.push(root, &bytes)? {
+            let (next, partial, finished) = tokio::task::spawn_blocking(move || {
+                let path = guard.0.as_deref().ok_or_else(invalid)?;
+                let finished = output.push(path, &bytes)?;
+                Ok::<_, DeviceError>((output, guard, finished))
+            })
+            .await
+            .map_err(|_| invalid())??;
+            output = next;
+            guard = partial;
+            if finished {
                 guard.0 = None;
                 return Ok(());
             }
         }
         Err(invalid())
     }
-    struct Partial<'a>(Option<&'a Path>);
-    impl Drop for Partial<'_> {
+    struct Partial(Option<PathBuf>);
+    impl Drop for Partial {
         fn drop(&mut self) {
-            if let Some(root) = self.0 {
+            if let Some(root) = self.0.take() {
                 drop(std::fs::remove_dir_all(root));
             }
         }
@@ -190,7 +221,11 @@ mod archive {
             assert!(!archive.push(root, &bytes[..513]).unwrap());
             assert!(archive.push(root, &bytes[513..]).unwrap());
             assert_eq!(std::fs::read(root.join("Persist/file")).unwrap(), b"log");
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("escape")).unwrap();
             for (name, kind) in [
+                ("escape/file", b'0'),
+                ("bad\x1b", b'0'),
                 ("../test", b'0'),
                 ("/test", b'0'),
                 ("link", b'2'),
@@ -263,6 +298,9 @@ pub async fn processes(session: &mut Session) -> Result<Json> {
 /// One sanitized unified log message.
 #[derive(Debug, serde::Serialize)]
 pub struct Entry {
+    pub kind: &'static str,
+    pub activity: u64,
+    pub app: Option<String>,
     pub time: String,
     pub process: String,
     pub pid: u32,
@@ -277,9 +315,17 @@ fn field<const N: usize>(data: &[u8], start: usize) -> Option<[u8; N]> {
 fn parse(data: &[u8]) -> Option<Entry> {
     let word = |start| field(data, start).map(u32::from_le_bytes);
     let short = |start| field(data, start).map(u16::from_le_bytes).map(usize::from);
-    if data.first() != Some(&2) || word(1)? != 8 || word(5)? != 129 {
+    if data.first() != Some(&2) || word(5)? != 129 {
         return None;
     }
+    let (kind, message, label) = match word(1)? {
+        8 => ("log", word(109)? as usize, true),
+        2 => ("create", short(109)?, false),
+        4 => ("trace", word(109)? as usize, false),
+        16 => ("action", short(109)?, false),
+        32 => ("transition", 0, false),
+        _ => return None,
+    };
     let seconds = u64::from_le_bytes(field(data, 55)?);
     let micros = word(63)?;
     if micros >= 1_000_000 {
@@ -305,13 +351,23 @@ fn parse(data: &[u8]) -> Option<Entry> {
     let process = path.rsplit('/').next()?.to_owned();
     take(short(107)?)?;
     Some(Entry {
+        kind,
+        activity: u64::from_le_bytes(field(data, 39)?),
+        app: path
+            .split('/')
+            .find_map(|p| p.strip_suffix(".app"))
+            .map(str::to_owned),
         time: format!("{seconds}.{micros:06}"),
         process,
         pid: word(9)?,
-        level,
-        message: take(word(109)? as usize)?,
-        subsystem: take(word(117)? as usize)?,
-        category: take(word(121)? as usize)?,
+        level: if matches!(kind, "log" | "trace") {
+            level
+        } else {
+            "activity"
+        },
+        message: take(message)?,
+        subsystem: take(if label { word(117)? as usize } else { 0 })?,
+        category: take(if label { word(121)? as usize } else { 0 })?,
     })
 }
 /// Start a live log stream.
@@ -319,7 +375,7 @@ fn parse(data: &[u8]) -> Option<Entry> {
 /// The relay can refuse streaming.
 pub async fn start(session: &mut Session) -> Result<Idevice> {
     let mut device = session.raw_service("com.apple.os_trace_relay").await?;
-    let params = json!({"Request":"StartActivity","Pid":-1,"MessageFilter":4,"StreamFlags":60});
+    let params = json!({"Request":"StartActivity","Pid":-1,"MessageFilter":65535,"StreamFlags":60});
     within(session.timeout(), request(&mut device, &params)).await?;
     Ok(device)
 }
@@ -328,6 +384,9 @@ async fn chunk(device: &mut Idevice, marker: u8) -> Result<Vec<u8>> {
         return Err(DeviceError::protocol("invalid log record marker"));
     }
     let size = u32::from_le_bytes(wire::bytes(device).await?) as usize;
+    if size == 0 && marker == 2 {
+        return Ok(Vec::new());
+    }
     wire::body(device, size).await
 }
 /// Skip an invalid entry if its frame boundaries are known.
@@ -416,6 +475,15 @@ pub async fn event(device: &mut Idevice) -> Result<Json> {
 /// The native tunnel proxy uses `RemoteXPC` instead of a shim.
 #[derive(Debug)]
 pub struct RemoteProxy(idevice::RemoteXpcClient<Box<dyn idevice::ReadWrite>>);
+fn state_value(number: i128) -> Result<idevice::xpc::XPCObject> {
+    use idevice::xpc::XPCObject as X;
+    if let Ok(n) = i64::try_from(number) {
+        return Ok(X::Int64(n));
+    }
+    u64::try_from(number)
+        .map(X::UInt64)
+        .map_err(|_| DeviceError::invalid("use a signed or unsigned 64-bit state"))
+}
 impl RemoteProxy {
     /// # Errors
     /// The notification proxy must be advertised in the tunnel.
@@ -448,12 +516,16 @@ impl RemoteProxy {
     }
     /// # Errors
     /// The proxy may refuse a state query. A state change lasts for this connection.
-    pub async fn state(&mut self, name: &str, state: Option<i64>) -> Result<Json> {
-        let mut msg = plist::plist_dict!({"Command":"GetNotificationState","Name":name});
+    pub async fn state(&mut self, name: &str, state: Option<i128>) -> Result<Json> {
+        let msg = plist::plist_dict!({"Command":"GetNotificationState","Name":name});
         if let Some(number) = state {
-            msg.insert("Command".into(), Value::from("SetNotificationState"));
-            msg.insert("State".into(), Value::from(number));
-            Box::pin(self.0.send_object(Value::Dictionary(msg), false)).await?;
+            use idevice::xpc::{Dictionary, XPCObject as X};
+            let request = Dictionary::from([
+                ("Command".into(), X::String("SetNotificationState".into())),
+                ("Name".into(), X::String(name.to_owned())),
+                ("State".into(), state_value(number)?),
+            ]);
+            Box::pin(self.0.send_object(request, false)).await?;
             return Ok(json!({"state":number}));
         }
         Box::pin(self.0.send_object(Value::Dictionary(msg), true)).await?;
@@ -489,6 +561,35 @@ mod tests {
     use super::*;
     use crate::fake::{read_plist, write_plist};
     use tokio::{io::AsyncWriteExt as _, net::UnixStream};
+    #[tokio::test]
+    async fn trace_width_prefix_and_refusal() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let mut device = Idevice::new(Box::new(stream), "test");
+        let script = async {
+            for status in ["RequestSuccessful", "RequestFailed"] {
+                let request = read_plist(&mut peer).await.unwrap();
+                assert_eq!(request["Request"].as_string(), Some("StartActivity"));
+                let mut data = Vec::new();
+                plist::plist!({"Status":status})
+                    .to_writer_binary(&mut data)
+                    .unwrap();
+                peer.write_u32_le(2).await.unwrap();
+                peer.write_u16_le(u16::try_from(data.len()).unwrap())
+                    .await
+                    .unwrap();
+                peer.write_all(&data).await.unwrap();
+            }
+        };
+        let work = async {
+            let msg = json!({"Request":"StartActivity"});
+            request(&mut device, &msg).await.unwrap();
+            assert_eq!(
+                request(&mut device, &msg).await.unwrap_err().code(),
+                ErrorCode::Rejected
+            );
+        };
+        tokio::join!(script, work);
+    }
     #[tokio::test]
     async fn trace_handles_invalid_record_and_control_characters() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
@@ -550,6 +651,33 @@ mod tests {
         };
         tokio::join!(script, work);
     }
+    #[test]
+    fn notification_signed_and_unsigned_wire_types() {
+        use idevice::xpc::XPCObject as X;
+        assert_eq!(state_value(-1).unwrap(), X::Int64(-1));
+        assert_eq!(
+            state_value(i128::from(u64::MAX)).unwrap(),
+            X::UInt64(u64::MAX)
+        );
+        assert!(state_value(i128::MAX).is_err());
+    }
+    #[test]
+    fn activity_name_uses_short_length_not_creator_id() {
+        let mut data = vec![2, 2, 0, 0, 0, 129, 0, 0, 0];
+        data.resize(37, 0);
+        data.extend(12_u16.to_le_bytes());
+        data.extend(42_u64.to_le_bytes());
+        data.resize(109, 0);
+        data.extend(5_u16.to_le_bytes());
+        data.extend(65535_u64.to_le_bytes());
+        data.resize(129, 0);
+        data.extend(b"/A.app/Exec\0Task\0");
+        let e = parse(&data).unwrap();
+        assert_eq!(
+            (e.app.as_deref(), e.activity, e.message.as_str()),
+            (Some("A"), 42, "Task")
+        );
+    }
     #[tokio::test]
     async fn legacy_lines_and_proxy_events() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
@@ -567,5 +695,104 @@ mod tests {
         assert_eq!(event(&mut device).await.unwrap()["Name"], "test");
         drop(peer);
         assert!(event(&mut device).await.is_err());
+    }
+}
+
+/// Match a name against literal segments separated by stars.
+#[must_use]
+pub fn matches_name(pattern: &str, name: &str) -> bool {
+    let Some((prefix, rest)) = pattern.split_once('*') else {
+        return pattern == name;
+    };
+    let Some(mut tail) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut parts = rest.split('*');
+    let Some(last) = parts.next_back() else {
+        return false;
+    };
+    for part in parts {
+        let Some((_, after)) = tail.split_once(part) else {
+            return false;
+        };
+        tail = after;
+    }
+    tail.ends_with(last)
+}
+
+/// Subscribe to public device events and any additional firmware names the owner provides.
+/// # Errors
+/// Rejects name lists over 1 MiB and invalid names.
+pub async fn known_names(path: Option<&std::path::Path>) -> Result<Vec<String>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut names = std::collections::BTreeSet::new();
+    let mut extra = String::new();
+    if let Some(path) = path {
+        let local = |e| DeviceError::local_io(path, &e);
+        tokio::fs::File::open(path)
+            .await
+            .map_err(local)?
+            .take(1_048_577)
+            .read_to_string(&mut extra)
+            .await
+            .map_err(local)?;
+        if extra.len() > 1_048_576 {
+            return Err(DeviceError::invalid("notification list exceeds 1 MiB"));
+        }
+    }
+    for name in [
+        "com.apple.springboard.lockstate",
+        "com.apple.springboard.lockcomplete",
+        "com.apple.springboard.hasBlankedScreen",
+        "com.apple.mobile.application_installed",
+        "com.apple.mobile.application_uninstalled",
+        "com.apple.mobile.application_updated",
+        "com.apple.mobile.lockdown.device_name_changed",
+        "com.apple.mobile.lockdown.trusted_host_attached",
+        "com.apple.mobile.lockdown.trusted_host_detached",
+        "com.apple.mobile.lockdown.activation_state",
+        "com.apple.mobile.lockdown.registration_failed",
+        "com.apple.mobile.lockdown.request_pair",
+        "com.apple.mobile.lockdown.pairing_failed",
+        "com.apple.mobile.lockdown.pairing_complete",
+        "com.apple.mobile.iTunes.storeChanged",
+        "com.apple.mobile.iTunes.syncWillStart",
+        "com.apple.mobile.iTunes.syncDidStart",
+        "com.apple.mobile.iTunes.syncDidFinish",
+        "com.apple.mobile.iTunes.syncFailedToStart",
+        "com.apple.system.timezone",
+        "com.apple.system.clock_set",
+        "com.apple.system.config.network_change",
+        "com.apple.language.changed",
+        "com.apple.date_changed",
+        "com.apple.PreferencesChanged",
+        "com.apple.mobile.data_sync.domain_changed",
+        "com.apple.mobile.lockdown.phone_number_changed",
+    ]
+    .into_iter()
+    .chain(extra.lines().map(str::trim).filter(|s| !s.is_empty()))
+    {
+        if name.len() > 512 || name.chars().any(char::is_control) || names.len() >= 4096 {
+            return Err(DeviceError::invalid(
+                "use up to 4096 names of at most 512 bytes each",
+            ));
+        }
+        names.insert(name.to_owned());
+    }
+    Ok(names.into_iter().collect())
+}
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    #[tokio::test]
+    async fn glob_and_extended_names() {
+        assert!(matches_name("M*Ap*", "MyApp"));
+        assert!(!matches_name("App*App", "App"));
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("names");
+        std::fs::write(&path, "example\nexample\n").unwrap();
+        let names = known_names(Some(&path)).await.unwrap();
+        assert_eq!(names.iter().filter(|n| *n == "example").count(), 1);
+        assert!(names.iter().any(|n| n == "com.apple.springboard.lockstate"));
     }
 }
