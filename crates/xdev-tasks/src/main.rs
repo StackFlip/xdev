@@ -42,12 +42,20 @@ impl From<io::Error> for TaskError {
 type Result<T> = std::result::Result<T, TaskError>;
 
 /// What the process around a task provides, read once at the start.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Host {
     /// The folder the task was started in. Relative arguments refer to it.
     directory: PathBuf,
     /// All environment variables that are valid Unicode.
     env: std::collections::BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Host")
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Host {
