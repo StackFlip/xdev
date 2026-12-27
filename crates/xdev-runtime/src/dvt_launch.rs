@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use idevice::core_device_proxy::CoreDeviceProxy;
+use idevice::dvt::device_info::DeviceInfoClient;
 use idevice::dvt::message::AuxValue;
 use idevice::dvt::remote_server::RemoteServerClient;
 use idevice::lockdown::LockdownClient;
@@ -68,22 +69,53 @@ pub(crate) type DvtLauncher<'a> = dyn Fn(&DvtTarget<'_>) -> Result<(), DvtLaunch
 
 /// Launches the app on the device through a tunnel that needs no elevated privileges.
 pub(crate) fn launch_over_dvt(target: &DvtTarget<'_>) -> Result<(), DvtLaunchError> {
+    block_on_device(target.timeout, async {
+        let mut tunnel = Box::pin(reach_device(target)).await?;
+        let mut client = Box::pin(connect_instruments(&mut tunnel)).await?;
+        start_process(&mut client, target).await
+    })
+}
+
+/// Restarts the app if a process named `executable` runs on the device; returns whether one did.
+pub(crate) fn restart_running_app_over_dvt(
+    target: &DvtTarget<'_>,
+    executable: &str,
+) -> Result<bool, DvtLaunchError> {
+    block_on_device(target.timeout, async {
+        let mut tunnel = Box::pin(reach_device(target)).await?;
+        let mut client = Box::pin(connect_instruments(&mut tunnel)).await?;
+        let running = DeviceInfoClient::new(&mut client)
+            .await?
+            .running_processes()
+            .await?
+            .iter()
+            .any(|process| process.is_application && process.name == executable);
+        if running {
+            start_process(&mut client, target).await?;
+        }
+        Ok(running)
+    })
+}
+
+fn block_on_device<T>(
+    timeout: Duration,
+    work: impl Future<Output = Result<T, DvtLaunchError>>,
+) -> Result<T, DvtLaunchError> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            tokio::time::timeout(target.timeout, Box::pin(launch_on_device(target)))
+            tokio::time::timeout(timeout, Box::pin(work))
                 .await
                 .unwrap_or_else(|_| Err(IdeviceError::Timeout.into()))
         })
 }
 
-async fn launch_on_device(target: &DvtTarget<'_>) -> Result<(), DvtLaunchError> {
+/// Finds and checks the device, then opens a tunnel to it.
+async fn reach_device(target: &DvtTarget<'_>) -> Result<Tunnel, DvtLaunchError> {
     let provider = find_device(target).await?;
     let version = check_device(&provider).await?;
-    let mut tunnel = Box::pin(open_tunnel(&provider, version)).await?;
-    let mut client = Box::pin(connect_instruments(&mut tunnel)).await?;
-    start_process(&mut client, target).await
+    Box::pin(open_tunnel(&provider, version)).await
 }
 
 /// Developer tunnel whose TCP stack runs inside this process.

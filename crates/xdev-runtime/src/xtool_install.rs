@@ -12,18 +12,29 @@ use xdev_core::model::{DeviceSelector, RunIosOptions};
 use xdev_core::overlay::{SafeOutputRoot, StagedFile, retry_interrupted};
 
 use crate::build_cache::{record_failed_install, rerun_reuses_build};
-use crate::build_common::{resolve_cache_base, resolve_install_artifact_path};
-use crate::toolchain::{EnvSnapshot, remedy};
+use crate::build_common::{
+    read_prebuilt_bundle_metadata, resolve_cache_base, resolve_install_artifact_path,
+    resolve_xtool_bundle_identifier,
+};
+use crate::dvt_launch::{DvtTarget, restart_running_app_over_dvt};
+use crate::install_stall::{AppRestarter, InstallStall};
+use crate::toolchain::{EnvSnapshot, remedy, resolve_usbmuxd_socket};
+use crate::usb_launch::resolve_usb_launch_udid;
 use crate::xtool_advisory::{DEFAULT_REMEDY, XtoolAdvisory, find_xtool_advisory};
 
 const SUMMARY_CHARS_MAX: usize = 200;
 /// Trailing bytes kept per output stream; `xtool` traces are far smaller.
 const CAPTURE_BYTES_MAX: usize = 1024 * 1024;
+/// Longest progress line that is looked at while `xtool` runs.
+const STATUS_BYTES_MAX: usize = 256;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Time allowed for output readers after exit, in case a helper process keeps the pipe open.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const INSTALL_TIMEOUT: Duration = Duration::from_mins(30);
 const INSTALL_HEARTBEAT: Duration = Duration::from_secs(60);
+/// Time the device may spend on one step of an installation before an open app is suspected.
+const INSTALL_STALL: Duration = Duration::from_secs(10);
+const RESTART_TIMEOUT: Duration = Duration::from_secs(15);
 const INSTALL_LOG_FILE: &str = "xtool-install.log";
 const TRANSIENT_INSTALL_ATTEMPTS_MAX: u32 = 2;
 const ANISETTE_BUSY_INSTALL_ATTEMPTS_MAX: u32 = 3;
@@ -399,6 +410,8 @@ pub struct XtoolInstallContext<'a> {
     rerun_reuses_build: bool,
     managed_install: bool,
     pub(crate) retry_backoff: Duration,
+    stall_after: Duration,
+    restarter: AppRestarter,
 }
 
 impl<'a> XtoolInstallContext<'a> {
@@ -415,6 +428,8 @@ impl<'a> XtoolInstallContext<'a> {
             rerun_reuses_build: false,
             managed_install: false,
             retry_backoff: DEFAULT_ANISETTE_RETRY_BACKOFF,
+            stall_after: INSTALL_STALL,
+            restarter: restart_running_app_over_dvt,
         }
     }
 
@@ -422,6 +437,18 @@ impl<'a> XtoolInstallContext<'a> {
     #[must_use]
     pub(crate) const fn with_retry_backoff(mut self, retry_backoff: Duration) -> Self {
         self.retry_backoff = retry_backoff;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_restarter(
+        mut self,
+        stall_after: Duration,
+        restarter: AppRestarter,
+    ) -> Self {
+        self.stall_after = stall_after;
+        self.restarter = restarter;
         self
     }
 
@@ -461,6 +488,38 @@ impl<'a> XtoolInstallContext<'a> {
         self.cached_fingerprint = Some(fingerprint);
         self.rerun_reuses_build = rerun_reuses_build(options);
         self
+    }
+
+    /// Restarts the open copy of the app that holds up its own update, or says how to close it.
+    ///
+    /// iPadOS may refuse to end an app that is on screen, and then waits until the app leaves it.
+    /// A launch request from the developer services does end it.
+    fn release_stalled_install(&self, artifact: &Path, device: &DeviceSelector) {
+        let Ok((executable, base_id)) = read_prebuilt_bundle_metadata(artifact) else {
+            return;
+        };
+        let restarted = resolve_usb_launch_udid(device, self.env).map(|udid| {
+            let bundle_id =
+                resolve_xtool_bundle_identifier(self.xtool_bin, &base_id, self.swift_path);
+            let target = DvtTarget {
+                usbmuxd_socket: &resolve_usbmuxd_socket(self.env),
+                udid: &udid,
+                bundle_identifier: &bundle_id,
+                launch_args: &[],
+                timeout: RESTART_TIMEOUT,
+            };
+            (self.restarter)(&target, &executable)
+        });
+        let note = match restarted {
+            Some(Ok(false)) => return,
+            Some(Ok(true)) => format!(
+                "{executable} is open on the device, which holds up its update; restarted it"
+            ),
+            Some(Err(_)) | None => format!(
+                "the device is taking long; if {executable} is open there, close it so the install can finish"
+            ),
+        };
+        drop(writeln!(std::io::stderr(), "[xtool install] {note}"));
     }
 
     /// Returns the cached-build notice after saving what the next run needs to find that build.
@@ -561,11 +620,15 @@ pub(crate) fn run_xtool_install_attempt(
         cmd.env("PATH", ctx.swift_path);
     }
     let mut next_beat = INSTALL_HEARTBEAT;
-    let run = capture(&mut cmd, ctx.managed_install, INSTALL_TIMEOUT, &mut |elapsed| {
+    let mut stall = InstallStall::new(ctx.stall_after);
+    let run = capture(&mut cmd, ctx.managed_install, INSTALL_TIMEOUT, &mut |elapsed, stdout| {
+        if stall.observe(elapsed, &stdout.last_line()) {
+            ctx.release_stalled_install(&resolved, device);
+        }
         if elapsed >= next_beat {
             drop(writeln!(
                 std::io::stderr(),
-                "[xtool install] still running ({}s elapsed); keep the device connected and unlocked",
+                "[xtool install] still running ({}s elapsed); keep the device connected and unlocked, and the app closed",
                 elapsed.as_secs()
             ));
             next_beat = next_beat.saturating_add(INSTALL_HEARTBEAT);
@@ -607,14 +670,14 @@ pub(crate) fn run_captured(
     timeout: Duration,
     on_wait: &mut dyn FnMut(Duration),
 ) -> std::io::Result<CapturedRun> {
-    capture(cmd, false, timeout, on_wait)
+    capture(cmd, false, timeout, &mut |elapsed, _| on_wait(elapsed))
 }
 
 fn capture(
     cmd: &mut Command,
     managed: bool,
     timeout: Duration,
-    on_wait: &mut dyn FnMut(Duration),
+    on_wait: &mut dyn FnMut(Duration, &TailReader),
 ) -> std::io::Result<CapturedRun> {
     cmd.env_remove("XDEV_REMOTE_CACHE_TOKEN")
         .stdin(Stdio::null())
@@ -629,8 +692,8 @@ fn capture(
         direct = cmd.spawn()?;
         &mut direct
     };
-    let stdout = child.stdout.take().map(TailReader::spawn);
-    let stderr = child.stderr.take().map(TailReader::spawn);
+    let stdout = TailReader::spawn(child.stdout.take());
+    let stderr = TailReader::spawn(child.stderr.take());
     let started = Instant::now();
     let status = loop {
         if let Some(status) = retry_interrupted(|| child.try_wait())? {
@@ -642,13 +705,13 @@ fn capture(
             drop(child.wait());
             break None;
         }
-        on_wait(elapsed);
+        on_wait(elapsed, &stdout);
         std::thread::sleep(POLL_INTERVAL);
     };
     Ok(CapturedRun {
         status,
-        stdout: stdout.map_or_default(TailReader::finish),
-        stderr: stderr.map_or_default(TailReader::finish),
+        stdout: stdout.finish(),
+        stderr: stderr.finish(),
     })
 }
 
@@ -659,11 +722,14 @@ struct TailReader {
 }
 
 impl TailReader {
-    fn spawn(mut pipe: impl Read + Send + 'static) -> Self {
+    fn spawn(pipe: Option<impl Read + Send + 'static>) -> Self {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let (sender, done) = mpsc::channel();
         let shared = Arc::clone(&bytes);
         std::thread::spawn(move || {
+            let Some(mut pipe) = pipe else {
+                return;
+            };
             let mut buf = [0u8; 8192];
             while let Ok(count) = retry_interrupted(|| pipe.read(&mut buf)) {
                 let Some(chunk) = buf.get(..count).filter(|chunk| !chunk.is_empty()) else {
@@ -677,6 +743,17 @@ impl TailReader {
             drop(sender);
         });
         Self { bytes, done }
+    }
+
+    /// Returns the end of the line being written; progress updates start over with `\r`.
+    fn last_line(&self) -> String {
+        let bytes = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        let line = bytes
+            .rsplit(|byte| matches!(byte, b'\r' | b'\n'))
+            .next()
+            .unwrap_or_default();
+        let start = line.len().saturating_sub(STATUS_BYTES_MAX);
+        String::from_utf8_lossy(line.get(start..).unwrap_or_default()).into_owned()
     }
 
     fn finish(self) -> Vec<u8> {
@@ -810,7 +887,8 @@ mod tests {
         use xdev_core::error::XdevError;
         use xdev_core::model::DeviceSelector;
 
-        use crate::build_common::install_and_launch_app_in_context;
+        use crate::build_common::{install_and_launch_app_in_context, install_with_retry};
+        use crate::dvt_launch::{DvtLaunchError, DvtTarget};
         use crate::test_support::make_executable;
         use crate::toolchain::EnvSnapshot;
         use crate::xtool_install::XtoolInstallContext;
@@ -933,6 +1011,31 @@ mod tests {
                 ),
                 "{hint}"
             );
+        }
+
+        /// Simulates a device whose open app holds up its update until it is restarted.
+        fn restart_open_app(
+            target: &DvtTarget<'_>,
+            executable: &str,
+        ) -> Result<bool, DvtLaunchError> {
+            assert_eq!(target.udid, "UDID-1");
+            assert_eq!(target.bundle_identifier, "XTL-TEAM1.com.example.Demo");
+            assert_eq!(executable, "Demo");
+            fs::write(target.usbmuxd_socket.with_file_name("restarted"), "")?;
+            Ok(true)
+        }
+
+        #[test]
+        fn restarts_an_open_app_that_holds_up_its_own_update() {
+            // Uploading takes long too, but restarting the app then would be pointless.
+            let fx = fixture(
+                "dir=$(dirname \"$0\"); printf '\\n[Installing]  50%%'; sleep 0.3; [ ! -e \"$dir/restarted\" ] || exit 1; printf '\\r[Installing] 100%%\\n[Verifying]  60%%'; for _ in $(seq 200); do [ ! -e \"$dir/restarted\" ] || exit 0; sleep 0.05; done; exit 1\nfi\nif [ \"$1\" = auth ]; then uname >/dev/null && echo '- Team ID: TEAM1'",
+            );
+            let ctx = XtoolInstallContext::new(&fx.xtool, "", &fx.env)
+                .with_restarter(Duration::from_millis(100), restart_open_app);
+            let device = DeviceSelector::Named("UDID-1".to_owned());
+            install_with_retry(&ctx, &fx.app, &device).unwrap();
+            assert!(fx.dir.path().join("restarted").exists());
         }
 
         #[test]

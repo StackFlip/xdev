@@ -2221,12 +2221,13 @@ fn parse_xtool_xcode_app_group_prefix(stdout: &str) -> Option<String> {
 }
 
 fn query_xtool_auth_status(xtool_bin: &Path, swift_path: &str) -> Option<String> {
-    let output = Command::new(xtool_bin)
-        .args(["auth", "status"])
-        .env("PATH", swift_path)
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = Command::new(xtool_bin);
+    cmd.args(["auth", "status"]).stdin(Stdio::null());
+    // As for the installation, an empty value inherits the current `PATH`.
+    if !swift_path.is_empty() {
+        cmd.env("PATH", swift_path);
+    }
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -2623,7 +2624,10 @@ pub fn install_prebuilt_binary(
     Ok((app_name, bundle_id))
 }
 
-fn read_prebuilt_bundle_metadata(binary_path: &Path) -> Result<(String, String), XdevError> {
+/// Returns the executable name and bundle identifier of an `.app` directory or `.ipa` archive.
+pub(crate) fn read_prebuilt_bundle_metadata(
+    binary_path: &Path,
+) -> Result<(String, String), XdevError> {
     if binary_path.is_dir() && binary_path.extension().and_then(OsStr::to_str) == Some("app") {
         let plist_path = binary_path.join("Info.plist");
         let doc = Value::from_file(&plist_path).map_err(|err| {

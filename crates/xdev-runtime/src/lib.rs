@@ -28,6 +28,7 @@ pub mod expo_shim;
 pub mod expo_targets;
 mod expo_widgets_bundle;
 pub mod hermes;
+mod install_stall;
 pub mod lazy_toolchain;
 pub mod metro;
 #[cfg(test)]
