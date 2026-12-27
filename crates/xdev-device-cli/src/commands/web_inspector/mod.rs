@@ -32,7 +32,6 @@ impl fmt::Debug for Command {
 #[derive(Subcommand)]
 enum Action {
     /// List targets with sanitized URLs.
-    #[command(alias = "targets")]
     List {
         #[arg(long)]
         watch: bool,

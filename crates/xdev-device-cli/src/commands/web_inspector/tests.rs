@@ -23,7 +23,6 @@ fn actions() {
         "list --watch --full-urls",
         "serve --full-urls",
         "eval --await PID:1.7 Promise.resolve(7)",
-        "targets",
         "eval PID:1.7 21+21",
         "dom PID:1.7",
         "console PID:1.7 --network",
@@ -42,6 +41,8 @@ fn actions() {
             "{args}"
         );
     }
+    assert!(TestArgs::try_parse_from(["web", "targets"]).is_err());
+    assert!(TestArgs::try_parse_from(["web", "screenshot", "PID:1.7", "page.png"]).is_err());
     assert!(TestArgs::try_parse_from(["web", "screenshot", "PID:1.7"]).is_err());
 }
 async fn http(address: SocketAddr, path: &str, headers: &str) -> String {
