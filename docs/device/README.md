@@ -2,6 +2,9 @@
 
 Work with an iPhone or iPad you own or administer. **Nothing here has been verified on a physical device yet.** Tests use local scripted services. The [parity checklist](parity.md) tracks coverage and open hardware checks.
 
+Only `xdev` is released. It includes all of these commands, so type `xdev device` wherever the
+guides say `xdev-device`. `xdev web` is short for `xdev device web`.
+
 ## First read-only check
 
 Connect one unlocked device by USB. The first three commands work without a new trust decision. If this computer has no pairing record, stop after the third and follow the [pairing guide](pairing-and-tunnels.md). Run the remaining checks on a trusted computer. Use the Developer Mode check on iOS 16 or later.
