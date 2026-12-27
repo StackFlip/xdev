@@ -477,3 +477,64 @@ fn extraction_refuses_existing_output_and_links() {
     }
     assert!(!dir.path().join("escape").exists());
 }
+#[tokio::test]
+async fn missing_hash_bucket_is_empty_and_copy_lists_metadata() {
+    let (_tmp, root) = store();
+    root.put("id/aa/file", b"data").unwrap();
+    let (mut client, mut peer) = pair();
+    let (result, ()) = tokio::join!(
+        link::run(&mut client, Some(&root), Dictionary::new(), |_| Ok(())),
+        async {
+            peer.read().await.unwrap();
+            frame(
+                &mut peer,
+                vec!["DLContentsOfDirectory".into(), "id/bb".into()],
+            )
+            .await;
+            assert!(
+                status(&mut peer, 0)
+                    .await
+                    .as_dictionary()
+                    .unwrap()
+                    .is_empty()
+            );
+            frame(
+                &mut peer,
+                vec!["DLMessageCreateDirectory".into(), "id/bb".into()],
+            )
+            .await;
+            status(&mut peer, 0).await;
+            frame(
+                &mut peer,
+                vec![
+                    "DLMessageCopyItem".into(),
+                    "id/aa/file".into(),
+                    "id/bb/other".into(),
+                ],
+            )
+            .await;
+            status(&mut peer, 0).await;
+            frame(
+                &mut peer,
+                vec!["DLContentsOfDirectory".into(), "id/bb".into()],
+            )
+            .await;
+            let listing = status(&mut peer, 0).await;
+            let item = listing.as_dictionary().unwrap()["other"]
+                .as_dictionary()
+                .unwrap();
+            assert_eq!(item["DLFileType"].as_string(), Some("DLFileTypeRegular"));
+            assert_eq!(item["DLFileSize"].as_unsigned_integer(), Some(4));
+            assert!(item["DLFileModificationDate"].as_date().is_some());
+            frame(
+                &mut peer,
+                vec![
+                    "DLMessageProcessMessage".into(),
+                    dict([("ErrorCode", 0.into())]).into(),
+                ],
+            )
+            .await;
+        }
+    );
+    result.unwrap();
+}

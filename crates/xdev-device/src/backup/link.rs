@@ -121,7 +121,12 @@ fn operation(root: &Store, name: &str, frame: &[Value]) -> io::Result<Value> {
     let item = frame.get(1).ok_or_else(bad)?;
     let path = || item.as_string().ok_or_else(bad);
     match name {
-        "DLContentsOfDirectory" => return root.list(path()?),
+        "DLContentsOfDirectory" => {
+            return match root.list(path()?) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Dictionary::new().into()),
+                other => other,
+            };
+        }
         "DLMessageCreateDirectory" => root.mkdir(path()?)?,
         "DLMessageMoveFiles" | "DLMessageMoveItems" => {
             for (from, to) in item.as_dictionary().ok_or_else(bad)? {
