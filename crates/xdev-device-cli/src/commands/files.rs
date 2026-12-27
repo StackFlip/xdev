@@ -32,9 +32,7 @@ pub(crate) struct Command {
 #[derive(Debug, Subcommand)]
 enum Action {
     /// List an absolute device path through Instruments. Requires the developer image.
-    InstrumentsLs {
-        path: String,
-    },
+    InstrumentsLs { path: String },
     /// List a directory.
     Ls {
         #[arg(default_value = "/")]
@@ -44,12 +42,12 @@ enum Action {
         #[arg(short, long)]
         long: bool,
     },
-    Stat {
-        path: String,
-    },
+    /// Read file metadata
+    Stat { path: String },
     /// Download to a new file or merge into a directory without overwriting files.
     Pull {
         path: String,
+        #[arg(short, long)]
         output: PathBuf,
         /// Read twice and compare SHA-256 and metadata before publishing.
         #[arg(long)]
@@ -64,32 +62,24 @@ enum Action {
         #[arg(long,default_value_t=TRANSFER_MAX)]
         max_bytes: u64,
     },
+    /// Remove a device path (requires --yes)
     Rm {
         path: String,
         #[arg(short, long)]
         recursive: bool,
     },
-    Mkdir {
-        path: String,
-    },
-    Mv {
-        path: String,
-        to: String,
-    },
+    /// Create a directory
+    Mkdir { path: String },
+    /// Move or rename a path (requires --yes)
+    Mv { path: String, to: String },
     /// Create a symbolic link.
-    Ln {
-        target: String,
-        link: String,
-    },
+    Ln { target: String, link: String },
     /// Display a small UTF-8 file. Use pull for binary files.
-    Cat {
-        path: String,
-    },
+    Cat { path: String },
+    /// Show storage usage in bytes
     Df,
     /// Create a new empty file.
-    Touch {
-        path: String,
-    },
+    Touch { path: String },
     /// Watch a folder recursively for changes.
     Watch {
         #[arg(default_value = "/")]
@@ -193,7 +183,7 @@ fn commands() -> Result<mpsc::Receiver<Result<String>>> {
         .map_err(|_| DeviceError::invalid("Could not start the input reader"))?;
     Ok(receiver)
 }
-fn words(line: &str) -> Result<Vec<String>> {
+pub(super) fn words(line: &str) -> Result<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut active = false;
@@ -396,7 +386,7 @@ mod tests {
             "--core-crashes ls",
             "ls -rl",
             "stat a",
-            "pull / d --max-bytes 5 --verify",
+            "pull / --output d --max-bytes 5 --verify",
             "push a b",
             "rm -r a",
             "mkdir a",

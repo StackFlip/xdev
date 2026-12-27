@@ -16,7 +16,7 @@ pub(crate) struct Command {
 #[derive(Subcommand)]
 enum Action {
     /// List installed user apps and their device paths
-    Applist {
+    Apps {
         /// Read bundle IDs from the legacy debugserver app list service
         #[arg(long)]
         legacy: bool,
@@ -27,7 +27,6 @@ enum Action {
         action: Symbols,
     },
     /// Forward one LLDB connection to the device
-    #[command(alias = "start-server")]
     Serve {
         #[arg(long, default_value_t = 0)]
         port: u16,
@@ -42,6 +41,7 @@ enum Action {
         /// Set a launch variable. Repeat for additional variables.
         #[arg(long, value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// Maximum run time in seconds
         #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..=86400))]
         time_limit: u64,
         #[arg(last = true)]
@@ -56,7 +56,7 @@ enum Symbols {
     /// Copy a file by index to a new local file
     Download {
         index: u32,
-        #[arg(long)]
+        #[arg(short, long)]
         output: PathBuf,
     },
 }
@@ -270,13 +270,13 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     if let Action::Symbols { action } = &action {
         return Box::pin(symbols(ctx, &mut session, action)).await;
     }
-    if let Action::Applist { legacy: true } = action {
+    if let Action::Apps { legacy: true } = action {
         let bundles = debugger::legacy::bundles(&mut session).await?;
         return ctx.emit(&bundles, || bundles.join("\n"));
     }
     let apps = debugger::apps(&mut session).await?;
     match &action {
-        Action::Applist { .. } => ctx.emit(&apps, || {
+        Action::Apps { .. } => ctx.emit(&apps, || {
             apps.iter()
                 .map(|a| format!("{}  {}", a.bundle, a.binary()))
                 .collect::<Vec<_>>()
@@ -358,8 +358,8 @@ mod tests {
     #[test]
     fn arguments() {
         for cmd in [
-            "applist",
-            "applist --legacy",
+            "apps",
+            "apps --legacy",
             "symbols list",
             "symbols download 3 --output cache",
             "serve --port 1234",

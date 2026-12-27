@@ -52,9 +52,9 @@ struct Run {
     #[arg(long, requires = "xctestrun")]
     /// Repeat to run several enabled configurations in order
     configuration: Vec<String>,
-    #[arg(long, alias = "only-testing")]
+    #[arg(long)]
     only: Vec<String>,
-    #[arg(long, alias = "skip-testing")]
+    #[arg(long)]
     skip: Vec<String>,
     #[arg(long, value_name = "KEY=VALUE")]
     env: Vec<String>,
@@ -80,7 +80,7 @@ struct Run {
     #[arg(long)]
     junit: Option<PathBuf>,
     /// Directory for numbered attachments and screenshots
-    #[arg(long, default_value = "xctest-results")]
+    #[arg(short, long, default_value = "xctest-results")]
     output: PathBuf,
 }
 
@@ -98,22 +98,23 @@ enum Agent {
         #[arg(long,default_value_t=9100,value_parser=clap::value_parser!(u16).range(1..))]
         mjpeg_port: u16,
     },
+    /// Read `WebDriverAgent` status
     Status,
+    /// Save a screenshot
     Screenshot {
-        #[arg(long)]
+        #[arg(short, long)]
         output: PathBuf,
     },
+    /// Save the UI hierarchy
     Source {
-        #[arg(long)]
+        #[arg(short, long)]
         output: PathBuf,
     },
     /// Click the element with this accessibility identifier
-    Tap {
-        element: String,
-    },
-    Press {
-        button: String,
-    },
+    Tap { element: String },
+    /// Press a hardware button
+    Press { button: String },
+    /// List visible items
     ListItems,
     /// Request the standard WDA unlock action. Complete passcode prompts on the device.
     Unlock,
@@ -123,15 +124,16 @@ enum Agent {
         #[arg(long,default_value="id",value_parser=["id","predicate","chain","xpath"])]
         by: String,
     },
-    Type {
-        text: String,
-    },
+    /// Type text into the focused element
+    Type { text: String },
+    /// Swipe in the selected direction
     Swipe {
         x: i64,
         y: i64,
         end_x: i64,
         end_y: i64,
     },
+    /// Read the window size in points
     WindowSize,
 }
 impl std::fmt::Debug for Agent {
