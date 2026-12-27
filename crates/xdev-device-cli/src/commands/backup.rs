@@ -172,24 +172,10 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
             (Some(r.data.folder), action, r.data.password_fd)
         }
         Operation::Encryption { state, password_fd } => {
-            ctx.confirm("Change backup encryption.")?;
-            let secret = password(password_fd)?;
-            let (old, new) = match state {
-                State::On => (None, Some(secret)),
-                State::Off => (Some(secret), None),
-            };
-            (None, Action::Change { old, new }, None)
+            (None, encryption(ctx, state, password_fd)?, None)
         }
         Operation::ChangePassword { old_fd, new_fd } => {
-            ctx.confirm("Change the backup password.")?;
-            (
-                None,
-                Action::Change {
-                    old: Some(password(old_fd)?),
-                    new: Some(password(new_fd)?),
-                },
-                None,
-            )
+            (None, change_password(ctx, old_fd, new_fd)?, None)
         }
         Operation::Cloud { state, .. } => {
             ctx.confirm("Change iCloud backup settings.")?;
@@ -201,6 +187,22 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
         }
     };
     execute(ctx, folder, action, secret, output).await
+}
+fn encryption(ctx: &Context<'_>, state: State, fd: u32) -> Result<Action> {
+    ctx.confirm("Change backup encryption.")?;
+    let secret = password(fd)?;
+    let (old, new) = match state {
+        State::On => (None, Some(secret)),
+        State::Off => (Some(secret), None),
+    };
+    Ok(Action::Change { old, new })
+}
+fn change_password(ctx: &Context<'_>, old: u32, new: u32) -> Result<Action> {
+    ctx.confirm("Change the backup password.")?;
+    Ok(Action::Change {
+        old: Some(password(old)?),
+        new: Some(password(new)?),
+    })
 }
 fn offline_extract(ctx: &Context<'_>, data: &Data, domain: &str, path: &str) -> Result<()> {
     let required =
