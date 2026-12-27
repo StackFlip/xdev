@@ -369,3 +369,25 @@ async fn debugger_explains_a_competing_inspector() {
     drop(ws);
     browser.await.unwrap();
 }
+#[test]
+fn console_does_not_emit_private_urls_in_json() {
+    let (mut out, mut err) = (vec![], vec![]);
+    let ctx = super::Context::new(
+        xdev_device::session::ConnectOptions::usb(
+            "/unused".into(),
+            "test",
+            "test",
+            Duration::from_secs(2),
+        ),
+        super::Format::Json,
+        false,
+        &mut out,
+        &mut err,
+    );
+    let url = "https://user:private@site/page?token=private#private";
+    let event = json!({"method":"Console.messageAdded","params":{"message":{"url":url,"text":format!("opened {url}"),"parameters":[{"value":url}]}}});
+    super::output::report(&ctx, &mut super::output::Network::default(), &event).unwrap();
+    let message: Value = serde_json::from_slice(&out).unwrap();
+    assert!(!message.to_string().contains("private"));
+    assert_eq!(message["params"]["message"]["url"], "https://site/page");
+}

@@ -184,7 +184,13 @@ async fn list(
 ) -> Result<()> {
     let mut previous = None;
     for _ in 0..u32::MAX {
-        let pages = client.list(full_urls);
+        let mut pages = client.list(full_urls && ctx.format() == Format::Text);
+        if ctx.format() == Format::Json {
+            for page in &mut pages {
+                page.title = output::public_text(&page.title);
+                page.app = output::public_text(&page.app);
+            }
+        }
         if previous.as_ref() != Some(&pages) {
             ctx.emit(&pages, || {
                 if pages.is_empty() {
