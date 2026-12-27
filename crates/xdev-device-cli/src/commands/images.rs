@@ -27,7 +27,7 @@ enum Action {
     List,
     #[command(flatten)]
     Diagnostic(Diagnostic),
-    /// Mount an image from a local Xcode folder
+    /// Mount from a folder or an Xcode archive (archives need 7zz or 7z)
     Mount {
         path: PathBuf,
         /// Require the Cryptex1 image on a capable device from iOS 26.4
@@ -41,7 +41,7 @@ enum Action {
     Unmount,
     /// Mount a local image if needed and check again for developer services
     Ensure {
-        /// Use this Xcode, `DeviceSupport` or Restore folder
+        /// Use Xcode.app, Xcode.xip, `iOS_DDI.dmg` (archives need 7-Zip), `DeviceSupport` or Restore
         #[arg(long)]
         image: Option<PathBuf>,
         /// Look here before the standard Xcode locations
@@ -179,6 +179,18 @@ async fn diagnostic(
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "CLI process boundary for optional archive decoder discovery"
+)]
+fn seven_zip() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .flat_map(|dir| [dir.join("7zz"), dir.join("7z")])
+        .find(|path| path.is_file())
+}
+
 pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
     confirm(ctx, &command.action)?;
     let mut session = ctx.session().await?;
@@ -221,6 +233,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             personalize,
             cryptex,
         } => Options {
+            seven_zip: seven_zip(),
             cryptex,
             image: Some(path),
             cache: None,
@@ -231,18 +244,39 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             cache,
             personalize,
         } => Options {
+            seven_zip: seven_zip(),
             cryptex: false,
             image,
             cache,
             personalize,
         },
     };
-    let report = if explicit {
-        Box::pin(images::mount_local(&mut session, &options)).await?
-    } else {
-        Box::pin(images::ensure(&mut session, &options)).await?
+    prepare(ctx, &mut session, &options, explicit).await
+}
+
+async fn prepare(
+    ctx: &Context<'_>,
+    session: &mut xdev_device::session::Session,
+    options: &Options,
+    explicit: bool,
+) -> Result<()> {
+    let work = async {
+        if explicit {
+            Box::pin(images::mount_local(session, options)).await
+        } else {
+            Box::pin(images::ensure(session, options)).await
+        }
     };
-    ctx.emit(&report, || report.to_string())
+    tokio::select! {
+        result = Box::pin(work) => {
+            let report = result?;
+            ctx.emit(&report, || report.to_string())
+        }
+        Ok(()) = tokio::signal::ctrl_c() => ctx.emit(
+            &serde_json::json!({"cancelled":true}),
+            || "Interrupted. Check image status before retrying.".into(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +307,8 @@ mod tests {
             "roll-nonce --handle 5 --yes",
             "mount Restore --cryptex --personalize",
             "mount Restore --personalize",
+            "ensure --image Xcode.xip --personalize",
+            "ensure --image iOS_DDI.dmg --personalize",
             "unmount --yes",
             "devmode status",
             "devmode enable --yes",

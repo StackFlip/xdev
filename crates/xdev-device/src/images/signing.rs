@@ -11,6 +11,43 @@ use super::{DeviceError, ErrorCode, Result};
 pub(super) const APPLE: &str = "https://gs.apple.com/TSS/controller?action=2";
 const LIMIT: u64 = 2 * 1024 * 1024;
 
+fn trust_cache_rules(manifest: &Dictionary) -> Result<&[Value]> {
+    let info = manifest
+        .get("LoadableTrustCache")
+        .and_then(Value::as_dictionary)
+        .and_then(|entry| entry.get("Info"))
+        .and_then(Value::as_dictionary)
+        .ok_or_else(invalid)?;
+    let Some(value) = info.get("RestoreRequestRules") else {
+        return Ok(&[]);
+    };
+    let rules = value
+        .as_array()
+        .filter(|items| items.len() <= 128)
+        .ok_or_else(invalid)?;
+    // Every action is copied into every trusted component. Bound that expansion
+    // and never let a rule replace the component digest or its trust decision.
+    let mut remaining = 256_usize;
+    for rule in rules {
+        let dict = rule.as_dictionary().ok_or_else(invalid)?;
+        for name in ["Conditions", "Actions"] {
+            let fields = dict
+                .get(name)
+                .and_then(Value::as_dictionary)
+                .ok_or_else(invalid)?;
+            remaining = remaining.checked_sub(fields.len()).ok_or_else(invalid)?;
+            if fields.iter().any(|(key, value)| {
+                key.len() > 128
+                    || matches!(key.as_str(), "Digest" | "Trusted" | "Info")
+                    || !matches!(value, Value::Boolean(_) | Value::Integer(_))
+            }) {
+                return Err(invalid());
+            }
+        }
+    }
+    Ok(rules)
+}
+
 pub(super) fn personalized(
     identity: &Dictionary,
     ids: &Dictionary,
@@ -32,15 +69,12 @@ pub(super) fn personalized(
         .get("Manifest")
         .and_then(Value::as_dictionary)
         .ok_or_else(invalid)?;
-    let rules = manifest
-        .get("LoadableTrustCache")
-        .and_then(Value::as_dictionary)
-        .and_then(|entry| entry.get("Info"))
-        .and_then(Value::as_dictionary)
-        .and_then(|info| info.get("RestoreRequestRules"))
-        .and_then(Value::as_array);
+    if manifest.len() > 256 || ids.len() > 128 {
+        return Err(invalid());
+    }
+    let rules = trust_cache_rules(manifest)?;
     request
-        .populate_from_manifest(identity, &parameters, rules.map(Vec::as_slice))
+        .populate_from_manifest(identity, &parameters, Some(rules))
         .map_err(|_| invalid())?;
     let mut result = tags(
         request,
@@ -122,7 +156,12 @@ fn tags(
         .get("Manifest")
         .and_then(Value::as_dictionary)
         .ok_or_else(invalid)?;
-    if manifest.len() > 256 || ids.len() > 128 {
+    if manifest.len() > 256
+        || ids.len() > 128
+        || manifest.keys().any(|key| {
+            key.starts_with('@') || keys.contains(&key.as_str()) || ids.contains_key(key)
+        })
+    {
         return Err(invalid());
     }
     let mut output = Dictionary::new();

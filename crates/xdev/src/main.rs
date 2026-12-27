@@ -1339,3 +1339,33 @@ fn emit_json_or_human_build(
     };
     if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
 }
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_device_reports_one_json_failure() {
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some("/nonexistent/xdev-test.sock".to_owned()),
+            ..EnvSnapshot::default()
+        };
+        let options = xdev_core::cli::DeviceReadyOptions {
+            udid: None,
+            image: None,
+            personalize: false,
+            output_format: OutputFormat::Json,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_ne!(
+            run_device_ready(&env, &options, &mut out, &mut err),
+            EXIT_OK
+        );
+        assert_eq!(err.as_slice(), b"");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()["ok"],
+            false
+        );
+    }
+}

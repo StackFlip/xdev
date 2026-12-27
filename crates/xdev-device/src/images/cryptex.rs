@@ -1,10 +1,10 @@
 //! Each cryptexd routine consumes a fresh `RemoteXPC` connection.
 
 use idevice::ReadWrite;
-use idevice::cryptexd::{Cryptex1Assets, CryptexInstallRequest, CryptexdClient};
+use idevice::cryptexd::{Cryptex1Assets, CryptexdClient};
 use plist::{Dictionary, Value};
 
-use super::files::{Bundle, invalid};
+use super::files::{Bundle, Payload, invalid};
 use super::{DeviceError, ErrorCode, Result, Session, signing};
 
 type Client = CryptexdClient<Box<dyn ReadWrite>>;
@@ -43,11 +43,17 @@ pub(super) async fn installed(client: Client) -> Result<Option<&'static str>> {
         .map_err(rejected)?;
     let malformed =
         || DeviceError::protocol("The device did not identify its installed cryptexes.");
-    let list = reply
-        .as_ref()
-        .and_then(Value::as_dictionary)
-        .and_then(|d| d.get("remote-cryptex-array"))
-        .and_then(Value::as_array)
+    let Some(reply) = reply else { return Ok(None) };
+    let argv = reply.as_dictionary().ok_or_else(malformed)?;
+    let Some(entries) = argv.get("remote-cryptex-array") else {
+        return if argv.is_empty() {
+            Ok(None)
+        } else {
+            Err(malformed())
+        };
+    };
+    let list = entries
+        .as_array()
         .filter(|a| a.len() <= 256)
         .ok_or_else(malformed)?;
     for entry in list {
@@ -63,6 +69,27 @@ pub(super) async fn installed(client: Client) -> Result<Option<&'static str>> {
     Ok(None)
 }
 
+pub(super) async fn nonce(client: Client, handle: u64) -> Result<Vec<u8>> {
+    let blob = Box::pin(client.get_nonce(idevice::cryptexd::NonceDomain::Handle(handle)))
+        .await
+        .map_err(rejected)?;
+    // The length cannot include its own four-byte trailer (idevice 0.1.69 accepts this).
+    let (data, length) = blob
+        .split_at_checked(blob.len().checked_sub(4).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    let count = usize::try_from(u32::from_le_bytes(
+        length.try_into().map_err(|_| invalid())?,
+    ))
+    .map_err(|_| invalid())?;
+    if !(1..=128).contains(&count) {
+        return Err(DeviceError::protocol("Invalid cryptex nonce length."));
+    }
+    data.get(2..)
+        .and_then(|bytes| bytes.get(..count))
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| DeviceError::protocol("Truncated cryptex nonce."))
+}
+
 pub(super) async fn remove(session: &mut Session, identifier: &str) -> Result<()> {
     let client: Client = connect(session).await?;
     Box::pin(client.uninstall(identifier, None))
@@ -70,19 +97,23 @@ pub(super) async fn remove(session: &mut Session, identifier: &str) -> Result<()
         .map_err(rejected)
 }
 
-pub(super) fn load(bundle: &Bundle, identity: &Dictionary) -> Result<Cryptex1Assets> {
-    Ok(Cryptex1Assets::from_parts(
-        bundle.payload(identity, "Cryptex1,GenericDmg")?.bytes()?,
-        bundle
-            .payload(identity, "Cryptex1,GenericTrustCache")?
-            .bytes()?,
-        bundle
-            .payload(identity, "Cryptex1,CryptexInfoPlist")?
-            .bytes()?,
-        bundle
-            .payload(identity, "Cryptex1,GenericVolume")?
-            .bytes()?,
-        identity.clone(),
+pub(super) fn load(bundle: &Bundle, identity: &Dictionary) -> Result<(Payload, Cryptex1Assets)> {
+    let image = bundle.payload(identity, "Cryptex1,GenericDmg")?;
+    Ok((
+        image,
+        Cryptex1Assets::from_parts(
+            Vec::new(),
+            bundle
+                .payload(identity, "Cryptex1,GenericTrustCache")?
+                .bytes()?,
+            bundle
+                .payload(identity, "Cryptex1,CryptexInfoPlist")?
+                .bytes()?,
+            bundle
+                .payload(identity, "Cryptex1,GenericVolume")?
+                .bytes()?,
+            identity.clone(),
+        ),
     ))
 }
 
@@ -91,7 +122,7 @@ pub(super) async fn install(
     bundle: &Bundle,
     identity: &Dictionary,
 ) -> Result<()> {
-    let assets = load(bundle, identity)?;
+    let (image, assets) = load(bundle, identity)?;
     let domain = assets.nonce_domain().map_err(|_| invalid())?;
     let properties = assets.cryptex1_properties().map_err(|_| invalid())?;
     let client: Client = connect(session).await?;
@@ -99,23 +130,10 @@ pub(super) async fn install(
         .await
         .map_err(rejected)?;
     let client: Client = connect(session).await?;
-    let nonce = Box::pin(client.cryptex_nonce(domain))
-        .await
-        .map_err(rejected)?;
-    if !(1..=128).contains(&nonce.len()) {
-        return Err(invalid());
-    }
+    let nonce = nonce(client, domain).await?;
     let request = signing::cryptex(identity, &ids, &nonce)?;
     let ticket = signing::ticket(signing::APPLE, request, "Cryptex1,Ticket").await?;
-    // 0.1.69 sends the two distinct values (2 and 1) on the wire.
-    let request = CryptexInstallRequest::new(
-        assets.image,
-        assets.trustcache,
-        ticket,
-        assets.info,
-        assets.volumehash,
-        properties,
-    );
-    let client: Client = connect(session).await?;
-    Box::pin(client.install(request)).await.map_err(rejected)
+    let socket = stream(session, SERVICE).await?;
+    let parts = [assets.trustcache, ticket, assets.info, assets.volumehash];
+    Box::pin(super::transfer::install(socket, image, parts, properties)).await
 }

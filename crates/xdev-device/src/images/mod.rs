@@ -1,18 +1,15 @@
 //! Developer image readiness. Protocol checks use synthetic peers only. Physical mounting,
 //! ticket acceptance and the services made available after reconnecting remain unverified.
 
-#[path = "images/cryptex.rs"]
+mod archive;
 mod cryptex;
-#[path = "images/decode.rs"]
 mod decode;
-#[path = "images/diagnostics.rs"]
 pub mod diagnostics;
-#[path = "images/files.rs"]
 mod files;
-#[path = "images/mounter.rs"]
 mod mounter;
-#[path = "images/signing.rs"]
+mod pbzx;
 mod signing;
+mod transfer;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -55,11 +52,13 @@ const SERVICES: [&str; 24] = [
     cryptex::SERVICE,
 ];
 const CRYPTEX_MIN: OsVersion = OsVersion::new(26, 4);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+const TRANSFER_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Inputs are local paths only. A signing request always requires separate consent.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Options {
+    /// Absolute path discovered by the caller for reading Xcode containers.
+    pub seven_zip: Option<PathBuf>,
     pub image: Option<PathBuf>,
     pub cache: Option<PathBuf>,
     pub personalize: bool,
@@ -126,7 +125,23 @@ impl std::fmt::Display for Status {
             self.developer_mounted,
             self.personalized_mounted,
             self.cryptex_installed
-        )
+        )?;
+        if let Some(list) = &self.services {
+            if self.cryptex_installed == State::No {
+                write!(
+                    f,
+                    "\nThe cryptex service reported no developer image installed through cryptexd."
+                )?;
+            }
+            if list.contains(&"com.apple.instruments.dtservicehub") && !list.contains(&APP_SERVICE)
+            {
+                write!(
+                    f,
+                    "\nInstruments is advertised and may launch apps without an image. USB links need the missing CoreDevice app service. Run `xdev device-ready` to check image requirements."
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -345,8 +360,11 @@ impl Status {
     }
 
     fn ready(&self, version: OsVersion) -> bool {
+        if version.major() < 17 {
+            return self.developer_mounted == State::Yes;
+        }
         if version < TUNNEL_VERSION_MIN {
-            return self.mounted();
+            return self.personalized_mounted == State::Yes;
         }
         self.services
             .as_ref()
@@ -399,7 +417,17 @@ async fn mount(
     } else {
         mechanism
     };
-    let bundle = Bundle::find(options, session.version())?;
+    if mechanism != Mechanism::Legacy {
+        check_consent(options.personalize)?;
+    }
+    // Dropping the mount future also cancels a decoder on the blocking pool.
+    let guard = std::sync::Arc::new(());
+    let active = std::sync::Arc::downgrade(&guard);
+    let inputs = options.clone();
+    let version = session.version();
+    let bundle = tokio::task::spawn_blocking(move || Bundle::find(&inputs, version, active))
+        .await
+        .map_err(|_| files::invalid())??;
     if mechanism == Mechanism::Legacy {
         let (image, signature) = bundle.legacy()?;
         Client::mounter(session)
@@ -409,7 +437,6 @@ async fn mount(
         return Ok(mechanism);
     }
     let manifest = bundle.manifest()?;
-    check_consent(options.personalize)?;
     if mechanism == Mechanism::Cryptex1
         && let Ok(identity) = idevice::tss::select_cryptex_build_identity(&manifest)
     {
@@ -450,6 +477,7 @@ pub async fn mount_local(session: &mut Session, options: &Options) -> Result<Rep
     let reconnected = session.version() >= TUNNEL_VERSION_MIN && session.provider().is_some();
     session.close_tunnel();
     let after = status(session).await?;
+    after.check()?;
     let confirmed = match kind {
         Mechanism::Legacy => after.developer_mounted,
         Mechanism::Personalized => after.personalized_mounted,
@@ -514,9 +542,11 @@ async fn verify(
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        if let Ok(after) = refresh().await
-            && after.ready(version)
-        {
+        if let Ok(after) = refresh().await {
+            after.check().map_err(|error| error.with_hint("Unlock the device, check Developer Mode and run image status before retrying. The image may already be installed."))?;
+            if !after.ready(version) {
+                continue;
+            }
             return Ok(Report {
                 mounted,
                 contacted_apple: mounted.is_some_and(|m| m != Mechanism::Legacy),
@@ -541,10 +571,9 @@ async fn verify(
         format!("{outcome} Could not confirm {missing}."),
     )
     .with_hint(
-        "Unlock the device, reconnect it over USB and try again. Check the image version in Xcode.",
+        "Unlock and reconnect over USB. Run `xdev-device image status`. If still missing, restart the device, unlock it and check status again before retrying with a newer image.",
     ))
 }
 
 #[cfg(test)]
-#[path = "images/tests.rs"]
 mod tests;
