@@ -58,6 +58,7 @@ fn example(text: &str) {
 fn abbreviated(snippet: &str) {
     let args = match snippet {
         "app launch" | "debug run" => " org.example.app",
+        "tunnel forward" => " 8123:8123",
         "accessibility auto-answer" => " true",
         "manage provision install" => " file",
         "manage supervise" => " org cert",
