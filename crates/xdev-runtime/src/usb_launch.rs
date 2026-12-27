@@ -76,7 +76,13 @@ pub fn device_ready(
     runtime
         .block_on(Box::pin(async {
             let mut session = Session::open(&connect).await?;
-            Box::pin(images::ensure(&mut session, &image)).await
+            tokio::select! {
+                report=Box::pin(images::ensure(&mut session,&image))=>report,
+                Ok(())=tokio::signal::ctrl_c()=>Err(xdev_device::error::DeviceError::new(
+                    xdev_device::error::ErrorCode::ConnectionLost,
+                    "Preparation interrupted. Check `xdev-device image status` before retrying."
+                )),
+            }
         }))
         .map_err(|error| {
             let failure = XdevError::new(ErrorCode::IoError, error.message());

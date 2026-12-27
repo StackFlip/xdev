@@ -60,6 +60,7 @@ pub(super) struct Archive {
     disk: PathBuf,
     prefix: PathBuf,
     deadline: Instant,
+    active: std::sync::Weak<()>,
 }
 
 impl Drop for Archive {
@@ -69,7 +70,7 @@ impl Drop for Archive {
 }
 
 impl Archive {
-    pub fn open(path: &Path, tool: Option<&Path>) -> Result<Self> {
+    pub fn open(path: &Path, tool: Option<&Path>, active: std::sync::Weak<()>) -> Result<Self> {
         let tool = tool.filter(|t| t.is_absolute() && t.is_file()).ok_or_else(||DeviceError::invalid(
             "Reading an Xcode package, XIP or DMG needs 7zz or 7z on PATH. Install 7-Zip or pass a Restore folder."))?;
         let disk = path.canonicalize().map_err(|_| failed())?;
@@ -83,6 +84,7 @@ impl Archive {
             .create(&dir)
             .map_err(|_| failed())?;
         let mut archive = Self {
+            active,
             dir,
             tool: tool.to_owned(),
             disk,
@@ -181,10 +183,9 @@ impl Archive {
         early: bool,
         read: impl FnOnce(&mut dyn Read) -> Result<T>,
     ) -> Result<T> {
-        let left = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .ok_or_else(failed)?;
+        if self.active.strong_count() == 0 || Instant::now() >= self.deadline {
+            return Err(failed());
+        }
         let mut child = cmd
             .stdin(if input.is_some() {
                 Stdio::piped()
@@ -200,7 +201,16 @@ impl Archive {
         std::thread::scope(|scope| {
             let (tx, rx) = std::sync::mpsc::channel();
             let watcher = scope.spawn(move || {
-                let stop = rx.recv_timeout(left).unwrap_or(true);
+                let stop = loop {
+                    if self.active.strong_count() == 0 || Instant::now() >= self.deadline {
+                        break true;
+                    }
+                    match rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(stop) => break stop,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break true,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                };
                 if stop {
                     let _kill = child.kill();
                 }
@@ -340,10 +350,12 @@ esac
         )
         .unwrap();
         fs::set_permissions(&tool, fs::Permissions::from_mode(0o700)).unwrap();
+        let active = std::sync::Arc::new(());
         for source in [app, xip] {
             let path = locate(&source).unwrap().unwrap();
-            assert!(Archive::open(&path, None).is_err());
-            let reader = Archive::open(&path, Some(&tool)).unwrap();
+            assert!(Archive::open(&path, None, std::sync::Arc::downgrade(&active)).is_err());
+            let reader =
+                Archive::open(&path, Some(&tool), std::sync::Arc::downgrade(&active)).unwrap();
             let root = reader.dir.clone();
             let manifest = root.join(reader.get(Path::new("BuildManifest.plist"), 6).unwrap());
             assert_eq!(fs::read(&manifest).unwrap(), b"sample");

@@ -150,14 +150,12 @@ impl Client {
         request.insert("ImageSize".into(), image.size.into());
         request.insert("ImageSignature".into(), Value::Data(signature));
         check(&self.call(&request).await?, "ReceiveBytesAck")?;
-        let mut reader = tokio::fs::File::from_std(image.file).take(image.size);
-        if tokio::io::copy(&mut reader, &mut self.0)
-            .await
-            .map_err(lost)?
-            != image.size
-        {
-            return Err(invalid());
+        let mut reader = image.reader()?;
+        let mut buffer = vec![0; 64 * 1024];
+        while let Some(data) = reader.next(&mut buffer).await? {
+            self.0.write_all(data).await.map_err(lost)?;
         }
+        self.0.flush().await.map_err(lost)?;
         check(&self.reply().await?, "Complete")?;
         request.remove("ImageSize");
         request.insert("Command".into(), "MountImage".into());

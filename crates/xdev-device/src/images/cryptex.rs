@@ -1,10 +1,10 @@
 //! Each cryptexd routine consumes a fresh `RemoteXPC` connection.
 
 use idevice::ReadWrite;
-use idevice::cryptexd::{Cryptex1Assets, CryptexInstallRequest, CryptexdClient};
+use idevice::cryptexd::{Cryptex1Assets, CryptexdClient};
 use plist::{Dictionary, Value};
 
-use super::files::{Bundle, invalid};
+use super::files::{Bundle, Payload, invalid};
 use super::{DeviceError, ErrorCode, Result, Session, signing};
 
 type Client = CryptexdClient<Box<dyn ReadWrite>>;
@@ -70,19 +70,23 @@ pub(super) async fn remove(session: &mut Session, identifier: &str) -> Result<()
         .map_err(rejected)
 }
 
-pub(super) fn load(bundle: &Bundle, identity: &Dictionary) -> Result<Cryptex1Assets> {
-    Ok(Cryptex1Assets::from_parts(
-        bundle.payload(identity, "Cryptex1,GenericDmg")?.bytes()?,
-        bundle
-            .payload(identity, "Cryptex1,GenericTrustCache")?
-            .bytes()?,
-        bundle
-            .payload(identity, "Cryptex1,CryptexInfoPlist")?
-            .bytes()?,
-        bundle
-            .payload(identity, "Cryptex1,GenericVolume")?
-            .bytes()?,
-        identity.clone(),
+pub(super) fn load(bundle: &Bundle, identity: &Dictionary) -> Result<(Payload, Cryptex1Assets)> {
+    let image = bundle.payload(identity, "Cryptex1,GenericDmg")?;
+    Ok((
+        image,
+        Cryptex1Assets::from_parts(
+            Vec::new(),
+            bundle
+                .payload(identity, "Cryptex1,GenericTrustCache")?
+                .bytes()?,
+            bundle
+                .payload(identity, "Cryptex1,CryptexInfoPlist")?
+                .bytes()?,
+            bundle
+                .payload(identity, "Cryptex1,GenericVolume")?
+                .bytes()?,
+            identity.clone(),
+        ),
     ))
 }
 
@@ -91,7 +95,7 @@ pub(super) async fn install(
     bundle: &Bundle,
     identity: &Dictionary,
 ) -> Result<()> {
-    let assets = load(bundle, identity)?;
+    let (image, assets) = load(bundle, identity)?;
     let domain = assets.nonce_domain().map_err(|_| invalid())?;
     let properties = assets.cryptex1_properties().map_err(|_| invalid())?;
     let client: Client = connect(session).await?;
@@ -107,15 +111,7 @@ pub(super) async fn install(
     }
     let request = signing::cryptex(identity, &ids, &nonce)?;
     let ticket = signing::ticket(signing::APPLE, request, "Cryptex1,Ticket").await?;
-    // 0.1.69 sends the two distinct values (2 and 1) on the wire.
-    let request = CryptexInstallRequest::new(
-        assets.image,
-        assets.trustcache,
-        ticket,
-        assets.info,
-        assets.volumehash,
-        properties,
-    );
-    let client: Client = connect(session).await?;
-    Box::pin(client.install(request)).await.map_err(rejected)
+    let socket = stream(session, SERVICE).await?;
+    let parts = [assets.trustcache, ticket, assets.info, assets.volumehash];
+    Box::pin(super::transfer::install(socket, image, parts, properties)).await
 }

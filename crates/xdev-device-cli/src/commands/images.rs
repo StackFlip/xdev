@@ -251,12 +251,20 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             personalize,
         },
     };
-    let report = if explicit {
-        Box::pin(images::mount_local(&mut session, &options)).await?
-    } else {
-        Box::pin(images::ensure(&mut session, &options)).await?
+    let prepare = async {
+        if explicit {
+            Box::pin(images::mount_local(&mut session, &options)).await
+        } else {
+            Box::pin(images::ensure(&mut session, &options)).await
+        }
     };
-    ctx.emit(&report, || report.to_string())
+    tokio::select! {
+        result=Box::pin(prepare)=>{
+            let report=result?;
+            ctx.emit(&report, ||report.to_string())
+        }
+        Ok(())=tokio::signal::ctrl_c()=>ctx.emit(&serde_json::json!({"cancelled":true}), ||"Interrupted. Check image status before retrying.".into()),
+    }
 }
 
 #[cfg(test)]

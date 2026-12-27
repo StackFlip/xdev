@@ -9,6 +9,7 @@ mod files;
 mod mounter;
 mod pbzx;
 mod signing;
+mod transfer;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -416,9 +417,12 @@ async fn mount(
     if mechanism != Mechanism::Legacy {
         check_consent(options.personalize)?;
     }
+    // Dropping the mount future also cancels a decoder on the blocking pool.
+    let guard = std::sync::Arc::new(());
+    let active = std::sync::Arc::downgrade(&guard);
     let inputs = options.clone();
     let version = session.version();
-    let bundle = tokio::task::spawn_blocking(move || Bundle::find(&inputs, version))
+    let bundle = tokio::task::spawn_blocking(move || Bundle::find(&inputs, version, active))
         .await
         .map_err(|_| files::invalid())??;
     if mechanism == Mechanism::Legacy {

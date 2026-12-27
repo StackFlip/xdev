@@ -17,6 +17,7 @@ fn bundle(dir: &TempDir, major: u32) -> Bundle {
             ..Options::default()
         },
         OsVersion::new(major, 0),
+        std::sync::Weak::new(),
     )
     .unwrap()
 }
@@ -249,7 +250,7 @@ fn generation_needs_version_and_both_capabilities() {
     );
 }
 
-use idevice::cryptexd::{CryptexInstallRequest, CryptexdClient};
+use idevice::cryptexd::CryptexdClient;
 use idevice::xpc::{XPCMessage, XPCObject};
 
 async fn frame(stream: &mut UnixStream) -> (u8, u32, Vec<u8>) {
@@ -342,13 +343,14 @@ async fn cryptex_ticket_persistence_and_transfers() {
         &[9; 16]
     );
     let (socket, mut stream) = UnixStream::pair().unwrap();
-    let client = Box::pin(CryptexdClient::new(socket)).await.unwrap();
-    let request = CryptexInstallRequest::new(
-        vec![1],
-        vec![2],
-        ticket,
-        vec![4],
-        vec![5],
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("DeveloperDiskImage.dmg"), [1]).unwrap();
+    fs::write(dir.path().join("DeveloperDiskImage.dmg.signature"), [1]).unwrap();
+    let (image, _) = bundle(&dir, 16).legacy().unwrap();
+    let request = transfer::install(
+        Box::new(socket),
+        image,
+        [vec![2], ticket, vec![4], vec![5]],
         idevice::xpc::Dictionary::new(),
     );
     let script = async {
@@ -372,7 +374,7 @@ async fn cryptex_ticket_persistence_and_transfers() {
         }
         respond(&mut stream, plist!({"error":0})).await;
     };
-    let (result, ()) = tokio::join!(Box::pin(client.install(request)), script);
+    let (result, ()) = tokio::join!(Box::pin(request), script);
     result.unwrap();
 }
 
@@ -512,6 +514,7 @@ fn cryptex_bundle_needs_all_four_files_and_preserves_the_domain_handle() {
             ..Options::default()
         },
         OsVersion::new(27, 2),
+        std::sync::Weak::new(),
     )
     .unwrap();
     let manifest = bundle.manifest().unwrap();
@@ -520,7 +523,7 @@ fn cryptex_bundle_needs_all_four_files_and_preserves_the_domain_handle() {
         assert!(cryptex::load(&bundle, selected).is_err());
         fs::write(restore.join(name), name).unwrap();
     }
-    let assets = cryptex::load(&bundle, selected).unwrap();
+    let (_, assets) = cryptex::load(&bundle, selected).unwrap();
     assert_eq!(assets.nonce_domain().unwrap(), 42);
     assert_eq!(
         assets.cryptex1_properties().unwrap()["Cryptex1,NonceDomain"].as_unsigned_integer(),
@@ -763,4 +766,108 @@ fn cryptex_ticket_signs_only_personalized_digests_and_uses_binary_udid() {
         signing::cryptex(&identity, &ids, &[8; 48]).unwrap(),
         expected,
     );
+}
+
+#[tokio::test]
+async fn interrupted_or_changed_upload_never_mounts() {
+    for scenario in ["locked", "changed", "disconnect", "cancel"] {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("DeveloperDiskImage.dmg");
+        fs::write(&file, b"disk").unwrap();
+        fs::write(file.with_extension("dmg.signature"), b"sig").unwrap();
+        let (image, sig) = bundle(&dir, 16).legacy().unwrap();
+        let (mut client, mut stream) = peer();
+        let peer = async move {
+            let request = read_plist(&mut stream).await.unwrap();
+            assert_eq!(request["Command"].as_string(), Some("ReceiveBytes"));
+            if scenario == "disconnect" {
+                return;
+            }
+            if scenario == "cancel" {
+                assert_eq!(
+                    stream.read_u8().await.unwrap_err().kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                );
+                return;
+            }
+            if scenario == "changed" {
+                fs::write(file, b"changed").unwrap();
+            }
+            write_plist(&mut stream, &plist!({"Status":"ReceiveBytesAck"})).await;
+            if scenario == "locked" {
+                let mut buf = [0; 4];
+                stream.read_exact(&mut buf).await.unwrap();
+                write_plist(&mut stream, &plist!({"Error":"DeviceLocked"})).await;
+            }
+            assert!(read_plist(&mut stream).await.is_none());
+        };
+        let upload = async move {
+            let result =
+                tokio::time::timeout(Duration::from_millis(250), client.upload(image, sig, None))
+                    .await;
+            match scenario {
+                "cancel" => assert!(result.is_err()),
+                "locked" => {
+                    assert_eq!(result.unwrap().unwrap_err().code(), ErrorCode::DeviceLocked)
+                }
+                _ => assert!(result.unwrap().is_err()),
+            }
+        };
+        let script = peer;
+        tokio::join!(upload, script);
+    }
+}
+
+#[tokio::test]
+async fn cryptex_disk_crosses_both_flow_control_windows() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("DeveloperDiskImage.dmg");
+    fs::write(&path, vec![42; 150_000]).unwrap();
+    fs::write(path.with_extension("dmg.signature"), [2]).unwrap();
+    let (image, _) = bundle(&dir, 16).legacy().unwrap();
+    let (socket, mut stream) = UnixStream::pair().unwrap();
+    let send = transfer::install(
+        Box::new(socket),
+        image,
+        [vec![2], vec![3], vec![4], vec![5]],
+        idevice::xpc::Dictionary::new(),
+    );
+    let script = async {
+        let args = routine(&mut stream, "install").await;
+        assert!(args.contains_key("image"));
+        for channel in [5, 7, 9, 11, 13] {
+            assert_eq!(frame(&mut stream).await.1, channel);
+            let (_, id, preamble) = frame(&mut stream).await;
+            assert_eq!(id, channel);
+            assert_eq!(
+                XPCMessage::decode(&preamble).unwrap().message_id,
+                Some(u64::from((channel - 3) / 2))
+            );
+            if channel == 5 {
+                for id in [0, 5] {
+                    stream.write_u32(0x408).await.unwrap();
+                    stream.write_u8(0).await.unwrap();
+                    stream.write_u32(id).await.unwrap();
+                    stream.write_u32(150_000).await.unwrap();
+                }
+            }
+            let mut total = 0;
+            for _ in 0..32 {
+                let (flags, id, data) = frame(&mut stream).await;
+                assert_eq!(id, channel);
+                assert!(data.len() <= 16384);
+                if channel == 5 {
+                    assert!(data.iter().all(|b| *b == 42));
+                }
+                total += data.len();
+                if flags == 1 {
+                    break;
+                }
+            }
+            assert_eq!(total, if channel == 5 { 150_000 } else { 1 });
+        }
+        respond(&mut stream, plist!({"error":1})).await;
+    };
+    let (result, ()) = tokio::join!(Box::pin(send), script);
+    assert_eq!(result.unwrap_err().code(), ErrorCode::Rejected);
 }
