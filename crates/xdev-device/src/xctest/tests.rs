@@ -1,0 +1,420 @@
+use super::*;
+use crate::debugger::dict;
+use crate::error::ErrorCode;
+use crate::fake::{read_plist, write_plist};
+use idevice::dvt::message::{Message, MessageHeader, PayloadHeader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+fn config(version: u32) -> Config {
+    let runner = App {
+        bundle: "runner".into(),
+        path: "/Test.app".into(),
+        executable: "Tests-Runner".into(),
+        container: "/Data".into(),
+    };
+    let p = Plan {
+        runner: "runner".into(),
+        only: vec!["A/test".into()],
+        skip: vec!["B/test".into()],
+        ..Plan::default()
+    };
+    plan::build(&p, &[runner], version).unwrap()
+}
+
+#[test]
+fn both_formats_choose_the_requested_configuration() {
+    let target = dict([
+        ("TestHostBundleIdentifier", "runner".into()),
+        ("TestBundlePath", "__TESTHOST__/PlugIns/Foo.xctest".into()),
+        ("IsAppHostedTestBundle", true.into()),
+        ("EnvironmentVariables", dict([("A", "value".into())])),
+        ("OnlyTestIdentifiers", Value::Array(vec!["Foo/test".into()])),
+    ]);
+    let config = dict([
+        ("Name", "Debug".into()),
+        ("TestTargets", Value::Array(vec![target.clone()])),
+    ]);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("example.xctestrun");
+    for (file, name) in [
+        (dict([("Foo", target)]), None),
+        (
+            dict([("TestConfigurations", Value::Array(vec![config]))]),
+            Some("Debug"),
+        ),
+    ] {
+        file.to_file_binary(&path).unwrap();
+        let plan = Plan::read(&path, "runner", name, None).unwrap();
+        assert_eq!(plan.kind, Kind::Hosted);
+        assert_eq!(plan.module.as_deref(), Some("Foo"));
+        assert_eq!(plan.only, ["Foo/test"]);
+        assert_eq!(plan.env["A"].as_string(), Some("value"));
+        assert!(Plan::read(&path, "missing", name, None).is_err());
+        assert!(Plan::read(&path, "runner", Some("Release"), None).is_err());
+    }
+}
+
+async fn afc(mut server: UnixStream) {
+    let request = read_plist(&mut server).await.unwrap();
+    assert_eq!(request["Command"].as_string(), Some("VendContainer"));
+    assert_eq!(request["Identifier"].as_string(), Some("runner"));
+    write_plist(&mut server, &dict([("Status", "Complete".into())])).await;
+    let mut path = Vec::new();
+    for (seq, op) in [13, 16, 20, 8].into_iter().enumerate() {
+        let mut header = [0; 5];
+        for v in &mut header {
+            *v = server.read_u64_le().await.unwrap();
+        }
+        let [magic, len, _, number, operation] = header;
+        assert_eq!(magic, idevice::afc::MAGIC);
+        assert_eq!(number, seq as u64);
+        assert_eq!(operation, op);
+        let mut body = vec![0; usize::try_from(len - 40).unwrap()];
+        server.read_exact(&mut body).await.unwrap();
+        match op {
+            13 => {
+                path = body[8..].to_vec();
+                assert!(path.starts_with(b"/tmp/"));
+                assert!(path.ends_with(b".xctestconfiguration\0"));
+            }
+            16 => {
+                let cfg = dtx::archive(&body[8..]).unwrap();
+                assert_eq!(
+                    field(&cfg, "testsToRun").unwrap().as_array().unwrap()[0].as_string(),
+                    Some("A/test")
+                );
+            }
+            20 => assert_eq!(body, 17u64.to_le_bytes()),
+            _ => assert_eq!(body, path),
+        }
+        for n in [
+            magic,
+            48,
+            48,
+            number,
+            if op == 13 { 14 } else { 1 },
+            if op == 13 { 17 } else { 0 },
+        ] {
+            server.write_u64_le(n).await.unwrap();
+        }
+    }
+}
+
+fn pair() -> (Peer, Peer) {
+    let (a, b) = UnixStream::pair().unwrap();
+    (Peer::new(Box::new(a)), Peer::new(Box::new(b)))
+}
+
+async fn call(peer: &mut Peer, method: &str, value: Option<Value>) -> Vec<Value> {
+    let frame = peer.read().await.unwrap();
+    assert_eq!(frame.selector(), method);
+    assert!(frame.wants);
+    let reply = Message::new(
+        MessageHeader::new(0, 1, frame.id, 1, frame.channel, false),
+        PayloadHeader::new(),
+        None,
+        value,
+    )
+    .serialize();
+    peer.io.write_all(&reply).await.unwrap();
+    frame.args
+}
+
+async fn channel(peer: &mut Peer, name: &str) {
+    assert_eq!(
+        peer.read().await.unwrap().selector(),
+        "_notifyOfPublishedCapabilities:"
+    );
+    let args = call(peer, "_requestChannelWithCode:identifier:", None).await;
+    assert_eq!(args[0].as_unsigned_integer(), Some(1));
+    assert_eq!(args[1].as_string(), Some(name));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Pass,
+    Fail,
+    Skip,
+    Crash,
+    Hang,
+    Empty,
+    Refuse,
+    Disconnect,
+    Cancel,
+}
+
+async fn handshake(
+    ctrl: &mut Peer,
+    main: &mut Peer,
+    process: &mut Peer,
+    version: u32,
+    outcome: Outcome,
+) {
+    channel(ctrl, wire::XCTEST_PROXY_IDE_TO_DAEMON).await;
+    channel(main, wire::XCTEST_PROXY_IDE_TO_DAEMON).await;
+    channel(process, PROCESS).await;
+    let (control, session) = if version >= 17 {
+        (
+            wire::IDE_INITIATE_CTRL_SESSION_WITH_CAPABILITIES,
+            wire::IDE_INITIATE_SESSION_WITH_IDENTIFIER_CAPABILITIES,
+        )
+    } else {
+        (
+            wire::IDE_INITIATE_CTRL_SESSION_WITH_PROTOCOL_VERSION,
+            wire::IDE_INITIATE_SESSION_WITH_IDENTIFIER_FOR_CLIENT_AT_PATH_PROTOCOL_VERSION,
+        )
+    };
+    call(ctrl, control, None).await;
+    let auth = call(main, session, None).await;
+    assert_eq!(
+        field(&auth[0], "NS.uuidbytes")
+            .unwrap()
+            .as_data()
+            .unwrap()
+            .len(),
+        16
+    );
+    let launch = call(process, LAUNCH, Some(42u32.into())).await;
+    assert_eq!(launch[1].as_string(), Some("runner"));
+    let path = field(&launch[2], "XCTestConfigurationFilePath")
+        .unwrap()
+        .as_string()
+        .unwrap();
+    assert_eq!(path.is_empty(), version >= 17);
+    let method = if version >= 12 {
+        wire::IDE_AUTHORIZE_TEST_SESSION
+    } else {
+        wire::IDE_INITIATE_CTRL_SESSION_FOR_PID_PROTOCOL_VERSION
+    };
+    call(ctrl, method, Some((outcome != Outcome::Refuse).into())).await;
+    if outcome == Outcome::Refuse {
+        return;
+    }
+    assert_eq!(
+        process.read().await.unwrap().selector(),
+        "startObservingPid:"
+    );
+    main.send(
+        0,
+        CHANNEL,
+        vec![AuxValue::U32(7), arg(wire::XCTEST_PROXY_IDE_TO_DRIVER)],
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(main.read().await.unwrap().reply);
+    let start = main.read().await.unwrap();
+    assert_eq!(start.channel, -7);
+    assert_eq!(start.selector(), wire::IDE_START_EXECUTING_TEST_PLAN);
+    main.send(7, wire::XCT_RUNNER_READY_WITH_CAPABILITIES, vec![], true)
+        .await
+        .unwrap();
+    let ready = main.read().await.unwrap().data.unwrap();
+    assert_eq!(
+        field(&ready, "productModuleName").unwrap().as_string(),
+        Some("Tests")
+    );
+}
+
+async fn activity(main: &mut Peer) {
+    let activity = dict([(
+        "attachments",
+        Value::Array(vec![dict([(
+            "payload",
+            Value::Data(b"\x89PNG\r\n\x1a\n".to_vec()),
+        )])]),
+    )]);
+    main.send(
+        7,
+        wire::XCT_CASE_DID_FINISH_ACTIVITY_ID,
+        vec![arg(activity)],
+        false,
+    )
+    .await
+    .unwrap();
+}
+async fn events(main: &mut Peer, outcome: Outcome, version: u32) {
+    if outcome != Outcome::Empty {
+        let name = "A<&'\"";
+        let status = match outcome {
+            Outcome::Pass => "passed",
+            Outcome::Skip => "skipped",
+            _ => "failed",
+        };
+        let mut args = if version < 14 {
+            vec![arg(name), arg("test")]
+        } else {
+            vec![arg(dict([(
+                "c",
+                Value::Array(vec![name.into(), "test".into()]),
+            )]))]
+        };
+        main.send(
+            7,
+            if version < 14 {
+                wire::XCT_CASE_DID_START
+            } else {
+                wire::XCT_CASE_DID_START_ID
+            },
+            args.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        if outcome == Outcome::Fail {
+            let mut issue = args.clone();
+            issue.push(if version < 14 {
+                arg("bad <message>")
+            } else {
+                arg(dict([("compact-description", "bad <message>".into())]))
+            });
+            main.send(
+                7,
+                if version < 14 {
+                    wire::XCT_CASE_DID_FAIL
+                } else {
+                    wire::XCT_CASE_DID_RECORD_ISSUE
+                },
+                issue,
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        activity(main).await;
+        args.extend([arg(status), arg(0.25f64)]);
+        main.send(
+            7,
+            if version < 14 {
+                wire::XCT_CASE_DID_FINISH
+            } else {
+                wire::XCT_CASE_DID_FINISH_ID
+            },
+            args,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    main.send(7, wire::XCT_DID_FINISH_TEST_PLAN, vec![], false)
+        .await
+        .unwrap();
+}
+
+async fn scenario(version: u32, outcome: Outcome) {
+    let cfg = config(version);
+    let (ctrl, mut control) = pair();
+    let (main, mut driver) = pair();
+    let (process, mut proc) = pair();
+    let (client, server) = UnixStream::pair().unwrap();
+    let stub = (version < 17).then(|| tokio::spawn(afc(server)));
+    let container = if version < 17 {
+        Some(Container::vend(Box::new(client), "runner").await.unwrap())
+    } else {
+        None
+    };
+    let mut conn = Connections {
+        ctrl,
+        main,
+        process,
+        container,
+        version,
+        pid: None,
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let server = async {
+        handshake(&mut control, &mut driver, &mut proc, version, outcome).await;
+        match outcome {
+            Outcome::Crash => {
+                proc.send(1, "processDidTerminate:", vec![arg(42u32)], false)
+                    .await
+                    .unwrap();
+            }
+            Outcome::Disconnect => driver.io.shutdown().await.unwrap(),
+            Outcome::Hang | Outcome::Refuse => (),
+            Outcome::Cancel => tx.send(()).unwrap(),
+            _ => events(&mut driver, outcome, version).await,
+        }
+        let kill = proc.read().await.unwrap();
+        assert_eq!(kill.selector(), "killPid:");
+        assert_eq!(kill.args[0].as_unsigned_integer(), Some(42));
+    };
+    let mut attachment = false;
+    let mut sink = |event: Event<'_>| {
+        if let Event::Attachment { extension, .. } = event {
+            assert_eq!(extension, "png");
+            attachment = true;
+        }
+        Ok(())
+    };
+    let limit = if outcome == Outcome::Hang {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(4)
+    };
+    let stop = async {
+        rx.await.unwrap();
+        Ok(())
+    };
+    let (result, ()) = tokio::join!(conn.execute(&cfg, &mut sink, limit, stop), server);
+    if let Some(stub) = stub {
+        stub.await.unwrap();
+    }
+    verify(outcome, result, attachment);
+}
+fn verify(outcome: Outcome, result: Result<Option<Report>>, attachment: bool) {
+    match outcome {
+        Outcome::Crash | Outcome::Refuse => {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::Rejected);
+        }
+        Outcome::Hang => assert_eq!(result.unwrap_err().code(), ErrorCode::Timeout),
+        Outcome::Disconnect => {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::ConnectionLost);
+        }
+        Outcome::Cancel => assert!(result.unwrap().is_none()),
+        _ => {
+            let report = result.unwrap().unwrap();
+            assert_eq!(report.passed(), outcome == Outcome::Pass);
+            if outcome != Outcome::Empty {
+                assert!(attachment);
+                assert!(report.junit().contains("A&lt;&amp;&apos;&quot;/test"));
+                if outcome == Outcome::Fail {
+                    assert!(report.junit().contains("bad &lt;message&gt;"));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn installed_runner_matrix() {
+    for version in [11, 13, 14, 16, 17] {
+        for outcome in [
+            Outcome::Pass,
+            Outcome::Fail,
+            Outcome::Skip,
+            Outcome::Crash,
+            Outcome::Hang,
+            Outcome::Empty,
+            Outcome::Refuse,
+            Outcome::Disconnect,
+            Outcome::Cancel,
+        ] {
+            tokio::time::timeout(Duration::from_secs(6), Box::pin(scenario(version, outcome)))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_frames() {
+    for size in [0, u32::MAX] {
+        let (mut client, mut server) = pair();
+        let mut header = MessageHeader::new(0, 1, 1, 0, 0, false).serialize();
+        header[12..16].copy_from_slice(&size.to_le_bytes());
+        server.io.write_all(&header).await.unwrap();
+        assert!(client.read().await.is_err());
+    }
+}
