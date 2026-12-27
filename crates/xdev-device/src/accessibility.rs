@@ -1,7 +1,7 @@
 //! Accessibility audit daemon control channel. Tested against scripted DTX only.
 use crate::{
+    dtx::{Client, arg, legacy, unavailable},
     error::{DeviceError, Result},
-    profiling::dtx::{Client, arg, legacy, unavailable},
     session::{Session, within},
 };
 use idevice::Idevice;

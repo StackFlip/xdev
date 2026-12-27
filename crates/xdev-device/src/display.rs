@@ -616,8 +616,8 @@ mod stream {
     }
 }
 use crate::{
+    dtx::{Client, unavailable},
     error::{DeviceError, Result},
-    profiling::dtx::{Client, unavailable},
     session::{Session, within},
     version::OsVersion,
 };
