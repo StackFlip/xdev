@@ -1,6 +1,6 @@
 //! Validate every command without contacting a device or executing examples.
 use crate::{Cli, EXIT_OK, EXIT_USAGE, Inputs, run};
-use clap::{Command, CommandFactory, Parser};
+use clap::{Command, CommandFactory, FromArgMatches as _, Parser};
 use std::path::Path;
 
 fn help(command: &Command, path: &mut Vec<String>) {
@@ -24,6 +24,12 @@ fn help(command: &Command, path: &mut Vec<String>) {
     }
 }
 
+fn device_invocation(text: &str) -> bool {
+    ["xdev-device ", "xdev device ", "xdev web "]
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
+
 fn example(text: &str) {
     let text = text
         .split(" | ")
@@ -33,6 +39,9 @@ fn example(text: &str) {
         .next()
         .unwrap();
     let mut words = super::files::words(text).unwrap();
+    if text.starts_with("xdev device ") {
+        words.remove(1);
+    }
     for word in &mut words {
         match word.as_str() {
             "PID" | "PORT" | "NUMBER" => *word = "42".into(),
@@ -43,8 +52,19 @@ fn example(text: &str) {
             _ => {}
         }
     }
-    let parsed = Cli::try_parse_from(&words);
+    let command = if text.starts_with("xdev ") {
+        crate::embedded_command("xdev")
+    } else {
+        Cli::command()
+    };
+    let parsed = command
+        .try_get_matches_from(&words)
+        .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
     if let Err(e) = parsed {
+        if words.last().is_some_and(|arg| arg == "--help") {
+            assert_eq!(e.kind(), clap::error::ErrorKind::DisplayHelp, "{text}");
+            return;
+        }
         // Bare group references open the same help as a group with --help.
         assert_eq!(
             e.kind(),
@@ -79,14 +99,14 @@ fn check_guides(root: &Path) {
         }
         let contents = std::fs::read_to_string(&path).unwrap().replace("\\\n", " ");
         for line in contents.lines() {
-            if line.starts_with("xdev-device ") {
+            if device_invocation(line) {
                 example(line);
             }
             if let Some(group) = line.strip_prefix("## xdev-device ") {
                 example(&format!("xdev-device {group}"));
             }
             for snippet in line.split('`').skip(1).step_by(2) {
-                if snippet.starts_with("xdev-device ") && !snippet.contains('…') {
+                if device_invocation(snippet) && !snippet.contains('…') {
                     example(snippet);
                 } else if !path.ends_with("parity.md")
                     && let Some((name, _)) = snippet.split_once(' ')
@@ -109,6 +129,8 @@ fn check_hints(dir: &Path) {
             continue;
         }
         let contents = std::fs::read_to_string(path).unwrap();
+        embedded_hints(&contents);
+
         for line in contents
             .lines()
             .filter(|line| line.contains("xdev-device "))
@@ -122,6 +144,21 @@ fn check_hints(dir: &Path) {
         }
     }
 }
+fn embedded_hints(contents: &str) {
+    for line in contents.lines() {
+        for command in line.split('`').skip(1).step_by(2) {
+            if command.starts_with("xdev web ") || command.starts_with("xdev device ") {
+                example(command);
+            }
+        }
+        if let Some((_, command)) = line.split_once(" && ")
+            && command.starts_with("xdev device ")
+        {
+            example(command.split(" #").next().unwrap());
+        }
+    }
+}
+
 fn invoke(args: &str) -> (u8, serde_json::Value) {
     let dir = tempfile::tempdir().unwrap();
     let inputs = Inputs {
@@ -146,6 +183,13 @@ fn help_examples_hints_and_consent() {
     check_guides(&root.join("../../docs/device"));
     check_hints(&root.join("../xdev-device/src"));
     check_hints(&root.join("src"));
+    for source in ["../xdev/src/cmd_debug.rs", "../xdev-runtime/src/debug.rs"] {
+        let path = root.join(source);
+        if path.exists() {
+            embedded_hints(&std::fs::read_to_string(path).unwrap());
+        }
+    }
+
     let (code, value) = invoke("version");
     assert_eq!(code, EXIT_OK);
     assert_eq!(value["version"], env!("CARGO_PKG_VERSION"));

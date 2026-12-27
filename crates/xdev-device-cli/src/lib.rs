@@ -123,12 +123,7 @@ pub fn run_embedded(
         .iter()
         .take_while(|arg| *arg != "--")
         .any(|arg| arg == "--json");
-    let parsed = Cli::command()
-        .bin_name(name)
-        .mut_arg("udid", |arg| arg.visible_alias("device"))
-        .mut_subcommand("web", |web| {
-            web.after_help("For Metro and simulator debugging, see xdev debug.")
-        })
+    let parsed = embedded_command(name)
         .try_get_matches_from(std::iter::once(name).chain(tail.iter().map(String::as_str)))
         .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
     match parsed {
@@ -151,6 +146,15 @@ pub fn run_embedded(
             )
         }
     }
+}
+
+fn embedded_command(name: &'static str) -> clap::Command {
+    Cli::command()
+        .bin_name(name)
+        .mut_arg("udid", |arg| arg.visible_alias("device"))
+        .mut_subcommand("web", |web| {
+            web.after_help("For Metro and simulator debugging, see xdev debug.")
+        })
 }
 
 fn execute(
