@@ -4,7 +4,7 @@ use crate::error::{DeviceError, ErrorCode, Result};
 use crate::management::wire::{Wire, dict, encode};
 use crate::session::Session;
 use plist::{Dictionary, Value};
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
 use std::time::SystemTime;
 use storage::Store;
@@ -43,8 +43,26 @@ fn storage_error(e: &io::Error) -> DeviceError {
         ),
     )
 }
+fn metadata(root: &Store, id: &str, name: &str) -> Result<Dictionary> {
+    let mut bytes = Vec::new();
+    root.read(&format!("{id}/{name}.plist"))
+        .and_then(|file| file.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(|e| storage_error(&e))?;
+    crate::management::wire::parse(&bytes)?
+        .into_dictionary()
+        .ok_or_else(|| DeviceError::invalid("Invalid backup metadata."))
+}
 fn existing(root: &Store, id: &str) -> Result<()> {
-    for name in ["Manifest.plist", "Status.plist", "Manifest.db"] {
+    if metadata(root, id, "Status")?
+        .get("SnapshotState")
+        .and_then(Value::as_string)
+        != Some("finished")
+    {
+        return Err(DeviceError::invalid(
+            "The backup did not finish. Use a verified copy.",
+        ));
+    }
+    for name in ["Manifest.plist", "Manifest.db"] {
         let file = root
             .read(&format!("{id}/{name}"))
             .map_err(|e| storage_error(&e))?;
@@ -53,6 +71,19 @@ fn existing(root: &Store, id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+fn check_restore(root: &Store, id: &str, password: Option<&str>) -> Result<()> {
+    let manifest = metadata(root, id, "Manifest")?;
+    match manifest.get("IsEncrypted").and_then(Value::as_boolean) {
+        Some(true) if password.is_none_or(str::is_empty) => Err(DeviceError::invalid(
+            "Provide --password-fd for this encrypted backup.",
+        )),
+        Some(false) if password.is_some() => Err(DeviceError::invalid(
+            "Omit --password-fd for this unencrypted backup.",
+        )),
+        Some(_) => Ok(()),
+        None => Err(DeviceError::invalid("The backup has no encryption status.")),
+    }
 }
 fn initialize(root: &Store, id: &str, full: bool, version: &str) -> Result<()> {
     root.mkdir(id).map_err(|e| storage_error(&e))?;
@@ -169,6 +200,9 @@ pub async fn execute(
             initialize(root, &id, full, &session.version().to_string())?;
         } else {
             existing(root, &id)?;
+            if matches!(action, Action::Restore(_)) {
+                check_restore(root, &id, password.as_deref())?;
+            }
         }
     }
     let mut wire = Wire {
@@ -186,7 +220,16 @@ pub async fn execute(
     if let Some(sync) = lock {
         sync.finish().await?;
     }
-    result
+    let content = result?;
+    if create {
+        existing(
+            store
+                .as_ref()
+                .ok_or_else(|| DeviceError::invalid("Choose a backup folder."))?,
+            &id,
+        )?;
+    }
+    Ok(content)
 }
 mod link;
 mod storage;

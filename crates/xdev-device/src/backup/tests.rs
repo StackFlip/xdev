@@ -377,3 +377,36 @@ async fn purge_refusal_does_not_abort_the_session() {
     );
     assert_eq!(result.unwrap_err().code(), ErrorCode::LocalIo);
 }
+#[test]
+fn reject_unfinished_snapshot() {
+    let (_dir, root) = store();
+    for file in [
+        "Info.plist",
+        "Manifest.db",
+        "Manifest.plist",
+        "Status.plist",
+    ] {
+        root.put(
+            &format!("id/{file}"),
+            &encode(&dict([("SnapshotState", "pending".into())]).into()).unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(existing(&root, "id").is_err());
+}
+#[test]
+fn restore_requires_password_only_for_encrypted_backup() {
+    let (_dir, root) = store();
+    for encrypted in [true, false] {
+        root.put(
+            "id/Manifest.plist",
+            &encode(&dict([("IsEncrypted", encrypted.into())]).into()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(check_restore(&root, "id", None).is_ok(), !encrypted);
+        assert_eq!(
+            check_restore(&root, "id", Some("secret")).is_ok(),
+            encrypted
+        );
+    }
+}
