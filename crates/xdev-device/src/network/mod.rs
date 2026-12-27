@@ -131,10 +131,9 @@ mod capture {
         let epid = word(data, 66)?.swap_bytes();
         let effective = string(data.get(70..87).ok_or_else(invalid)?);
         if filter.pid.is_some_and(|n| n != pid && n != epid)
-            || filter
-                .process
-                .as_ref()
-                .is_some_and(|s| s != &process && s != &effective)
+            || filter.process.as_ref().is_some_and(|s| {
+                !crate::logs::matches_name(s, &process) && !crate::logs::matches_name(s, &effective)
+            })
             || filter
                 .interface
                 .as_ref()
