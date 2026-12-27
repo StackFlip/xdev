@@ -30,6 +30,9 @@ enum Action {
     /// Launch without LLDB and report the exit status or first stop
     Run {
         bundle: String,
+        /// Set a launch variable. Repeat for additional variables.
+        #[arg(long, value_name = "KEY=VALUE")]
+        env: Vec<String>,
         #[arg(long,default_value_t=300,value_parser=clap::value_parser!(u64).range(1..=86400))]
         time_limit: u64,
         #[arg(last = true)]
@@ -221,6 +224,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         }
         Action::Run {
             bundle,
+            env,
             time_limit,
             args,
         } => {
@@ -234,6 +238,7 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
                 &mut *socket,
                 &app.binary(),
                 args,
+                env,
                 Duration::from_secs(*time_limit),
                 output,
                 async { drop(tokio::signal::ctrl_c().await) },
@@ -275,7 +280,7 @@ mod tests {
             "serve --port 1234",
             "launch app --executable /app --lldb",
             "attach 42 --executable /app --command-file cmds",
-            "run app --time-limit 2 -- -arg",
+            "run app --env FOO=bar --time-limit 2 -- -arg",
         ] {
             crate::Cli::try_parse_from(["dev", "debug"].into_iter().chain(cmd.split_whitespace()))
                 .unwrap();

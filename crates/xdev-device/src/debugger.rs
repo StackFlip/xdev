@@ -150,13 +150,42 @@ mod rsp {
     }
 
     // Apple's arm64 register numbers for fp, lr, sp and pc.
-    async fn trace(io: &mut dyn ReadWrite, result: &mut Termination) {
-        let mut fp = 0;
-        for (id, key) in [(29, "fp"), (30, "lr"), (31, "sp"), (32, "pc")] {
-            let Ok(reply) = request(io, &format!("p{id:x}")).await else {
+    async fn trace(io: &mut dyn ReadWrite, result: &mut Termination, body: &[u8]) {
+        // Stay in acknowledgement mode. Select the stopped thread with Hg unless
+        // debugserver accepts LLVM register packet suffixes.
+        let fields = body.get(3..).unwrap_or_default().split(|b| *b == b';');
+        let mut suffix = String::new();
+        if let Some(tid) = fields.clone().find_map(|f| f.strip_prefix(b"thread:")) {
+            let Some(tid) = std::str::from_utf8(tid)
+                .ok()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+            else {
                 return;
             };
-            if let Some(value) = address(&reply) {
+            if request(io, "QThreadSuffixSupported")
+                .await
+                .is_ok_and(|v| v == b"OK")
+            {
+                suffix = format!(";thread:{tid:x};");
+            } else if require_ok(io, &format!("Hg{tid:x}")).await.is_err() {
+                return;
+            }
+        }
+        let mut fp = 0;
+        for (id, key) in [(29, "fp"), (30, "lr"), (31, "sp"), (32, "pc")] {
+            let prefix = format!("{id:02x}:");
+            let inline = fields
+                .clone()
+                .find_map(|f| address(f.strip_prefix(prefix.as_bytes())?));
+            let value = if inline.is_some() {
+                inline
+            } else {
+                request(io, &format!("p{id:x}{suffix}"))
+                    .await
+                    .ok()
+                    .and_then(|r| address(&r))
+            };
+            if let Some(value) = value {
                 result.registers.insert(key.into(), format!("0x{value:x}"));
                 if key == "pc" {
                     result.frames.push(format!("0x{value:x}"));
@@ -203,9 +232,27 @@ mod rsp {
         io: &mut dyn ReadWrite,
         exe: &str,
         args: &[String],
+        env: &[String],
         mut output: impl FnMut(&str) -> Result<()>,
     ) -> Result<Termination> {
+        // LLVM debugserver RNBRemote::HandlePacket_A parses both fields in base ten.
+        let (dir, _) = exe.rsplit_once('/').ok_or_else(invalid)?;
+        let cwd = if dir.is_empty() { "/" } else { dir };
+        require_ok(io, &format!("QSetWorkingDir:{}", hex(cwd.as_bytes()))).await?;
+        for pair in env {
+            if !pair.split_once('=').is_some_and(|(k, _)| !k.is_empty())
+                || pair.len() > MAX_PACKET / 2
+            {
+                return Err(DeviceError::invalid("use KEY=VALUE for launch variables"));
+            }
+            require_ok(
+                io,
+                &format!("QEnvironmentHexEncoded:{}", hex(pair.as_bytes())),
+            )
+            .await?;
+        }
         let mut launch = String::from("A");
+
         for (i, arg) in std::iter::once(exe)
             .chain(args.iter().map(String::as_str))
             .enumerate()
@@ -214,7 +261,7 @@ mod rsp {
             if i > 0 {
                 launch.push(',');
             }
-            write!(launch, "{:x},{i:x},{encoded}", encoded.len()).map_err(|_| invalid())?;
+            write!(launch, "{},{i},{encoded}", encoded.len()).map_err(|_| invalid())?;
             if launch.len() > MAX_PACKET {
                 return Err(DeviceError::invalid("too many launch arguments"));
             }
@@ -239,7 +286,7 @@ mod rsp {
                         send(io, "c").await?;
                     }
                     _ => {
-                        return Ok(crash(io, kind, code).await);
+                        return Ok(crash(io, kind, code, &body).await);
                     }
                 }
             }
@@ -248,15 +295,17 @@ mod rsp {
         Err(invalid())
     }
 
-    async fn crash(io: &mut dyn ReadWrite, kind: u8, code: u8) -> Termination {
+    async fn crash(io: &mut dyn ReadWrite, kind: u8, code: u8, body: &[u8]) -> Termination {
         let mut result = Termination {
             signal: Some(code),
             ..Termination::default()
         };
         if kind != b'X' {
-            let _cleanup =
-                tokio::time::timeout(std::time::Duration::from_secs(3), trace(io, &mut result))
-                    .await;
+            let _cleanup = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                trace(io, &mut result, body),
+            )
+            .await;
         }
         result
     }
@@ -268,12 +317,13 @@ mod rsp {
         io: &mut dyn ReadWrite,
         exe: &str,
         args: &[String],
+        env: &[String],
         limit: std::time::Duration,
         output: impl FnMut(&str) -> Result<()>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Option<Termination>> {
         let result = tokio::select! {
-            result=crate::session::within(limit,execute(io,exe,args,output))=>result.map(Some),
+            result=crate::session::within(limit,execute(io,exe,args,env,output))=>result.map(Some),
             ()=cancel=>Ok(None),
         };
         if !matches!(&result,Ok(Some(t)) if t.exit_code.is_some()) {
@@ -317,20 +367,27 @@ mod rsp {
             test_exit(false).await;
         }
         async fn server_exit(mut server: UnixStream, crash: bool) {
-            exchange(&mut server, b"A4,0,2f61", b"OK").await;
+            exchange(&mut server, b"QSetWorkingDir:2f", b"OK").await;
+            exchange(&mut server, b"QEnvironmentHexEncoded:413d2324", b"OK").await;
+            exchange(&mut server, b"A12,0,2f6170706c65", b"OK").await;
             exchange(&mut server, b"qLaunchSuccess", b"OK").await;
             exchange(&mut server, b"?", b"T05thread:1;").await;
             exchange(&mut server, b"c", b"O4869").await;
-            let terminal = if crash { b"T0b" } else { b"W07" };
+            let terminal = if crash {
+                b"T0bthread:ab;20:0010000000000000;".as_slice()
+            } else {
+                b"W07"
+            };
             server.write_all(&packet(terminal).unwrap()).await.unwrap();
             assert_eq!(server.read_u8().await.unwrap(), b'+');
             if !crash {
                 return;
             }
-            for id in 29..=32 {
+            exchange(&mut server, b"QThreadSuffixSupported", b"OK").await;
+            for id in 29..=31 {
                 exchange(
                     &mut server,
-                    format!("p{id:x}").as_bytes(),
+                    format!("p{id:x};thread:ab;").as_bytes(),
                     b"0010000000000000",
                 )
                 .await;
@@ -346,10 +403,12 @@ mod rsp {
             let (mut client, server) = UnixStream::pair().unwrap();
             let stub = server_exit(server, crash);
             let mut output = String::new();
+            let env = ["A=#$".into()];
             let work = run(
                 &mut client,
-                "/a",
+                "/apple",
                 &[],
+                &env,
                 Duration::from_secs(3),
                 |s| {
                     output.push_str(s);
