@@ -1,6 +1,6 @@
 # ADR-0005: Device features live in a separate library and command line
 
-- **Status:** Proposed. The owner has not decided on names, repository, or packaging.
+- **Status:** Accepted in part. The owner chose to ship the device commands inside `xdev` (2026-12-27). Crate names and a separate repository remain open.
 - **Date:** 2026-12-27
 
 ## Context

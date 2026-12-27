@@ -1,6 +1,6 @@
 # xdev-device
 
-Work with an iPhone or iPad you own or administer. **Nothing here has been verified on a physical device yet.** Tests use local scripted services. The [parity checklist](parity.md) tracks coverage and open hardware checks.
+Work with an iPhone or iPad you own or administer. **Nothing here has been verified on a physical device yet.** Tests use local scripted services. The [parity checklist](parity.md) tracks coverage and open hardware checks. [Open points](open-points.md) lists limits and decisions.
 
 Only `xdev` is released. It includes all of these commands, so type `xdev device` wherever the
 guides say `xdev-device`. `xdev web` is short for `xdev device web`.
