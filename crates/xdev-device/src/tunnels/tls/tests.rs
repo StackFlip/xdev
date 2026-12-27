@@ -2,6 +2,7 @@ use super::*;
 use std::fmt::Write as _;
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use tokio::io::DuplexStream;
 
 #[test]
 fn rfc4231_case_one() {
@@ -144,6 +145,11 @@ async fn rejects_wrong_finished_renegotiation_and_alerts() {
         (false, 21, vec![1, 0]),
     ] {
         let (a, mut b) = tokio::io::duplex(4096);
+        let expected = if kind == 21 && data == [1, 0] {
+            Ok(0)
+        } else {
+            Err(ErrorKind::InvalidData)
+        };
         let peer = async move {
             let (_, mut tx) = server(&mut b, &[3; 32], wrong).await.unwrap();
             tx.send(&mut b, kind, &data).await.unwrap();
@@ -155,7 +161,8 @@ async fn rejects_wrong_finished_renegotiation_and_alerts() {
                 assert!(stream.is_err());
             } else {
                 let mut data = Vec::new();
-                stream.unwrap().read_to_end(&mut data).await.unwrap();
+                let result = stream.unwrap().read_to_end(&mut data).await;
+                assert_eq!(result.map_err(|error| error.kind()), expected);
                 assert_eq!(data, Vec::<u8>::new());
             }
         };
@@ -201,4 +208,17 @@ async fn reads_while_a_large_write_is_pending() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn reports_transport_eof_after_delivering_complete_records() {
+    let (a, mut b) = tokio::io::duplex(4096);
+    let (client, peer) = tokio::join!(connect(a, &[3; 32]), server(&mut b, &[3; 32], false));
+    let (_, mut tx) = peer.unwrap();
+    tx.send(&mut b, 23, b"complete").await.unwrap();
+    b.shutdown().await.unwrap();
+    let mut data = Vec::new();
+    let result = client.unwrap().read_to_end(&mut data).await;
+    assert_eq!(data, b"complete");
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof);
 }
