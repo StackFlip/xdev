@@ -23,6 +23,26 @@ impl std::fmt::Debug for Command {
 }
 #[derive(Subcommand)]
 enum Action {
+    /// Check discovery, pairing, Developer Mode, images and tunnel availability
+    Doctor,
+    /// Save a private gzip-compressed CPIO bundle on devices with legacy file relay
+    Bundle {
+        #[arg(required=true,value_parser=["CrashReporter","MobileAsset","MobileInstallation","Network","NANDDebugInfo"])]
+        sources: Vec<String>,
+        #[arg(long)]
+        output: std::path::PathBuf,
+    },
+    /// Estimate clock offset and round-trip time in microseconds (tunnel)
+    Clock {
+        #[arg(long,default_value_t=8,value_parser=clap::value_parser!(u8).range(1..=64))]
+        samples: u8,
+    },
+    /// Stream device motion state until Ctrl-C
+    MonitorMotionState,
+    /// Report hinge changes of one degree, sampled every 100 ms
+    MonitorHingeAngle,
+    /// Report orientation changes of one degree, sampled every 100 ms
+    MonitorSpatialOrientation,
     Device {
         #[arg(long)]
         domain: Option<String>,
@@ -48,6 +68,7 @@ enum Action {
     Battery {
         #[arg(long)]
         monitor: bool,
+        /// Seconds between battery queries while monitoring
         #[arg(long,default_value="5",value_parser=clap::value_parser!(u64).range(1..=3600))]
         interval: u64,
     },
@@ -124,8 +145,24 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         A::Forward { .. } => ctx.confirm("this changes watch port forwarding")?,
         _ => {}
     }
+    if matches!(command.action, A::Doctor) {
+        return Box::pin(doctor(ctx)).await;
+    }
     let mut session = ctx.session().await?;
     let result = match command.action {
+        A::Bundle { sources, output } => {
+            let size = tokio::select! {_=tokio::signal::ctrl_c()=>return Ok(()),done=Box::pin(api::bundle(&mut session,&sources,&output))=>done?};
+            json!({"bytes":size})
+        }
+        A::Clock { samples } => Box::pin(api::clock(&mut session, samples)).await?,
+        A::MonitorMotionState | A::MonitorHingeAngle | A::MonitorSpatialOrientation => {
+            let mode = match command.action {
+                A::MonitorHingeAngle => api::Motion::Hinge,
+                A::MonitorSpatialOrientation => api::Motion::Orientation,
+                _ => api::Motion::State,
+            };
+            return tokio::select! {_=tokio::signal::ctrl_c()=>Ok(()),done=Box::pin(api::motion(&mut session,mode,|row|emit(ctx,row)))=>done};
+        }
         A::Battery { monitor, interval } => {
             return tokio::select! {
                 _=tokio::signal::ctrl_c()=>Ok(()),
@@ -147,6 +184,17 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         action => Box::pin(read(&mut session, action, show)).await?,
     };
     emit(ctx, &result)
+}
+async fn doctor(ctx: &Context<'_>) -> Result<()> {
+    let devices = xdev_device::session::list_devices(ctx.options()).await?;
+    let checks = match ctx.session().await {
+        Ok(mut session) => Box::pin(api::health(&mut session)).await,
+        Err(e) => json!({"selection":e.code()}),
+    };
+    emit(
+        ctx,
+        &json!({"host":std::env::consts::OS,"devices":devices.len(),"checks":checks}),
+    )
 }
 fn emit(ctx: &Context<'_>, value: &Value) -> Result<()> {
     ctx.emit(value, || format!("{value:#}"))
@@ -193,14 +241,7 @@ async fn read(session: &mut Session, action: Action, show: bool) -> Result<Value
         A::CoreGestalt { keys } => {
             return api::core(session, api::Feature::MobileGestalt(keys), show).await;
         }
-        A::Wifi => {
-            return api::query(
-                session,
-                &json!({"Request":"IORegistry","EntryClass":"IO80211Interface"}),
-                show,
-            )
-            .await;
-        }
+        A::Wifi => return api::wifi(session, show).await,
         A::Storage => (None, Some("com.apple.disk_usage"), None),
         _ => return api::query(session, &request(action)?, show).await,
     };
@@ -264,7 +305,9 @@ async fn heartbeat(ctx: &Context<'_>, session: &mut Session) -> Result<()> {
 }
 async fn awake(ctx: &Context<'_>, session: &mut Session, program: &[String]) -> Result<()> {
     use std::process::{Command as Process, Stdio};
-    let _assertion = api::assertion(session).await?;
+    let mut assertion = api::assertion(session).await?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|_| DeviceError::protocol("could not listen for Ctrl-C"))?;
     let (name, args) = program
         .split_first()
         .ok_or_else(|| DeviceError::invalid("provide a command"))?;
@@ -275,9 +318,20 @@ async fn awake(ctx: &Context<'_>, session: &mut Session, program: &[String]) -> 
         .spawn()
         .map_err(io)?;
     for _ in 0..u64::MAX {
-        tokio::select! {
-            _=tokio::signal::ctrl_c()=>{child.kill().map_err(io)?;child.wait().map_err(io)?;return Ok(())},
-            ()=tokio::time::sleep(Duration::from_millis(100))=>{}
+        let interrupted = tokio::select! {
+            _=interrupt.recv()=>Some(Ok(())),
+            _=assertion.read_any(1)=>Some(Err(DeviceError::new(ErrorCode::ConnectionLost,"power assertion connection closed"))),
+            ()=tokio::time::sleep(Duration::from_millis(100))=>None,
+        };
+        if let Some(result) = interrupted {
+            tokio::task::spawn_blocking(move || {
+                child.kill()?;
+                child.wait()
+            })
+            .await
+            .map_err(|_| DeviceError::protocol("could not wait for the command"))?
+            .map_err(io)?;
+            return result;
         }
         if let Some(status) = child.try_wait().map_err(io)? {
             if !status.success() {
@@ -293,6 +347,26 @@ async fn awake(ctx: &Context<'_>, session: &mut Session, program: &[String]) -> 
 mod tests {
     use clap::Parser as _;
     #[test]
+    fn power_requires_confirmation_before_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        for command in ["sleep", "shutdown", "restart"] {
+            let input = crate::Inputs {
+                args: ["xdev-device", "--json", "info", command]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+                usbmuxd_socket_address: Some(dir.path().join("absent").display().to_string()),
+            };
+            let mut out = Vec::new();
+            assert_eq!(
+                crate::run(&input, &mut out, &mut Vec::new()),
+                crate::EXIT_USAGE
+            );
+            let result: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert!(result.to_string().contains("confirmation_required"));
+        }
+    }
+    #[test]
     fn actions_parse() {
         for example in [
             "device --key SerialNumber --show-identifiers",
@@ -301,6 +375,12 @@ mod tests {
             "remove Foo",
             "battery --monitor --interval 1",
             "storage",
+            "doctor",
+            "bundle CrashReporter --output logs.gz",
+            "clock --samples 2",
+            "monitor-hinge-angle",
+            "monitor-motion-state",
+            "monitor-spatial-orientation",
             "core-device",
             "motion-capabilities",
             "auth-listing-identifiers --show-identifiers",

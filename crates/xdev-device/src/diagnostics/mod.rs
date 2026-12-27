@@ -1,4 +1,8 @@
 //! Lockdown settings, diagnostics relay and companion services. Tested with offline peers.
+mod files;
+pub use files::bundle;
+mod remote;
+pub use remote::{Motion, clock, motion};
 pub(crate) mod wire {
     //! Shared lockdown framing. Cap lengths before allocating the body.
     use crate::error::{DeviceError, ErrorCode, Result};
@@ -158,7 +162,13 @@ pub(crate) mod wire {
         let lower = clean.to_ascii_lowercase();
         if [
             "token",
-            "authorization:",
+            "authorization",
+            "pairingrecord",
+            "session_id",
+            "api_key",
+            "secret:",
+            "secret ",
+            "passcode",
             "bearer ",
             "password",
             "private key",
@@ -208,6 +218,11 @@ fn hidden(key: &str, show: bool) -> bool {
     }
     [
         "appleid",
+        "authorization",
+        "pairingrecord",
+        "cookie",
+        "apikey",
+        "passcode",
         "profiledata",
         "profilesigning",
         "profilecontent",
@@ -230,6 +245,12 @@ fn hidden(key: &str, show: bool) -> bool {
         || (!show
             && [
                 "ecid",
+                "uuid",
+                "wifimac",
+                "bluetoothmac",
+                "bssid",
+                "ssid",
+                "mobileequipmentidentity",
                 "boardid",
                 "euicc",
                 "serial",
@@ -515,13 +536,96 @@ pub async fn core(session: &mut Session, feature: Feature<'_>, show: bool) -> Re
     ))
     .await
     .map_err(|e| DeviceError::new(e.code(), "the device could not return this information"))?;
+    if matches!(feature, Feature::AuthListingIdentifiers) && !show {
+        return Ok(json!("[hidden]"));
+    }
     Ok(display(&value, show))
 }
+/// Check a selected device without changing settings or mounting an image.
+pub async fn health(session: &mut Session) -> Json {
+    let version = session.version().to_string();
+    if let Err(e) = session.lockdown().await {
+        return json!({"version":version,"pairing":e.code()});
+    }
+    let mode = setting(
+        session,
+        Some("DeveloperModeStatus"),
+        Some("com.apple.security.mac.amfi"),
+        None,
+        false,
+    )
+    .await
+    .unwrap_or_else(|e| json!(e.code()));
+    let images = async {
+        let mut device = session
+            .raw_service("com.apple.mobile.mobile_image_mounter")
+            .await?;
+        let value = within(
+            session.timeout(),
+            exchange(&mut device, &json!({"Command":"CopyDevices"})),
+        )
+        .await?;
+        field(&value, "EntryList")
+            .and_then(Value::as_array)
+            .map(|a| json!(a.len()))
+            .ok_or_else(|| DeviceError::protocol("missing image list"))
+    }
+    .await;
+    let mounted = images.unwrap_or_else(|e| json!(e.code()));
+    let tunnel = session
+        .tunnel()
+        .await
+        .map_or_else(|e| json!(e.code()), |_| json!(true));
+    json!({"version":version,"pairing":true,"developer_mode":mode,"mounted_images":mounted,"tunnel":tunnel})
+}
+/// Query the current Wi-Fi interface and fall back to the older class.
+/// # Errors
+/// Fails when the diagnostics relay refuses a query.
+pub async fn wifi(session: &mut Session, show: bool) -> Result<Json> {
+    let primary = query(
+        session,
+        &json!({"Request":"IORegistry","EntryName":"AppleBCMWLANSkywalkInterface"}),
+        show,
+    )
+    .await?;
+    if primary
+        .get("IORegistry")
+        .is_some_and(|v| v.as_object().is_some_and(|d| !d.is_empty()))
+    {
+        return Ok(primary);
+    }
+    query(
+        session,
+        &json!({"Request":"IORegistry","EntryClass":"IO80211Interface"}),
+        show,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fake::{read_plist, write_plist};
     use tokio::{io::AsyncWriteExt as _, net::UnixStream};
+    #[test]
+    fn hides_identifiers_even_in_nested_reports() {
+        let report = plist::plist!({"report":{"MLBSerialNumber":"a","WiFiMAC":"b","MobileEquipmentIdentity":"c","BluetoothMAC":"d","DeviceClass":"iPhone","WirelessBoardSerialNumber":"e","HardwareUUID":"f","PairingRecord":"g","Authorization":"h"}});
+        assert_eq!(
+            display(&report, false),
+            json!({"report":{"DeviceClass":"iPhone"}})
+        );
+        assert!(!display(&report, true).to_string().contains("PairingRecord"));
+    }
+    #[tokio::test]
+    async fn doctor_reports_unpaired_without_disclosing_udid() {
+        use crate::fake::{FakeDevice, FakeUsbmuxd};
+        let mux = FakeUsbmuxd::start(&[FakeDevice::new("AA-1", "16.7.2")]);
+        let mut session = Session::open(&mux.options()).await.unwrap();
+        assert_eq!(
+            health(&mut session).await,
+            json!({"version":"16.7.2","pairing":"not_paired"})
+        );
+    }
     #[tokio::test]
     async fn relay_checks_status_body_and_eof() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
