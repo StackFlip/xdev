@@ -431,7 +431,7 @@ fn endpoint(value: &plist::Value) -> Option<String> {
     };
     Some(SocketAddr::new(ip, port).to_string())
 }
-fn statistics(value: &plist::Value, pids: &mut BTreeMap<u64, u64>) -> Option<Json> {
+pub(crate) fn statistics(value: &plist::Value, pids: &mut BTreeMap<u64, u64>) -> Option<Json> {
     let event = value.as_array()?;
     let args = event.get(1)?.as_array()?;
     let n = |i: usize| args.get(i)?.as_unsigned_integer();

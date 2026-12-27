@@ -428,6 +428,7 @@ pub struct Monitor {
     process: Vec<String>,
     codes: BTreeMap<u32, String>,
     trace: trace::Decoder,
+    connections: BTreeMap<u64, u64>,
 }
 impl std::fmt::Debug for Monitor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -478,6 +479,7 @@ impl Monitor {
             process: vec![],
             codes: BTreeMap::new(),
             trace: trace::Decoder::default(),
+            connections: BTreeMap::new(),
         };
         out.begin(interval).await?;
         Ok(out)
@@ -563,7 +565,7 @@ impl Monitor {
                     vec![arg(Dictionary::new()), pids(pid)],
                 )
                 .await?;
-            return Ok((public_data(&result), vec![]));
+            return Ok((energy(pid, &result)?, vec![]));
         }
         for _ in 0..32 {
             let event = self.client.notification().await?;
@@ -604,23 +606,35 @@ impl Monitor {
                 }
                 return Ok((sample, bytes));
             }
-            let mut sample = public_data(&event.name);
-            if let Source::System {
-                pid,
-                sort,
-                minimum_cpu,
-            } = &self.source
-            {
-                if !sample.is_array() {
-                    continue;
-                }
-                self.label(&mut sample, *pid, sort, *minimum_cpu);
-            } else if !event.args.is_empty() {
-                sample = json!({"event":sample,"arguments":public_data(&Value::Array(event.args))});
+            if let Some(sample) = self.counters(event) {
+                return Ok((sample, vec![]));
             }
-            return Ok((sample, vec![]));
         }
         Err(bad())
+    }
+    fn counters(&mut self, event: dtx::Event) -> Option<Json> {
+        if matches!(self.source, Source::Network) {
+            return crate::network::statistics(&event.name, &mut self.connections);
+        }
+        let mut sample = public_data(&event.name);
+        if let Source::System {
+            pid,
+            sort,
+            minimum_cpu,
+        } = &self.source
+        {
+            if !sample.is_array() {
+                return None;
+            }
+            self.label(&mut sample, *pid, sort, *minimum_cpu);
+            return Some(
+                json!({"rows":sample,"units":{"cpuUsage":"percent of one core","physFootprint":"bytes"}}),
+            );
+        }
+        if !event.args.is_empty() {
+            sample = json!({"event":sample,"arguments":public_data(&Value::Array(event.args))});
+        }
+        Some(graphics(sample))
     }
     fn label(&self, sample: &mut Json, pid: Option<u32>, sort: &str, minimum_cpu: Option<f64>) {
         for row in sample.as_array_mut().into_iter().flatten() {
@@ -632,6 +646,23 @@ impl Monitor {
             }
         }
     }
+}
+fn graphics(mut data: Json) -> Json {
+    let fps = data
+        .as_object_mut()
+        .and_then(|row| row.remove("CoreAnimationFramesPerSecond"));
+    json!({"framesPerSecond":fps,"counters":data})
+}
+fn energy(pid: u32, value: &Value) -> Result<Json> {
+    let data = public_data(value);
+    let row = data.get(pid.to_string()).ok_or_else(bad)?;
+    Ok(
+        json!({"pid":pid,"elapsedSeconds":row.get("kIDEGaugeSecondsSinceInitialQueryKey"),
+        "energyCost":{"total":row.get("energy.cost"),"cpu":row.get("energy.cpu.cost"),
+        "gpu":row.get("energy.gpu.cost"),"display":row.get("energy.display.cost"),
+        "network":row.get("energy.networking.cost"),"location":row.get("energy.location.cost"),
+        "appState":row.get("energy.appstate.cost")}}),
+    )
 }
 fn lifecycle(selector: &Value, args: &[Value]) -> Json {
     match (selector.as_string(), args) {
@@ -803,6 +834,21 @@ mod tests {
                 &["secret".into(), 42.into()]
             ),
             json!({"event":"output","pid":42})
+        );
+    }
+    #[test]
+    fn gauges_preserve_missing_values_and_units() {
+        let e = energy(
+            42,
+            &plist::plist!({"42":{"energy.cost":0,"kIDEGaugeSecondsSinceInitialQueryKey":1.25}}),
+        )
+        .unwrap();
+        assert_eq!(e["elapsedSeconds"], 1.25);
+        assert_eq!(e["energyCost"]["total"], 0);
+        assert!(e["energyCost"]["cpu"].is_null());
+        assert_eq!(
+            graphics(json!({"CoreAnimationFramesPerSecond":60}))["framesPerSecond"],
+            60
         );
     }
     #[test]
