@@ -95,6 +95,10 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
             ".product(name: \"Lottie\", package: \"lottie-spm\")",
         )),
+        "TOCropViewController" => Some(remote_spm(
+            ".package(url: \"https://github.com/TimOliver/TOCropViewController.git\", .upToNextMinor(from: \"2.8.0\"))",
+            ".product(name: \"TOCropViewController\", package: \"TOCropViewController\")",
+        )),
         "Mantis" => Some(remote_spm(
             ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")",
             ".product(name: \"Mantis\", package: \"Mantis\")",
@@ -134,12 +138,20 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")",
             ".product(name: \"SwiftDraw\", package: \"SwiftDraw\")",
         )),
-        other => lookup_crypto_or_sentry_spm_product(other),
+        other => lookup_service_spm_product(other),
     }
 }
 
-fn lookup_crypto_or_sentry_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
+fn lookup_service_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
     match product_name {
+        "JOSESwift" => Some(remote_spm(
+            ".package(url: \"https://github.com/airsidemobile/JOSESwift.git\", from: \"2.3.0\")",
+            ".product(name: \"JOSESwift\", package: \"JOSESwift\")",
+        )),
+        "PurchasesHybridCommon" => Some(remote_spm(
+            ".package(url: \"https://github.com/RevenueCat/purchases-hybrid-common.git\", exact: \"19.17.0\")",
+            ".product(name: \"PurchasesHybridCommon\", package: \"purchases-hybrid-common\")",
+        )),
         "OpenSSL-Universal" | "OpenSSL-Universal/Framework" => Some(remote_spm(
             ".package(url: \"https://github.com/krzyzanowskim/OpenSSL-Package.git\", from: \"3.6.5000\")",
             ".product(name: \"OpenSSL\", package: \"OpenSSL-Package\")",
@@ -898,6 +910,27 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn resolves_crop_oauth_and_purchase_products_with_podspec_versions() {
+        for (name, requirement, expected) in [
+            (
+                "TOCropViewController",
+                "~> 2.8.1",
+                ".upToNextMinor(from: \"2.8.1\")",
+            ),
+            ("JOSESwift", "~> 2.4", "from: \"2.4.0\""),
+            ("PurchasesHybridCommon", "19.16.0", "exact: \"19.16.0\""),
+        ] {
+            let remote = lookup_remote_spm_product(name).unwrap();
+            assert_eq!(remote.product_name(), Some(name));
+            assert!(
+                remote
+                    .resolve_package_clause(&[requirement.to_owned()])
+                    .contains(expected)
+            );
+        }
+    }
 
     #[test]
     fn uitextview_uses_podspec_unless_the_swift_bridge_exists() {
