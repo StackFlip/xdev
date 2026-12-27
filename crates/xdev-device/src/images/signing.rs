@@ -37,6 +37,12 @@ fn trust_cache_rules(manifest: &Dictionary) -> Result<&[Value]> {
                 .ok_or_else(invalid)?;
             remaining = remaining.checked_sub(fields.len()).ok_or_else(invalid)?;
             if fields.iter().any(|(key, value)| {
+                if name == "Conditions"
+                    && key == "ApDemotionPolicyOverride"
+                    && value.as_string() == Some("Demote")
+                {
+                    return false;
+                }
                 key.len() > 128
                     || matches!(key.as_str(), "Digest" | "Trusted" | "Info")
                     || !matches!(value, Value::Boolean(_) | Value::Integer(_))

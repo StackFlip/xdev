@@ -1253,3 +1253,31 @@ fn malformed_restore_rules_cannot_change_trust_or_replace_the_device_nonce() {
     }});
     assert!(signing::personalized(&identity, &ids, 1, vec![2]).is_err());
 }
+
+#[test]
+fn recognizes_both_cryptex_variants_and_only_the_known_demotion_condition() {
+    for variant in [
+        "Cryptex Developer Disk Image",
+        "Developer Disk Image Cryptex",
+    ] {
+        let manifest = plist_dict!({"BuildIdentities":[{"Info":{"Variant":variant}}]});
+        assert!(cryptex::identity(&manifest).is_some());
+    }
+    let ids = plist_dict!({"BoardId":7,"ChipID":9});
+    for policy in ["Demote", "Other"] {
+        let mut cache = component("cache", b"cache");
+        let rules =
+            plist!([{"Conditions":{"ApDemotionPolicyOverride":policy},"Actions":{"EPRO":true}}]);
+        cache
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("Info")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .insert("RestoreRequestRules".into(), rules);
+        let board = plist_dict!({"Manifest":{"PersonalizedDMG":component("disk",b"disk"),"LoadableTrustCache":cache}});
+        let request = signing::personalized(&board, &ids, 11, vec![3; 32]);
+        assert_eq!(request.is_ok(), policy == "Demote");
+    }
+}

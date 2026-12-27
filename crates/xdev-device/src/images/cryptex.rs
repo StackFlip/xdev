@@ -137,3 +137,24 @@ pub(super) async fn install(
     let parts = [assets.trustcache, ticket, assets.info, assets.volumehash];
     Box::pin(super::transfer::install(socket, image, parts, properties)).await
 }
+
+/// Xcode 26.6 reverses the words in the variant recognized by idevice 0.1.69.
+pub(super) fn identity(manifest: &Dictionary) -> Option<&Dictionary> {
+    idevice::tss::select_cryptex_build_identity(manifest)
+        .ok()
+        .or_else(|| {
+            manifest
+                .get("BuildIdentities")?
+                .as_array()?
+                .iter()
+                .find_map(|item| {
+                    let entry = item.as_dictionary()?;
+                    let variant = entry
+                        .get("Info")?
+                        .as_dictionary()?
+                        .get("Variant")?
+                        .as_string()?;
+                    (variant == "Cryptex Developer Disk Image").then_some(entry)
+                })
+        })
+}

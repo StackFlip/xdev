@@ -440,7 +440,7 @@ async fn mount(
     }
     let manifest = bundle.manifest()?;
     if mechanism == Mechanism::Cryptex1
-        && let Ok(identity) = idevice::tss::select_cryptex_build_identity(&manifest)
+        && let Some(identity) = cryptex::identity(&manifest)
     {
         Box::pin(cryptex::install(session, &bundle, identity)).await?;
         return Ok(mechanism);
