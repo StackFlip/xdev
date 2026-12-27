@@ -262,6 +262,40 @@ async fn download(w: &mut Wire, root: &Store, files: &[Value]) -> Result<()> {
     w.write(&0u32.to_be_bytes()).await?;
     status(w, if errors.is_empty() { 0 } else { -13 }, errors.into()).await
 }
+fn percentage(name: &str, frame: &[Value]) -> Option<f64> {
+    let index = match name {
+        "DLMessageUploadFiles" => 2,
+        "DLMessageDownloadFiles"
+        | "DLMessageMoveFiles"
+        | "DLMessageMoveItems"
+        | "DLMessageRemoveFiles"
+        | "DLMessageRemoveItems" => 3,
+        _ => return None,
+    };
+    let field = frame.get(index)?;
+    field
+        .as_real()
+        .or_else(|| {
+            field
+                .as_unsigned_integer()
+                .and_then(|n| u8::try_from(n).ok())
+                .map(f64::from)
+        })
+        .filter(|value| (0.0..=100.0).contains(value))
+}
+fn extraction_output(request: &Dictionary, root: Option<&Store>) -> Result<Option<Store>> {
+    if matches!(
+        request.get("MessageName").and_then(Value::as_string),
+        Some("Unback" | "Extract")
+    ) {
+        return root
+            .ok_or_else(invalid)?
+            .unpacked()
+            .map(Some)
+            .map_err(|e| storage_error(&e));
+    }
+    Ok(None)
+}
 pub(super) async fn run(
     w: &mut Wire,
     root: Option<&Store>,
@@ -272,18 +306,7 @@ pub(super) async fn run(
         request.get("MessageName").and_then(Value::as_string),
         Some("Info" | "List")
     );
-    let output = if matches!(
-        request.get("MessageName").and_then(Value::as_string),
-        Some("Unback" | "Extract")
-    ) {
-        Some(
-            root.ok_or_else(invalid)?
-                .unpacked()
-                .map_err(|e| storage_error(&e))?,
-        )
-    } else {
-        None
-    };
+    let output = extraction_output(&request, root)?;
     process(w, request).await?;
     for _ in 0..MAX_FILES {
         let frame = receive(w).await?;
@@ -305,12 +328,7 @@ pub(super) async fn run(
             status(w, -1, Dictionary::new().into()).await?;
             return Err(invalid());
         }
-        let idx = if name == "DLMessageUploadFiles" { 2 } else { 3 };
-        if let Some(value) = frame
-            .get(idx)
-            .and_then(Value::as_real)
-            .filter(|p| (0.0..=100.0).contains(p))
-        {
+        if let Some(value) = percentage(name, &frame) {
             progress(value)?;
         }
         match name {

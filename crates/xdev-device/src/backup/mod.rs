@@ -219,6 +219,8 @@ pub async fn execute(
         timeout: session.timeout(),
     };
     link::connect(&mut wire).await?;
+    // Device-side manifest comparison and passcode prompts can be silent for minutes.
+    wire.timeout = wire.timeout.max(std::time::Duration::from_mins(15));
     let lock = if create || matches!(action, Action::Restore(_)) {
         Some(Box::pin(sync::Sync::acquire(session)).await?)
     } else {

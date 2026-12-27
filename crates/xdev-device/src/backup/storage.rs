@@ -236,7 +236,7 @@ impl Store {
         if Path::new(dst).starts_with(src) || Path::new(src).starts_with(dst) {
             return Err(bad());
         }
-        let mut remaining = 100_000;
+        let mut remaining = 2_000_000;
         self.copy_item(src, dst, &mut remaining)
     }
     fn copy_item(&self, src: &str, dst: &str, remaining: &mut u32) -> io::Result<()> {
@@ -264,7 +264,7 @@ impl Store {
     }
     pub(super) fn remove(&self, path: &str) -> io::Result<()> {
         let (dir, name) = self.parent(path, false)?;
-        let mut remaining = 100_000;
+        let mut remaining = 2_000_000;
         remove(&dir, name, 0, &mut remaining)
     }
 }

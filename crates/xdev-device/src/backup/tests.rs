@@ -113,6 +113,8 @@ async fn negotiated_backup() {
                 vec![
                     "DLMessageMoveItems".into(),
                     dict([("id/file", "id/next".into())]).into(),
+                    0.into(),
+                    57.into(),
                 ],
             )
             .await;
@@ -144,7 +146,7 @@ async fn negotiated_backup() {
         }
     );
     result.unwrap();
-    assert_eq!(progress, vec![45.0]);
+    assert_eq!(progress, vec![45.0, 57.0]);
 }
 #[tokio::test]
 async fn disconnect_and_hostile_paths() {
