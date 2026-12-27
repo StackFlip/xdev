@@ -98,9 +98,11 @@ impl Forward {
         }
         let devices = read_devices(options).await?;
         let device = select(&devices, options.udid.as_deref())?;
+        let mut selected = options.clone();
+        selected.udid = Some(device.udid.clone());
         Self::bind(
             local,
-            Target::Usb(options.clone(), device.device_id, remote),
+            Target::Usb(selected, device.device_id, remote),
             options.timeout,
         )
         .await
@@ -151,8 +153,11 @@ impl Forward {
     /// Returns an error if the listener or device disconnects.
     pub async fn serve(self) -> Result<()> {
         let mut tasks = JoinSet::new();
+        let monitor = monitor_device(&self.target);
+        tokio::pin!(monitor);
         loop {
             tokio::select! {
+                result=&mut monitor=>return result,
                 accepted=self.listener.accept(),if tasks.len()<32=>{
                     let (stream,_)=accepted.map_err(lost)?;
                     tasks.spawn(handle(stream,self.target.clone(),self.timeout));
@@ -161,6 +166,25 @@ impl Forward {
                     done.map_err(|_|DeviceError::protocol("Forwarding task stopped."))??;
                 }
             }
+        }
+    }
+}
+
+async fn monitor_device(target: &Target) -> Result<()> {
+    let Target::Usb(options, id, _) = target else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let devices = within(options.timeout, read_devices(options)).await?;
+        if !devices
+            .iter()
+            .any(|device| device.device_id == *id && Some(&device.udid) == options.udid.as_ref())
+        {
+            return Err(DeviceError::new(
+                ErrorCode::ConnectionLost,
+                "The selected device disconnected. Restart the forward.",
+            ));
         }
     }
 }
@@ -224,6 +248,19 @@ pub(crate) use wireless::wireless;
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    #[tokio::test]
+    async fn idle_forward_stops_when_daemon_disappears() {
+        use crate::fake::{FakeDevice, FakeUsbmuxd};
+        let daemon = FakeUsbmuxd::start(&[FakeDevice::new("A", "17.4")]);
+        let forward = Forward::usb(&daemon.options(), 0, 62078).await.unwrap();
+        let addr = forward.address().unwrap();
+        drop(daemon);
+        let result = tokio::time::timeout(Duration::from_secs(5), forward.serve())
+            .await
+            .unwrap();
+        assert!(result.is_err());
+        assert!(TcpStream::connect(addr).await.is_err());
+    }
     #[tokio::test]
     async fn forwards_usbmuxd_to_selected_device() {
         use crate::fake::{FakeDevice, FakeUsbmuxd};
