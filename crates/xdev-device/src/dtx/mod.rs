@@ -4,6 +4,7 @@
 //! operation. A quiet stream may wait indefinitely for its first byte.
 //! Fragment routing agrees with go-ios channel.go. Negotiate uncompressed
 //! traffic as in the 11.84.0 DTX protocol notes.
+mod compression;
 use std::collections::{BTreeMap, VecDeque};
 type Key = (i32, u32, u32);
 struct Partial {
@@ -342,14 +343,19 @@ impl Client {
         let aux = length(&mut data)?;
         let total = length(&mut data)?;
         let _flags = word(&mut data)?;
-        if total != data.len() || kind & 0xff == 7 {
+        if total != data.len() {
             return Err(bad());
         }
         let mut budget = Budget::new();
         let args = parse_aux(take(&mut data, aux)?, &mut budget)?;
+        let expanded;
+        if kind & 0xff == 7 {
+            expanded = compression::expand(data)?;
+            data = &expanded;
+        }
         let name = if data.is_empty() {
             Value::Array(vec![])
-        } else if kind & 0xff == 1 && !data.starts_with(b"bplist") {
+        } else if matches!(kind & 0xff, 1 | 7) && !data.starts_with(b"bplist") {
             Value::Data(data.to_vec())
         } else {
             budget.decode(data)?
@@ -380,7 +386,7 @@ impl Client {
             } else {
                 first.channel.checked_neg().ok_or_else(bad)?
             },
-            cost: first.size.max(budget.cost()),
+            cost: first.size.max(data.len().saturating_add(budget.cost())),
         })
     }
     async fn append(&mut self, body: &mut Vec<u8>, size: usize) -> Result<()> {
