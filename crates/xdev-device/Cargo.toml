@@ -9,10 +9,22 @@ description = "Native Rust access to the developer services of iPhones and iPads
 
 # This crate must not depend on `xdev-core` or `xdev-runtime` (ADR-0005).
 [dependencies]
+aes = { workspace = true }
+cbc = { workspace = true }
+hmac = { workspace = true }
+subtle = { workspace = true }
+zeroize = { workspace = true }
+getrandom = { workspace = true }
+hkdf = { workspace = true }
+chacha20poly1305 = { workspace = true }
+x25519-dalek = { workspace = true }
+ed25519-dalek = { workspace = true }
+idevice-srp = { workspace = true }
 idevice = { workspace = true }
 plist = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]

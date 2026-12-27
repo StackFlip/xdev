@@ -16,6 +16,17 @@ replaced by `std` without undue risk or complexity.
 | `semver` | `=1.0.28` | Workspace | Exact version comparison for toolchain floor checks (`xtool >= 1.24.0`), React Native minor parsing, and Swift versions. |
 | `serde` | `=1.0.229` | Workspace (`derive`) | Typed serialization for `--json` CLI output and deserialization of `package.json`, `spm.config.json`, autolinking JSON, and `Pod::Spec` JSON. |
 | `serde_json` | `=1.0.154` | Workspace | Standards-compliant JSON parser/emitter for manifests, autolinking outputs, and clean `--json` stdout formatting. |
+| `aes` | `=0.8.4` | `xdev-device` | AES-256 for TLS records. |
+| `cbc` | `=0.1.2` | `xdev-device` | CBC mode for TLS records. |
+| `hmac` | `=0.12.1` | `xdev-device` | TLS authentication and key derivation. |
+| `subtle` | `=2.6.1` | `xdev-device` | Constant-time authentication checks. |
+| `zeroize` | `=1.9.2` | `xdev-device` | Clear session keys on drop. |
+| `getrandom` | `=0.3.4` | `xdev-device` | Operating system entropy for handshakes and IVs. |
+| `hkdf` | `=0.12.4` | `xdev-device` | Pairing key separation. |
+| `chacha20poly1305` | `=0.10.1` | `xdev-device` | Authenticated pairing messages. |
+| `x25519-dalek` | `=3.0.0` | `xdev-device` | Pair verification key agreement. |
+| `ed25519-dalek` | `=3.0.0` | `xdev-device` | Pairing identity signatures. |
+| `idevice-srp` | `=0.6.0` | `xdev-device` | Pairing code proof. |
 | `sha2` | `=0.10.9` | Workspace | Streaming SHA-256 verification of downloaded archives and deterministic Stage 3 Native Fingerprint hashing. |
 | `tar` | `=0.4.46` | `xdev-runtime` | Streaming `.tar` archive extraction with explicit path-traversal and symlink containment validation. |
 | `tempfile` | `=3.27.0` | Dev-only (`[dev-dependencies]`) | Hermetic temporary directories with guaranteed cleanup for offline unit and CLI integration tests. |
