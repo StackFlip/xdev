@@ -180,13 +180,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - name: Generate release notes from commits and pull requests
         env:
           GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           VERSION: ${{ github.ref_name }}
         run: |
-          python3 scripts/release_notes.py "${VERSION}" --github --output release-notes.md
+          cargo run --locked --quiet -p xdev-tasks -- release-notes "${VERSION}" --github --output release-notes.md
           cat release-notes.md >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Download combined release artifacts
