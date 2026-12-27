@@ -41,19 +41,21 @@ impl Datagrams {
         match connections {
             Connections::Adapter(adapter) => {
                 let socket = adapter.bind_udp(0).await?;
+                let host = SocketAddr::new(adapter.host_ip(), socket.local_port());
                 Ok(Self {
-                    host: SocketAddr::new(adapter.host_ip(), socket.local_port()),
-                    peer: SocketAddr::new(adapter.peer_ip(), 0),
                     socket: Socket::Adapter(socket),
+                    host,
+                    peer: SocketAddr::new(adapter.peer_ip(), 0),
                 })
             }
             Connections::Routed(peer) => {
                 let host = route_source(*peer).await?;
                 let socket = UdpSocket::bind(host).await?;
+                let host = socket.local_addr()?;
                 Ok(Self {
-                    host: socket.local_addr()?,
-                    peer: *peer,
                     socket: Socket::Routed(socket),
+                    host,
+                    peer: *peer,
                 })
             }
         }

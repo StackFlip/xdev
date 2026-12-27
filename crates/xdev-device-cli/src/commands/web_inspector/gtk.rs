@@ -324,12 +324,7 @@ async fn connection(port: u16) -> (Inspector, tokio::sync::oneshot::Receiver<()>
 }
 fn context<'a>(out: &'a mut Vec<u8>, err: &'a mut Vec<u8>) -> Context<'a> {
     Context::new(
-        ConnectOptions {
-            usbmuxd_socket: "/nonexistent/test-only".into(),
-            udid: None,
-            label: "test".into(),
-            timeout: WAIT,
-        },
+        ConnectOptions::usb("/nonexistent/test-only".into(), "test-only", "test", WAIT),
         Format::Json,
         false,
         out,
