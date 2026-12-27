@@ -213,6 +213,8 @@ The client pins that key for this connection only. It checks the leaf
 certificate's public key and verifies the TLS 1.3 handshake signature with
 ring. A replacement certificate with the same key still needs proof of
 possession. Host names, public roots and certificate dates do not decide trust.
+Neither reference compares this key with the certificate, so an older device
+must confirm that they match. If they differ, the connection is refused.
 
 A local attacker can spoof discovery, relay or drop traffic, observe packet
 sizes and timing, or interrupt the connection. Without the pairing or
@@ -240,15 +242,15 @@ owns its internal signing key and does not promise to erase every copy.
   and ALPN. [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221#section-5)
   limits DATAGRAM frames by peer and path. They cannot be fragmented.
 
-xdev uses 30 seconds idle and 15 seconds between keep-alives. It starts
-with a 1400-byte UDP payload limit and checks Quinn's current datagram
-limit before sending. It requires room for 1280 bytes. After padding,
+xdev uses 30 seconds idle and 15 seconds between keep-alives. It keeps
+the UDP payload at 1400 bytes or more, since a 1280-byte packet must fit, and
+checks Quinn's current datagram limit before sending. After padding,
 one bidirectional stream carries `CDTunnel`, a two-byte big-endian length
 and JSON. The client sends `clientHandshakeRequest` with MTU 1280.
 The reply must fit 16384 bytes and supply distinct IPv6 addresses, MTU
 1280 and a nonzero RSD port. Each datagram queue and each direction of
-the adapter pipe has a 14000-byte budget. A bad IPv6 length ends the
-tunnel. The session and any open services share the same driver lifetime.
+the adapter pipe has a 14000-byte budget. Datagrams that
+are malformed or not addressed to this tunnel are dropped. The session and any open services share the same driver lifetime.
 
 ## Verification
 

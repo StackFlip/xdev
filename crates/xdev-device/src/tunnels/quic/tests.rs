@@ -129,7 +129,7 @@ async fn connections() -> (Connection, Connection) {
 }
 
 #[tokio::test]
-async fn malformed_datagrams_stop_before_reaching_the_stack() {
+async fn only_whole_packets_for_this_tunnel_reach_the_stack() {
     identities();
     let route = wireless::Response {
         client_parameters: wireless::Client {
@@ -148,23 +148,36 @@ async fn malformed_datagrams_stop_before_reaching_the_stack() {
         bytes.resize(HEADER + payload, 0);
         bytes
     };
+    let mut multicast = packet(20, 20);
+    multicast[24..40].copy_from_slice(&"ff02::1".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    let mut expired = packet(20, 20);
+    expired[7] = 0;
+    let (client, peer) = connections().await;
+    let (stream, mut stack) = tokio::io::duplex(BUFFER);
+    let tunnel = tokio::spawn(forward(client, stream, route));
     for invalid in [
         vec![0; 60],
         vec![0x60; 10],
         packet(19, 20),
         packet(21, 20),
         packet(1241, 1241),
+        multicast,
+        expired,
     ] {
-        let (client, peer) = tokio::time::timeout(Duration::from_secs(3), connections())
-            .await
-            .unwrap();
-        let (stream, mut stack) = tokio::io::duplex(BUFFER);
         peer.send_datagram(invalid.into()).unwrap();
-        let end =
-            tokio::time::timeout(Duration::from_secs(3), forward(client, stream, route)).await;
-        assert!(end.unwrap().is_err());
-        assert_eq!(stack.read(&mut [0]).await.unwrap(), 0);
     }
+    let valid = packet(20, 20);
+    peer.send_datagram(valid.clone().into()).unwrap();
+    let mut received = vec![0; valid.len()];
+    tokio::time::timeout(Duration::from_secs(3), stack.read_exact(&mut received))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received, valid);
+    peer.close(0_u32.into(), b"");
+    let end = tokio::time::timeout(Duration::from_secs(3), tunnel).await;
+    assert!(end.unwrap().unwrap().is_err());
+    assert_eq!(stack.read(&mut [0]).await.unwrap(), 0);
 }
 
 #[tokio::test]

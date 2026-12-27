@@ -12,6 +12,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 
 const ALPN: &[u8] = b"RemotePairingTunnelProtocol";
 const MTU: u16 = 1280;
+/// UDP payload with room for one packet of [`MTU`] bytes. Packets cannot be split, so after losses
+/// quinn must not fall back to its smaller default.
+const UDP: u16 = 1400;
 const BUFFER: usize = 14000;
 const HEADER: usize = 40;
 const PACKETS_MAX: u64 = 1 << 32;
@@ -25,7 +28,8 @@ fn invalid() -> DeviceError {
 fn transport() -> TransportConfig {
     let mut config = TransportConfig::default();
     config
-        .initial_mtu(1400)
+        .initial_mtu(UDP)
+        .min_mtu(UDP)
         .max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()))
         .keep_alive_interval(Some(Duration::from_secs(15)))
         .max_concurrent_bidi_streams(0_u32.into())
@@ -96,6 +100,14 @@ fn packet_size(header: &[u8], mtu: usize) -> Result<usize> {
     Ok(size)
 }
 
+/// Devices also send neighbor and multicast messages. Like the TCP route, skip whatever is not for us.
+fn belongs(packet: &[u8], route: wireless::Response) -> bool {
+    packet_size(packet, usize::from(route.client_parameters.mtu)).is_ok_and(|n| n == packet.len())
+        && packet.get(7).is_some_and(|hops| *hops > 0)
+        && packet.get(8..24) == Some(route.server_address.octets().as_slice())
+        && packet.get(24..40) == Some(route.client_parameters.address.octets().as_slice())
+}
+
 // The two futures own separate halves so a received datagram never cancels
 // a partial stream read. Dropping the driver cancels both and the endpoint.
 async fn forward(
@@ -108,12 +120,8 @@ async fn forward(
     let incoming = async {
         for _ in 0..PACKETS_MAX {
             let packet = connection.read_datagram().await.map_err(|_| invalid())?;
-            if packet_size(&packet, mtu)? != packet.len()
-                || packet.get(8..24) != Some(route.server_address.octets().as_slice())
-                || packet.get(24..40) != Some(route.client_parameters.address.octets().as_slice())
-                || packet.get(7) == Some(&0)
-            {
-                return Err(invalid());
+            if !belongs(&packet, route) {
+                continue;
             }
             write.write_all(&packet).await.map_err(|_| invalid())?;
         }
