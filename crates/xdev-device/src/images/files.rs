@@ -145,17 +145,20 @@ impl Bundle {
             Some(Path::new("/Applications/Xcode.app")),
         ];
         let explicit = options.image.as_deref();
-        for path in explicit
-            .into_iter()
-            .chain(roots.into_iter().flatten().filter(|_| explicit.is_none()))
-        {
+        for path in explicit.into_iter().chain(
+            roots
+                .into_iter()
+                .flatten()
+                .chain(options.fallback.iter().map(PathBuf::as_path))
+                .filter(|_| explicit.is_none()),
+        ) {
             if let Some(bundle) = locate(path, name, version)? {
                 return Ok(bundle);
             }
             if !legacy && let Some(container) = archive::locate(path)? {
                 let archive = Archive::open(
                     &container,
-                    options.seven_zip.as_deref(),
+                    options.progress.clone(),
                     options
                         .staging
                         .as_deref()
@@ -164,7 +167,7 @@ impl Bundle {
                 )?;
                 let name = archive.get(Path::new(MANIFEST), METADATA_MAX)?;
                 return Ok(Self {
-                    root: archive.dir.clone(),
+                    root: archive.dir().to_owned(),
                     name,
                     archive: Some(archive),
                 });
@@ -173,7 +176,7 @@ impl Bundle {
         let hint = if legacy {
             "Pass --image pointing to your Xcode DeviceSupport folder for this iOS version."
         } else {
-            "Pass --image with Xcode.app, Xcode.xip, iOS_DDI.dmg or a Restore folder containing BuildManifest.plist."
+            "Pass --image with Xcode.app, Xcode.xip, XcodeSystemResources.pkg, iOS_DDI.dmg or a Restore folder containing BuildManifest.plist."
         };
         Err(DeviceError::new(
             ErrorCode::DeveloperImageMissing,

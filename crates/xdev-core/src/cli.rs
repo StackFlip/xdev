@@ -1116,7 +1116,7 @@ USAGE:\n\
   xdev doctor [dir] [--json]\n\
   xdev devices [--json]\n\
   xdev device-ready [--device <udid>] [--image <path>] [--personalize] [--json]\n\
-      --image accepts DeviceSupport, Restore, Xcode.app, Xcode.xip or iOS_DDI.dmg (archives need 7-Zip).\n\
+      --image accepts DeviceSupport, Restore, Xcode.app, Xcode.xip, XcodeSystemResources.pkg or iOS_DDI.dmg.\n\
       --personalize sends ECID, chip and board identifiers and nonce to Apple for signing.\n\
   xdev open-url <url> --app-id <bundle-id> [--device <udid>] [--json]\n\
   xdev fingerprint [dir] [--configuration Debug|Release] [--json]\n\

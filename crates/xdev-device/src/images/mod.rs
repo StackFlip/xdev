@@ -2,14 +2,20 @@
 //! ticket acceptance and the services made available after reconnecting remain unverified.
 
 mod archive;
+#[cfg(test)]
+mod archive_tests;
 mod cryptex;
 mod decode;
 pub mod diagnostics;
 mod files;
+mod hfs;
 mod mounter;
 mod pbzx;
 mod signing;
 mod transfer;
+mod udif;
+mod xar;
+mod xz;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,8 +63,10 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_mins(30);
 /// Inputs are local paths only. A signing request always requires separate consent.
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// Absolute path discovered by the caller for reading Xcode containers.
-    pub seven_zip: Option<PathBuf>,
+    /// Optional fallback locations supplied by the host, after standard locations.
+    pub fallback: Vec<PathBuf>,
+    /// Bounded human-readable archive progress for command-line callers.
+    pub progress: Option<tokio::sync::mpsc::Sender<String>>,
     /// Existing folder with room for a few GiB of extracted files. Defaults to `/tmp`.
     pub staging: Option<PathBuf>,
     pub image: Option<PathBuf>,
@@ -575,6 +583,24 @@ async fn verify(
     .with_hint(
         "Unlock and reconnect over USB. Run `xdev-device image status`. If still missing, restart the device, unlock it and check status again before retrying with a newer image.",
     ))
+}
+
+/// Forward the bounded progress stream alongside a mount or ensure future.
+/// Each of two PBZX streams can report 128 half-GiB steps, plus phase changes.
+///
+/// # Errors
+/// Returns an error if the caller cannot write the progress message.
+pub async fn report_progress(
+    mut receiver: tokio::sync::mpsc::Receiver<String>,
+    mut note: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    for _ in 0..264 {
+        let Some(line) = receiver.recv().await else {
+            break;
+        };
+        note(&line)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1255,6 +1255,55 @@ fn malformed_restore_rules_cannot_change_trust_or_replace_the_device_nonce() {
 }
 
 #[test]
+#[ignore = "Set XDEV_TEST_XIP to a local Xcode archive with board and Cryptex identities"]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opt-in test process boundary for the archive path"
+)]
+fn local_xcode_archive() {
+    let input = std::env::var_os("XDEV_TEST_XIP").unwrap();
+    let dir = TempDir::new().unwrap();
+    let options = Options {
+        staging: Some(dir.path().into()),
+        image: Some(input.into()),
+        ..Options::default()
+    };
+    let active = std::sync::Arc::new(());
+    let bundle = Bundle::find(
+        &options,
+        OsVersion::new(27, 2),
+        std::sync::Arc::downgrade(&active),
+    )
+    .unwrap();
+    let manifest = bundle.manifest().unwrap();
+    let ids = manifest["BuildIdentities"].as_array().unwrap();
+    let boards: Vec<_> = ids
+        .iter()
+        .filter_map(Value::as_dictionary)
+        .filter(|id| id.get("ApBoardID").is_some() && id.get("ApChipID").is_some())
+        .collect();
+    eprintln!("{} identities, {} boards", ids.len(), boards.len());
+    let board = boards.first().unwrap();
+    let ids = plist_dict!({"BoardId":7,"ChipID":9});
+    signing::personalized(board, &ids, 11, vec![3; 32]).unwrap();
+    for key in ["PersonalizedDMG", "LoadableTrustCache"] {
+        let payload = bundle.payload(board, key).unwrap();
+        eprintln!("Verified {key} ({} bytes)", payload.size);
+    }
+    let identity = cryptex::identity(&manifest).unwrap();
+    let ids = plist_dict!({"img4_chip_chip":258,"img4_chip_ecid":772,"img4_chip_cpro":1});
+    signing::cryptex(identity, &ids, &[8; 48]).unwrap();
+    let (_, assets) = cryptex::load(&bundle, identity).unwrap();
+    assets.nonce_domain().unwrap();
+    assets.cryptex1_properties().unwrap();
+    for key in ["Cryptex1,Version", "Cryptex1,PreauthorizationVersion"] {
+        eprintln!("{key} {:?}", identity.get(key));
+    }
+    drop(bundle);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
 fn recognizes_both_cryptex_variants_and_only_the_known_demotion_condition() {
     for variant in [
         "Cryptex Developer Disk Image",
@@ -1280,4 +1329,23 @@ fn recognizes_both_cryptex_variants_and_only_the_known_demotion_condition() {
         let request = signing::personalized(&board, &ids, 11, vec![3; 32]);
         assert_eq!(request.is_ok(), policy == "Demote");
     }
+}
+
+#[test]
+fn legacy_fallback_finds_sdk_device_support_but_never_overrides_explicit_input() {
+    let dir = TempDir::new().unwrap();
+    let app = dir.path().join("Xcode.app");
+    let support = app.join("Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/16.4");
+    fs::create_dir_all(&support).unwrap();
+    fs::write(support.join("DeveloperDiskImage.dmg"), b"disk").unwrap();
+    fs::write(support.join("DeveloperDiskImage.dmg.signature"), b"sig").unwrap();
+    let mut options = Options {
+        fallback: vec![app],
+        ..Options::default()
+    };
+    let version = OsVersion::new(16, 4);
+    let bundle = Bundle::find(&options, version, std::sync::Weak::new()).unwrap();
+    assert_eq!(bundle.legacy().unwrap().1, b"sig");
+    options.image = Some(dir.path().join("absent"));
+    assert!(Bundle::find(&options, version, std::sync::Weak::new()).is_err());
 }

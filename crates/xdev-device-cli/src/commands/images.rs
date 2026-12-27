@@ -26,7 +26,7 @@ enum Action {
     List,
     #[command(flatten)]
     Diagnostic(Diagnostic),
-    /// Mount from a folder or an Xcode archive (archives need 7zz or 7z)
+    /// Mount from a folder or an Xcode archive
     Mount {
         path: PathBuf,
         /// Require the Cryptex1 image on a capable device from iOS 26.4
@@ -40,7 +40,7 @@ enum Action {
     Unmount,
     /// Mount a local image if needed and check again for developer services
     Ensure {
-        /// Use Xcode.app, Xcode.xip, `iOS_DDI.dmg` (archives need 7-Zip), `DeviceSupport` or Restore
+        /// Use Xcode.app, Xcode.xip, `XcodeSystemResources.pkg`, `iOS_DDI.dmg`, `DeviceSupport` or Restore
         #[arg(long)]
         image: Option<PathBuf>,
         /// Look here before the standard Xcode locations
@@ -188,18 +188,6 @@ async fn diagnostic(
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "CLI process boundary for optional archive decoder discovery"
-)]
-fn seven_zip() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| [dir.join("7zz"), dir.join("7z")])
-        .find(|path| path.is_file())
-}
-
-#[expect(
-    clippy::disallowed_methods,
     reason = "CLI process boundary for the folder of extracted files"
 )]
 fn staging() -> PathBuf {
@@ -264,27 +252,26 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
             personalize,
             cryptex,
         } => Options {
-            seven_zip: seven_zip(),
             staging: Some(staging()),
-            cryptex,
             image: Some(path),
-            cache: None,
             personalize,
+            cryptex,
+            ..Options::default()
         },
+
         Action::Ensure {
             image,
             cache,
             personalize,
         } => Options {
-            seven_zip: seven_zip(),
             staging: Some(staging()),
-            cryptex: false,
             image,
             cache,
             personalize,
+            ..Options::default()
         },
     };
-    prepare(ctx, &mut session, &options, explicit).await
+    prepare(ctx, &mut session, options, explicit).await
 }
 
 async fn list(ctx: &Context<'_>, session: &mut xdev_device::session::Session) -> Result<()> {
@@ -303,17 +290,22 @@ async fn list(ctx: &Context<'_>, session: &mut xdev_device::session::Session) ->
 async fn prepare(
     ctx: &Context<'_>,
     session: &mut xdev_device::session::Session,
-    options: &Options,
+    mut options: Options,
     explicit: bool,
 ) -> Result<()> {
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    if ctx.format() == crate::context::Format::Text {
+        options.progress = Some(tx);
+    }
     let work = async {
         if explicit {
-            Box::pin(images::mount_local(session, options)).await
+            Box::pin(images::mount_local(session, &options)).await
         } else {
-            Box::pin(images::ensure(session, options)).await
+            Box::pin(images::ensure(session, &options)).await
         }
     };
     tokio::select! {
+        Err(error) = images::report_progress(rx, |line| ctx.note(line)) => Err(error),
         result = Box::pin(work) => {
             let report = result?;
             ctx.emit(&report, || report.to_string())
