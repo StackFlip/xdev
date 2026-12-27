@@ -455,12 +455,12 @@ impl Monitor {
     /// The service did not accept this configuration.
     pub async fn start(session: &mut Session, source: Source, interval: u32) -> Result<Self> {
         let service = match source {
-            Source::System { .. } => "sysmontap",
+            Source::System { .. } | Source::Trace => "deviceinfo",
             Source::Graphics => "graphics.opengl",
             Source::Energy(_) => "com.apple.xcode.debug-gauge-data-providers.Energy",
             Source::Network => "networking",
             Source::Notifications => "mobilenotifications",
-            Source::Trace => "coreprofilesessiontap",
+
             Source::Har => "activitytracetap",
         };
         let mut out = Self {
@@ -470,25 +470,26 @@ impl Monitor {
             process: vec![],
             codes: BTreeMap::new(),
         };
-        out.begin(session, interval).await?;
+        out.begin(interval).await?;
         Ok(out)
     }
-    async fn begin(&mut self, session: &mut Session, interval: u32) -> Result<()> {
+    async fn begin(&mut self, interval: u32) -> Result<()> {
         let c = &mut self.client;
         let settings = match &self.source {
             Source::System { sort, .. } => {
-                let mut info = Client::instruments(session, "deviceinfo").await?;
-                self.system = names(&info.call("sysmonSystemAttributes", vec![]).await?)?;
-                self.process = names(&info.call("sysmonProcessAttributes", vec![]).await?)?;
+                self.system = names(&c.call("sysmonSystemAttributes", vec![]).await?)?;
+                self.process = names(&c.call("sysmonProcessAttributes", vec![]).await?)?;
                 if !self.process.contains(sort) {
                     return Err(DeviceError::invalid(
                         "Unknown process sort field. Try cpuUsage or physFootprint.",
                     ));
                 }
+                c.open("sysmontap").await?;
                 json!({"procAttrs":self.process,"sysAttrs":self.system,"ur":interval,"bm":0,"cpuUsage":true,"physFootprint":true,"sampleInterval":u64::from(interval).saturating_mul(1_000_000)})
             }
             Source::Trace => {
-                let table = query(session, Query::Codes).await?;
+                let table = c.call("traceCodesFile", vec![]).await?;
+                c.open("coreprofilesessiontap").await?;
                 self.codes = parse_codes(table.as_string().ok_or_else(bad)?);
                 let uuid = idevice::xpc::default_handshake_uuid().to_string();
                 json!({"tc":[{"kdf2":[u32::MAX],"tk":3,"ta":[[0],[2]],"uuid":uuid}],"rp":100,"bm":0,"ur":interval})

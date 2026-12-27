@@ -870,6 +870,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn metadata_and_sampling_share_one_connection() {
+        let (mut c, mut peer) = pair();
+        for (id, name) in [(1, "deviceinfo"), (2, "sysmontap")] {
+            peer.write_all(&header(0, 1, 16, id, 0)).await.unwrap();
+            peer.write_all(&[0; 16]).await.unwrap();
+            c.open(name).await.unwrap();
+            let req = Message::from_reader(&mut peer).await.unwrap();
+            assert_eq!(req.message_header.channel, 0);
+            assert_eq!(req.aux.unwrap().values[0], AuxValue::U32(id));
+        }
+        c.send("start", vec![]).await.unwrap();
+        assert_eq!(
+            Message::from_reader(&mut peer)
+                .await
+                .unwrap()
+                .message_header
+                .channel,
+            -2
+        );
+    }
+    #[tokio::test]
     async fn global_application_push_reaches_selected_monitor() {
         let (mut c, mut peer) = pair();
         c.select(1);
