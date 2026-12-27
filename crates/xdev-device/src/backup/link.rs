@@ -260,6 +260,18 @@ pub(super) async fn run(
         request.get("MessageName").and_then(Value::as_string),
         Some("Info" | "List")
     );
+    let output = if matches!(
+        request.get("MessageName").and_then(Value::as_string),
+        Some("Unback" | "Extract")
+    ) {
+        Some(
+            root.ok_or_else(invalid)?
+                .unpacked()
+                .map_err(|e| storage_error(&e))?,
+        )
+    } else {
+        None
+    };
     process(w, request).await?;
     for _ in 0..MAX_FILES {
         let frame = receive(w).await?;
@@ -270,7 +282,8 @@ pub(super) async fn run(
                 .await?;
             return Ok(content);
         }
-        let store = root.ok_or_else(invalid)?;
+        let source = root.ok_or_else(invalid)?;
+        let store = output.as_ref().unwrap_or(source);
         if read_only
             && !matches!(
                 name,
@@ -289,11 +302,19 @@ pub(super) async fn run(
             progress(value)?;
         }
         match name {
+            "DLContentsOfDirectory" if output.is_some() => {
+                let path = text(&frame, 1)?;
+                let listing = source
+                    .list(path)
+                    .or_else(|_| store.list(path))
+                    .map_err(|e| storage_error(&e))?;
+                status(w, 0, listing).await?;
+            }
             "DLMessageUploadFiles" => Box::pin(upload(w, store)).await?,
             "DLMessageDownloadFiles" => {
                 Box::pin(download(
                     w,
-                    store,
+                    source,
                     field(&frame, 1)?.as_array().ok_or_else(invalid)?,
                 ))
                 .await?;

@@ -198,6 +198,8 @@ pub async fn execute(
         }
         if let Action::Create { full } = action {
             initialize(root, &id, full, &session.version().to_string())?;
+        } else if matches!(action, Action::Unback | Action::Extract { .. }) {
+            metadata(root, &id, "Manifest")?;
         } else {
             existing(root, &id)?;
             if matches!(action, Action::Restore(_)) {

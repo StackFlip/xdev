@@ -410,3 +410,70 @@ fn restore_requires_password_only_for_encrypted_backup() {
         );
     }
 }
+#[tokio::test]
+async fn extraction_is_isolated_from_the_source() {
+    for (action, name) in [
+        (Action::Unback, "_unback_/HomeDomain/a"),
+        (
+            Action::Extract {
+                domain: "HomeDomain".into(),
+                path: "a".into(),
+            },
+            "id/a",
+        ),
+    ] {
+        let (temp, root) = store();
+        root.put("id/a", b"original").unwrap();
+        let (mut client, mut peer) = pair();
+        let (result, ()) = tokio::join!(
+            link::run(
+                &mut client,
+                Some(&root),
+                request("id", action, None),
+                |_| Ok(())
+            ),
+            async {
+                peer.read().await.unwrap();
+                upload(&mut peer, name).await;
+                peer.write(&[0, 0, 0, 2, 12, 42, 0, 0, 0, 1, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
+                status(&mut peer, 0).await;
+                frame(
+                    &mut peer,
+                    vec![
+                        "DLMessageProcessMessage".into(),
+                        dict([("ErrorCode", 0.into())]).into(),
+                    ],
+                )
+                .await;
+            }
+        );
+        result.unwrap();
+        assert_eq!(
+            std::fs::read(temp.path().join("private/unpacked").join(name)).unwrap(),
+            [42]
+        );
+        assert_eq!(
+            std::fs::read(temp.path().join("private/id/a")).unwrap(),
+            b"original"
+        );
+    }
+}
+#[test]
+fn extraction_refuses_existing_output_and_links() {
+    let (dir, root) = store();
+    let out = root.unpacked().unwrap();
+    assert!(root.unpacked().is_err());
+    symlink(dir.path(), dir.path().join("private/unpacked/link")).unwrap();
+    for path in [
+        "../escape",
+        "/abs",
+        "link/escape",
+        "a/../escape",
+        "node_modules/escape",
+    ] {
+        assert!(out.put(path, b"x").is_err());
+    }
+    assert!(!dir.path().join("escape").exists());
+}

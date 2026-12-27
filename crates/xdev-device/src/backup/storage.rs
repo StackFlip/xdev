@@ -15,7 +15,7 @@ const TEMP: &str = ".xdev-upload-part";
 const LIMIT: usize = 16_384;
 pub(super) struct Store {
     dir: File,
-    id: String,
+    id: Option<String>,
 }
 pub(super) struct Pending<'a> {
     parent: File,
@@ -91,8 +91,17 @@ impl Store {
         fs::flock(&dir, fs::FlockOperation::NonBlockingLockExclusive)?;
         Ok(Self {
             dir,
-            id: id.to_owned(),
+            id: Some(id.to_owned()),
         })
+    }
+    // A new directory per extraction keeps arbitrary peer paths away from the source.
+    pub(super) fn unpacked(&self) -> io::Result<Self> {
+        fs::mkdirat(&self.dir, "unpacked", Mode::RWXU)?;
+        let dir = directory(&self.dir, "unpacked", false)?;
+        if dir.metadata()?.mode() & 0o077 != 0 {
+            return Err(bad());
+        }
+        Ok(Self { dir, id: None })
     }
     pub(super) fn space(&self) -> io::Result<u64> {
         let stats = fs::fstatvfs(&self.dir)?;
@@ -104,7 +113,10 @@ impl Store {
         }
         let parts: Vec<_> = path.split('/').collect();
         if parts.len() > 48
-            || parts.first() != Some(&self.id.as_str())
+            || self
+                .id
+                .as_deref()
+                .is_some_and(|id| parts.first() != Some(&id))
             || parts
                 .iter()
                 .any(|s| matches!(*s, "" | "." | ".." | TEMP | "node_modules"))
@@ -131,7 +143,7 @@ impl Store {
     fn parent<'a>(&self, path: &'a str, create: bool) -> io::Result<(File, &'a str)> {
         let parts = self.components(path)?;
         let (name, parents) = parts.split_last().ok_or_else(bad)?;
-        if parents.is_empty() {
+        if parents.is_empty() && self.id.is_some() {
             return Err(bad());
         }
         Ok((self.walk(parents, create)?, name))
