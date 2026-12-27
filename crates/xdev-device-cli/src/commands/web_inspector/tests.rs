@@ -20,6 +20,9 @@ struct TestArgs {
 fn actions() {
     for args in [
         "list --watch",
+        "list --watch --full-urls",
+        "serve --full-urls",
+        "eval --await PID:1.7 Promise.resolve(7)",
         "targets",
         "eval PID:1.7 21+21",
         "dom PID:1.7",
@@ -54,7 +57,7 @@ async fn discovery_and_rebinding() {
     let address = listener.local_addr().unwrap();
     let (_, pages) = watch::channel(vec![]);
     let server = tokio::spawn(async move {
-        for _ in 0..6 {
+        for _ in 0..7 {
             let (tcp, _) = listener.accept().await.unwrap();
             assert!(
                 bridge::handshake(tcp, &address.to_string(), &pages)
@@ -68,6 +71,15 @@ async fn discovery_and_rebinding() {
         let result = http(address, path, &format!("Host: {address}")).await;
         assert!(result.starts_with("HTTP/1.1 200"));
     }
+    assert!(
+        http(
+            address,
+            "/json",
+            &format!("Host: localhost:{}", address.port())
+        )
+        .await
+        .starts_with("HTTP/1.1 200")
+    );
     for headers in [
         "Host: evil.example".into(),
         format!("Host: {address}\r\nOrigin: https://evil.example\r\nUpgrade: websocket"),
@@ -297,8 +309,6 @@ async fn rejects_web_origin_during_upgrade() {
     browser.await.unwrap();
 }
 #[test]
-fn redacts_nested_urls() {
-    let mut value = json!({"message":["see https://example.org/private?q=secret"],"https://example.org/token":42});
-    super::redact(&mut value);
-    assert!(!value.to_string().contains("example.org"));
+fn terminal_controls() {
+    assert_eq!(super::terminal("a\x1b[31m\tX\n\r"), "a�[31m\tX\n�");
 }
