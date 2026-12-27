@@ -344,13 +344,14 @@ impl Client {
         if total != data.len() || kind & 0xff == 7 {
             return Err(bad());
         }
-        let args = parse_aux(take(&mut data, aux)?)?;
+        let mut budget = Budget::new();
+        let args = parse_aux(take(&mut data, aux)?, &mut budget)?;
         let name = if data.is_empty() {
             Value::Array(vec![])
         } else if kind & 0xff == 1 && !data.starts_with(b"bplist") {
             Value::Data(data.to_vec())
         } else {
-            decode(data)?
+            budget.decode(data)?
         };
         if first.conversation == 0 {
             self.id = self.id.max(first.id);
@@ -378,7 +379,7 @@ impl Client {
             } else {
                 first.channel.checked_neg().ok_or_else(bad)?
             },
-            cost: first.size,
+            cost: first.size.max(budget.cost()),
         })
     }
     async fn append(&mut self, body: &mut Vec<u8>, size: usize) -> Result<()> {
@@ -545,7 +546,7 @@ pub(super) fn regions(mut snapshot: Value) -> Result<Value> {
     }
     Ok(snapshot)
 }
-fn parse_aux(mut b: &[u8]) -> Result<Vec<Value>> {
+fn parse_aux(mut b: &[u8], budget: &mut Budget) -> Result<Vec<Value>> {
     let mut values = vec![];
     if b.is_empty() {
         return Ok(values);
@@ -567,7 +568,7 @@ fn parse_aux(mut b: &[u8]) -> Result<Vec<Value>> {
                 if n == 0 {
                     Value::Array(vec![])
                 } else {
-                    decode(take(&mut b, n)?)?
+                    budget.decode(take(&mut b, n)?)?
                 }
             }
             3 => word(&mut b)?.into(),
@@ -579,24 +580,75 @@ fn parse_aux(mut b: &[u8]) -> Result<Vec<Value>> {
     }
     Ok(values)
 }
-fn decode(data: &[u8]) -> Result<Value> {
-    let value: Value = plist::from_bytes(data).map_err(|_| bad())?;
-    let root = value.as_dictionary().ok_or_else(bad)?;
-    let objects = root
-        .get("$objects")
-        .and_then(Value::as_array)
-        .ok_or_else(bad)?;
-    let top = root
-        .get("$top")
-        .and_then(Value::as_dictionary)
-        .and_then(|v| v.get("root"))
-        .ok_or_else(bad)?;
-    Archive {
-        objects,
-        remaining: 250_000,
-        bytes: MAX,
+// Limit raw plist expansion before building the tree, then charge every
+// resolved UID against a common budget for all arguments and the result.
+struct Budget {
+    remaining: usize,
+    bytes: usize,
+}
+impl Budget {
+    fn new() -> Self {
+        Self {
+            remaining: 250_000,
+            bytes: MAX,
+        }
     }
-    .resolve(top, 0)
+    fn cost(&self) -> usize {
+        MAX.saturating_sub(self.bytes).saturating_add(
+            250_000usize
+                .saturating_sub(self.remaining)
+                .saturating_mul(64),
+        )
+    }
+    fn validate(data: &[u8]) -> Result<()> {
+        use plist::stream::{Event as Token, Reader};
+        if !data.starts_with(b"bplist00") || data.len() > MAX {
+            return Err(bad());
+        }
+        let mut depth = 0u8;
+        let mut bytes = MAX;
+        for (index, event) in Reader::new(io::Cursor::new(data)).enumerate() {
+            if index >= 500_000 {
+                return Err(bad());
+            }
+            match event.map_err(|_| bad())? {
+                Token::StartArray(n) | Token::StartDictionary(n) => {
+                    if depth >= 48 || n.is_some_and(|n| n > 250_000) {
+                        return Err(bad());
+                    }
+                    depth = depth.saturating_add(1);
+                }
+                Token::EndCollection => depth = depth.checked_sub(1).ok_or_else(bad)?,
+                Token::Data(v) => bytes = bytes.checked_sub(v.len()).ok_or_else(bad)?,
+                Token::String(v) => bytes = bytes.checked_sub(v.len()).ok_or_else(bad)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn decode(&mut self, data: &[u8]) -> Result<Value> {
+        Self::validate(data)?;
+        let value: Value = plist::from_bytes(data).map_err(|_| bad())?;
+        let root = value.as_dictionary().ok_or_else(bad)?;
+        let objects = root
+            .get("$objects")
+            .and_then(Value::as_array)
+            .ok_or_else(bad)?;
+        let top = root
+            .get("$top")
+            .and_then(Value::as_dictionary)
+            .and_then(|v| v.get("root"))
+            .ok_or_else(bad)?;
+        let mut archive = Archive {
+            objects,
+            remaining: self.remaining,
+            bytes: self.bytes,
+        };
+        let value = archive.resolve(top, 0)?;
+        self.remaining = archive.remaining;
+        self.bytes = archive.bytes;
+        Ok(value)
+    }
 }
 struct Archive<'a> {
     objects: &'a [Value],
@@ -796,6 +848,19 @@ mod tests {
         );
     }
     #[test]
+    fn raw_depth_and_shared_expansion_are_bounded() {
+        let nested = (0..49).fold(Value::from(1), |v, _| Value::Array(vec![v]));
+        let mut bytes = Vec::new();
+        nested.to_writer_binary(&mut bytes).unwrap();
+        assert!(Budget::validate(&bytes).is_err());
+        let mut b = Budget {
+            remaining: 100,
+            bytes: 4,
+        };
+        b.decode(&hardware_archive()).unwrap();
+        assert!(b.decode(&hardware_archive()).is_err());
+    }
+    #[test]
     fn rejects_cycles_and_short_aux() {
         let obj = [Value::Uid(plist::Uid::new(0))];
         assert!(
@@ -807,6 +872,6 @@ mod tests {
             .resolve(&obj[0], 0)
             .is_err()
         );
-        assert!(parse_aux(&[0xf0, 1]).is_err());
+        assert!(parse_aux(&[0xf0, 1], &mut Budget::new()).is_err());
     }
 }
