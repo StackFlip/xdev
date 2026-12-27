@@ -1,6 +1,6 @@
 //! Physical-device debug sessions. Transport and packet tests use offline peers only.
 mod rsp {
-    //! Packet mode with acknowledgements. All reads are bounded by the caller's deadline.
+    //! Negotiate packet acknowledgements with debugserver. All reads are bounded by the caller's deadline.
     use crate::error::{DeviceError, ErrorCode, Result};
     use idevice::ReadWrite;
     use std::fmt::Write as _;
@@ -80,7 +80,7 @@ mod rsp {
         Ok(out)
     }
 
-    async fn receive(io: &mut dyn ReadWrite) -> Result<Vec<u8>> {
+    async fn receive(io: &mut dyn ReadWrite, ack: bool) -> Result<Vec<u8>> {
         for _ in 0..3 {
             if io.read_u8().await.map_err(lost)? != b'$' {
                 return Err(invalid());
@@ -100,6 +100,13 @@ mod rsp {
             }
             let mut check = [0; 2];
             io.read_exact(&mut check).await.map_err(lost)?;
+            if !ack {
+                let checksum = number(&check)?;
+                if checksum != 0 && checksum != sum {
+                    return Err(invalid());
+                }
+                return expand(&raw);
+            }
             if number(&check)? == sum {
                 io.write_all(b"+").await.map_err(lost)?;
                 return expand(&raw);
@@ -108,10 +115,13 @@ mod rsp {
         }
         Err(invalid())
     }
-    async fn send(io: &mut dyn ReadWrite, command: &str) -> Result<()> {
+    async fn send(io: &mut dyn ReadWrite, ack: bool, command: &str) -> Result<()> {
         let frame = packet(command.as_bytes())?;
         for _ in 0..3 {
             io.write_all(&frame).await.map_err(lost)?;
+            if !ack {
+                return Ok(());
+            }
             match io.read_u8().await.map_err(lost)? {
                 b'+' => return Ok(()),
                 b'-' => (),
@@ -120,12 +130,12 @@ mod rsp {
         }
         Err(invalid())
     }
-    async fn request(io: &mut dyn ReadWrite, command: &str) -> Result<Vec<u8>> {
-        send(io, command).await?;
-        receive(io).await
+    async fn request(io: &mut dyn ReadWrite, ack: bool, command: &str) -> Result<Vec<u8>> {
+        send(io, ack, command).await?;
+        receive(io, ack).await
     }
-    async fn require_ok(io: &mut dyn ReadWrite, command: &str) -> Result<()> {
-        if request(io, command).await? != b"OK" {
+    async fn require_ok(io: &mut dyn ReadWrite, ack: bool, command: &str) -> Result<()> {
+        if request(io, ack, command).await? != b"OK" {
             return Err(DeviceError::new(
                 ErrorCode::Rejected,
                 "the debug server refused to launch the app",
@@ -150,13 +160,42 @@ mod rsp {
     }
 
     // Apple's arm64 register numbers for fp, lr, sp and pc.
-    async fn trace(io: &mut dyn ReadWrite, result: &mut Termination) {
-        let mut fp = 0;
-        for (id, key) in [(29, "fp"), (30, "lr"), (31, "sp"), (32, "pc")] {
-            let Ok(reply) = request(io, &format!("p{id:x}")).await else {
+    async fn trace(io: &mut dyn ReadWrite, ack: bool, result: &mut Termination, body: &[u8]) {
+        // Select the stopped thread with Hg unless
+        // debugserver accepts LLVM register packet suffixes.
+        let fields = body.get(3..).unwrap_or_default().split(|b| *b == b';');
+        let mut suffix = String::new();
+        if let Some(tid) = fields.clone().find_map(|f| f.strip_prefix(b"thread:")) {
+            let Some(tid) = std::str::from_utf8(tid)
+                .ok()
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+            else {
                 return;
             };
-            if let Some(value) = address(&reply) {
+            if request(io, ack, "QThreadSuffixSupported")
+                .await
+                .is_ok_and(|v| v == b"OK")
+            {
+                suffix = format!(";thread:{tid:x};");
+            } else if require_ok(io, ack, &format!("Hg{tid:x}")).await.is_err() {
+                return;
+            }
+        }
+        let mut fp = 0;
+        for (id, key) in [(29, "fp"), (30, "lr"), (31, "sp"), (32, "pc")] {
+            let prefix = format!("{id:02x}:");
+            let inline = fields
+                .clone()
+                .find_map(|f| address(f.strip_prefix(prefix.as_bytes())?));
+            let value = if inline.is_some() {
+                inline
+            } else {
+                request(io, ack, &format!("p{id:x}{suffix}"))
+                    .await
+                    .ok()
+                    .and_then(|r| address(&r))
+            };
+            if let Some(value) = value {
                 result.registers.insert(key.into(), format!("0x{value:x}"));
                 if key == "pc" {
                     result.frames.push(format!("0x{value:x}"));
@@ -170,7 +209,7 @@ mod rsp {
             if fp == 0 || !fp.is_multiple_of(8) {
                 break;
             }
-            let Ok(reply) = request(io, &format!("m{fp:x},10")).await else {
+            let Ok(reply) = request(io, ack, &format!("m{fp:x},10")).await else {
                 break;
             };
             let Some((next, lr)) = reply.split_at_checked(16) else {
@@ -203,9 +242,30 @@ mod rsp {
         io: &mut dyn ReadWrite,
         exe: &str,
         args: &[String],
+        env: &[String],
         mut output: impl FnMut(&str) -> Result<()>,
     ) -> Result<Termination> {
+        io.write_all(b"+").await.map_err(lost)?;
+        // The OK response itself still needs a checksum and a final ACK.
+        let ack = request(io, true, "QStartNoAckMode").await? != b"OK";
+        // LLVM debugserver RNBRemote::HandlePacket_A parses both fields in base ten.
+        let (dir, _) = exe.rsplit_once('/').ok_or_else(invalid)?;
+        let cwd = if dir.is_empty() { "/" } else { dir };
+        require_ok(io, ack, &format!("QSetWorkingDir:{}", hex(cwd.as_bytes()))).await?;
+        for pair in env {
+            if pair.split_once('=').is_none_or(|(k, _)| k.is_empty()) || pair.len() > MAX_PACKET / 2
+            {
+                return Err(DeviceError::invalid("use KEY=VALUE for launch variables"));
+            }
+            require_ok(
+                io,
+                ack,
+                &format!("QEnvironmentHexEncoded:{}", hex(pair.as_bytes())),
+            )
+            .await?;
+        }
         let mut launch = String::from("A");
+
         for (i, arg) in std::iter::once(exe)
             .chain(args.iter().map(String::as_str))
             .enumerate()
@@ -214,14 +274,14 @@ mod rsp {
             if i > 0 {
                 launch.push(',');
             }
-            write!(launch, "{:x},{i:x},{encoded}", encoded.len()).map_err(|_| invalid())?;
+            write!(launch, "{},{i},{encoded}", encoded.len()).map_err(|_| invalid())?;
             if launch.len() > MAX_PACKET {
                 return Err(DeviceError::invalid("too many launch arguments"));
             }
         }
-        require_ok(io, &launch).await?;
-        require_ok(io, "qLaunchSuccess").await?;
-        let initial = request(io, "?").await?;
+        require_ok(io, ack, &launch).await?;
+        require_ok(io, ack, "qLaunchSuccess").await?;
+        let initial = request(io, ack, "?").await?;
         let mut body = initial;
         for i in 0..MAX_EVENTS {
             if let Some(data) = body.strip_prefix(b"O") {
@@ -236,27 +296,35 @@ mod rsp {
                         });
                     }
                     b'T' | b'S' if i == 0 && matches!(code, 0 | 5 | 17 | 19) => {
-                        send(io, "c").await?;
+                        send(io, ack, "c").await?;
                     }
                     _ => {
-                        return Ok(crash(io, kind, code).await);
+                        return Ok(crash(io, ack, kind, code, &body).await);
                     }
                 }
             }
-            body = receive(io).await?;
+            body = receive(io, ack).await?;
         }
         Err(invalid())
     }
 
-    async fn crash(io: &mut dyn ReadWrite, kind: u8, code: u8) -> Termination {
+    async fn crash(
+        io: &mut dyn ReadWrite,
+        ack: bool,
+        kind: u8,
+        code: u8,
+        body: &[u8],
+    ) -> Termination {
         let mut result = Termination {
             signal: Some(code),
             ..Termination::default()
         };
         if kind != b'X' {
-            let _cleanup =
-                tokio::time::timeout(std::time::Duration::from_secs(3), trace(io, &mut result))
-                    .await;
+            let _cleanup = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                trace(io, ack, &mut result, body),
+            )
+            .await;
         }
         result
     }
@@ -268,12 +336,13 @@ mod rsp {
         io: &mut dyn ReadWrite,
         exe: &str,
         args: &[String],
+        env: &[String],
         limit: std::time::Duration,
         output: impl FnMut(&str) -> Result<()>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Option<Termination>> {
         let result = tokio::select! {
-            result=crate::session::within(limit,execute(io,exe,args,output))=>result.map(Some),
+            result=crate::session::within(limit,execute(io,exe,args,env,output))=>result.map(Some),
             ()=cancel=>Ok(None),
         };
         if !matches!(&result,Ok(Some(t)) if t.exit_code.is_some()) {
@@ -307,7 +376,7 @@ mod rsp {
             assert!(stop(b"W+0").is_err());
         }
         async fn exchange(server: &mut UnixStream, expected: &[u8], reply: &[u8]) {
-            assert_eq!(receive(server).await.unwrap(), expected);
+            assert_eq!(receive(server, true).await.unwrap(), expected);
             server.write_all(&packet(reply).unwrap()).await.unwrap();
             assert_eq!(server.read_u8().await.unwrap(), b'+');
         }
@@ -317,20 +386,29 @@ mod rsp {
             test_exit(false).await;
         }
         async fn server_exit(mut server: UnixStream, crash: bool) {
-            exchange(&mut server, b"A4,0,2f61", b"OK").await;
+            assert_eq!(server.read_u8().await.unwrap(), b'+');
+            exchange(&mut server, b"QStartNoAckMode", b"").await;
+            exchange(&mut server, b"QSetWorkingDir:2f", b"OK").await;
+            exchange(&mut server, b"QEnvironmentHexEncoded:413d2324", b"OK").await;
+            exchange(&mut server, b"A12,0,2f6170706c65", b"OK").await;
             exchange(&mut server, b"qLaunchSuccess", b"OK").await;
             exchange(&mut server, b"?", b"T05thread:1;").await;
             exchange(&mut server, b"c", b"O4869").await;
-            let terminal = if crash { b"T0b" } else { b"W07" };
+            let terminal = if crash {
+                b"T0bthread:ab;20:0010000000000000;".as_slice()
+            } else {
+                b"W07"
+            };
             server.write_all(&packet(terminal).unwrap()).await.unwrap();
             assert_eq!(server.read_u8().await.unwrap(), b'+');
             if !crash {
                 return;
             }
-            for id in 29..=32 {
+            exchange(&mut server, b"QThreadSuffixSupported", b"OK").await;
+            for id in 29..=31 {
                 exchange(
                     &mut server,
-                    format!("p{id:x}").as_bytes(),
+                    format!("p{id:x};thread:ab;").as_bytes(),
                     b"0010000000000000",
                 )
                 .await;
@@ -346,10 +424,12 @@ mod rsp {
             let (mut client, server) = UnixStream::pair().unwrap();
             let stub = server_exit(server, crash);
             let mut output = String::new();
+            let env = ["A=#$".into()];
             let work = run(
                 &mut client,
-                "/a",
+                "/apple",
                 &[],
+                &env,
                 Duration::from_secs(3),
                 |s| {
                     output.push_str(s);
@@ -367,18 +447,47 @@ mod rsp {
                 assert_eq!(end.exit_code, Some(7));
             }
         }
+        async fn no_ack_server(mut server: UnixStream) {
+            assert_eq!(server.read_u8().await.unwrap(), b'+');
+            exchange(&mut server, b"QStartNoAckMode", b"OK").await;
+            for command in [
+                "QSetWorkingDir:2f",
+                "A12,0,2f6170706c65",
+                "qLaunchSuccess",
+                "?",
+            ] {
+                assert_eq!(
+                    receive(&mut server, false).await.unwrap(),
+                    command.as_bytes()
+                );
+                let reply = if command == "?" {
+                    b"$W00#00".as_slice()
+                } else {
+                    b"$OK#00"
+                };
+                server.write_all(reply).await.unwrap();
+            }
+        }
+        #[tokio::test]
+        async fn debugserver_no_ack_transition() {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let stub = no_ack_server(server);
+            let work = execute(&mut client, "/apple", &[], &[], |_| Ok(()));
+            let (result, ()) = tokio::join!(work, stub);
+            assert_eq!(result.unwrap().exit_code, Some(0));
+        }
         #[tokio::test]
         async fn negative_ack_retry_and_disconnect() {
             let (mut client, mut server) = UnixStream::pair().unwrap();
             server.write_all(b"-+$OK#00$OK#9a").await.unwrap();
-            assert_eq!(request(&mut client, "?").await.unwrap(), b"OK");
+            assert_eq!(request(&mut client, true, "?").await.unwrap(), b"OK");
             let mut bytes = [0; 12];
             server.read_exact(&mut bytes).await.unwrap();
             assert_eq!(&bytes, b"$?#3f$?#3f-+");
             server.write_all(b"$OK#00$OK#00$OK#00").await.unwrap();
-            assert!(receive(&mut client).await.is_err());
+            assert!(receive(&mut client, true).await.is_err());
             drop(server);
-            assert!(receive(&mut client).await.is_err());
+            assert!(receive(&mut client, true).await.is_err());
         }
     }
 }
@@ -511,6 +620,7 @@ impl App {
 fn safe(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 4096
+        && !s.contains("://")
         && !s.contains(['`', '"', '\\'])
         && !s.chars().any(char::is_control)
         && !s.split('/').any(|p| p == "..")
@@ -606,9 +716,18 @@ pub fn commands(app: &App, local: &str, port: u16, pid: Option<u32>) -> Result<V
     if !safe(local) || !safe(&remote) || local.starts_with('-') || port == 0 {
         return Err(DeviceError::invalid("invalid LLDB target or port"));
     }
+    // LLVM CommandObjectTarget::DoExecute can transfer a file when both
+    // positional and --remote-file arguments are present. Map images locally.
+    let create = if pid.is_some() {
+        format!("target create \"{local}\"")
+    } else {
+        format!("target create --remote-file \"{remote}\"")
+    };
     Ok(vec![
         "platform select remote-ios".into(),
-        format!("target create --remote-file \"{remote}\" \"{local}\""),
+        create,
+        format!("target modules search-paths add \"{remote}\" \"{local}\""),
+        "settings set target.inherit-env false".into(),
         format!("process connect connect://127.0.0.1:{port}"),
         pid.map_or_else(
             || "process launch".into(),
@@ -700,8 +819,213 @@ mod tests {
             assert!(commands(&app, local, 42, None).is_err());
         }
         let lines = commands(&app, "/tmp/local executable", 42, Some(123)).unwrap();
-        assert_eq!(lines[3], "process attach --pid 123");
-        assert!(lines[1].contains("/Test.app/Test"));
+        assert_eq!(lines[5], "process attach --pid 123");
+        assert_eq!(lines[1], r#"target create "/tmp/local executable""#);
+        assert_eq!(
+            lines[2],
+            r#"target modules search-paths add "/Test.app/Test" "/tmp/local executable""#
+        );
+        let launch = commands(&app, "/tmp/Test", 42, None).unwrap();
+        assert_eq!(launch[1], r#"target create --remote-file "/Test.app/Test""#);
+        assert_eq!(launch[3], "settings set target.inherit-env false");
+        assert_eq!(launch[4], "process connect connect://127.0.0.1:42");
+        assert_eq!(launch[5], "process launch");
+
         assert_eq!(diagnostic("token hidden"), "[redacted]");
+    }
+}
+
+/// Legacy developer-image services. Tested against offline peers only.
+pub mod legacy {
+    use super::{DeviceError, Result, Session, Socket, Value, disconnected, safe};
+    use crate::session::within;
+    use idevice::ReadWrite;
+    use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+    const LIMIT: usize = 4 * 1024 * 1024;
+    const SYMBOLS: &str = "com.apple.dt.fetchsymbols";
+    fn malformed() -> DeviceError {
+        DeviceError::protocol("invalid developer image response")
+    }
+    async fn open(session: &mut Session, name: &str) -> Result<Socket> {
+        session
+            .raw_service(name)
+            .await
+            .map_err(|e| {
+                e.with_hint("check that the service is available and run xdev-device image ensure")
+            })?
+            .get_socket()
+            .ok_or_else(malformed)
+    }
+    fn names(v: Value, apps: bool) -> Result<Vec<String>> {
+        let d = v.into_dictionary().ok_or_else(malformed)?;
+        let list: Vec<String> = if apps {
+            d.into_iter().map(|(k, _)| k).collect()
+        } else {
+            d.get("files")
+                .and_then(Value::as_array)
+                .ok_or_else(malformed)?
+                .iter()
+                .map(|v| v.as_string().map(str::to_owned).ok_or_else(malformed))
+                .collect::<Result<_>>()?
+        };
+        if list.len() > 32768
+            || list.iter().any(|s| {
+                !safe(s)
+                    || s.contains("://")
+                    || (apps
+                        && !s
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+            })
+        {
+            return Err(malformed());
+        }
+        Ok(list)
+    }
+    async fn applist(io: &mut dyn ReadWrite) -> Result<Vec<String>> {
+        let mut bytes = Vec::new();
+        let mut buf = [0; 4096];
+        for _ in 0..LIMIT {
+            let n = io.read(&mut buf).await.map_err(disconnected)?;
+            if n == 0 || bytes.len().saturating_add(n) > LIMIT {
+                return Err(malformed());
+            }
+            let start = bytes.len().saturating_sub(7);
+            bytes.extend_from_slice(buf.get(..n).ok_or_else(malformed)?);
+            if bytes
+                .get(start..)
+                .ok_or_else(malformed)?
+                .windows(8)
+                .any(|b| b == b"</plist>")
+            {
+                return names(
+                    Value::from_reader_xml(bytes.as_slice()).map_err(|_| malformed())?,
+                    true,
+                );
+            }
+        }
+        Err(malformed())
+    }
+    /// Lists bundle IDs reported by debugserver.
+    ///
+    /// # Errors
+    /// Returns an error if the service is absent or its XML is invalid.
+    pub async fn bundles(session: &mut Session) -> Result<Vec<String>> {
+        let mut io = open(
+            session,
+            "com.apple.debugserver.DVTSecureSocketProxy.applist",
+        )
+        .await?;
+        within(session.timeout(), applist(&mut *io)).await
+    }
+
+    async fn command(io: &mut dyn ReadWrite, op: u32) -> Result<()> {
+        io.write_u32(op).await.map_err(disconnected)?;
+        if io.read_u32().await.map_err(disconnected)? != op {
+            return Err(malformed());
+        }
+        Ok(())
+    }
+    async fn list(io: &mut dyn ReadWrite) -> Result<Vec<String>> {
+        command(io, 0x3030_3030).await?;
+        let len = io.read_u32().await.map_err(disconnected)? as usize;
+        if len > LIMIT {
+            return Err(malformed());
+        }
+        let mut data = vec![0; len];
+        io.read_exact(&mut data).await.map_err(disconnected)?;
+        names(
+            Value::from_reader(std::io::Cursor::new(data)).map_err(|_| malformed())?,
+            false,
+        )
+    }
+    /// Lists symbol paths in device index order.
+    ///
+    /// # Errors
+    /// Returns an error on refusal, timeout or an invalid list.
+    pub async fn symbols(session: &mut Session) -> Result<Vec<String>> {
+        let mut io = open(session, SYMBOLS).await?;
+        within(session.timeout(), list(&mut *io)).await
+    }
+    async fn fetch(
+        io: &mut dyn ReadWrite,
+        index: u32,
+        out: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<u64> {
+        command(io, 1).await?;
+        io.write_u32(index).await.map_err(disconnected)?;
+        let size = io.read_u64().await.map_err(disconnected)?;
+        if !(1..=16 * 1024 * 1024 * 1024u64).contains(&size) {
+            return Err(malformed());
+        }
+        let copied = tokio::io::copy(&mut io.take(size), out)
+            .await
+            .map_err(|_| DeviceError::protocol("symbol transfer failed"))?;
+        if copied != size {
+            return Err(malformed());
+        }
+        out.flush().await.map_err(|_| {
+            DeviceError::new(
+                crate::error::ErrorCode::LocalIo,
+                "could not write symbol file",
+            )
+        })?;
+        Ok(size)
+    }
+    /// Streams a selected symbol file. The caller owns the output destination.
+    ///
+    /// # Errors
+    /// Rejects a partial transfer or a file larger than 16 GiB.
+    pub async fn download(
+        session: &mut Session,
+        index: u32,
+        out: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<u64> {
+        let mut io = open(session, SYMBOLS).await?;
+        within(
+            std::time::Duration::from_mins(30),
+            fetch(&mut *io, index, out),
+        )
+        .await
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use tokio::net::UnixStream;
+        #[tokio::test]
+        async fn developer_image_services() {
+            let (mut client, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(
+                br#"<plist version="1.0"><dict><key>org.example</key><dict/></dict></plist>"#,
+            )
+            .await
+            .unwrap();
+            assert_eq!(applist(&mut client).await.unwrap(), ["org.example"]);
+            let bytes=br#"<plist version="1.0"><dict><key>files</key><array><string>/cache</string></array></dict></plist>"#;
+            peer.write_all(b"0000").await.unwrap();
+            peer.write_u32(u32::try_from(bytes.len()).unwrap())
+                .await
+                .unwrap();
+            peer.write_all(bytes).await.unwrap();
+            assert_eq!(list(&mut client).await.unwrap(), ["/cache"]);
+            assert_eq!(peer.read_u32().await.unwrap(), 0x3030_3030);
+            peer.write_u32(1).await.unwrap();
+            peer.write_u64(4).await.unwrap();
+            peer.write_all(b"test").await.unwrap();
+            let mut output = Vec::new();
+            assert_eq!(fetch(&mut client, 5, &mut output).await.unwrap(), 4);
+            assert_eq!(output, b"test");
+            assert_eq!(peer.read_u64().await.unwrap(), 0x1_0000_0005);
+            peer.write_u32(0).await.unwrap();
+            assert!(list(&mut client).await.is_err());
+            peer.write_u32(1).await.unwrap();
+            peer.write_u64(u64::MAX).await.unwrap();
+            assert!(fetch(&mut client, 0, &mut output).await.is_err());
+            peer.write_u32(1).await.unwrap();
+            peer.write_u64(100).await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert!(fetch(&mut client, 0, &mut output).await.is_err());
+        }
     }
 }

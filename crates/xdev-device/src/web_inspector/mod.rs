@@ -53,31 +53,42 @@ fn field<'a>(dict: &'a Dictionary, key: &str) -> &'a str {
     dict.get(key).and_then(Value::as_string).unwrap_or_default()
 }
 fn name(dict: &Dictionary, key: &str) -> String {
-    if field(dict, key).contains("://") {
-        return "[URL omitted]".into();
-    }
-    field(dict, key)
+    field(dict, key).chars().take(1024).collect()
+}
+/// Retains a URL's scheme, host, port and path for discovery and network summaries.
+#[must_use]
+pub fn display_url(url: &str) -> String {
+    let trimmed = url.split(['?', '#']).next().unwrap_or_default();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return if trimmed.starts_with("about:") {
+            trimmed.to_owned()
+        } else {
+            String::new()
+        };
+    };
+    let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let slash = if rest.contains('/') { "/" } else { "" };
+    format!("{scheme}://{host}{slash}{path}")
+}
+/// Message text safe for terminal diagnostics. Never include a page URL.
+#[must_use]
+pub fn diagnostic(text: &str) -> String {
+    text.split_whitespace()
+        .take(512)
+        .map(|word| {
+            if word.contains("://") || word.contains("data:") || word.contains("about:") {
+                "[URL omitted]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
         .chars()
         .filter(|c| !c.is_control())
-        .take(256)
+        .take(4096)
         .collect()
-}
-fn origin(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return String::new();
-    };
-    if !matches!(scheme, "http" | "https") {
-        return String::new();
-    }
-    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
-    format!(
-        "{scheme}://{}",
-        host.chars()
-            .filter(|c| !c.is_control())
-            .take(256)
-            .collect::<String>()
-    )
 }
 
 /// A page ID stays stable while its reporting process and page survive.
@@ -97,6 +108,8 @@ pub struct Page {
     automation: String,
     #[serde(skip)]
     connected: bool,
+    #[serde(skip)]
+    full_url: String,
 }
 impl fmt::Debug for Page {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -124,8 +137,12 @@ pub struct Inspector {
     reported: bool,
     selected: Option<Page>,
     target: Option<String>,
+    prepare: bool,
+    bootstrap: Option<String>,
     sequence: u64,
-    events: VecDeque<Json>,
+    events: VecDeque<Vec<u8>>,
+    event_bytes: usize,
+    dropped: u64,
 }
 impl fmt::Debug for Inspector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -165,8 +182,12 @@ impl Inspector {
             reported: false,
             selected: None,
             target: None,
+            prepare: false,
+            bootstrap: None,
             sequence: 0,
             events: VecDeque::new(),
+            event_bytes: 0,
+            dropped: 0,
         };
         this.send("_rpc_reportIdentifier:", this.args(None)).await?;
         within(timeout, this.discover())
@@ -202,9 +223,19 @@ impl Inspector {
     async fn send(&mut self, selector: &str, args: Dictionary) -> Result<()> {
         self.wire.send(selector, args, self.timeout).await
     }
-    /// Current public targets, with host metadata and only the URL origin.
+    /// The page selected by this connection.
+    #[must_use]
+    pub fn selected(&self) -> Option<&Page> {
+        self.selected.as_ref()
+    }
+    /// Current public targets, with host metadata and sanitized URLs.
     #[must_use]
     pub fn pages(&self) -> Vec<Page> {
+        self.list(false)
+    }
+    /// Include complete URLs only on explicit request.
+    #[must_use]
+    pub fn list(&self, full_urls: bool) -> Vec<Page> {
         let mut result = Vec::new();
         for app in self.apps.values() {
             let owner = self.apps.get(&app.host).unwrap_or(app);
@@ -213,6 +244,9 @@ impl Inspector {
                     continue;
                 }
                 let mut page = page.clone();
+                if full_urls {
+                    page.url.clone_from(&page.full_url);
+                }
                 page.app.clone_from(&owner.name);
                 page.bundle_id.clone_from(&owner.bundle);
                 result.push(page);
@@ -273,23 +307,31 @@ impl Inspector {
         }
         app.pages.clear();
         for value in listing.values() {
-            let d = value.as_dictionary().ok_or_else(bad)?;
-            let number = d
+            let Some(d) = value.as_dictionary() else {
+                continue;
+            };
+            let Some(number) = d
                 .get(PAGE)
                 .and_then(Value::as_unsigned_integer)
                 .or_else(|| field(d, PAGE).parse().ok())
-                .ok_or_else(bad)?;
+            else {
+                continue;
+            };
+            let full_url: String = field(d, "WIRURLKey").chars().take(8192).collect();
             app.pages.push(Page {
                 id: format!("{id}.{number}"),
                 app: String::new(),
                 bundle_id: String::new(),
                 title: name(d, "WIRTitleKey"),
-                url: origin(field(d, "WIRURLKey")),
+                url: display_url(&full_url),
                 kind: name(d, "WIRTypeKey"),
                 application: id.into(),
                 number,
                 automation: name(d, SESSION),
-                connected: d.contains_key("WIRConnectionIdentifierKey"),
+                connected: !field(d, "WIRConnectionIdentifierKey").is_empty()
+                    && (field(d, "WIRConnectionIdentifierKey") != self.connection
+                        || field(d, "WIRTypeKey") == "WIRTypeAutomation"),
+                full_url,
             });
         }
         Ok(())
@@ -338,7 +380,7 @@ impl Inspector {
                 self.pending.remove(id);
             }
             "_rpc_applicationSentListing:" => self.listing(&args)?,
-            "_rpc_applicationSentData:" => return self.data(&args),
+            "_rpc_applicationSentData:" => return self.data(&args).await,
             "" => return Err(bad()),
             _ => {}
         }

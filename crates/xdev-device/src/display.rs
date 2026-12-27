@@ -312,19 +312,17 @@ mod input {
 mod stream {
     //! Receive media on a UDP port inside the existing developer tunnel.
     use super::{OsVersion, Result, Session, Socket, invalid, within};
-    use idevice::{
-        core_device::{
-            CallInfoBlob, HevcDepacketizer, RtpPacket, build_screen_video_offer,
-            build_start_video_parameters,
-        },
-        tcp::handle::UdpSocketHandle,
+    use crate::datagrams::Datagrams;
+    use idevice::core_device::{
+        CallInfoBlob, HevcDepacketizer, RtpPacket, build_screen_video_offer,
+        build_start_video_parameters,
     };
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     /// An active media stream. Call stop even when writing the output fails.
     pub struct MediaStream {
         service: idevice::RemoteXpcClient<Socket>,
-        socket: UdpSocketHandle,
+        socket: Datagrams,
         audio: bool,
         decoder: HevcDepacketizer,
         timeout: Duration,
@@ -467,11 +465,11 @@ mod stream {
             }
             let tunnel = &session.tunnel().await?.connections;
             let socket = within(timeout, async {
-                tunnel.bind_udp(0).await.map_err(|_| invalid())
+                Datagrams::bind(tunnel).await.map_err(|_| invalid())
             })
             .await?;
-            let receiver = tunnel.host_ip().to_string();
-            let sender = tunnel.peer_ip().to_string();
+            let receiver = socket.host_ip().to_string();
+            let sender = socket.peer_ip().to_string();
             let (params, source) = parameters(&receiver, &sender, socket.local_port(), audio)?;
             let answer = within(
                 timeout,

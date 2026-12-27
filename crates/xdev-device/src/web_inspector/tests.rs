@@ -57,7 +57,7 @@ async fn discover(peer: &mut UnixStream) {
         let listing = if id == "PID:1" {
             json!({})
         } else {
-            json!({"8":{"WIRPageIdentifierKey":8,"WIRTitleKey":"Test","WIRTypeKey":"WIRTypeWebPage","WIRURLKey":"https://me:secret@example.org/path?token=secret"}})
+            json!({"bad":false,"missing":{},"8":{"WIRPageIdentifierKey":8,"WIRTitleKey":"Test","WIRTypeKey":"WIRTypeWebPage","WIRURLKey":"https://me:secret@example.org/path?token=secret"}})
         };
         write(
             peer,
@@ -147,7 +147,7 @@ async fn routed_page() {
     let page = &client.pages()[0];
     assert_eq!(page.id, "PID:2.8");
     assert_eq!(page.app, "Safari");
-    assert_eq!(page.url, "https://example.org");
+    assert_eq!(page.url, "https://example.org/path");
     assert!(!serde_json::to_string(page).unwrap().contains("secret"));
     client.attach(&page.id).await.unwrap();
     let answer = client
@@ -281,7 +281,7 @@ async fn refusal_and_highlight() {
         message(
             &mut peer,
             sender,
-            json!({"id":1,"error":{"code":-32601,"message":"private"}}),
+            json!({"id":1,"error":{"code":-32601,"message":"private https://host/hidden?token=secret"}}),
         )
         .await;
     });
@@ -292,6 +292,65 @@ async fn refusal_and_highlight() {
     client.attach("PID:2.8").await.unwrap();
     let e = client.call("Page.reload", json!({})).await.unwrap_err();
     assert_eq!(e.code(), ErrorCode::Rejected);
-    assert!(!e.to_string().contains("private"));
+    assert!(e.to_string().contains("private"));
+    assert!(!format!("{e:?}").contains("secret"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn replay_drops_old_events_but_delivers_the_reply() {
+    let (device, mut peer) = pair();
+    let task = tokio::spawn(async move {
+        discover(&mut peer).await;
+        let setup = read(&mut peer, "_rpc_forwardSocketSetup:").await;
+        let sender = field(&setup, "WIRSenderKey");
+        read(&mut peer, "_rpc_forwardSocketData:").await;
+        let text = "x".repeat(70000);
+        for index in 0..160 {
+            message(
+                &mut peer,
+                sender,
+                json!({"method":"Console.messageAdded","params":{"index":index,"text":text}}),
+            )
+            .await;
+        }
+        message(&mut peer, sender, json!({"id":1,"result":{"ok":true}})).await;
+    });
+    let mut client = Inspector::open(device, OsVersion::new(11, 0), Duration::from_secs(15))
+        .await
+        .unwrap();
+    client.attach("PID:2.8").await.unwrap();
+    let result = client.call("Console.enable", json!({})).await.unwrap();
+    assert_eq!(result["ok"], true);
+    assert!(client.event_bytes <= 4 * 1024 * 1024);
+    let report = client.event().await.unwrap();
+    assert_eq!(report["method"], "Inspector.eventsDropped");
+    assert_eq!(
+        client.event().await.unwrap()["params"]["index"],
+        report["params"]["count"]
+    );
+    task.await.unwrap();
+}
+#[tokio::test]
+async fn busy_page_and_private_urls() {
+    let (device, mut peer) = pair();
+    let task = tokio::spawn(async move {
+        discover(&mut peer).await;
+        write(&mut peer,&frame("_rpc_applicationSentListing:",json!({"WIRApplicationIdentifierKey":"PID:2","WIRListingKey":{"8":{"WIRPageIdentifierKey":8,"WIRConnectionIdentifierKey":"other","WIRTitleKey":"https://title"},"9":{"WIRPageIdentifierKey":9}}}))).await;
+    });
+    let mut client = Inspector::open(device, OsVersion::new(17, 0), Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(client.pages().len(), 1);
+    assert_eq!(
+        client.list(true)[0].url,
+        "https://me:secret@example.org/path?token=secret"
+    );
+    assert!(!format!("{client:?}").contains("secret"));
+    client.next().await.unwrap();
+    assert_eq!(client.pages().len(), 2);
+    assert!(client.pages().iter().any(|p| p.title == "https://title"));
+    let e = client.attach("PID:2.8").await.unwrap_err();
+    assert!(e.message().contains("in use"));
     task.await.unwrap();
 }
