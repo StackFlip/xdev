@@ -67,7 +67,9 @@ a lockdown record, separate from a developer tunnel pairing.
 On iOS 17 and later, service availability depends on the device and OS release.
 Choose a private folder outside project directories. The command creates its
 last component with mode 0700 and writes `remote_UDID.plist` with mode 0600.
-Do not share this file. Linux requires procfs to pin the directory during writes.
+Keep this file on a private local disk. Anyone who can copy the record may be
+able to connect as this computer. Use a writable folder for pairing and deletion.
+Linux requires procfs to pin the directory during writes.
 
 ```sh
 xdev-device --timeout 90 --pairing-dir ~/.xdev-pairing pair remote
@@ -133,10 +135,17 @@ Use a service name actually shown by the first command. Each argument to
 `serve` maps a local port to a name or remote port. Zero requests a free local
 port. In another terminal run `curl http://127.0.0.1:8080/` to check the
 service directory captured at startup. Forwarding carries raw TCP. The other
-program must speak the service protocol, including any check-in. Any local
-process can use the listeners. Stop with Ctrl-C. Restart after loss of the
-connection or the heartbeat. Only GET / with a loopback Host and the bound
-port is accepted. Browser requests must use the same origin. USB forwards
+program must speak the service protocol, including any check-in.
+
+`tunnel serve` and `tunnel forward` listen on 127.0.0.1. **Other users on
+this computer can connect too.** They can read the status directory and send
+requests to forwarded services with whatever access those services grant the
+connection. The listeners do not check the caller's account. Use them only on
+a computer you trust and stop them with Ctrl-C when finished.
+
+The status endpoint accepts only HTTP/1.1 `GET /` with a loopback Host and
+the bound port. If present, Origin must match. These checks apply only to
+HTTP status. Restart after loss of the connection or the heartbeat. USB forwards
 stop when the selected device disappears, even while idle.
 
 For an already routed, trusted wireless or USB network tunnel, pass its RSD
@@ -192,6 +201,10 @@ Offline tests exercise PIN setup, signed peer verification, an encrypted
 listener request, TLS, CDTunnel, IPv6/TCP, a RemoteXPC directory and one
 echo service. Separate tests cover refusal, malformed input, private files,
 loopback forwarding, half-close and rejection of cross-origin HTTP requests.
+The simulated device uses ring for X25519, HKDF-SHA512, ChaCha20-Poly1305
+and Ed25519 verification during pair verification and listener setup. Setup
+key derivation and signing inputs use fixed test values from OpenSSL 3.
+The TLS tests include the [IETF SHA-384 PRF vector](https://mailarchive.ietf.org/arch/msg/tls/fzVCzk-z3FShgGJ6DOXqM1ydxms/).
 OpenSSL 3.0.13 (30 Jan 2024) passed the ignored TLS 1.2 loopback test with
 `PSK-AES256-CBC-SHA384`, including the application data round trip.
 
@@ -201,7 +214,19 @@ cargo test --offline -p xdev-device --lib tunnels::tls::tests::openssl -- --igno
 
 The TLS client follows [RFC 5246](https://www.rfc-editor.org/rfc/rfc5246),
 [RFC 4279](https://www.rfc-editor.org/rfc/rfc4279) and
-[RFC 5487](https://www.rfc-editor.org/rfc/rfc5487). Discovery uses
+[RFC 5487](https://www.rfc-editor.org/rfc/rfc5487). It sends an empty PSK
+identity, signals secure renegotiation with SCSV ([RFC 5746](https://www.rfc-editor.org/rfc/rfc5746))
+and offers the extended master secret ([RFC 7627](https://www.rfc-editor.org/rfc/rfc7627)).
+It uses the ordinary master secret if the server omits that extension.
+It does not renegotiate or offer encrypt-then-MAC.
+
+The native idevice 0.1.69 client offers 0x00AF and 0x008C with an empty
+identity. The 11.84.0 reference requests the backend's PSK cipher list.
+Neither list establishes which suites or extensions a particular iOS
+listener accepts. The OpenSSL test checks xdev's single suite against a
+local server. It cannot establish device support for AES-GCM.
+
+Discovery uses
 [RFC 6762](https://www.rfc-editor.org/rfc/rfc6762) and
 [RFC 6763](https://www.rfc-editor.org/rfc/rfc6763).
 The USB exchange uses idevice 0.1.69 for certificate generation. It keeps
