@@ -108,6 +108,16 @@ async fn instruments_socket(session: &mut Session) -> Result<Box<dyn ReadWrite>>
     )
     .await
 }
+fn capabilities() -> Dictionary {
+    Dictionary::from_iter([
+        ("com.apple.private.DTXBlockCompression", Value::from(0)),
+        ("com.apple.private.DTXConnection", 1i64.into()),
+        (
+            "com.apple.instruments.client.processcontrol.capability.terminationCallback",
+            1i64.into(),
+        ),
+    ])
+}
 impl Client {
     pub(crate) fn new(socket: Box<dyn ReadWrite>, timeout: Duration) -> Self {
         Self {
@@ -124,10 +134,7 @@ impl Client {
     async fn connect(session: &mut Session) -> Result<Self> {
         let socket = instruments_socket(session).await?;
         let mut client = Self::new(socket, session.timeout());
-        let capabilities = Dictionary::from_iter([
-            ("com.apple.private.DTXBlockCompression", Value::from(0)),
-            ("com.apple.private.DTXConnection", 1.into()),
-        ]);
+        let capabilities = capabilities();
         client
             .send("_notifyOfPublishedCapabilities:", vec![arg(capabilities)])
             .await?;
@@ -346,14 +353,7 @@ impl Peer {
         Ok(f.data)
     }
     pub async fn open(&mut self, name: &str) -> Result<()> {
-        let caps = Dictionary::from_iter([
-            ("com.apple.private.DTXBlockCompression", Value::from(0)),
-            ("com.apple.private.DTXConnection", 1i64.into()),
-            (
-                "com.apple.instruments.client.processcontrol.capability.terminationCallback",
-                1i64.into(),
-            ),
-        ]);
+        let caps = capabilities();
         self.send(0, "_notifyOfPublishedCapabilities:", vec![arg(caps)], false)
             .await?;
         self.call(0, CHANNEL, vec![AuxValue::U32(1), arg(name)])
@@ -430,7 +430,7 @@ impl Peer {
                 if h.fragments == 1 {
                     let mut body = Vec::new();
                     self.append(&mut body, h.size).await?;
-                    return self.parse(&body, h);
+                    return self.parse(&body, &h);
                 }
                 if self.partial.len() >= 32 {
                     return Err(bad());
@@ -459,10 +459,8 @@ impl Peer {
                 p.pieces.insert(h.index, bytes);
                 if p.pieces.len() == usize::from(h.fragments.saturating_sub(1)) {
                     let mut body = Vec::with_capacity(p.received);
-                    for piece in p.pieces.into_values() {
-                        body.extend(piece);
-                    }
-                    return self.parse(&body, p.first);
+                    body.extend(p.pieces.into_values().flatten());
+                    return self.parse(&body, &p.first);
                 }
                 self.partial.insert(k, p);
             }
@@ -470,7 +468,7 @@ impl Peer {
         }
         Err(bad())
     }
-    fn parse(&mut self, body: &[u8], first: Header) -> Result<Event> {
+    fn parse(&mut self, body: &[u8], first: &Header) -> Result<Event> {
         if first.index != 0 || body.len() != first.size {
             return Err(bad());
         }

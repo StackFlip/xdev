@@ -413,6 +413,7 @@ pub enum Source {
     Graphics,
     Network,
     Notifications,
+    Observe(u32),
     Trace,
     Har,
 }
@@ -460,6 +461,7 @@ impl Monitor {
             Source::Energy(_) => "com.apple.xcode.debug-gauge-data-providers.Energy",
             Source::Network => "networking",
             Source::Notifications => "mobilenotifications",
+            Source::Observe(_) => "processcontrol",
 
             Source::Har => "activitytracetap",
         };
@@ -508,6 +510,12 @@ impl Monitor {
                     .map(|_| ());
             }
             Source::Network => return c.send("startMonitoring", vec![]).await,
+            Source::Observe(pid) => {
+                return c
+                    .call("startObservingPid:", vec![arg(*pid)])
+                    .await
+                    .map(drop);
+            }
             Source::Notifications => {
                 return c
                     .send("setApplicationStateNotificationsEnabled:", vec![arg(true)])
@@ -526,6 +534,7 @@ impl Monitor {
             Source::System { .. } | Source::Trace | Source::Har => ("stop", vec![]),
             Source::Energy(pid) => ("stopSamplingForPIDs:", vec![pids(pid)]),
             Source::Network => ("stopMonitoring", vec![]),
+            Source::Observe(pid) => ("stopObservingPid:", vec![arg(pid)]),
             Source::Notifications => ("setApplicationStateNotificationsEnabled:", vec![arg(false)]),
             Source::Graphics => ("stopSampling", vec![]),
         };
@@ -550,6 +559,9 @@ impl Monitor {
             let event = self.client.notification().await?;
             if event.args.is_empty() && event.name.as_array().is_some_and(Vec::is_empty) {
                 continue;
+            }
+            if matches!(self.source, Source::Notifications | Source::Observe(_)) {
+                return Ok((lifecycle(&event.name, &event.args), vec![]));
             }
             if matches!(self.source, Source::Har) {
                 return Ok((
@@ -589,6 +601,26 @@ impl Monitor {
             if let Some(processes) = row.get_mut("Processes") {
                 *processes = process_rows(&self.process, processes.take(), pid, sort, minimum_cpu);
             }
+        }
+    }
+}
+fn lifecycle(selector: &Value, args: &[Value]) -> Json {
+    match (selector.as_string(), args) {
+        (Some("applicationStateNotification:"), [state, ..]) => {
+            let v = public_data(state);
+            json!({"event":"applicationState","name":v.get("appName"),"pid":v.get("pid"),"state":v.get("state_description")})
+        }
+        (
+            Some("processWithPID:terminatedWithExitCode:orCrashingSignal:"),
+            [pid, exit, signal, ..],
+        ) => {
+            json!({"event":"terminated","pid":pid.as_unsigned_integer(),"exitCode":exit.as_signed_integer(),"signal":signal.as_signed_integer()})
+        }
+        (Some("outputReceived:fromProcess:atTime:"), [_, pid, ..]) => {
+            json!({"event":"output","pid":pid.as_unsigned_integer()})
+        }
+        _ => {
+            json!({"event":public_data(selector),"arguments":args.iter().map(public_data).collect::<Vec<_>>()})
         }
     }
 }
@@ -724,6 +756,25 @@ mod tests {
         bytes[112..116].copy_from_slice(&0x0102_0306u32.to_le_bytes());
         let codes = parse_codes("0x01020304 EXAMPLE_EVENT\nmalformed");
         assert_eq!(trace_summary(&bytes, &codes)["events"]["EXAMPLE_EVENT"], 2);
+    }
+    #[test]
+    fn lifecycle_reports_state_and_termination_without_process_output() {
+        let state = plist::plist!({"appName":"Test","pid":42,"state_description":"Running"});
+        let row = lifecycle(&"applicationStateNotification:".into(), &[state]);
+        assert_eq!(row["state"], "Running");
+        let exit = lifecycle(
+            &"processWithPID:terminatedWithExitCode:orCrashingSignal:".into(),
+            &[42.into(), 0.into(), Value::Array(vec![])],
+        );
+        assert_eq!(exit["exitCode"], 0);
+        assert!(exit["signal"].is_null());
+        assert_eq!(
+            lifecycle(
+                &"outputReceived:fromProcess:atTime:".into(),
+                &["secret".into(), 42.into()]
+            ),
+            json!({"event":"output","pid":42})
+        );
     }
     #[test]
     fn sensitive_values_are_omitted() {
