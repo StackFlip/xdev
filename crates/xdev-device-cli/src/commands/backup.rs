@@ -128,6 +128,9 @@ pub(crate) async fn run(ctx: &Context<'_>, cmd: Command) -> Result<()> {
             full,
             incremental,
         } => {
+            if !full {
+                ctx.note("Updating a backup can replace or delete files. An interrupted run can leave the previous backup unusable. Keep a separate verified copy.")?;
+            }
             let action = if incremental {
                 Action::Incremental
             } else {
@@ -232,6 +235,19 @@ fn write_report(path: &std::path::Path, report: Option<plist::Value>) -> Result<
 mod tests {
     use crate::Cli;
     use clap::Parser;
+    #[test]
+    fn warning_precedes_connection() {
+        let input = crate::Inputs {
+            args: ["x", "--json", "backup", "create", "dir", "--incremental"]
+                .into_iter()
+                .map(Into::into)
+                .collect(),
+            usbmuxd_socket_address: Some("/nonexistent/never-connect".into()),
+        };
+        let mut err = Vec::new();
+        assert_ne!(crate::run(&input, &mut Vec::new(), &mut err), 0);
+        assert!(String::from_utf8(err).unwrap().contains("unusable"));
+    }
     #[test]
     fn arguments() {
         for args in [
