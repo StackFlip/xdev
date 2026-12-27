@@ -159,60 +159,49 @@ pub(crate) async fn run(ctx: &Context<'_>, command: Command) -> Result<()> {
         Action::NameForGid { gid } => Query::Group(gid),
         Action::TraceCodes => Query::Codes,
         Action::MemoryLimit(Limit::Off { pid }) => Query::MemoryLimitOff(pid),
+        action => return live_action(ctx, &mut s, action).await,
+    };
+    show(ctx, &public_data(&query(&mut s, q).await?))
+}
+async fn live_action(ctx: &Context<'_>, s: &mut Session, action: Action) -> Result<()> {
+    let (source, live) = match action {
         Action::System {
             live,
             pid,
             sort,
             minimum_cpu,
-        } => {
-            return sample(
-                ctx,
-                &mut s,
-                Source::System {
-                    pid,
-                    sort,
-                    minimum_cpu,
-                },
-                live,
-                None,
-            )
-            .await;
-        }
-        Action::Energy { pid, live } => {
-            return sample(ctx, &mut s, Source::Energy(pid), live, None).await;
-        }
-        Action::Graphics(live) => return sample(ctx, &mut s, Source::Graphics, live, None).await,
-        Action::Network(live) => return sample(ctx, &mut s, Source::Network, live, None).await,
+        } => (
+            Source::System {
+                pid,
+                sort,
+                minimum_cpu,
+            },
+            live,
+        ),
+        Action::Energy { pid, live } => (Source::Energy(pid), live),
+        Action::Graphics(live) => (Source::Graphics, live),
+        Action::Network(live) => (Source::Network, live),
         Action::Notifications { live, pid } => {
-            return sample(
-                ctx,
-                &mut s,
-                pid.map_or(Source::Notifications, Source::Observe),
-                live,
-                None,
-            )
-            .await;
+            (pid.map_or(Source::Notifications, Source::Observe), live)
         }
-        Action::Har(live) => return sample(ctx, &mut s, Source::Har, live, None).await,
-        Action::Time(live) => return sample(ctx, &mut s, Source::Time, live, None).await,
-        Action::Stackshot => {
-            return sample(
-                ctx,
-                &mut s,
-                Source::Stackshot,
-                Live {
-                    count: Some(1),
-                    interval: 100,
-                },
-                None,
-            )
-            .await;
+        Action::Har(live) => {
+            ctx.note("This enables HTTP logging. A separate archive consumer is required to write a HAR file.")?;
+            (Source::Har, live)
         }
+        Action::Time(live) => (Source::Time, live),
+        Action::Stackshot => (
+            Source::Stackshot,
+            Live {
+                interval: 100,
+                count: Some(1),
+            },
+        ),
         Action::Trace { output, live } => {
-            return sample(ctx, &mut s, Source::Trace, live, Some(output)).await;
+            return sample(ctx, s, Source::Trace, live, Some(output)).await;
         }
+        _ => return Err(DeviceError::invalid("Choose a live profile.")),
     };
-    show(ctx, &public_data(&query(&mut s, q).await?))
+    sample(ctx, s, source, live, None).await
 }
 async fn poll_processes(
     ctx: &Context<'_>,
