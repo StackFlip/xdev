@@ -700,7 +700,7 @@ async fn legacy(socket: &mut Socket) -> Result<Vec<u8>> {
 /// # Errors
 /// All available services refused capture or returned an unknown image.
 pub async fn screenshot(session: &mut Session) -> Result<Vec<u8>> {
-    if session.version().major() >= 17
+    if session.version().major() >= 27
         && let Ok(mut service) =
             Box::pin(session.tunnel_service::<ScreenCaptureServiceClient<Socket>>()).await
         && let Ok(data) = Box::pin(within(
@@ -712,11 +712,16 @@ pub async fn screenshot(session: &mut Session) -> Result<Vec<u8>> {
     {
         return Ok(data);
     }
-    if let Ok(mut client) = Client::instruments(session, "screenshot").await
-        && let Ok(Value::Data(data)) = client.call("takeScreenshot", vec![]).await
-        && data.starts_with(PNG)
-    {
-        return Ok(data);
+    let result = async {
+        let mut client = Client::instruments(session, "screenshot").await?;
+        let Value::Data(data) = client.call("takeScreenshot", vec![]).await? else {
+            return Err(invalid());
+        };
+        checked_image(data)
+    }
+    .await;
+    if result.is_ok() || session.version().major() >= 17 {
+        return result;
     }
     let mut socket = session
         .raw_service("com.apple.mobile.screenshotr")
@@ -725,6 +730,9 @@ pub async fn screenshot(session: &mut Session) -> Result<Vec<u8>> {
         .get_socket()
         .ok_or_else(invalid)?;
     let data = within(session.timeout(), legacy(&mut socket)).await?;
+    checked_image(data)
+}
+fn checked_image(data: Vec<u8>) -> Result<Vec<u8>> {
     if data.starts_with(PNG) || data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
         Ok(data)
     } else {
@@ -927,6 +935,11 @@ impl std::fmt::Debug for MediaStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn instruments_may_also_return_tiff() {
+        assert_eq!(checked_image(b"II*\0".to_vec()).unwrap(), b"II*\0");
+        assert!(checked_image(vec![]).is_err());
+    }
     fn pair() -> (Socket, Socket) {
         let (a, b) = tokio::io::duplex(8192);
         (Box::new(a), Box::new(b))
