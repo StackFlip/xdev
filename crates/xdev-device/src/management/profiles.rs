@@ -3,6 +3,7 @@ use super::wire::{Wire, dict, encode, invalid};
 use super::{input, rejected};
 use crate::error::{DeviceError, Result};
 use crate::session::{Session, within};
+use der::Decode;
 use idevice::Idevice;
 use plist::{Dictionary, Value};
 use serde_json::{Value as Json, json};
@@ -46,15 +47,7 @@ async fn open(session: &mut Session) -> Result<Wire> {
 }
 fn read_certificate(path: &Path) -> Result<Vec<u8>> {
     let bytes = input(path)?;
-    // A DER certificate wraps a TBSCertificate sequence. Reject PEM, raw keys and bundles.
-    let valid = match bytes.as_slice() {
-        [0x30, 0x82, hi, lo, 0x30, ..] => {
-            usize::from(u16::from_be_bytes([*hi, *lo])).checked_add(4) == Some(bytes.len())
-        }
-        [0x30, 0x81, len, 0x30, ..] => usize::from(*len).checked_add(3) == Some(bytes.len()),
-        _ => false,
-    };
-    if !valid {
+    if x509_cert::Certificate::from_der(&bytes).is_err() {
         return Err(DeviceError::invalid(
             "Supply one DER organization certificate without a private key.",
         ));
@@ -436,4 +429,12 @@ mod tests {
         );
         assert!(!result.unwrap().to_string().contains("hidden"));
     }
+}
+#[cfg(test)]
+#[test]
+fn refuses_der_sequence_that_is_not_a_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("input");
+    std::fs::write(&file, [0x30, 0x81, 2, 0x30, 0]).unwrap();
+    assert!(read_certificate(&file).is_err());
 }
