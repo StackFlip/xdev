@@ -362,10 +362,83 @@ mod stream {
     };
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use crate::session::Connections;
+    use std::net::{IpAddr, SocketAddr};
+    use tokio::net::UdpSocket;
+    enum MediaSocket {
+        Adapter(UdpSocketHandle),
+        Routed(UdpSocket, SocketAddr),
+    }
+    struct Packet {
+        data: Vec<u8>,
+        source_port: u16,
+    }
+    impl MediaSocket {
+        async fn bind(connections: &Connections) -> std::io::Result<(Self, SocketAddr, IpAddr)> {
+            match connections {
+                Connections::Adapter(adapter) => {
+                    let socket = adapter.bind_udp(0).await?;
+                    let local = SocketAddr::new(adapter.host_ip(), socket.local_port());
+                    Ok((Self::Adapter(socket), local, adapter.peer_ip()))
+                }
+                Connections::Routed(peer) => {
+                    // Ask the OS which interface reaches the device. RTP can
+                    // arrive from a different port than the directory service.
+                    let probe = UdpSocket::bind(if peer.is_ipv6() {
+                        "[::]:0"
+                    } else {
+                        "0.0.0.0:0"
+                    })
+                    .await?;
+                    probe.connect(peer).await?;
+                    let mut address = probe.local_addr()?;
+                    address.set_port(0);
+                    let socket = UdpSocket::bind(address).await?;
+                    let local = socket.local_addr()?;
+                    Ok((Self::Routed(socket, *peer), local, peer.ip()))
+                }
+            }
+        }
+        async fn recv(&self) -> std::io::Result<Packet> {
+            match self {
+                Self::Adapter(socket) => {
+                    let p = socket.recv().await?;
+                    Ok(Packet {
+                        data: p.data,
+                        source_port: p.source_port,
+                    })
+                }
+                Self::Routed(socket, peer) => {
+                    let mut data = vec![0; 65535];
+                    for _ in 0..128 {
+                        let (n, from) = socket.recv_from(&mut data).await?;
+                        if from.ip() == peer.ip() {
+                            data.truncate(n);
+                            return Ok(Packet {
+                                data,
+                                source_port: from.port(),
+                            });
+                        }
+                    }
+                    Err(std::io::Error::other("Unexpected media source."))
+                }
+            }
+        }
+        async fn send_to(&self, port: u16, data: Vec<u8>) -> std::io::Result<()> {
+            match self {
+                Self::Adapter(socket) => socket.send_to(port, data).await,
+                Self::Routed(socket, peer) => {
+                    let mut address = *peer;
+                    address.set_port(port);
+                    socket.send_to(&data, address).await.map(|_| ())
+                }
+            }
+        }
+    }
     /// An active media stream. Call stop even when writing the output fails.
     pub struct MediaStream {
         service: idevice::RemoteXpcClient<Socket>,
-        socket: UdpSocketHandle,
+        socket: MediaSocket,
         audio: bool,
         decoder: HevcDepacketizer,
         timeout: Duration,
@@ -507,13 +580,16 @@ mod stream {
                 ));
             }
             let tunnel = &session.tunnel().await?.connections;
-            let socket = within(timeout, async {
-                tunnel.bind_udp(0).await.map_err(|_| invalid())
+            let (socket, local, peer) = within(timeout, async {
+                MediaSocket::bind(tunnel).await.map_err(|_| invalid())
             })
             .await?;
-            let receiver = tunnel.host_ip().to_string();
-            let sender = tunnel.peer_ip().to_string();
-            let (params, source) = parameters(&receiver, &sender, socket.local_port(), audio)?;
+            let (params, source) = parameters(
+                &local.ip().to_string(),
+                &peer.to_string(),
+                local.port(),
+                audio,
+            )?;
             let answer = within(
                 timeout,
                 invoke(
@@ -618,6 +694,22 @@ mod stream {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test]
+        async fn routed_receiver_answers_the_media_source_port() {
+            let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut address = peer.local_addr().unwrap();
+            address.set_port(1234);
+            let (socket, local, _) = MediaSocket::bind(&Connections::Routed(address))
+                .await
+                .unwrap();
+            peer.send_to(b"rtp", local).await.unwrap();
+            let packet = socket.recv().await.unwrap();
+            assert_eq!(packet.data, b"rtp");
+            socket.send_to(packet.source_port, vec![9]).await.unwrap();
+            let mut buf = [0; 1];
+            assert_eq!(peer.recv_from(&mut buf).await.unwrap(), (1, local));
+            assert_eq!(buf, [9]);
+        }
         #[test]
         fn stream_negotiation_keeps_the_bound_port_and_media_kind() {
             for audio in [true, false] {
