@@ -101,3 +101,32 @@ fn help_and_usage_match_the_host() {
             .is_empty()
     );
 }
+
+#[test]
+fn web_documents_and_validates_network_selection_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let help = invoke(&["web", "list", "--help"], dir.path());
+    let help = String::from_utf8(help.stdout).unwrap();
+    for flag in ["--device", "--wireless", "--usb-network", "--pairing-dir"] {
+        assert!(help.contains(flag), "{help}");
+    }
+    for options in [
+        &["--wireless"][..],
+        &["--usb-network", "[::1]:1234"],
+        &[
+            "--wireless",
+            "--usb-network",
+            "[::1]:1234",
+            "--device",
+            "ABCD",
+            "--pairing-dir",
+            "unused",
+        ],
+    ] {
+        let args = [&["web", "list", "--json"][..], options].concat();
+        let output = invoke(&args, dir.path());
+        assert_eq!(output.status.code(), Some(1));
+        let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(result["code"], "invalid_argument", "{result}");
+    }
+}
