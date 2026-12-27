@@ -36,6 +36,9 @@ async fn discover(peer: &mut UnixStream) {
     let report = read(peer, "_rpc_reportIdentifier:").await;
     let conn = field(&report, "WIRConnectionIdentifierKey");
     assert_eq!(conn.len(), 36);
+    let request = read(peer, "_rpc_getConnectedApplications:").await;
+    assert_eq!(request, report);
+
     let apps = frame(
         "_rpc_reportConnectedApplicationList:",
         json!({"WIRApplicationDictionaryKey":{

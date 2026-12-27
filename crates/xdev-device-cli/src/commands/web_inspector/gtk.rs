@@ -236,6 +236,10 @@ fn adapter(mut stream: UnixStream, port: u16) {
     stream.set_write_timeout(Some(WAIT)).unwrap();
     let (path, url) = discovery(port);
     assert_eq!(read(&mut stream).unwrap().0, "_rpc_reportIdentifier:");
+    assert_eq!(
+        read(&mut stream).unwrap().0,
+        "_rpc_getConnectedApplications:"
+    );
     write(
         &mut stream,
         "_rpc_reportConnectedApplicationList:",

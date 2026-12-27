@@ -130,6 +130,7 @@ async fn write(peer: &mut UnixStream, selector: &str, args: Value, data: Option<
 }
 async fn peer(mut stream: UnixStream) {
     read(&mut stream, "_rpc_reportIdentifier:").await;
+    read(&mut stream, "_rpc_getConnectedApplications:").await;
     write(
         &mut stream,
         "_rpc_reportConnectedApplicationList:",

@@ -190,6 +190,9 @@ impl Inspector {
             dropped: 0,
         };
         this.send("_rpc_reportIdentifier:", this.args(None)).await?;
+        // go-ios and ios-webkit-debug-proxy explicitly request the initial application list.
+        this.send("_rpc_getConnectedApplications:", this.args(None))
+            .await?;
         within(timeout, this.discover())
             .await
             .map_err(|e| e.with_hint(HELP))?;
