@@ -1,6 +1,6 @@
 //! Child processes with a time limit and captured output.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use crate::{Result, TaskError};
 
 const POLL: Duration = Duration::from_millis(5);
+/// Attempts to start a program that is briefly busy, see [`start`].
+const STARTS_MAX: u32 = 20;
 
 /// What a finished process returned.
 #[derive(Debug)]
@@ -20,12 +22,12 @@ pub(crate) struct Output {
 /// Runs `command` without input and collects its output. Kills it at the limit.
 pub(crate) fn capture(command: &mut Command, limit: Duration) -> Result<Output> {
     let name = command.get_program().to_string_lossy().into_owned();
-    let mut child = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| TaskError::new(format!("cannot start {name}: {error}")))?;
+        .stderr(Stdio::piped());
+    let mut child =
+        start(command).map_err(|error| TaskError::new(format!("cannot start {name}: {error}")))?;
     let stdout = collect(child.stdout.take());
     let stderr = collect(child.stderr.take());
     let status = wait(&mut child, limit)?
@@ -35,6 +37,18 @@ pub(crate) fn capture(command: &mut Command, limit: Duration) -> Result<Output> 
         stdout: text(stdout)?,
         stderr: text(stderr)?,
     })
+}
+
+/// Linux refuses to start a file that is still open for writing. A script written a moment ago can be
+/// in that state while another thread starts a process, which briefly inherits the open file.
+fn start(command: &mut Command) -> std::io::Result<Child> {
+    for _ in 1..STARTS_MAX {
+        match command.spawn() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy => thread::sleep(POLL),
+            result => return result,
+        }
+    }
+    command.spawn()
 }
 
 type Collector = thread::JoinHandle<std::io::Result<Vec<u8>>>;
@@ -73,6 +87,33 @@ fn wait(child: &mut Child, limit: Duration) -> Result<Option<ExitStatus>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn waits_for_a_program_that_is_still_open_for_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("script");
+        std::fs::write(&path, "#!/bin/sh\necho ready\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let writer = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let mut command = Command::new(&path);
+        assert_eq!(
+            command.spawn().unwrap_err().kind(),
+            ErrorKind::ExecutableFileBusy
+        );
+        let release = thread::spawn(move || {
+            thread::sleep(POLL * 4);
+            drop(writer);
+        });
+        let output = capture(&mut command, Duration::from_secs(10)).unwrap();
+        assert_eq!(output.stdout, "ready\n");
+        release.join().unwrap();
+    }
 
     #[test]
     fn collects_both_streams_and_the_status() {

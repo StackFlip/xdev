@@ -31,7 +31,6 @@ replaced by `std` without undue risk or complexity.
 | `x25519-dalek` | `=3.0.0` | `xdev-device` | Pair verification key agreement. |
 | `ed25519-dalek` | `=3.0.0` | `xdev-device` | Pairing identity signatures. |
 | `idevice-srp` | `=0.6.0` | `xdev-device` | Pairing code proof. |
-| `regex-lite` | `=0.1.9` | `xdev-tasks` | Parses changelog headings and commit subjects for release notes in the unshipped repository tasks. |
 | `sha2` | `=0.10.9` | Workspace | Streaming SHA-256 verification of downloaded archives and deterministic Stage 3 Native Fingerprint hashing. |
 | `tar` | `=0.4.46` | `xdev-runtime`, `xdev-tasks` | Streaming `.tar` archive extraction with explicit path-traversal and symlink containment validation. |
 | `tempfile` | `=3.27.0` | Dev-only (`[dev-dependencies]`) and `xdev-tasks` | Hermetic temporary directories with guaranteed cleanup for offline unit and CLI integration tests. |

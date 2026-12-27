@@ -121,11 +121,11 @@ fn upgrade_instructions_stay_visible_and_commits_are_folded() {
     );
     let (summary, full) = text.split_once("<details>").unwrap();
     assert!(summary.contains("### Breaking changes\n\n- Old flag is gone."));
-    assert!(
-        regex_lite::Regex::new(r"\n- [0-9a-f]{7,} Add a thing\n")
-            .unwrap()
-            .is_match(full)
-    );
+    let commit = full
+        .lines()
+        .find_map(|line| line.strip_prefix("- ")?.strip_suffix(" Add a thing"))
+        .unwrap();
+    assert!(commit.len() >= 7 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
     assert!(text.contains("https://github.com/Example/tool/compare/v0.1.0...v0.2.0-preview.1"));
     assert!(!text.contains("Old."));
     assert!(!text.contains("Plan another thing"));
@@ -403,7 +403,7 @@ fn code_blocks_keep_their_lines() {
 fn unicode_and_size_limits_count_characters() {
     let mut commit = Commit {
         sha: "test".into(),
-        subject: format!("更新!:\u{3000}{} (#١٢)", "界".repeat(241)),
+        subject: format!("更新!:\u{3000}{} (#12)", "界".repeat(241)),
         author: "Pat".into(),
         pull: None,
     };

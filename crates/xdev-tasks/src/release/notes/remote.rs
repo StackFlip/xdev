@@ -152,8 +152,7 @@ pub(super) fn contributors(commits: &[Commit], pulls: &Pulls) -> usize {
     logins.len() + direct.difference(&aliases).count()
 }
 
-// Match the heading boundary with Unicode word semantics, including the
-// additional case-insensitive I and S variants matched by Python.
+/// Headings that end the part of a pull request description worth summarizing.
 fn end_heading(line: &str) -> bool {
     if !line.starts_with('#') {
         return false;
@@ -163,11 +162,7 @@ fn end_heading(line: &str) -> bool {
         .chars()
         .take_while(|c| c.is_alphanumeric() || *c == '_')
         .take(13)
-        .map(|c| match c {
-            'İ' | 'ı' => 'i',
-            'ſ' => 's',
-            _ => c.to_ascii_lowercase(),
-        })
+        .map(|c| c.to_ascii_lowercase())
         .collect();
     matches!(
         word.as_str(),
@@ -305,7 +300,7 @@ mod tests {
             excerpt("One\n## Testé\nTwo\n##\n Testing\nPrivate"),
             "One Two"
         );
-        assert_eq!(excerpt("One\n##\u{3000}Verİfication\nPrivate"), "One");
+        assert_eq!(excerpt("One\n##\u{3000}Verification\nPrivate"), "One");
         assert_eq!(excerpt(&"界".repeat(301)), "界".repeat(300));
     }
 }

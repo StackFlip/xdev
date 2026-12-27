@@ -152,7 +152,6 @@ verify_expected_version() {
     fi
 }
 
-
 compute_sha256() {
     file="$1"
     if command -v sha256sum >/dev/null 2>&1; then

@@ -4,7 +4,6 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use regex_lite::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::{package::digest, regular, write, write_json};
@@ -83,14 +82,31 @@ fn select_version<'a>(host: &'a Host, workspace: &'a str) -> Result<&'a str> {
         }
         tag
     };
-    let valid = Regex::new(r"\A[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?\z")
-        .map_err(|e| TaskError::new(e.to_string()))?;
-    if !valid.is_match(version) {
+    if !valid_version(version) {
         return Err(TaskError::new(format!(
             "invalid release version (expected single-line SemVer): {version:?}"
         )));
     }
     Ok(version)
+}
+
+/// Three numbers and at most one suffix, as in `1.2.3-preview.4`. Everything else is refused, because
+/// the version becomes part of file names, links and workflow outputs.
+fn valid_version(version: &str) -> bool {
+    let (numbers, suffix) = version
+        .find(['+', '-'])
+        .and_then(|at| version.split_at_checked(at))
+        .unwrap_or((version, "+x"));
+    let parts: Vec<_> = numbers.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && suffix.len() > 1
+        && suffix
+            .bytes()
+            .skip(1)
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
 #[derive(Serialize)]

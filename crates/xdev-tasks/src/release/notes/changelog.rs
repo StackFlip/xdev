@@ -89,7 +89,7 @@ fn check(version: &str, body: &str) -> Result<()> {
             HEADINGS.join(", ")
         )));
     }
-    // Check adjacent nonblank lines explicitly. regex-lite has no look-ahead.
+    // A heading directly followed by another heading has no entries.
     let mut needs_entry = false;
     for line in body.lines().filter(|line| !line.trim().is_empty()) {
         if needs_entry && line.starts_with("### ") {

@@ -29,7 +29,7 @@ pub(super) fn escape(subject: &str) -> String {
     output
 }
 
-// regex-lite's word and whitespace classes are ASCII. Parse the conventional
+// Parse the conventional commit
 // prefix with Unicode predicates so international breaking changes still count.
 fn conventional(subject: &str) -> Option<(&str, bool, &str)> {
     let end = subject.find(|c: char| !c.is_alphanumeric() && c != '_')?;
@@ -105,9 +105,7 @@ pub(super) fn render(commits: &[Commit], items: &[Highlight]) -> Option<String> 
             continue;
         }
         if let Some((kind, _, _)) = conventional(&commit.subject) {
-            if kind.eq_ignore_ascii_case("fix")
-                || matches!(kind.to_lowercase().as_str(), "fıx" | "fi\u{307}x")
-            {
+            if kind.eq_ignore_ascii_case("fix") {
                 fixes += 1;
             }
             if kind.eq_ignore_ascii_case("perf") {
