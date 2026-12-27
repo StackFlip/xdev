@@ -1,7 +1,7 @@
 # Developer images on a paired iPhone or iPad
 
 Unlock the device and tap Trust if asked. To see what iOS reports without changing anything,
-run `xdev-device image status` or `xdev-device image list --json`. Select one device with
+run `xdev device image status` or `xdev device image list --json`. Select one device with
 `--udid UDID`. A missing lock value means the device didn't report its current lock state.
 Having a passcode doesn't mean the screen is locked.
 
@@ -26,47 +26,73 @@ Cryptex1 on a device advertising both features, use `image mount PATH --cryptex 
 Use an Xcode archive you obtained from Apple. For example, pass
 `--image /path/to/Xcode.xip`, `--image /path/to/Xcode.app`,
 `--image /path/to/XcodeSystemResources.pkg` or `--image /path/to/iOS_DDI.dmg`.
-A stripped SDK containing just `Contents/Developer` may have no image.
-Install a current [7-Zip](https://www.7-zip.org/) with `7zz` or `7z` on PATH for archives.
-An already extracted Restore or DeviceSupport folder needs no external decoder.
-`dmg2img` alone cannot read files from the resulting HFS+ or APFS volume.
+Both `xdev device-ready` and `xdev device image` read these formats directly in Rust.
+The reader recognizes file contents, including store blobs with no extension.
+A stripped SDK containing just `Contents/Developer` may lack the modern image.
+
+Without `--image`, `image ensure` checks `--cache DIR` first, then
+`/Library/Developer/DeveloperDiskImages` and `/Applications/Xcode.app`.
+`xdev device-ready` also checks these standard locations, then uses the following
+fallbacks when it needs a local image.
+
+- Through iOS 16 it looks in the Darwin SDK bundle's `Xcode.app` for the matching
+  DeviceSupport image and signature. It checks `XTOOLBOX_DARWIN_SDK`, toolchain data
+  roots under `sdks/darwin.artifactbundle`, then `~/.swiftpm/swift-sdks/darwin.artifactbundle`.
+- From iOS 17 it reads xtoolbox's `apple/index.json` and chooses the newest available
+  `xcode_xip` by numeric version in the first usable store. The data roots in order are
+  `XTOOLBOX_DATA_DIR`, `$XTOOLBOX_HOME/data`, `$XDG_DATA_HOME/xtoolbox` and
+  `~/.local/share/xtoolbox`. The index and `apple/blobs/sha256` remain read-only.
+  A missing or malformed index is skipped. Use `--image` to override discovery.
+
+Human-readable progress on stderr includes the selected archive path. `--json` suppresses
+progress. Local discovery does not grant signing consent.
+
+### What the reader checks
 
 The reader checks known CoreDevice/CandidateDDIs locations and
-`Contents/Resources/Packages/XcodeSystemResources.pkg`. For an XIP, it reads the XAR
-Content stream until it reaches that package. Inside the package, it reads Payload
-until it finds `Library/Developer/CoreDevice/CandidateDDIs/iOS_DDI.dmg`.
-Each PBZX stream contains chunks of an ASCII cpio archive, as described by
-[unxip](https://github.com/saagarjha/unxip). The reader skips unrelated members without
-writing them. It supports raw and XZ chunks up to 32 MiB, 64 GiB expanded per stream
-and 1 GiB per selected package or DMG. It delegates XAR, XZ, UDIF and filesystem
-decoding to 7-Zip. Support for compression such as zlib, LZFSE or LZMA and for HFS+
-or APFS depends on that installation. The reader accepts one Restore tree or a single
-volume up to 2 GiB. It stages only selected files under a private temporary directory
-and removes it when the operation ends. An image can take several GiB. `xdev device-ready` puts
-them in the xdev cache folder. For `xdev-device`, set `TMPDIR` to a folder on disk if `/tmp` is
-kept in memory. Allow up to 20 minutes for decoding.
-Synthetic tests cover the stream and decoder interface. Apple archives remain untested.
+`Contents/Resources/Packages/XcodeSystemResources.pkg`. In an XIP it scans the XAR
+Content member for that package. In the package it scans Payload for
+`Library/Developer/CoreDevice/CandidateDDIs/iOS_DDI.dmg`. It checks each compressed
+XAR table of contents and, when present, the selected member's archived checksum.
+Once the desired cpio entry is complete it stops decoding and hashes any remaining
+packed bytes. It never extracts the entire Xcode application.
 
-Without an explicit path, `image ensure` searches `--cache DIR` first, then
-`/Library/Developer/DeveloperDiskImages` and `/Applications/Xcode.app`. This cache
-is an input directory. No command modifies Xcode. The reader checks component paths,
-sizes and SHA-256 or SHA-384 digests against the local manifest. Those checks detect
-inconsistent files. They cannot authenticate a manifest or an XIP. Use trusted inputs.
-The device decides whether to accept the image signature and signing ticket.
+The reader handles PBZX with raw or single-block XZ/LZMA2 chunks as used by Xcode
+and odc cpio. It decodes up to four chunks concurrently. Limits include 32 MiB per
+chunk, 64 GiB expanded per stream, 1 GiB per selected package or DMG and 2 GiB per
+volume. It checks the UDIF data, partition and master CRCs when present. It supports
+one whole-disk partition with raw, zero, ignored or zlib runs and a bare HFS+ volume.
+It reads ordinary data forks, including fragmented files with overflow extents.
+For APFS, other compression, partition maps or compressed resource-fork files, pass
+an extracted Restore folder instead.
 
-### Decoder options for maintainers
+Only selected members, the volume and requested files go into a private temporary
+directory (0700, files 0600). Archive names never determine host paths. Allow several
+GiB of free space in the xdev cache for `device-ready` or in `TMPDIR` for `device image`.
+The directory is removed on success, error or cancellation. Decoding allows 20 minutes.
+The reader checks component sizes and SHA-256 or SHA-384 digests against the local
+manifest. These checks detect inconsistent files. They cannot authenticate a manifest
+or an XIP. Use trusted inputs. The device decides whether to accept the signature and ticket.
 
-The workspace already has `flate2` for zlib, which could cover compressed XAR tables
-and some UDIF blocks. It lacks XZ, LZFSE and HFS+/APFS readers. A codec alone cannot
-replace filesystem traversal. The PBZX reader accepts a bounded XZ decoder independently
-of the 7-Zip adapter. No crates were added. These are possible codecs, with compressed
-crate sizes from the registry and release history as of 2026-12-27.
+### Offline archive check
 
-| Codec | Package | Bytes | License | Release activity |
-| --- | --- | ---: | --- | --- |
-| XZ / LZMA | [lzma-rust2 0.27.0](https://docs.rs/crate/lzma-rust2/0.27.0) | 250,290 | Apache-2.0 | Frequent releases through December 2026 |
-| LZFSE | [lzfse_rust 0.2.1](https://docs.rs/crate/lzfse_rust/0.2.1) | 99,400 | MIT or Apache-2.0 | April 2026 after a three-year gap |
-| bzip2 | [libbz2-rs-sys 0.2.8](https://docs.rs/crate/libbz2-rs-sys/0.2.8) | 51,862 | bzip2-1.0.6 | Several releases through December 2026, needs a safe wrapper |
+On 2026-12-27 the optimized opt-in test read an unmodified Xcode 26.6 Universal XIP
+(2,965,708,631 bytes) in 76.90 seconds with 232,776 KiB peak resident memory on Linux.
+The same test passed starting from the package and from the DMG.
+It reads the nested package and DMG, parses the manifest, checks the image and trust
+cache for one board and all four Cryptex payloads, and constructs signing requests
+using synthetic identifiers without sending them. Run it against your own archive with
+
+```sh
+XDEV_TEST_XIP=/path/to/Xcode.xip cargo test --offline --release -p xdev-device --lib local_xcode_archive -- --ignored --nocapture
+```
+
+The manifest has 140 board identities and one `Cryptex Developer Disk Image` identity.
+Both `Cryptex1,Version` and `Cryptex1,PreauthorizationVersion` are `29.999.999.0.0,0`.
+The restore conditions concern production mode, security mode, Image4, demotion and
+DFU. They specify no minimum or maximum iPadOS version. `MobileDeviceMinVersion`
+is 1810 and does not express an iPadOS version. Nothing here rules out iPadOS 27.2.1
+or proves that signing, installation or the desired services will work on that device.
 
 ### Apple download investigation
 
@@ -80,15 +106,13 @@ public DDI download. No image was downloaded.
 - Requests for `/assets/com_apple_MobileAsset_DDI/com_apple_MobileAsset_DDI.xml`
   and its `.xml.gz` variant on `mesu.apple.com` both returned HTTP 403 with a
   19-byte response. That does not rule out another catalog.
-- The TLS handshake for `gdmf.apple.com/v2/assets` failed with a self-signed
-  certificate in the chain. No query reached the HTTP service. The
-  [ipsw OTA client](https://github.com/blacktop/ipsw/blob/master/internal/download/ota.go)
-  uses POST with an asset type, audience and product information. Its asset types
-  did not identify a DDI audience or request. The installed identifier
-  `com.apple.MobileAsset.DDI` alone cannot establish one. A private root would
-  require an authenticated Apple distribution of the certificate and an independently
-  verified fingerprint, scoped to this host with hostname validation and a rotation plan.
-  Never trust a root supplied by a failed handshake.
+- On 2026-12-27 TLS verification for `gdmf.apple.com` succeeded using
+  [Apple's root certificate](https://www.apple.com/appleca/AppleIncRootCertificate.cer),
+  fetched over normally verified HTTPS and pinned by SHA-256 to
+  `b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024`,
+  as xtoolbox does for simulator runtimes. A request to `/v2/assets` with xtoolbox's
+  Xcode simulator audience returned HTTP 404, `AssetType not found for: com.apple.MobileAsset.DDI`.
+  The service is reachable. The correct asset type and audience for developer images remain unknown.
 
 [Apple's component installation guide](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components)
 documents Xcode and `xcodebuild -checkForNewerComponents`. Neither the guide nor
@@ -98,14 +122,14 @@ No download option or third-party mirror is used.
 
 ## Prepare the device
 
-On iOS 16 or later, check `xdev-device image devmode status`. If needed, use Settings >
-Privacy & Security > Developer Mode. Alternatively, `xdev-device image devmode enable --yes`
+On iOS 16 or later, check `xdev device image devmode status`. If needed, use Settings >
+Privacy & Security > Developer Mode. Alternatively, `xdev device image devmode enable --yes`
 asks AMFI to restart the device. Unlock it after restart and confirm on its screen.
 A passcode or policy may require using Settings. Check status again afterwards.
 
 Run `xdev device-ready --device UDID --image /path/to/Restore` or
-`xdev-device image ensure --image /path/to/Restore`. These commands can mount an image.
-Use `xdev-device image mount /path/to/Restore` for an explicit path. Add `--personalize`
+`xdev device image ensure --image /path/to/Restore`. These commands can mount an image.
+Use `xdev device image mount /path/to/Restore` for an explicit path. Add `--personalize`
 only if you agree to send device identifiers (including ECID, chip and board information)
 and a nonce to Apple's signing service over HTTPS. Neither `--yes` nor selecting files
 grants signing consent. Legacy images use the accompanying signature offline.
@@ -114,7 +138,7 @@ On USB from iOS 17.4, preparation looks for `com.apple.coredevice.appservice` in
 tunnel after mounting. Earlier systems only get a mount check. An existing image is never
 automatically removed. If the service remains absent, check the Xcode version and reconnect.
 To deliberately remove a recognized image, stop debugging first, then run
-`xdev-device image unmount --yes`. Rebooting may leave a Cryptex installed.
+`xdev device image unmount --yes`. Rebooting may leave a Cryptex installed.
 
 ### What happens on iPadOS 27.2.1
 
@@ -141,14 +165,14 @@ and [idevice 0.1.69](https://docs.rs/crate/idevice/0.1.69/source/src/tss.rs).
 
 Preparation allows 30 minutes including local archive work. It rechecks the USB
 directory up to three times without repeating signing or installation. After a lock,
-interruption or disconnect, unlock and reconnect, then run `xdev-device image status`.
+interruption or disconnect, unlock and reconnect, then run `xdev device image status`.
 If the image is present but the service is missing, restart the device, unlock it and
 check again. A restart can remove the personalized mount. An installed cryptex may
 persist. Check compatibility before deliberately replacing anything.
 
 ## Additional checks
 
-Use `xdev-device image probe` to check signing inputs. Add `--digest HEX` with a 96-digit
+Use `xdev device image probe` to check signing inputs. Add `--digest HEX` with a 96-digit
 SHA-384 image digest to check for a cached ticket, or `--handle N` to check the Cryptex
 nonce domain handle from the manifest. `image bridge` queries the remote storage mounter.
 These commands report counts and availability without exposing the underlying values.
@@ -160,11 +184,11 @@ unknown. Do not repeat the request automatically. Image removal requires iOS 14 
 
 ## Manual check on the iPad
 
-1. With just that iPad attached, run the read-only commands `xdev-device image status --json`,
-   `xdev-device image list` and `xdev-device image devmode status`. Check both image mechanisms
+1. With just that iPad attached, run the read-only commands `xdev device image status --json`,
+   `xdev device image list` and `xdev device image devmode status`. Check both image mechanisms
    and whether the app service is listed.
 2. **Owner decision required.** Only if Developer Mode is on and you agree to personalization
    and installation, run `xdev device-ready --image /path/to/Xcode.xip --personalize`.
-3. Check `xdev-device image status` again. If the app service appeared, repeat
+3. Check `xdev device image status` again. If the app service appeared, repeat
    `xdev device-ready --json` and check that it reports no new mount or Apple contact.
    USB URL delivery has not been confirmed on a physical device.

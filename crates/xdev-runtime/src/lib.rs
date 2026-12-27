@@ -15,6 +15,7 @@ pub mod darwin_tools;
 pub mod debug;
 pub mod debug_symbols;
 pub mod dev_client;
+mod device_images;
 pub mod device_picker;
 mod dvt_launch;
 mod early_metro;

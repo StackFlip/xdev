@@ -765,7 +765,7 @@ fn run_device_ready(
     stderr: &mut dyn Write,
 ) -> u8 {
     let format = options.output_format;
-    let report = match xdev_runtime::usb_launch::device_ready(env, options) {
+    let report = match xdev_runtime::usb_launch::device_ready(env, options, stderr) {
         Ok(report) => report,
         Err(err) => return emit_error(&err, format, stdout, stderr),
     };

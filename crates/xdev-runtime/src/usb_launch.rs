@@ -46,6 +46,7 @@ const TUNNEL_HINT: &str =
 pub fn device_ready(
     env: &EnvSnapshot,
     options: &xdev_core::cli::DeviceReadyOptions,
+    stderr: &mut dyn std::io::Write,
 ) -> Result<xdev_device::images::Report, XdevError> {
     use xdev_device::{
         images,
@@ -55,16 +56,15 @@ pub fn device_ready(
     let devices = list_usb_devices(&socket)?;
     let device = select_url_device(&devices, options.udid.as_deref())?;
     let connect = ConnectOptions::usb(socket, &device.udid, "xdev", LAUNCH_TIMEOUT);
-    let image = images::Options {
-        seven_zip: ["7zz", "7z"]
-            .into_iter()
-            .find_map(|name| crate::toolchain::find_executable_in_env(env, name)),
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    let mut image = images::Options {
+        progress: matches!(options.output_format, xdev_core::model::OutputFormat::Human)
+            .then_some(tx),
         staging: crate::build_common::resolve_cache_base(env)
             .filter(|dir| std::fs::create_dir_all(dir).is_ok()),
         image: options.image.clone(),
-        cryptex: false,
-        cache: None,
         personalize: options.personalize,
+        ..images::Options::default()
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -78,11 +78,20 @@ pub fn device_ready(
     runtime
         .block_on(Box::pin(async {
             let mut session = Session::open(&connect).await?;
+            if image.image.is_none() {
+                image.fallback = crate::device_images::paths(env, session.version().major() < 17);
+            }
+            let progress = images::report_progress(rx, |line| {
+                writeln!(stderr, "{line}").map_err(|_| {
+                    xdev_device::error::DeviceError::invalid("Could not write archive progress.")
+                })
+            });
             tokio::select! {
-                report=Box::pin(images::ensure(&mut session,&image))=>report,
-                Ok(())=tokio::signal::ctrl_c()=>Err(xdev_device::error::DeviceError::new(
+                Err(err) = progress => Err(err),
+                report = Box::pin(images::ensure(&mut session, &image)) => report,
+                Ok(()) = tokio::signal::ctrl_c() => Err(xdev_device::error::DeviceError::new(
                     xdev_device::error::ErrorCode::ConnectionLost,
-                    "Preparation interrupted. Check `xdev-device image status` before retrying."
+                    "Preparation interrupted. Check `xdev device image status` before retrying."
                 )),
             }
         }))
@@ -420,7 +429,7 @@ mod tests {
             personalize: false,
             output_format: xdev_core::model::OutputFormat::Json,
         };
-        let error = device_ready(&env, &options).unwrap_err();
+        let error = device_ready(&env, &options, &mut Vec::new()).unwrap_err();
         assert!(error.hint().unwrap().contains("tap Trust"));
         assert!(DISK_IMAGE_HINT.contains("xdev device-ready"));
     }
