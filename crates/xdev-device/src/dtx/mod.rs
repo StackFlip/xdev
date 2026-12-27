@@ -6,7 +6,7 @@
 //! traffic as in the 11.84.0 DTX protocol notes.
 mod compression;
 mod service;
-pub(crate) use service::{Server, Service, instruments};
+pub(crate) use service::{Reply, Server, Service, instruments};
 use std::collections::{BTreeMap, VecDeque};
 type Key = (i32, u32, u32);
 struct Partial {
@@ -364,8 +364,11 @@ impl Peer {
 
 impl Peer {
     async fn matching(&mut self, matches: impl Fn(&Event) -> bool) -> Result<Event> {
+        self.route(matches).await?.check()
+    }
+    async fn route(&mut self, matches: impl Fn(&Event) -> bool) -> Result<Event> {
         if let Some(i) = self.pending.iter().position(&matches) {
-            return self.pending.remove(i).ok_or_else(bad)?.check();
+            return self.pending.remove(i).ok_or_else(bad);
         }
         for _ in 0..256 {
             let mut event = self.receive().await?;
@@ -382,7 +385,7 @@ impl Peer {
                 event.wants = false;
             }
             if matches(&event) {
-                return event.check();
+                return Ok(event);
             }
             if self.pending.len() >= 128 {
                 return Err(bad());
@@ -487,7 +490,9 @@ impl Peer {
             expanded = compression::expand(data)?;
             data = &expanded;
         }
-        let name = if data.is_empty() {
+        let name = if kind & 0xff == 4 {
+            Value::Data(data.to_vec())
+        } else if data.is_empty() {
             Value::Array(vec![])
         } else if matches!(kind & 0xff, 1 | 7) && !data.starts_with(b"bplist") {
             Value::Data(data.to_vec())

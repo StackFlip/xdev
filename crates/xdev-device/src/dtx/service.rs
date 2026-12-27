@@ -1,6 +1,11 @@
 //! A borrowed Instruments channel for clients that split sending a request
 //! from consuming its reply. A subscription can also receive global pushes.
 use super::{AuxValue, Client, Frame, Result, Session, bad};
+/// Refusals may carry private archived text. Never log the payload.
+pub(crate) enum Reply {
+    Accepted(Frame),
+    Refused(Vec<u8>),
+}
 pub(crate) struct Server {
     client: Client,
     waiting: Option<u32>,
@@ -52,15 +57,29 @@ impl Service<'_> {
         Ok(())
     }
     pub(crate) async fn read_message(&mut self) -> Result<Frame> {
-        let client = &mut self.server.client;
-        client.select(self.channel);
-        let Some(id) = self.server.waiting.take() else {
-            return client.notification().await?.frame();
-        };
-        client
-            .peer
-            .matching(|e| e.reply && e.channel == self.channel && e.id == id)
-            .await?
-            .frame()
+        if self.server.waiting.is_none() {
+            self.server.client.select(self.channel);
+            return self.server.client.notification().await?.frame();
+        }
+        match self.read_reply().await? {
+            Reply::Accepted(f) => Ok(f),
+            Reply::Refused(_) => Err(super::rejected()),
+        }
+    }
+    pub(crate) async fn read_reply(&mut self) -> Result<Reply> {
+        let id = self.server.waiting.take().ok_or_else(bad)?;
+        let peer = &mut self.server.client.peer;
+        let event = super::within(
+            peer.timeout,
+            peer.route(|e| e.reply && e.channel == self.channel && e.id == id),
+        )
+        .await?;
+        if event.kind == 4 {
+            let plist::Value::Data(bytes) = event.name else {
+                return Err(bad());
+            };
+            return Ok(Reply::Refused(bytes));
+        }
+        event.frame().map(Reply::Accepted)
     }
 }
