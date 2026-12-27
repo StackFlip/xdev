@@ -109,7 +109,7 @@ impl Connections {
         let ctrl = manager(session).await?;
         let main = manager(session).await?;
         let process = instruments(session).await?;
-        let container = if version < 17 {
+        let container = if version < 14 {
             let socket = session
                 .raw_service("com.apple.mobile.house_arrest")
                 .await?
@@ -129,20 +129,27 @@ impl Connections {
         })
     }
 
+    async fn control(peer: &mut Peer, cfg: &Config) -> Result<()> {
+        peer.call(
+            1,
+            wire::IDE_INITIATE_CTRL_SESSION_WITH_CAPABILITIES,
+            vec![AuxValue::Array(cfg.control.clone())],
+        )
+        .await?;
+        Ok(())
+    }
+
+    // Follow the three go-ios testmanagerd launch sequences. The legacy
+    // control selector takes the PID, so cannot run until after launch.
     async fn prepare(&mut self, cfg: &Config) -> Result<()> {
-        self.ctrl.open(wire::XCTEST_PROXY_IDE_TO_DAEMON).await?;
         self.main.open(wire::XCTEST_PROXY_IDE_TO_DAEMON).await?;
+        self.ctrl.open(wire::XCTEST_PROXY_IDE_TO_DAEMON).await?;
         self.process.open(PROCESS).await?;
         let uuid = AuxValue::Array(cfg.uuid.clone());
-        let version = || arg(wire::XCODE_VERSION);
-        if self.version >= 17 {
-            self.ctrl
-                .call(
-                    1,
-                    wire::IDE_INITIATE_CTRL_SESSION_WITH_CAPABILITIES,
-                    vec![AuxValue::Array(cfg.caps.clone())],
-                )
-                .await?;
+        if (14..17).contains(&self.version) {
+            Self::control(&mut self.ctrl, cfg).await?;
+        }
+        if self.version >= 14 {
             self.main
                 .call(
                     1,
@@ -151,13 +158,6 @@ impl Connections {
                 )
                 .await?;
         } else {
-            self.ctrl
-                .call(
-                    1,
-                    wire::IDE_INITIATE_CTRL_SESSION_WITH_PROTOCOL_VERSION,
-                    vec![version()],
-                )
-                .await?;
             self.main
                 .call(
                     1,
@@ -166,7 +166,7 @@ impl Connections {
                         uuid,
                         arg(cfg.id.clone()),
                         arg("/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild"),
-                        version(),
+                        arg(25u32),
                     ],
                 )
                 .await?;
@@ -185,34 +185,57 @@ impl Connections {
         self.pid = Some(pid);
         Ok(())
     }
-    async fn authorize(&mut self) -> Result<()> {
-        let pid = self.pid.ok_or_else(invalid)?;
-        let version = || arg(wire::XCODE_VERSION);
-        if self.version >= 12 {
-            self.ctrl
+    async fn authorize(ctrl: &mut Peer, version: u32, pid: u32, cfg: &Config) -> Result<()> {
+        if version >= 17 {
+            Self::control(ctrl, cfg).await?;
+        }
+        if version >= 14 {
+            let allowed = ctrl
                 .call(1, wire::IDE_AUTHORIZE_TEST_SESSION, vec![arg(pid)])
                 .await?;
+            if !matches!(allowed, Some(Value::Boolean(true)))
+                && allowed.as_ref().and_then(Value::as_unsigned_integer) != Some(1)
+            {
+                return Err(rejected());
+            }
         } else {
-            self.ctrl
-                .call(
-                    1,
-                    wire::IDE_INITIATE_CTRL_SESSION_FOR_PID_PROTOCOL_VERSION,
-                    vec![arg(pid), version()],
-                )
-                .await?;
-        }
-        self.process
-            .send(1, "startObservingPid:", vec![AuxValue::U32(pid)], false)
+            ctrl.call(
+                1,
+                wire::IDE_INITIATE_CTRL_SESSION_FOR_PID_PROTOCOL_VERSION,
+                vec![arg(pid), arg(25u32)],
+            )
             .await?;
+        }
         Ok(())
     }
 
     async fn wait(&mut self, cfg: &Config, sink: &mut Sink<'_>) -> Result<Report> {
+        let pid = self.pid.ok_or_else(invalid)?;
+        self.process
+            .send(1, "startObservingPid:", vec![arg(pid)], false)
+            .await?;
+        let ((), channel) = tokio::try_join!(
+            Self::authorize(&mut self.ctrl, self.version, pid, cfg),
+            ready(&mut self.main, cfg, self.version)
+        )?;
+        let version = if self.version < 14 {
+            25
+        } else {
+            wire::XCODE_VERSION
+        };
+        self.main
+            .send(
+                channel,
+                wire::IDE_START_EXECUTING_TEST_PLAN,
+                vec![arg(version)],
+                false,
+            )
+            .await?;
         // Keep each reader alive across messages on the other two streams.
         let output = std::cell::RefCell::new(sink);
         tokio::select! {
             biased;
-            result=async{driver(&mut self.main,cfg,&mut |e|output.borrow_mut()(e)).await}=>result,
+            result=async{driver(&mut self.main,&mut |e|output.borrow_mut()(e)).await}=>result,
             result=async{callbacks(&mut self.process,&mut |e|output.borrow_mut()(e)).await}=>result,
             result=async{callbacks(&mut self.ctrl,&mut |e|output.borrow_mut()(e)).await}=>result,
         }
@@ -248,7 +271,7 @@ impl Connections {
         }
         tokio::select! {
         r=&mut stop=>r.map(|()|None),
-        r=async{self.authorize().await?;self.wait(cfg,sink).await}=>r.map(Some),
+        r=async{self.wait(cfg,sink).await}=>r.map(Some),
         }
     }
     async fn execute(
@@ -264,7 +287,7 @@ impl Connections {
             within(
                 cleanup,
                 self.process
-                    .send(1, "killPid:", vec![AuxValue::U32(pid)], false),
+                    .call(1, "sendSignal:toPid:", vec![arg(9u32), arg(pid)]),
             )
             .await
             .map(|_| ())
@@ -293,53 +316,66 @@ async fn callbacks(peer: &mut Peer, sink: &mut Sink<'_>) -> Result<Report> {
                 text: debugger::diagnostic(s),
             })?;
         }
-        if f.selector().contains("processDidTerminate")
-            || f.selector().contains("didFailToBootstrap")
-        {
+        if report::fatal(f.selector()) {
             return Err(rejected());
         }
     }
     Err(invalid())
 }
 
-async fn driver(peer: &mut Peer, cfg: &Config, sink: &mut Sink<'_>) -> Result<Report> {
-    let mut report = Report::default();
-    let mut started = false;
-    for _ in 0..1_000_000 {
+// Appium's xcuitest.ts waits for the configuration reply before starting.
+// The reverse channel request and runner readiness may arrive in either order.
+async fn ready(peer: &mut Peer, cfg: &Config, version: u32) -> Result<i32> {
+    let mut configured = version < 14;
+    let mut channel = None;
+    for _ in 0..1024 {
         let f = peer.read().await?;
         if f.reply {
             continue;
         }
         let method = f.selector();
-        let ready = method.starts_with("_XCT_testRunnerReadyWithCapabilities");
-        peer.answer(&f, if ready { &cfg.bytes } else { &[] })
-            .await?;
-        if method == CHANNEL
-            && f.args
-                .get(1)
-                .and_then(Value::as_string)
-                .is_some_and(|s| s.contains(wire::XCTEST_DRIVER_INTERFACE))
-        {
-            let code = f
-                .args
-                .first()
-                .and_then(Value::as_unsigned_integer)
-                .and_then(|n| i32::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .ok_or_else(invalid)?;
-            if !started {
-                peer.send(
-                    -code,
-                    wire::IDE_START_EXECUTING_TEST_PLAN,
-                    vec![arg(wire::XCODE_VERSION)],
-                    false,
-                )
-                .await?;
-                started = true;
+        if method == wire::XCT_RUNNER_READY_WITH_CAPABILITIES {
+            if !f.wants {
+                return Err(invalid());
+            }
+            peer.answer(&f, &cfg.bytes).await?;
+            configured = true;
+        } else {
+            peer.answer(&f, &[]).await?;
+            if method == CHANNEL
+                && f.channel == 0
+                && f.args
+                    .get(1)
+                    .and_then(Value::as_string)
+                    .is_some_and(|s| s.split(':').any(|v| v == wire::XCTEST_DRIVER_INTERFACE))
+            {
+                let code = f
+                    .args
+                    .first()
+                    .and_then(Value::as_unsigned_integer)
+                    .and_then(|n| i32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or_else(invalid)?;
+                channel = Some(-code);
+            } else if report::fatal(method) || method == wire::XCT_DID_FINISH_TEST_PLAN {
+                return Err(rejected());
             }
         }
-        if report.record(&f, sink)? {
-            return if started { Ok(report) } else { Err(invalid()) };
+        if configured && let Some(code) = channel {
+            return Ok(code);
+        }
+    }
+    Err(invalid())
+}
+async fn driver(peer: &mut Peer, sink: &mut Sink<'_>) -> Result<Report> {
+    let mut report = Report::default();
+    for _ in 0..1_000_000 {
+        let f = peer.read().await?;
+        if !f.reply {
+            peer.answer(&f, &[]).await?;
+            if report.record(&f, sink)? {
+                return Ok(report);
+            }
         }
     }
     Err(invalid())

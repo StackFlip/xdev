@@ -151,21 +151,18 @@ async fn handshake(
     version: u32,
     outcome: Outcome,
 ) {
-    channel(ctrl, wire::XCTEST_PROXY_IDE_TO_DAEMON).await;
     channel(main, wire::XCTEST_PROXY_IDE_TO_DAEMON).await;
+    channel(ctrl, wire::XCTEST_PROXY_IDE_TO_DAEMON).await;
     channel(process, PROCESS).await;
-    let (control, session) = if version >= 17 {
-        (
-            wire::IDE_INITIATE_CTRL_SESSION_WITH_CAPABILITIES,
-            wire::IDE_INITIATE_SESSION_WITH_IDENTIFIER_CAPABILITIES,
-        )
+    let control = "_IDE_initiateControlSessionWithCapabilities:";
+    if (14..17).contains(&version) {
+        call(ctrl, control, None).await;
+    }
+    let session = if version >= 14 {
+        "_IDE_initiateSessionWithIdentifier:capabilities:"
     } else {
-        (
-            wire::IDE_INITIATE_CTRL_SESSION_WITH_PROTOCOL_VERSION,
-            wire::IDE_INITIATE_SESSION_WITH_IDENTIFIER_FOR_CLIENT_AT_PATH_PROTOCOL_VERSION,
-        )
+        "_IDE_initiateSessionWithIdentifier:forClient:atPath:protocolVersion:"
     };
-    call(ctrl, control, None).await;
     let auth = call(main, session, None).await;
     assert_eq!(
         field(&auth[0], "NS.uuidbytes")
@@ -181,39 +178,75 @@ async fn handshake(
         .unwrap()
         .as_string()
         .unwrap();
-    assert_eq!(path.is_empty(), version >= 17);
-    let method = if version >= 12 {
-        wire::IDE_AUTHORIZE_TEST_SESSION
+    assert_eq!(path.is_empty(), version >= 14);
+    assert_eq!(
+        field(&launch[2], "DYLD_INSERT_LIBRARIES").and_then(Value::as_string),
+        Some("/Developer/usr/lib/libMainThreadChecker.dylib")
+    );
+    assert_eq!(
+        process.read().await.unwrap().selector(),
+        "startObservingPid:"
+    );
+    if version >= 17 {
+        call(ctrl, control, None).await;
+    }
+    let method = if version >= 14 {
+        "_IDE_authorizeTestSessionWithProcessID:"
     } else {
-        wire::IDE_INITIATE_CTRL_SESSION_FOR_PID_PROTOCOL_VERSION
+        "_IDE_initiateControlSessionForTestProcessID:protocolVersion:"
     };
     call(ctrl, method, Some((outcome != Outcome::Refuse).into())).await;
     if outcome == Outcome::Refuse {
         return;
     }
-    assert_eq!(
-        process.read().await.unwrap().selector(),
-        "startObservingPid:"
-    );
     main.send(
         0,
         CHANNEL,
-        vec![AuxValue::U32(7), arg(wire::XCTEST_PROXY_IDE_TO_DRIVER)],
+        vec![
+            AuxValue::U32(7),
+            arg("dtxproxy:XCTestDriverInterface:XCTestManager_IDEInterface"),
+        ],
         true,
     )
     .await
     .unwrap();
     assert!(main.read().await.unwrap().reply);
+    if version >= 14 {
+        main.send(-1, "_XCT_testRunnerReadyWithCapabilities:", vec![], true)
+            .await
+            .unwrap();
+        let reply = main.read().await.unwrap();
+        assert!(reply.reply);
+        assert_eq!(reply.channel, -1);
+        let ready = reply.data.unwrap();
+        assert_eq!(
+            field(&ready, "productModuleName").unwrap().as_string(),
+            Some("Tests")
+        );
+        if version >= 17 {
+            let ids = field(
+                field(&ready, "testIdentifiersToRun").unwrap(),
+                "identifiers",
+            )
+            .unwrap()
+            .as_array()
+            .unwrap();
+            assert_eq!(field(&ids[0], "o").unwrap().as_unsigned_integer(), Some(2));
+            assert_eq!(
+                field(&ids[0], "c").unwrap().as_array().unwrap()[1].as_string(),
+                Some("test")
+            );
+        }
+    }
     let start = main.read().await.unwrap();
     assert_eq!(start.channel, -7);
-    assert_eq!(start.selector(), wire::IDE_START_EXECUTING_TEST_PLAN);
-    main.send(7, wire::XCT_RUNNER_READY_WITH_CAPABILITIES, vec![], true)
-        .await
-        .unwrap();
-    let ready = main.read().await.unwrap().data.unwrap();
     assert_eq!(
-        field(&ready, "productModuleName").unwrap().as_string(),
-        Some("Tests")
+        start.selector(),
+        "_IDE_startExecutingTestPlanWithProtocolVersion:"
+    );
+    assert_eq!(
+        start.args[0].as_unsigned_integer(),
+        Some(if version < 14 { 25 } else { 36 })
     );
 }
 
@@ -308,8 +341,8 @@ async fn scenario(version: u32, outcome: Outcome) {
     let (main, mut driver) = pair();
     let (process, mut proc) = pair();
     let (client, server) = UnixStream::pair().unwrap();
-    let stub = (version < 17).then(|| tokio::spawn(afc(server)));
-    let container = if version < 17 {
+    let stub = (version < 14).then(|| tokio::spawn(afc(server)));
+    let container = if version < 14 {
         Some(Container::vend(Box::new(client), "runner").await.unwrap())
     } else {
         None
@@ -327,18 +360,23 @@ async fn scenario(version: u32, outcome: Outcome) {
         handshake(&mut control, &mut driver, &mut proc, version, outcome).await;
         match outcome {
             Outcome::Crash => {
-                proc.send(1, "processDidTerminate:", vec![arg(42u32)], false)
-                    .await
-                    .unwrap();
+                proc.send(
+                    1,
+                    "processWithPID:terminatedWithExitCode:orCrashingSignal:",
+                    vec![arg(42u32)],
+                    false,
+                )
+                .await
+                .unwrap();
             }
             Outcome::Disconnect => driver.io.shutdown().await.unwrap(),
             Outcome::Hang | Outcome::Refuse => (),
             Outcome::Cancel => tx.send(()).unwrap(),
             _ => events(&mut driver, outcome, version).await,
         }
-        let kill = proc.read().await.unwrap();
-        assert_eq!(kill.selector(), "killPid:");
-        assert_eq!(kill.args[0].as_unsigned_integer(), Some(42));
+        let kill = call(&mut proc, "sendSignal:toPid:", Some(true.into())).await;
+        assert_eq!(kill[0].as_unsigned_integer(), Some(9));
+        assert_eq!(kill[1].as_unsigned_integer(), Some(42));
     };
     let mut attachment = false;
     let mut sink = |event: Event<'_>| {

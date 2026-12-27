@@ -189,6 +189,7 @@ pub(super) struct Config {
     pub bytes: Vec<u8>,
     pub uuid: Vec<u8>,
     pub caps: Vec<u8>,
+    pub control: Vec<u8>,
     pub launch: Vec<Value>,
 }
 
@@ -303,7 +304,7 @@ pub(super) fn build(plan: &Plan, apps: &[App], version: u32) -> Result<Config> {
     if module.is_empty() || module.contains('/') || module.chars().any(char::is_control) {
         return Err(bad());
     }
-    if version < 17 && !runner.container.starts_with('/') {
+    if version < 14 && !runner.container.starts_with('/') {
         return Err(DeviceError::protocol("the runner has no data container"));
     }
     let random = session_id()?;
@@ -332,18 +333,32 @@ pub(super) fn build(plan: &Plan, apps: &[App], version: u32) -> Result<Config> {
         .remove("delayed attachment transfer");
     xc.product_module_name = module.into();
     let plugin = format!("{}/PlugIns/{module}.xctest", runner.path);
-    xc.test_bundle_url = format!("file://{}", plugin.replace(' ', "%20"));
+    xc.test_bundle_url = format!(
+        "file://{}",
+        plugin
+            .replace('%', "%25")
+            .replace(' ', "%20")
+            .replace('#', "%23")
+            .replace('?', "%3F")
+    );
     let id = xc.session_identifier.to_string().to_ascii_uppercase();
     let path = format!("/tmp/{id}.xctestconfiguration");
     let mut archive =
         Value::from_reader(std::io::Cursor::new(xc.to_archive_bytes()?)).map_err(|_| invalid())?;
+    xc.ide_capabilities.capabilities.clear();
+    let empty =
+        Value::from_reader(std::io::Cursor::new(xc.to_archive_bytes()?)).map_err(|_| invalid())?;
     patch(&mut archive, plan.kind == Kind::Ui, target.is_some())?;
+    if version >= 17 {
+        filters(&mut archive, plan)?;
+    }
     let launch = launch(plan, runner, version, &id, &path, &plugin);
     Ok(Config {
         id,
         path,
         bytes: binary(&archive)?,
         uuid: subarchive(&archive, "sessionIdentifier")?,
+        control: subarchive(&empty, "IDECapabilities")?,
         caps: subarchive(&archive, "IDECapabilities")?,
         launch,
     })
@@ -356,8 +371,10 @@ fn launch(plan: &Plan, app: &App, version: u32, id: &str, path: &str, plugin: &s
     } else {
         "/Developer"
     };
-    let config = if version >= 17 {
+    if version >= 17 {
         env.insert("XCTestManagerVariant".into(), "DDI".into());
+    }
+    let config = if version >= 14 {
         String::new()
     } else {
         format!("{}{path}", app.container)
@@ -378,13 +395,12 @@ fn launch(plan: &Plan, app: &App, version: u32, id: &str, path: &str, plugin: &s
     ] {
         env.insert(k.into(), Value::String(v));
     }
+    let mut libraries = "/Developer/usr/lib/libMainThreadChecker.dylib".to_owned();
     if plan.kind == Kind::Hosted {
-        env.insert(
-            "DYLD_INSERT_LIBRARIES".into(),
-            format!("{}/Frameworks/libXCTestBundleInject.dylib", app.path).into(),
-        );
+        libraries.push_str(&format!(":{prefix}/usr/lib/libXCTestBundleInject.dylib"));
         env.insert("XCInjectBundleInto".into(), app.binary().into());
     }
+    env.insert("DYLD_INSERT_LIBRARIES".into(), libraries.into());
     let args = [
         "-NSTreatUnknownArgumentsAsOpen",
         "NO",
@@ -407,4 +423,86 @@ fn launch(plan: &Plan, app: &App, version: u32, id: &str, path: &str, plugin: &s
         Value::Array(args),
         Value::Dictionary(opts),
     ]
+}
+
+// go-ios nskeyedarchiver/objectivec_classes.go documents the private classes.
+// Keep the string sets as well for runners built by older toolchains.
+fn push(entries: &mut Vec<Value>, value: Value) -> Value {
+    let uid = plist::Uid::new(entries.len() as u64);
+    entries.push(value);
+    Value::Uid(uid)
+}
+fn class(entries: &mut Vec<Value>, name: &str) -> Value {
+    let mut hierarchy = vec![name.into()];
+    if name == "NSMutableArray" {
+        hierarchy.push("NSArray".into());
+    }
+    hierarchy.push("NSObject".into());
+    push(
+        entries,
+        crate::debugger::dict([
+            ("$classname", name.into()),
+            ("$classes", Value::Array(hierarchy)),
+        ]),
+    )
+}
+fn identifiers(entries: &mut Vec<Value>, specs: &[String]) -> Result<Value> {
+    use crate::debugger::dict;
+    let leaf = class(entries, "XCTTestIdentifier");
+    let array = class(entries, "NSArray");
+    let mut ids = Vec::new();
+    for spec in specs {
+        if spec.len() > 4096 || spec.split('/').count() > 32 || spec.split('/').any(str::is_empty) {
+            return Err(bad());
+        }
+        let parts: Vec<_> = spec
+            .split('/')
+            .map(|part| push(entries, part.into()))
+            .collect();
+        let option = if parts.len() == 1 { 3u32 } else { 2 };
+        let components = push(
+            entries,
+            dict([
+                ("$class", array.clone()),
+                ("NS.objects", Value::Array(parts)),
+            ]),
+        );
+        ids.push(push(
+            entries,
+            dict([
+                ("$class", leaf.clone()),
+                ("c", components),
+                ("o", option.into()),
+            ]),
+        ));
+    }
+    let mutable = class(entries, "NSMutableArray");
+    let list = push(
+        entries,
+        dict([("$class", mutable), ("NS.objects", Value::Array(ids))]),
+    );
+    let set = class(entries, "XCTTestIdentifierSet");
+    Ok(push(
+        entries,
+        dict([("$class", set), ("identifiers", list)]),
+    ))
+}
+
+fn filters(archive: &mut Value, plan: &Plan) -> Result<()> {
+    let index = root(archive)?;
+    let entries = objects(archive)?;
+    for (key, specs) in [
+        ("testIdentifiersToRun", &plan.only),
+        ("testIdentifiersToSkip", &plan.skip),
+    ] {
+        if !specs.is_empty() {
+            let set = identifiers(entries, specs)?;
+            entries
+                .get_mut(index)
+                .and_then(Value::as_dictionary_mut)
+                .ok_or_else(invalid)?
+                .insert(key.into(), set);
+        }
+    }
+    Ok(())
 }

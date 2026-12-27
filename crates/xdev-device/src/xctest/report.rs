@@ -124,11 +124,7 @@ impl Report {
         if method == super::wire::XCT_DID_FINISH_TEST_PLAN {
             return Ok(true);
         }
-        if method.contains("didFailToBootstrap")
-            || method.contains("initializationForUITestingDidFail")
-            || method.contains("didCrash")
-            || method.contains("didStall")
-        {
+        if fatal(method) {
             return Err(rejected());
         }
         if (method.contains("logMessage")
@@ -266,4 +262,20 @@ fn attachments(v: &Value, sink: &mut Sink<'_>, depth: u8) -> Result<()> {
         _ => (),
     }
     Ok(())
+}
+
+pub(super) fn fatal(method: &str) -> bool {
+    [
+        "didFailToBootstrap",
+        "initializationForUITestingDidFail",
+        "didCrash",
+        "didStall",
+        "processDidTerminate",
+        "processWithPID:terminatedWithExitCode:orCrashingSignal:",
+        "applicationDidTerminateUnexpectedly",
+        "didFailToLaunch",
+        "didAbort",
+    ]
+    .iter()
+    .any(|s| method.contains(s))
 }
