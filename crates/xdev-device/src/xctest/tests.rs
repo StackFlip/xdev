@@ -196,7 +196,7 @@ async fn handshake(
         "_IDE_initiateControlSessionForTestProcessID:protocolVersion:"
     };
     call(ctrl, method, Some((outcome != Outcome::Refuse).into())).await;
-    if outcome == Outcome::Refuse {
+    if matches!(outcome, Outcome::Refuse | Outcome::Crash) {
         return;
     }
     reverse_channel(main, version).await;
@@ -379,6 +379,9 @@ async fn scenario(version: u32, outcome: Outcome) {
             Outcome::Hang | Outcome::Refuse => (),
             Outcome::Cancel => tx.send(()).unwrap(),
             _ => events(&mut driver, outcome, version).await,
+        }
+        if outcome == Outcome::Crash {
+            return;
         }
         let kill = call(&mut proc, "sendSignal:toPid:", Some(true.into())).await;
         assert_eq!(kill[0].as_unsigned_integer(), Some(9));

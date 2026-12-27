@@ -214,30 +214,36 @@ impl Connections {
         self.process
             .send(1, "startObservingPid:", vec![arg(pid)], false)
             .await?;
-        let ((), channel) = tokio::try_join!(
-            Self::authorize(&mut self.ctrl, self.version, pid, cfg),
-            ready(&mut self.main, cfg, self.version)
-        )?;
-        let version = if self.version < 14 {
-            25
-        } else {
-            wire::XCODE_VERSION
-        };
-        self.main
-            .send(
-                channel,
-                wire::IDE_START_EXECUTING_TEST_PLAN,
-                vec![arg(version)],
-                false,
-            )
-            .await?;
-        // Keep each reader alive across messages on the other two streams.
         let output = std::cell::RefCell::new(sink);
+        let execution = async {
+            let ((), channel) = tokio::try_join!(
+                Self::authorize(&mut self.ctrl, self.version, pid, cfg),
+                ready(&mut self.main, cfg, self.version)
+            )?;
+            let version = if self.version < 14 {
+                25
+            } else {
+                wire::XCODE_VERSION
+            };
+            self.main
+                .send(
+                    channel,
+                    wire::IDE_START_EXECUTING_TEST_PLAN,
+                    vec![arg(version)],
+                    false,
+                )
+                .await?;
+            tokio::select! {
+                result=async{driver(&mut self.main,&mut |e|output.borrow_mut()(e)).await}=>result,
+                result=async{callbacks(&mut self.ctrl,None,&mut |e|output.borrow_mut()(e)).await}=>result,
+            }
+        };
+        // Observe startup as well as execution. A runner can terminate before
+        // it opens the reverse channel, leaving the daemon sockets alive.
         tokio::select! {
             biased;
-            result=async{driver(&mut self.main,&mut |e|output.borrow_mut()(e)).await}=>result,
-            result=async{callbacks(&mut self.process,&mut |e|output.borrow_mut()(e)).await}=>result,
-            result=async{callbacks(&mut self.ctrl,&mut |e|output.borrow_mut()(e)).await}=>result,
+            result=async{callbacks(&mut self.process,Some(&mut self.pid),&mut |e|output.borrow_mut()(e)).await}=>result,
+            result=execution=>result,
         }
     }
 
@@ -305,10 +311,27 @@ impl Connections {
     }
 }
 
-async fn callbacks(peer: &mut Peer, sink: &mut Sink<'_>) -> Result<Report> {
+async fn callbacks(
+    peer: &mut Peer,
+    mut runner: Option<&mut Option<u32>>,
+    sink: &mut Sink<'_>,
+) -> Result<Report> {
     for _ in 0..1_000_000 {
         let f = peer.read().await?;
         peer.answer(&f, &[]).await?;
+        if f.selector() == "processWithPID:terminatedWithExitCode:orCrashingSignal:"
+            && let Some(pid) = runner.as_deref_mut()
+        {
+            if f.args.first().and_then(Value::as_unsigned_integer) != pid.map(u64::from) {
+                continue;
+            }
+            // Do not send another signal after the PID becomes reusable.
+            *pid = None;
+            return Err(DeviceError::new(
+                crate::error::ErrorCode::Rejected,
+                "the test runner exited before the plan finished",
+            ));
+        }
         if f.selector().contains("outputReceived")
             && let Some(s) = f.args.first().and_then(Value::as_string)
         {
