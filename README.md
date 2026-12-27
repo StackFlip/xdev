@@ -69,6 +69,14 @@ xdev open-url 'demo://welcome' --app-id com.example.demo
 iOS receives the URL without forcing the app to restart. Success means iOS accepted the
 launch request. Check the destination screen in the app to confirm routing.
 
+USB links require the CoreDevice app service. An ordinary app launch can work
+even when this service is missing. If the Developer Disk Image is missing,
+unlock the device and use a recent version of [pymobiledevice3](https://github.com/doronz88/pymobiledevice3)
+on Linux to mount it. With one USB device attached, run
+`pymobiledevice3 mounter auto-mount --userspace`, then retry the link.
+This separate tool can download the image and contact Apple to personalize it.
+xdev does not install the tool or mount an image automatically.
+
 ### Release builds
 
 React Native and Expo apps are compiled to Hermes bytecode when the installed `hermesc` matches the

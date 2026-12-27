@@ -35,6 +35,9 @@ const PAIRING_HINT: &str =
     "unlock the device and tap Trust to pair it with this computer, then try again";
 const TRUST_HINT: &str = "trust the developer in Settings > General > VPN & Device Management on the device, then try again";
 const DISK_IMAGE_HINT: &str = "the Developer Disk Image is not mounted on the device; unlock the device, mount the image (connecting the device to Xcode on a Mac does this), then try again";
+const APP_SERVICE_HINT: &str = "the USB tunnel is connected, but iOS is not advertising the CoreDevice app service. \
+    Check the Developer Disk Image. On Linux, `pymobiledevice3 mounter auto-mount --userspace` \
+    can download and mount it on an unlocked device. Then retry the link";
 const TUNNEL_HINT: &str =
     "launching automatically on iOS 17 needs iOS 17.4 or newer; update the device, then try again";
 
@@ -222,6 +225,7 @@ fn explain_failure(err: &DvtLaunchError, bundle_identifier: &str) -> UsbLaunchOu
         InvalidHostID, ServiceNotFound, Socket, Timeout, UnexpectedResponse, UnknownErrorType,
     };
     let hint = match err {
+        DvtLaunchError::AppServiceUnavailable => APP_SERVICE_HINT,
         DvtLaunchError::TunnelUnsupported => TUNNEL_HINT,
         DvtLaunchError::UsbmuxdUnreachable => USBMUXD_HINT,
         DvtLaunchError::Device(Timeout) => TIMEOUT_HINT,
@@ -396,6 +400,16 @@ mod tests {
             select_url_device(&devices, Some("usba")).unwrap().udid,
             "USB-A"
         );
+    }
+
+    #[test]
+    fn missing_app_service_explains_the_linux_recovery_without_assuming_mount_state() {
+        let err = url_launch_failure(&DvtLaunchError::AppServiceUnavailable, "com.example.app");
+        let hint = err.hint().unwrap();
+        assert!(hint.contains("CoreDevice app service"));
+        assert!(hint.contains("pymobiledevice3 mounter auto-mount --userspace"));
+        assert!(!hint.contains("is not mounted"));
+        assert!(!hint.contains("Xcode"));
     }
 
     #[test]

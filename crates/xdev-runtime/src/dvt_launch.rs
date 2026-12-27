@@ -47,6 +47,8 @@ pub(crate) enum DvtLaunchError {
     TunnelUnsupported,
     /// `usbmuxd` does not accept connections.
     UsbmuxdUnreachable,
+    /// The tunnel works but its service directory lacks the URL launch endpoint.
+    AppServiceUnavailable,
     /// The device refused to launch the app; the text is its explanation.
     Rejected(String),
     /// Connecting to the device or one of its services failed.
@@ -90,7 +92,7 @@ pub(crate) fn open_url_over_tunnel(
         let service = services
             .services
             .get("com.apple.coredevice.appservice")
-            .ok_or(IdeviceError::ServiceNotFound)?;
+            .ok_or(DvtLaunchError::AppServiceUnavailable)?;
         let stream = tunnel.connections.connect(service.port).await?;
         let mut client = Box::pin(CoreDeviceServiceClient::new(stream)).await?;
         let input = url_launch_input(target.bundle_identifier, url)?;
