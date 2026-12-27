@@ -59,6 +59,9 @@ async fn status(w: &mut Wire, expected: i64) -> Value {
         frame[1].as_unsigned_integer(),
         Some(expected.cast_unsigned())
     );
+    if expected == -13 {
+        assert_eq!(frame[2].as_string(), Some("Multi status"));
+    }
     frame[3].clone()
 }
 async fn upload(w: &mut Wire, name: &str) {
@@ -340,4 +343,37 @@ async fn impossible_file_length_and_wrong_version_are_rejected() {
         }
     );
     assert_eq!(result.unwrap_err().code(), ErrorCode::Protocol);
+}
+
+#[tokio::test]
+async fn purge_refusal_does_not_abort_the_session() {
+    let (_dir, root) = store();
+    let (mut client, mut peer) = pair();
+    let (result, ()) = tokio::join!(
+        link::run(&mut client, Some(&root), Dictionary::new(), |_| Ok(())),
+        async {
+            peer.read().await.unwrap();
+            frame(
+                &mut peer,
+                vec!["DLMessagePurgeDiskSpace".into(), Dictionary::new().into()],
+            )
+            .await;
+            let reply = peer.read().await.unwrap().into_array().unwrap();
+            assert_eq!(reply[1].as_unsigned_integer(), Some(u64::MAX));
+            assert_eq!(
+                reply[2].as_string(),
+                Some("DLPurgeDiskSpace failed to purge")
+            );
+            assert_eq!(reply[3].as_unsigned_integer(), Some(0));
+            frame(
+                &mut peer,
+                vec![
+                    "DLMessageProcessMessage".into(),
+                    dict([("ErrorCode", 105.into())]).into(),
+                ],
+            )
+            .await;
+        }
+    );
+    assert_eq!(result.unwrap_err().code(), ErrorCode::LocalIo);
 }

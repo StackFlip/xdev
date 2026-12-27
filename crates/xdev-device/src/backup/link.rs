@@ -102,10 +102,11 @@ fn code(e: &io::Error) -> i64 {
     }
 }
 async fn status(w: &mut Wire, n: i64, body: Value) -> Result<()> {
-    let desc = if n == 0 {
-        EMPTY
-    } else {
-        "Host operation failed"
+    let desc = match n {
+        0 => EMPTY,
+        -13 => "Multi status",
+        -1 if body.as_unsigned_integer() == Some(0) => "DLPurgeDiskSpace failed to purge",
+        _ => "Host operation failed",
     };
     w.send(&array(vec![
         "DLMessageStatusResponse".into(),
