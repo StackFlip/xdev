@@ -91,7 +91,7 @@ pub(crate) fn open_url_over_tunnel(
         let services = Box::pin(RsdHandshake::new(discovery)).await?;
         let service = services
             .services
-            .get("com.apple.coredevice.appservice")
+            .get(xdev_device::images::APP_SERVICE)
             .ok_or(DvtLaunchError::AppServiceUnavailable)?;
         let stream = tunnel.connections.connect(service.port).await?;
         let mut client = Box::pin(CoreDeviceServiceClient::new(stream)).await?;

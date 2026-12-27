@@ -40,6 +40,15 @@ pub const EXIT_OK: u8 = 0;
 /// Exit code indicating user/argument/project error or unimplemented stage.
 pub const EXIT_ERROR: u8 = 1;
 
+/// Explicit USB developer image preparation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceReadyOptions {
+    pub udid: Option<String>,
+    pub image: Option<PathBuf>,
+    pub personalize: bool,
+    pub output_format: OutputFormat,
+}
+
 /// Arguments for sending a deep link to one USB device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenUrlOptions {
@@ -81,6 +90,8 @@ pub enum Command {
     },
     /// Send a URL to a USB-connected iOS app through `CoreDevice`.
     OpenUrl(OpenUrlOptions),
+    /// Prepare developer services on a USB device.
+    DeviceReady(DeviceReadyOptions),
     /// Compute the deterministic Native Fingerprint and check build-cache hit status.
     Fingerprint {
         /// Project root path.
@@ -204,6 +215,7 @@ fn parse_subcommand(
         "-V" | "--version" | "version" => Ok(Command::Version),
         "detect" => parse_detect_args(rest, default_dir),
         "doctor" => parse_doctor_args(rest),
+        "device-ready" => parse_device_ready(rest),
         "open-url" => parse_open_url(rest),
         "devices" => parse_format_only_args("devices", rest, |fmt| Command::Devices { output_format: fmt }),
         "fingerprint" => parse_dir_and_config_args("fingerprint", rest, default_dir, false),
@@ -240,7 +252,7 @@ fn parse_subcommand(
             format!("unknown command '{unknown}'"),
         )
         .with_hint(
-            "expected one of: detect, doctor, devices, open-url, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
+            "expected one of: detect, doctor, devices, device-ready, open-url, fingerprint, plan, verify-bundle, run:ios, start, sim, test, xcodebuild, fastlane, carthage, pods, debug, build, cache, ci, schema, rpc, mcp, --help, --version",
         )),
     }
 }
@@ -259,6 +271,7 @@ fn resolve_paths(command: &mut Command, cwd: &Path) {
         | Command::Carthage { project_dir, .. }
         | Command::Pods { project_dir, .. } => paths.push(project_dir),
         Command::Doctor { project_dir, .. } => paths.extend(project_dir),
+        Command::DeviceReady(options) => paths.extend(&mut options.image),
         Command::RunIos(options) => {
             paths.push(&mut options.project_dir);
             paths.extend(&mut options.binary);
@@ -394,6 +407,40 @@ fn parse_dir_and_config_args(
             output_format,
         })
     }
+}
+
+fn parse_device_ready(args: &[String]) -> Result<Command, XdevError> {
+    if has_help_flag(args) {
+        return Ok(Command::Help);
+    }
+    let usage = || {
+        XdevError::new(
+            ErrorCode::InvalidArgument,
+            "usage: xdev device-ready [--device <udid>] [--image <path>] [--personalize] [--json]",
+        )
+    };
+    let mut options = DeviceReadyOptions {
+        udid: None,
+        image: None,
+        personalize: false,
+        output_format: OutputFormat::Human,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next()
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                .ok_or_else(usage)
+        };
+        match arg.as_str() {
+            "--json" => options.output_format = OutputFormat::Json,
+            "--personalize" => options.personalize = true,
+            "--device" | "-d" if options.udid.is_none() => options.udid = Some(value()?.clone()),
+            "--image" if options.image.is_none() => options.image = Some(PathBuf::from(value()?)),
+            _ => return Err(usage()),
+        }
+    }
+    Ok(Command::DeviceReady(options))
 }
 
 fn parse_open_url(args: &[String]) -> Result<Command, XdevError> {
@@ -723,6 +770,7 @@ fn execute_runtime_or_stage_gated(
 fn runtime_only_subcommand_info(command: &Command) -> Option<(&'static str, OutputFormat)> {
     match command {
         Command::Doctor { output_format, .. } => Some(("doctor", *output_format)),
+        Command::DeviceReady(options) => Some(("device-ready", options.output_format)),
         Command::OpenUrl(options) => Some(("open-url", options.output_format)),
         Command::Devices { output_format } => Some(("devices", *output_format)),
         Command::Sim(sim_cmd) => Some(("sim", sim_cmd.output_format())),
@@ -1067,6 +1115,8 @@ USAGE:\n\
   xdev detect [dir] [--json]\n\
   xdev doctor [dir] [--json]\n\
   xdev devices [--json]\n\
+  xdev device-ready [--device <udid>] [--image <path>] [--personalize] [--json]\n\
+      --personalize sends ECID, chip and board identifiers and nonce to Apple for signing.\n\
   xdev open-url <url> --app-id <bundle-id> [--device <udid>] [--json]\n\
   xdev fingerprint [dir] [--configuration Debug|Release] [--json]\n\
   xdev plan [dir] [--configuration Debug|Release] [--json]\n\
@@ -1147,6 +1197,37 @@ mod tests {
         InstallPolicy, MetroHostMode, MinifyPolicy, NetworkMode, StartRuntimeTarget,
         TransportScheme,
     };
+
+    #[test]
+    fn device_ready_needs_explicit_personalization() {
+        let parse = |values: &[&str]| parse_command(&args(values), Path::new("/app"));
+        assert!(matches!(
+            parse(&["device-ready"]),
+            Ok(Command::DeviceReady(DeviceReadyOptions {
+                personalize: false,
+                ..
+            }))
+        ));
+        assert_eq!(
+            parse(&[
+                "device-ready",
+                "--device",
+                "AA",
+                "--image",
+                "Restore",
+                "--personalize",
+                "--json"
+            ])
+            .unwrap(),
+            Command::DeviceReady(DeviceReadyOptions {
+                udid: Some("AA".into()),
+                image: Some("/app/Restore".into()),
+                personalize: true,
+                output_format: OutputFormat::Json
+            })
+        );
+        assert!(parse(&["device-ready", "--image", "--personalize"]).is_err());
+    }
 
     fn args(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()

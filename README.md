@@ -66,16 +66,15 @@ add `--device <udid>` using the identifier from `xdev devices`.
 xdev open-url 'demo://welcome' --app-id com.example.demo
 ```
 
-iOS receives the URL without forcing the app to restart. Success means iOS accepted the
-launch request. Check the destination screen in the app to confirm routing.
+USB URL delivery has not been confirmed on a physical device. Success means iOS accepted
+the launch request. Check the destination screen in the app to confirm routing.
 
-USB links require the CoreDevice app service. An ordinary app launch can work
-even when this service is missing. If the Developer Disk Image is missing,
-unlock the device and use a recent version of [pymobiledevice3](https://github.com/doronz88/pymobiledevice3)
-on Linux to mount it. With one USB device attached, run
-`pymobiledevice3 mounter auto-mount --userspace`, then retry the link.
-This separate tool can download the image and contact Apple to personalize it.
-xdev does not install the tool or mount an image automatically.
+An ordinary launch can work even when the CoreDevice app service needed for links is missing.
+Unlock the device and run `xdev device-ready`. This checks for the service and can mount a
+local Developer Disk Image. Use `--image /path/to/iOS_DDI/Restore` to select files from your
+own Xcode. On iOS 17 or later, add `--personalize` only if you agree to send device identifiers
+(ECID, chip and board) and a nonce to Apple for signing. Builds and launches never mount
+images automatically. See [developer images](docs/device/developer-images.md) for details.
 
 ### Release builds
 
