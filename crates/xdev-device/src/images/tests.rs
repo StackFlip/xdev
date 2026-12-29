@@ -1335,7 +1335,7 @@ fn recognizes_both_cryptex_variants_and_only_the_known_demotion_condition() {
 fn legacy_fallback_finds_sdk_device_support_but_never_overrides_explicit_input() {
     let dir = TempDir::new().unwrap();
     let app = dir.path().join("Xcode.app");
-    let support = app.join("Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/16.4");
+    let support = app.join("Contents/Developer/Platforms/iPhoneOS.platform/DeviceSupport/16.99");
     fs::create_dir_all(&support).unwrap();
     fs::write(support.join("DeveloperDiskImage.dmg"), b"disk").unwrap();
     fs::write(support.join("DeveloperDiskImage.dmg.signature"), b"sig").unwrap();
@@ -1343,7 +1343,8 @@ fn legacy_fallback_finds_sdk_device_support_but_never_overrides_explicit_input()
         fallback: vec![app],
         ..Options::default()
     };
-    let version = OsVersion::new(16, 4);
+    // No Xcode has this version, so one installed on this computer can't answer instead.
+    let version = OsVersion::new(16, 99);
     let bundle = Bundle::find(&options, version, std::sync::Weak::new()).unwrap();
     assert_eq!(bundle.legacy().unwrap().1, b"sig");
     options.image = Some(dir.path().join("absent"));

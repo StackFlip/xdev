@@ -10,6 +10,8 @@ use idevice::{Idevice, afc::opcode::AfcOpcode as Op};
 use plist::{Dictionary, Value};
 use serde::Serialize;
 use std::{collections::BTreeMap, time::Duration};
+#[cfg(not(target_os = "linux"))]
+pub(crate) use transfer::resolve_system_links;
 pub(crate) use transfer::{Pending, open_regular};
 pub(crate) fn missing(e: &DeviceError) -> bool {
     e.code() == ErrorCode::Rejected && e.message().ends_with("(status 8)")
@@ -938,6 +940,7 @@ mod transfer {
         session::within,
     };
     use std::{
+        borrow::Cow,
         ffi::OsString,
         fs::{self, File},
         io::{Read, Write},
@@ -970,6 +973,27 @@ mod transfer {
         io(&e.into())
     }
 
+    /// Replaces the links that macOS itself keeps in `/` with the folders they name.
+    ///
+    /// Temporary folders live behind them. Every other link stays refused.
+    pub(crate) fn resolve_system_links(path: &Path) -> Cow<'_, Path> {
+        if cfg!(target_os = "macos") {
+            resolve_macos_links(path)
+        } else {
+            Cow::Borrowed(path)
+        }
+    }
+    fn resolve_macos_links(path: &Path) -> Cow<'_, Path> {
+        for link in ["/var", "/tmp", "/etc"] {
+            if path.starts_with(link)
+                && let Ok(rest) = path.strip_prefix("/")
+            {
+                return Cow::Owned(Path::new("/private").join(rest));
+            }
+        }
+        Cow::Borrowed(path)
+    }
+
     // Resolve one component at a time. Keep the descriptor through publication and cleanup.
     fn ensure_dir(path: &Path) -> Result<File> {
         walk(path, true)
@@ -993,7 +1017,7 @@ mod transfer {
     fn walk(path: &Path, create: bool) -> Result<File> {
         let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mut dir = File::from(openat(CWD, ".", flags, Mode::empty()).map_err(os)?);
-        for component in path.components() {
+        for component in resolve_system_links(path).components() {
             let name = component.as_os_str();
             let fd = match openat(&dir, name, flags, Mode::empty()) {
                 Ok(fd) => fd,
@@ -1428,6 +1452,19 @@ mod transfer {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn only_the_links_macos_owns_are_resolved() {
+            for (path, real) in [
+                ("/var/folders/x", "/private/var/folders/x"),
+                ("/tmp", "/private/tmp"),
+                ("/etc/a", "/private/etc/a"),
+                ("/variable/a", "/variable/a"),
+                ("/Users/me/tmp/a", "/Users/me/tmp/a"),
+                ("tmp/a", "tmp/a"),
+            ] {
+                assert_eq!(resolve_macos_links(Path::new(path)), Path::new(real));
+            }
+        }
         #[test]
         fn swapped_temp_is_neither_published_nor_removed() {
             let t = tempfile::tempdir().unwrap();

@@ -153,8 +153,11 @@ mod tests {
         assert_eq!(local.peer_ip(), device_address.ip());
         let target = SocketAddr::new(local.host_ip(), local.local_port());
 
-        let stranger = UdpSocket::bind("127.0.0.2:0").await.unwrap();
-        stranger.send_to(b"stranger", target).await.unwrap();
+        // macOS has no second loopback address to send from.
+        if cfg!(target_os = "linux") {
+            let stranger = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+            stranger.send_to(b"stranger", target).await.unwrap();
+        }
         device.send_to(b"media", target).await.unwrap();
         let datagram = local.recv().await.unwrap();
         assert_eq!(datagram.data, b"media");

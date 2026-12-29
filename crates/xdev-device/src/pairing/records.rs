@@ -82,6 +82,7 @@ pub(super) fn directory(options: &ConnectOptions, create: bool) -> Result<Direct
         .pairing_dir
         .as_deref()
         .ok_or_else(|| DeviceError::invalid("Specify --pairing-dir."))?;
+    let path: &Path = &crate::files::resolve_system_links(path);
     let mut current = PathBuf::new();
     for component in path.components() {
         if component == Component::ParentDir {
