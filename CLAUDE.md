@@ -11,7 +11,7 @@ macOS passthrough to upstream `expo`, `react-native`, or `nitro-ui` and Xcode.
 3. [docs/STYLE.md](docs/STYLE.md): TigerStyle rules enforced by tools and review.
 4. [docs/adr/README.md](docs/adr/README.md): Architecture Decision Records (`0001`–`0003`).
 5. [docs/dependencies.md](docs/dependencies.md): dependency allowlist; every new crate needs a row.
-6. [docs/inventory/medmate-pods.md](docs/inventory/medmate-pods.md),
+6. [docs/inventory/expo-app-pods.md](docs/inventory/expo-app-pods.md),
    [docs/inventory/cli-flags.md](docs/inventory/cli-flags.md), and
    [docs/inventory/nitro-ui.md](docs/inventory/nitro-ui.md): verified ground truth.
 

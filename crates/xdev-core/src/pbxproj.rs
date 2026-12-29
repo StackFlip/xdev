@@ -58,7 +58,7 @@ pub struct PbxBuildConfig {
 /// Extracted application or App Extension target from `project.pbxproj`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PbxAppTarget {
-    /// Xcode native target name (for example `MedMate` or `NitroUI Example`).
+    /// Xcode native target name (for example `Harbour` or `NitroUI Example`).
     pub name: String,
     /// Xcode product name when specified.
     pub product_name: Option<String>,
@@ -899,11 +899,11 @@ mod tests {
 	archiveVersion = 1;
 	objectVersion = 54;
 	objects = {
-		13B07F861A680F5B00A75B9A /* MedMate */ = {
+		13B07F861A680F5B00A75B9A /* Harbour */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 13B07F931A680F5B00A75B9A /* Build configuration list */;
-			name = MedMate;
-			productName = MedMate;
+			name = Harbour;
+			productName = Harbour;
 			productType = "com.apple.product-type.application";
 		};
 		13B07F931A680F5B00A75B9A /* Build configuration list */ = {
@@ -916,10 +916,10 @@ mod tests {
 		13B07F941A680F5B00A75B9A /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				CODE_SIGN_ENTITLEMENTS = MedMate/MedMate.entitlements;
-				INFOPLIST_FILE = MedMate/Info.plist;
+				CODE_SIGN_ENTITLEMENTS = Harbour/Harbour.entitlements;
+				INFOPLIST_FILE = Harbour/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.4;
-				PRODUCT_BUNDLE_IDENTIFIER = "dev.medmate.app";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.example.harbour";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1";
@@ -929,9 +929,9 @@ mod tests {
 		13B07F951A680F5B00A75B9A /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				INFOPLIST_FILE = MedMate/Info.plist;
+				INFOPLIST_FILE = Harbour/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.4;
-				PRODUCT_BUNDLE_IDENTIFIER = "dev.medmate.app";
+				PRODUCT_BUNDLE_IDENTIFIER = "com.example.harbour";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
@@ -957,15 +957,18 @@ mod tests {
         assert_eq!(meta.project_deployment_target.as_deref(), Some("16.4"));
         assert_eq!(meta.app_targets.len(), 1);
         let app = &meta.app_targets[0];
-        assert_eq!(app.name, "MedMate");
+        assert_eq!(app.name, "Harbour");
         let debug = app.configurations.get("Debug").unwrap();
-        assert_eq!(debug.bundle_identifier.as_deref(), Some("dev.medmate.app"));
-        assert_eq!(debug.info_plist_file.as_deref(), Some("MedMate/Info.plist"));
+        assert_eq!(
+            debug.bundle_identifier.as_deref(),
+            Some("com.example.harbour")
+        );
+        assert_eq!(debug.info_plist_file.as_deref(), Some("Harbour/Info.plist"));
         assert_eq!(debug.swift_version.as_deref(), Some("5.0"));
         assert_eq!(debug.targeted_device_family.as_deref(), Some("1"));
         assert_eq!(
             debug.entitlements_file.as_deref(),
-            Some("MedMate/MedMate.entitlements")
+            Some("Harbour/Harbour.entitlements")
         );
         let release = app.configurations.get("Release").unwrap();
         assert_eq!(release.targeted_device_family.as_deref(), Some("1,2"));

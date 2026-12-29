@@ -349,7 +349,7 @@ mod tests {
         fs::write(
             dir.path().join("package.json"),
             r#"{
-                "name": "@medmate/mobile",
+                "name": "@harbour/mobile",
                 "dependencies": {
                     "expo": "~58.0.26",
                     "react-native": "0.88.1",
@@ -365,7 +365,7 @@ mod tests {
 
         let summary = detect_project(dir.path(), HostPlatform::Linux).unwrap();
         assert_eq!(summary.kind, ProjectKind::Expo);
-        assert_eq!(summary.package_name.as_deref(), Some("@medmate/mobile"));
+        assert_eq!(summary.package_name.as_deref(), Some("@harbour/mobile"));
         assert_eq!(summary.expo_version.as_deref(), Some("~58.0.26"));
         assert_eq!(summary.react_native_version.as_deref(), Some("0.88.1"));
         assert!(summary.layout.has_ios_dir);

@@ -7268,7 +7268,7 @@ mod tests {
         assert!(rendered.contains(".interoperabilityMode(.Cxx)"));
 
         let pkg_swift = xdev_core::overlay::render_app_package_swift(
-            "MusicApp",
+            "Lakeside",
             "16.4",
             &[],
             &BTreeMap::new(),
@@ -7276,7 +7276,7 @@ mod tests {
             &generated.app_dependencies,
             &[],
         );
-        assert!(pkg_swift.contains("name: \"MusicApp\""));
+        assert!(pkg_swift.contains("name: \"Lakeside\""));
         assert!(pkg_swift.contains("\"NitroMmkvRegistration\""));
     }
 

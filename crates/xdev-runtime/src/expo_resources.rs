@@ -45,7 +45,7 @@ pub struct ResourceStageRequest<'a> {
     pub project_dir: &'a Path,
     /// Generated/existing `ios/<App>` source folder containing `Info.plist`.
     pub app_ios_src: &'a Path,
-    /// App target name (for example `MedMate`).
+    /// App target name (for example `Harbour`).
     pub app_name: &'a str,
     /// App bundle identifier.
     pub bundle_id: &'a str,

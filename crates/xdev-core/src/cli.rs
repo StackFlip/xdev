@@ -1249,7 +1249,7 @@ mod tests {
                 "-p",
                 "8082",
                 "--scheme",
-                "MedMate",
+                "Harbour",
                 "--dev-client",
                 "dev.ipa",
                 "--no-build-cache",
@@ -1269,7 +1269,7 @@ mod tests {
         assert_eq!(opts.configuration, BuildConfiguration::Release);
         assert_eq!(opts.device, DeviceSelector::Named("My iPad".to_owned()));
         assert_eq!(opts.port, 8082);
-        assert_eq!(opts.scheme.as_deref(), Some("MedMate"));
+        assert_eq!(opts.scheme.as_deref(), Some("Harbour"));
         assert!(opts.skip_preflight);
         assert_eq!(
             opts.dev_client_ipa,
@@ -1352,7 +1352,7 @@ mod tests {
                 "-p",
                 "8090",
                 "--scheme",
-                "medmate",
+                "harbour",
             ]),
             Path::new("/app"),
         )
@@ -1372,7 +1372,7 @@ mod tests {
         assert_eq!(opts.transport, TransportScheme::Https);
         assert_eq!(opts.max_workers, Some(4));
         assert_eq!(opts.port, 8090);
-        assert_eq!(opts.scheme.as_deref(), Some("medmate"));
+        assert_eq!(opts.scheme.as_deref(), Some("harbour"));
     }
 
     #[test]

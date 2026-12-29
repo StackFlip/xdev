@@ -179,7 +179,7 @@ pub struct NativeFingerprint {
 pub struct CachedBuildEntry {
     /// Matching 64-character SHA-256 fingerprint.
     pub fingerprint: String,
-    /// App target name (for example `MedMate`).
+    /// App target name (for example `Harbour`).
     pub app_name: String,
     /// App bundle identifier.
     pub bundle_identifier: String,
