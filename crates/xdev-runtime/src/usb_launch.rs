@@ -39,6 +39,39 @@ const APP_SERVICE_HINT: &str = "the USB tunnel is connected, but iOS is not adve
 const TUNNEL_HINT: &str =
     "launching automatically on iOS 17 needs iOS 17.4 or newer; update the device, then try again";
 
+/// Why a device could not be prepared.
+#[derive(Debug)]
+pub struct NotReady {
+    /// The image is available for this device once the user agrees to contact Apple.
+    pub needs_consent: bool,
+    /// What to report.
+    pub error: XdevError,
+}
+
+impl From<XdevError> for NotReady {
+    fn from(error: XdevError) -> Self {
+        Self {
+            needs_consent: false,
+            error,
+        }
+    }
+}
+
+impl From<xdev_device::error::DeviceError> for NotReady {
+    fn from(error: xdev_device::error::DeviceError) -> Self {
+        // The library names its standalone program. Users only have `xdev`.
+        let ours = |text: &str| text.replace("xdev-device ", "xdev device ");
+        let failure = XdevError::new(ErrorCode::IoError, ours(error.message()));
+        Self {
+            needs_consent: error.code() == xdev_device::error::ErrorCode::ConfirmationRequired,
+            error: match error.hint() {
+                Some(hint) => failure.with_hint(ours(hint)),
+                None => failure,
+            },
+        }
+    }
+}
+
 /// Prepare an explicitly selected USB device. Launch and build paths never call this.
 ///
 /// # Errors
@@ -47,7 +80,7 @@ pub fn device_ready(
     env: &EnvSnapshot,
     options: &xdev_core::cli::DeviceReadyOptions,
     stderr: &mut dyn std::io::Write,
-) -> Result<xdev_device::images::Report, XdevError> {
+) -> Result<xdev_device::images::Report, NotReady> {
     use xdev_device::{
         images,
         session::{ConnectOptions, Session},
@@ -95,14 +128,7 @@ pub fn device_ready(
                 )),
             }
         }))
-        .map_err(|error| {
-            let failure = XdevError::new(ErrorCode::IoError, error.message());
-            if let Some(hint) = error.hint() {
-                failure.with_hint(hint)
-            } else {
-                failure
-            }
-        })
+        .map_err(NotReady::from)
 }
 
 /// Open a deep link in an installed app on the specified or only attached USB device.
@@ -420,6 +446,22 @@ mod tests {
     }
 
     #[test]
+    fn consent_is_recognized_and_hints_name_the_shipped_command() {
+        use xdev_device::error::{DeviceError, ErrorCode as Code};
+        let failure = NotReady::from(DeviceError::new(Code::ConfirmationRequired, "Agree."));
+        assert!(failure.needs_consent);
+        let failure = NotReady::from(
+            DeviceError::new(Code::ServiceUnavailable, "Missing.")
+                .with_hint("Run `xdev-device image status`."),
+        );
+        assert!(!failure.needs_consent);
+        assert_eq!(
+            failure.error.hint(),
+            Some("Run `xdev device image status`.")
+        );
+    }
+
+    #[test]
     fn readiness_checks_pairing_before_any_mount() {
         let dir = TempDir::new().unwrap();
         let env = env_with_ios16_device(dir.path(), "USB-A");
@@ -429,7 +471,9 @@ mod tests {
             personalize: false,
             output_format: xdev_core::model::OutputFormat::Json,
         };
-        let error = device_ready(&env, &options, &mut Vec::new()).unwrap_err();
+        let error = device_ready(&env, &options, &mut Vec::new())
+            .unwrap_err()
+            .error;
         assert!(error.hint().unwrap().contains("tap Trust"));
         assert!(DISK_IMAGE_HINT.contains("xdev device-ready"));
     }

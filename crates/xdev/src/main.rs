@@ -758,6 +758,25 @@ fn build_cli_fingerprint_context(
     default_fingerprint_context(project_dir, kind, configuration, &probe, env)
 }
 
+/// Asks before device identifiers go to Apple. Anything but a clear yes means no.
+fn agrees_to_contact_apple(input: &mut dyn io::BufRead, stderr: &mut dyn Write) -> bool {
+    const ANSWER_BYTES_MAX: u64 = 64;
+    const QUESTION: &str = "\
+This device needs a developer image, and Apple must approve it for this device first.
+xdev would send Apple the device's unique chip number (ECID), its chip and board model,
+a one-time number and checksums of the image files. Your Apple ID and apps are not sent.
+Contact Apple and mount the image? [y/N] ";
+    if write!(stderr, "{QUESTION}")
+        .and_then(|()| stderr.flush())
+        .is_err()
+    {
+        return false;
+    }
+    let mut answer = String::new();
+    let read = io::BufRead::read_line(&mut io::Read::take(input, ANSWER_BYTES_MAX), &mut answer);
+    read.is_ok() && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 fn run_device_ready(
     env: &EnvSnapshot,
     options: &xdev_core::cli::DeviceReadyOptions,
@@ -765,9 +784,22 @@ fn run_device_ready(
     stderr: &mut dyn Write,
 ) -> u8 {
     let format = options.output_format;
-    let report = match xdev_runtime::usb_launch::device_ready(env, options, stderr) {
+    let interactive =
+        format == OutputFormat::Human && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let mut result = xdev_runtime::usb_launch::device_ready(env, options, stderr);
+    if interactive
+        && matches!(&result, Err(failure) if failure.needs_consent)
+        && agrees_to_contact_apple(&mut io::stdin().lock(), stderr)
+    {
+        let agreed = xdev_core::cli::DeviceReadyOptions {
+            personalize: true,
+            ..options.clone()
+        };
+        result = xdev_runtime::usb_launch::device_ready(env, &agreed, stderr);
+    }
+    let report = match result {
         Ok(report) => report,
-        Err(err) => return emit_error(&err, format, stdout, stderr),
+        Err(failure) => return emit_error(&failure.error, format, stdout, stderr),
     };
     let message = match format {
         OutputFormat::Human => report.to_string(),
@@ -1358,6 +1390,29 @@ fn emit_json_or_human_build(
 #[cfg(test)]
 mod readiness_tests {
     use super::*;
+
+    #[test]
+    fn only_a_clear_yes_contacts_apple() {
+        for (answer, agreed) in [
+            ("y\n", true),
+            (" YES \n", true),
+            ("yes", true),
+            ("\n", false),
+            ("", false),
+            ("n\n", false),
+            ("yep\n", false),
+            ("no\nyes\n", false),
+        ] {
+            let mut question = Vec::new();
+            assert_eq!(
+                agrees_to_contact_apple(&mut answer.as_bytes(), &mut question),
+                agreed,
+                "{answer:?}"
+            );
+            let question = String::from_utf8(question).unwrap();
+            assert!(question.contains("ECID") && question.ends_with("[y/N] "));
+        }
+    }
 
     #[test]
     fn disconnected_device_reports_one_json_failure() {

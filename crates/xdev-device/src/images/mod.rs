@@ -5,6 +5,8 @@ mod archive;
 #[cfg(test)]
 mod archive_tests;
 mod cryptex;
+#[cfg(test)]
+mod damaged_tests;
 mod decode;
 pub mod diagnostics;
 mod files;

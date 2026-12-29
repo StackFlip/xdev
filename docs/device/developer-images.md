@@ -44,8 +44,12 @@ fallbacks when it needs a local image.
   `~/.local/share/xtoolbox`. The index and `apple/blobs/sha256` remain read-only.
   A missing or malformed index is skipped. Use `--image` to override discovery.
 
+From iOS 17 Apple must approve the image for each device. Run in a terminal, `xdev device-ready`
+explains what it would send and asks first. In scripts and with `--json` it never asks: without
+`--personalize` it stops and sends nothing.
+
 Use a release build to read an archive. An Xcode 26.6 XIP took 77 seconds with one and about
-12 minutes with a debug build. Without `--personalize`, a device on iOS 17 or later is refused
+12 minutes with a debug build. Without consent, a device on iOS 17 or later is refused
 before the archive is opened.
 
 Human-readable progress on stderr includes the selected archive path. `--json` suppresses

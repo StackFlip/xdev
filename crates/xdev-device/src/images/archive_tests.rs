@@ -86,7 +86,7 @@ fn tree(data: &mut [u8], records: &[Vec<u8>]) {
         short(node, 508 - 2 * i, u16::try_from(offset).unwrap());
     }
 }
-fn volume() -> Vec<u8> {
+pub(super) fn volume() -> Vec<u8> {
     let mut disk = vec![0; 512 * 22];
     let h = &mut disk[1024..];
     put(h, 0, *b"H+");
@@ -113,7 +113,7 @@ fn volume() -> Vec<u8> {
     disk[19 * 512..20 * 512].fill(7);
     disk
 }
-fn dmg(disk: &[u8], corrupt_partition: bool) -> Vec<u8> {
+pub(super) fn dmg(disk: &[u8], corrupt_partition: bool) -> Vec<u8> {
     let mut input = disk[..512].to_vec();
     let packed = zlib(&disk[512..20 * 512]);
     let mut table = vec![0; 204 + 5 * 40];
@@ -158,7 +158,7 @@ fn dmg(disk: &[u8], corrupt_partition: bool) -> Vec<u8> {
     input.extend(k);
     input
 }
-fn xar(member: &str, path: &str, body: &[u8]) -> Vec<u8> {
+pub(super) fn xar(member: &str, path: &str, body: &[u8]) -> Vec<u8> {
     let mut stream = pbzx::tests::synthetic(path, body);
     stream.extend([1; 48]); // The checksum must include bytes beyond the cpio match.
     let len = stream.len();

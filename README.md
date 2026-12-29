@@ -75,7 +75,8 @@ local Developer Disk Image. Start with `xdev device image status` for a read-onl
 Through iOS 16, use `xdev device-ready --image /path/to/DeviceSupport` with the matching
 legacy image and signature. On Linux with iOS 17 or newer, pass `--image /path/to/Xcode.xip`,
 an Xcode.app directory, iOS_DDI.dmg or the extracted Restore directory. xdev reads archives directly.
-Add `--personalize` only if you agree to send device identifiers
+In a terminal xdev asks before it contacts Apple. In scripts and with `--json`, add
+`--personalize` only if you agree to send device identifiers
 (ECID, chip and board) and a nonce to Apple for signing. Builds and launches never mount
 images automatically. See [developer images](docs/device/developer-images.md) for details.
 
