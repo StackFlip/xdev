@@ -17,6 +17,10 @@ pub enum ErrorCode {
     ManifestTooLarge,
     /// Filesystem read failed.
     IoError,
+    /// Signing stopped before installation to protect existing development certificates.
+    SigningConfirmationRequired,
+    /// The device could not find the app after the installer reported success.
+    InstallUnverified,
     /// Valid command recognized by Stage 0 whose runtime backend lands in a later stage.
     StageUnimplemented,
 }

@@ -115,9 +115,9 @@ impl XtoolFailureClass {
                  Settings → General → VPN & Device Management"
             }
             Self::CertificateRevocationRequired => {
-                "restore your original xtool signing identity or review the revocation prompt \
-                 in an interactive `xtool install`. Revoking a certificate can stop other apps \
-                 signed with it from opening"
+                "No certificate was revoked. This computer may be missing the original signing key.\n\
+                 Restore your xtool signing identity from backup if available.\n\
+                 Revocation is permanent and can stop other apps signed with that certificate from opening."
             }
             Self::DeviceLocked => {
                 "unlock the device, tap Trust if prompted, and keep it unlocked during install"
@@ -532,7 +532,7 @@ impl<'a> XtoolInstallContext<'a> {
     }
 
     /// Returns the cached-build notice after saving what the next run needs to find that build.
-    fn keep_cached_build(&self) -> Option<String> {
+    pub(crate) fn keep_cached_build(&self) -> Option<String> {
         let fingerprint = self
             .cached_fingerprint
             .filter(|_| self.rerun_reuses_build)?;
@@ -576,14 +576,34 @@ impl<'a> XtoolInstallContext<'a> {
             .remedy(advisory.as_ref())
             .into_iter()
             .collect();
+        if failure.class == XtoolFailureClass::CertificateRevocationRequired {
+            // Wrappers can put xtool on a private PATH. Offer that same binary for review.
+            let tool = self
+                .xtool_bin
+                .to_str()
+                .filter(|path| {
+                    self.xtool_bin.is_absolute()
+                        && path
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/_.-".contains(&b))
+                })
+                .unwrap_or("xtool");
+            hints.push(format!(
+                "Review certificates without changing them: `{tool} ds certificates list`"
+            ));
+        }
         if let Some(path) = log {
             hints.push(format!("full log: {}", path.display()));
         }
         hints.extend(self.keep_cached_build());
-        let error = XdevError::new(
-            ErrorCode::IoError,
-            format!("xtool install failed: {}", failure.summary),
-        );
+        let error = if failure.class == XtoolFailureClass::CertificateRevocationRequired {
+            XdevError::new(ErrorCode::SigningConfirmationRequired, &failure.summary)
+        } else {
+            XdevError::new(
+                ErrorCode::IoError,
+                format!("xtool install failed: {}", failure.summary),
+            )
+        };
         if hints.is_empty() {
             error
         } else {
@@ -686,14 +706,16 @@ fn install_cancellation(run: &CapturedRun) -> Option<XtoolFailure> {
     if !cancelled {
         return None;
     }
-    let revocation = output
-        .iter()
-        .any(|text| text.contains("The following certificates must be revoked:"));
-    if revocation {
+    if let Some(list) = output.iter().find_map(|text| {
+        text.rsplit_once("The following certificates must be revoked:")
+            .map(|(_, list)| list)
+    }) {
         Some(XtoolFailure {
             class: XtoolFailureClass::CertificateRevocationRequired,
-            summary: "installation cancelled because certificate revocation needs confirmation"
-                .to_owned(),
+            summary: format!(
+                "Installation cancelled before signing. xtool needs permission to revoke {}.",
+                certificate_summary(list)
+            ),
         })
     } else {
         Some(XtoolFailure {
@@ -701,6 +723,33 @@ fn install_cancellation(run: &CapturedRun) -> Option<XtoolFailure> {
             summary: "installation cancelled by xtool".to_owned(),
         })
     }
+}
+
+/// Only display dates we can parse. The rest of the prompt can contain account details.
+fn certificate_summary(list: &str) -> String {
+    let mut entries = list
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("- "));
+    let Some(first) = entries.next() else {
+        return "existing signing certificates".to_owned();
+    };
+    let count = entries.count().saturating_add(1);
+    if count > 1 {
+        return format!("{count} signing certificates");
+    }
+    let date = first.rsplit_once("(expires ").and_then(|(_, tail)| {
+        let mut words = tail.split_whitespace();
+        let day = words.next()?.parse::<u8>().ok()?;
+        let month = words.next()?;
+        let year = words.next()?.parse::<u16>().ok()?;
+        let months = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        ((1..=31).contains(&day) && months.contains(&month) && (2000..=9999).contains(&year))
+            .then(|| format!(" expiring {day} {month} {year}"))
+    });
+    format!("the signing certificate{}", date.unwrap_or_default())
 }
 
 /// Bounded output of a finished or timed-out child process.
@@ -813,6 +862,22 @@ impl TailReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_dates_and_multiple_certificates_never_echo_names() {
+        assert_eq!(
+            certificate_summary("- Apple Development: Private (expires 1 Hidden 2030)"),
+            "the signing certificate"
+        );
+        assert_eq!(
+            certificate_summary("- Apple Development: A\n- Apple Development: B\nContinue?"),
+            "2 signing certificates"
+        );
+        assert_eq!(
+            certificate_summary("unknown"),
+            "existing signing certificates"
+        );
+    }
 
     fn assert_classified(stderr: &str, expected: XtoolFailureClass) {
         use XtoolFailureClass as Class;

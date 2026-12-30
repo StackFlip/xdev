@@ -58,6 +58,22 @@ and an app cannot load its JavaScript, shut it down and run `xdev run:ios --simu
 
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
+### If signing stops before installation
+
+After a reinstall or a change of computer, Apple sign-in can work even when the private key
+for a development certificate is missing. If xtool asks to revoke a certificate, xdev stops
+before signing and reports `signing_confirmation_required` in JSON. It never approves revocation.
+
+Restore the original xtool signing identity from a trusted backup if available. Otherwise,
+run the read-only certificate list command shown in the error. Check the team, certificate ID
+and expiry before deciding whether to replace it. Revocation is permanent and can prevent
+other apps signed with that certificate from opening. If you choose to replace it, run
+`xtool ds certificates revoke <id>` with the reviewed ID, confirm the prompt, then repeat
+your original xdev command.
+
+If launch reports a missing app, xdev checks the signed bundle ID on the same device.
+An inconclusive or negative lookup returns `install_unverified` instead of reporting success.
+
 ### Release builds
 
 React Native and Expo apps are compiled to Hermes bytecode when the installed `hermesc` matches the

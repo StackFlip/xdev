@@ -10,6 +10,7 @@ use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::dvt::device_info::DeviceInfoClient;
 use idevice::dvt::message::AuxValue;
 use idevice::dvt::remote_server::RemoteServerClient;
+use idevice::installation_proxy::InstallationProxyClient;
 use idevice::lockdown::LockdownClient;
 use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::rsd::RsdHandshake;
@@ -73,6 +74,33 @@ pub(crate) fn launch_over_dvt(target: &DvtTarget<'_>) -> Result<(), DvtLaunchErr
         let mut tunnel = Box::pin(reach_device(target)).await?;
         let mut client = Box::pin(connect_instruments(&mut tunnel)).await?;
         start_process(&mut client, target).await
+    })
+}
+
+/// Check only the signed bundle on the device that rejected the launch. Give a fresh
+/// installation one extra lookup in case registration is still finishing.
+pub(crate) fn confirm_installation(target: &DvtTarget<'_>) -> Result<bool, DvtLaunchError> {
+    const LOOKUP_TIMEOUT: Duration = Duration::from_secs(4);
+    const REGISTRATION_DELAY: Duration = Duration::from_millis(500);
+    block_on_device(LOOKUP_TIMEOUT, async {
+        let provider = find_device(target).await?;
+        let mut client = InstallationProxyClient::connect(&provider).await?;
+        for delay in [Duration::ZERO, REGISTRATION_DELAY] {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            let apps = client
+                .get_apps(None, Some(vec![target.bundle_identifier.to_owned()]))
+                .await?;
+            if let Some(info) = apps
+                .get(target.bundle_identifier)
+                .and_then(Value::as_dictionary)
+                && info.get("IsPlaceholder").and_then(Value::as_boolean) != Some(true)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     })
 }
 

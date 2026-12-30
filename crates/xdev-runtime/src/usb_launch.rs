@@ -7,7 +7,9 @@ use idevice::IdeviceError;
 use xdev_core::model::DeviceSelector;
 
 use crate::build_common::{UsbLaunchOutcome, try_xtool_launch_quiet};
-use crate::dvt_launch::{DvtLaunchError, DvtLauncher, DvtTarget, launch_over_dvt};
+use crate::dvt_launch::{
+    DvtLaunchError, DvtLauncher, DvtTarget, confirm_installation, launch_over_dvt,
+};
 use crate::toolchain::{EnvSnapshot, resolve_usbmuxd_socket};
 use crate::usbmux::list_usb_devices;
 use crate::xtool_install::redact_xtool_output;
@@ -41,6 +43,7 @@ pub(crate) struct UsbLaunchRequest<'a> {
     launch_args: &'a [&'a str],
     env: &'a EnvSnapshot,
     launcher: &'a DvtLauncher<'a>,
+    lookup: fn(&DvtTarget<'_>) -> Result<bool, DvtLaunchError>,
     timeout: Duration,
 }
 
@@ -61,6 +64,7 @@ impl<'a> UsbLaunchRequest<'a> {
             launch_args,
             env,
             launcher: &launch_over_dvt,
+            lookup: confirm_installation,
             timeout: LAUNCH_TIMEOUT,
         }
     }
@@ -81,7 +85,7 @@ pub(crate) fn launch_usb_app_with_fallback(req: &UsbLaunchRequest<'_>) -> UsbLau
         launch_args: req.launch_args,
         timeout: req.timeout,
     };
-    match (req.launcher)(&target) {
+    let outcome = match (req.launcher)(&target) {
         Ok(()) => UsbLaunchOutcome::Launched,
         Err(DvtLaunchError::LegacyDevice) => try_xtool_launch_quiet(
             req.xtool_bin,
@@ -91,6 +95,11 @@ pub(crate) fn launch_usb_app_with_fallback(req: &UsbLaunchRequest<'_>) -> UsbLau
             req.launch_args,
         ),
         Err(err) => explain_failure(&err, req.bundle_identifier),
+    };
+    if outcome == UsbLaunchOutcome::AppNotFound && matches!((req.lookup)(&target), Ok(true)) {
+        UsbLaunchOutcome::UnavailableExpected
+    } else {
+        outcome
     }
 }
 
@@ -122,7 +131,11 @@ fn explain_failure(err: &DvtLaunchError, bundle_identifier: &str) -> UsbLaunchOu
 }
 
 fn explain_device_text(text: &str, bundle_identifier: &str) -> UsbLaunchOutcome {
-    const APP_MISSING: &[&str] = &["notinstalled", "unknowntofrontboard"];
+    const APP_MISSING: &[&str] = &[
+        "notinstalled",
+        "unknowntofrontboard",
+        "fbsapplicationlibraryreturnednil",
+    ];
     const FIXES: &[(&[&str], &str)] = &[
         (
             &[
@@ -155,7 +168,7 @@ fn explain_device_text(text: &str, bundle_identifier: &str) -> UsbLaunchOutcome 
         .to_ascii_lowercase();
     let mentions = |markers: &[&str]| markers.iter().any(|marker| letters.contains(marker));
     if mentions(APP_MISSING) {
-        return UsbLaunchOutcome::UnavailableExpected;
+        return UsbLaunchOutcome::AppNotFound;
     }
     let guidance = FIXES
         .iter()
@@ -477,16 +490,54 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_app_needs_no_further_guidance() {
+    fn a_missing_app_requires_an_installation_check() {
         let fixture = Fixture::new("exit 0");
         for text in [
             "Application XTL-T.com.example.Demo is unknown to FrontBoard.",
             "The app is not installed",
+            "Application info provider (FBSApplicationLibrary) returned nil for \"XTL-T.com.example.Demo\"",
         ] {
             let outcome =
                 fixture.launch_with(&[], &|_| Err(DvtLaunchError::Rejected(text.to_owned())));
-            assert_eq!(outcome, UsbLaunchOutcome::UnavailableExpected, "{text}");
+            assert_eq!(outcome, UsbLaunchOutcome::AppNotFound, "{text}");
         }
+    }
+
+    #[test]
+    fn only_a_confirmed_install_gets_manual_launch_guidance_after_a_missing_app_error() {
+        let fixture = Fixture::new("exit 0");
+        let xtool = fixture.dir.path().join("xtool");
+        let mut req = UsbLaunchRequest::new(
+            &xtool,
+            &fixture.bundle_identifier,
+            &fixture.device,
+            "",
+            &[],
+            &fixture.env,
+        );
+        req.launcher = &|_| Err(DvtLaunchError::Rejected("not installed".to_owned()));
+        req.lookup = |target| {
+            assert_eq!(target.udid, "00008132-000A");
+            assert_eq!(target.bundle_identifier, "XTL-T.com.example.Demo");
+            Ok(true)
+        };
+        assert_eq!(
+            launch_usb_app_with_fallback(&req),
+            UsbLaunchOutcome::UnavailableExpected
+        );
+        req.lookup = |_| Ok(false);
+        assert_eq!(
+            launch_usb_app_with_fallback(&req),
+            UsbLaunchOutcome::AppNotFound
+        );
+        req.lookup = |_| Err(DvtLaunchError::UsbmuxdUnreachable);
+        assert_eq!(
+            launch_usb_app_with_fallback(&req),
+            UsbLaunchOutcome::AppNotFound
+        );
+        req.lookup = |_| panic!("no lookup for an ordinary launch restriction");
+        req.launcher = &|_| Err(IdeviceError::DeviceLocked.into());
+        assert!(guidance(launch_usb_app_with_fallback(&req)).contains("unlock"));
     }
 
     #[test]

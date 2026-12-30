@@ -697,6 +697,13 @@ fn open_usb_expo_target_with_devices(
                 "[xdev] launched {launch_bundle_id} on USB device {real_udid}."
             ));
         }
+        UsbLaunchOutcome::AppNotFound => {
+            drop(writeln!(
+                stderr,
+                "[xdev] Could not find {launch_bundle_id} on the device. Install the app and try again."
+            ));
+            return 1;
+        }
         UsbLaunchOutcome::UnavailableExpected => {
             emit_usb_launch_unavailable(real_udid, &launch_bundle_id, url, None, stderr);
         }
