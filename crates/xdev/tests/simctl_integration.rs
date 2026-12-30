@@ -2249,6 +2249,44 @@ fn run_bare_rn_with_status_server(
 
 #[cfg(target_os = "linux")]
 #[test]
+fn unresolved_native_dependency_stops_before_compilation() {
+    let dir = TempDir::new().unwrap();
+    let fx = create_bare_rn_sim_fixture(dir.path()).unwrap();
+    let module = fx.proj.join("node_modules/demo-camera");
+    fs::create_dir_all(&module).unwrap();
+    let podspec = module.join("DemoCamera.podspec");
+    fs::write(module.join("Camera.m"), "#import <MissingSDK/Camera.h>\n").unwrap();
+    fs::write(&podspec, "Pod::Spec.new do |s|\n  s.name = 'DemoCamera'\n  s.version = '1.0'\n  s.source_files = '*.m'\n  s.dependency 'React-Core'\n  s.dependency 'MissingSDK/Camera', '~> 2.0'\nend\n").unwrap();
+    let manifest = serde_json::json!({"dependencies":{"demo-camera":{
+        "root":module, "platforms":{"ios":{"podspecPath":podspec}}
+    }}});
+    fs::write(fx.proj.join("config.json"), manifest.to_string()).unwrap();
+    write_executable(
+        &fx.proj.join("node_modules/.bin/react-native"),
+        "#!/bin/sh\nif [ \"$1\" = config ]; then cat config.json; fi\n",
+    )
+    .unwrap();
+
+    let (_, out) = run_bare_rn_with_status_server(&fx, b"packager-status:running").unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!out.status.success(), "{report}");
+    assert_eq!(report["code"], "unresolved_native_dependency", "{report}");
+    let message = report["message"].as_str().unwrap();
+    assert!(
+        message.contains("DemoCamera requires MissingSDK/Camera (~> 2.0)"),
+        "{report}"
+    );
+    assert!(!message.contains("React-Core"));
+    assert!(report["hint"].as_str().unwrap().contains("SwiftPM"));
+    assert!(
+        !fs::read_to_string(fx.xtool_log)
+            .unwrap_or_default()
+            .contains("dev build")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn run_ios_linux_bare_rn_simulator_skips_dev_jsbundle_and_launches_on_simctl() {
     let dir = TempDir::new().unwrap();
     let fx = create_bare_rn_sim_fixture(dir.path()).unwrap();

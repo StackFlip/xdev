@@ -13,6 +13,8 @@ pub enum ErrorCode {
     ProjectNotFound,
     /// Project manifest (`package.json`) failed JSON parsing or structure checks.
     InvalidManifest,
+    /// An iOS pod required by a native module has no provider in the build graph.
+    UnresolvedNativeDependency,
     /// Project manifest exceeded the bounded read cap.
     ManifestTooLarge,
     /// Filesystem read failed.

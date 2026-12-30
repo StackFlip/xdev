@@ -58,6 +58,27 @@ and an app cannot load its JavaScript, shut it down and run `xdev run:ios --simu
 
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
+### If a native dependency is missing
+
+On Linux, Expo and React Native builds check native dependencies before compiling the app.
+For example, `DemoCamera requires CameraSDK/Video (~> 2.0)` means the DemoCamera podspec
+requests a subspec of CameraSDK and xdev could not find a provider for it. The JSON error
+code is `unresolved_native_dependency`.
+
+Check that the package providing the pod is installed and autolinked for iOS. If its
+upstream SwiftPM product has the same name as the pod, you can supply a mapping in
+`ios/Podfile.properties.json`. The `apple.extraPods` value is a JSON-encoded string.
+Replace the example URL and version with the package's own HTTPS Git URL and release.
+
+```json
+{
+  "apple.extraPods": "[{\"name\":\"CameraSDK\",\"git\":\"https://example.org/CameraSDK.git\",\"version\":\"2.0.0\"}]"
+}
+```
+
+If the product and pod names differ, report both names and the requested version so
+xdev can map them. For example, the `JitsiWebRTC` pod maps to the `WebRTC` product.
+
 ### If signing stops before installation
 
 After a reinstall or a change of computer, Apple sign-in can work even when the private key

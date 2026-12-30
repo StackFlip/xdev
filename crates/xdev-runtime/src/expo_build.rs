@@ -1067,26 +1067,18 @@ fn build_merged_expo_targets(
     };
 
     let mut merged = GeneratedTargetSet::default();
-    merge_targets(&mut merged, prepare_codegen_targets(&ctx)?);
-    merge_targets(
-        &mut merged,
-        prepare_expo_bootstrap_targets(&ctx, expo_root)?,
-    );
-    merge_targets(
-        &mut merged,
-        prepare_expo_module_targets(&ctx, &js_stage.expo_manifest)?,
-    );
+    merged.merge(prepare_codegen_targets(&ctx)?);
+    merged.merge(prepare_expo_bootstrap_targets(&ctx, expo_root)?);
+    merged.merge(prepare_expo_module_targets(&ctx, &js_stage.expo_manifest)?);
     let expo_packages = collect_expo_package_names(&js_stage.expo_manifest);
-    merge_targets(
-        &mut merged,
-        prepare_rn_library_targets(
-            &ctx,
-            &js_stage.rn_manifest,
-            autolinking_root,
-            &expo_packages,
-        )?,
-    );
+    merged.merge(prepare_rn_library_targets(
+        &ctx,
+        &js_stage.rn_manifest,
+        autolinking_root,
+        &expo_packages,
+    )?);
     check_no_pending_packages(&merged.pending_packages)?;
+    merged.check_pod_dependencies(&ctx)?;
     propagate_swift_bridge_flags(&mut merged);
     Ok(merged)
 }
@@ -1259,7 +1251,7 @@ fn append_app_podfile_deps(
         if known_app_names.contains(&c99_identifier(pod_base)) {
             continue;
         }
-        let Some(resolved) = podfile.resolve_pod(dep) else {
+        let Some(resolved) = podfile.resolve_pod(app.app_name, dep)? else {
             continue;
         };
         remote_packages.insert(resolved.package_clause);
@@ -2788,19 +2780,6 @@ fn resolve_expo_macro_plugin_flags(node_bin: &Path, expo_root: &Path) -> Vec<Str
         "-Xfrontend".to_owned(),
         format!("{tool}#ExpoModulesMacros"),
     ]
-}
-
-fn merge_targets(dest: &mut GeneratedTargetSet, part: GeneratedTargetSet) {
-    dest.targets.extend(part.targets);
-    dest.app_dependencies.extend(part.app_dependencies);
-    dest.binary_targets.extend(part.binary_targets);
-    dest.remote_packages.extend(part.remote_packages);
-    dest.app_swift_flags.extend(part.app_swift_flags);
-    dest.app_linker_flags.extend(part.app_linker_flags);
-    dest.pending_packages.extend(part.pending_packages);
-    dest.pod_resource_bundles.extend(part.pod_resource_bundles);
-    dest.swift_bridge_flags.extend(part.swift_bridge_flags);
-    dest.swift_target_deps.extend(part.swift_target_deps);
 }
 
 fn insert_rel_binary(map: &mut BTreeMap<String, String>, base: &Path, name: &str, path: &Path) {

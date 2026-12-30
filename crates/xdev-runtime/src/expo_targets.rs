@@ -146,12 +146,125 @@ pub struct GeneratedTargetSet {
     pub app_linker_flags: Vec<String>,
     /// Packages skipped or lacking native iOS targets.
     pub pending_packages: Vec<String>,
+    /// References that another module may satisfy once all targets have been collected.
+    pending_pods: BTreeSet<PodRequirement>,
     /// CocoaPods `s.resource_bundles` staged into `<App>/Resources/<Bundle>.bundle`.
     pub pod_resource_bundles: Vec<PodResourceBundle>,
     /// Bridge `-Xcc` flags emitted by Swift targets, keyed by Swift target name, for transitive propagation.
     pub swift_bridge_flags: BTreeMap<String, Vec<String>>,
     /// Direct local SwiftPM dependency names for each emitted Swift target, keyed by Swift target name.
     pub swift_target_deps: BTreeMap<String, Vec<String>>,
+}
+
+impl GeneratedTargetSet {
+    pub(crate) fn merge(&mut self, part: Self) {
+        self.targets.extend(part.targets);
+        self.app_dependencies.extend(part.app_dependencies);
+        self.binary_targets.extend(part.binary_targets);
+        self.remote_packages.extend(part.remote_packages);
+        self.app_swift_flags.extend(part.app_swift_flags);
+        self.app_linker_flags.extend(part.app_linker_flags);
+        self.pending_packages.extend(part.pending_packages);
+        self.pending_pods.extend(part.pending_pods);
+        self.pod_resource_bundles.extend(part.pod_resource_bundles);
+        self.swift_bridge_flags.extend(part.swift_bridge_flags);
+        self.swift_target_deps.extend(part.swift_target_deps);
+    }
+
+    /// Check after merging so that source targets and vendored binaries can appear in any order.
+    pub(crate) fn check_pod_dependencies(&self, ctx: &BuildContext<'_>) -> Result<(), XdevError> {
+        if self.pending_pods.is_empty() {
+            return Ok(());
+        }
+        let mut provided: BTreeSet<_> = core_framework_names(ctx.core_frameworks)
+            .into_iter()
+            .collect();
+        provided.extend(self.binary_targets.keys().cloned());
+        provided.extend(self.app_dependencies.iter().cloned());
+        provided.extend(
+            self.targets
+                .iter()
+                .filter_map(|target| extract_target_name(target)),
+        );
+        if ctx.core_frameworks.expo_worklets.is_some() {
+            provided.insert("ExpoModulesWorklets".to_owned());
+        }
+        let missing = self.pending_pods.iter().filter(|dep| {
+            let base = dep.name.split('/').next().unwrap_or(&dep.name).trim();
+            !provided.contains(base)
+        });
+        check_missing_pods(missing)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct PodRequirement {
+    owner: String,
+    name: String,
+    requirements: Vec<String>,
+}
+
+impl PodRequirement {
+    pub(crate) fn new(owner: &str, name: &str, requirements: &[String]) -> Self {
+        Self {
+            owner: owner.to_owned(),
+            name: name.to_owned(),
+            requirements: requirements.to_vec(),
+        }
+    }
+
+    fn description(&self) -> String {
+        const DETAIL_CHARS_MAX: usize = 240;
+        // Only render version constraints, never arbitrary podspec options or source URLs.
+        let versions = self
+            .requirements
+            .iter()
+            .filter(|v| {
+                !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" .~<>=,!+-".contains(&b))
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let text = if versions.is_empty() {
+            format!("{} requires {}", self.owner, self.name)
+        } else {
+            format!("{} requires {} ({versions})", self.owner, self.name)
+        };
+        text.chars()
+            .filter(|c| !c.is_control())
+            .take(DETAIL_CHARS_MAX)
+            .collect()
+    }
+}
+
+pub(crate) fn check_missing_pods<'a>(
+    mut missing: impl Iterator<Item = &'a PodRequirement>,
+) -> Result<(), XdevError> {
+    const MAX_SHOWN: usize = 10;
+    let mut details = missing
+        .by_ref()
+        .take(MAX_SHOWN)
+        .map(PodRequirement::description)
+        .collect::<Vec<_>>();
+    if details.is_empty() {
+        return Ok(());
+    }
+    let remaining = missing.count();
+    if remaining != 0 {
+        details.push(format!("and {remaining} more"));
+    }
+    Err(XdevError::new(
+        ErrorCode::UnresolvedNativeDependency,
+        format!("Unresolved iOS dependencies:\n  {}", details.join("\n  ")),
+    )
+    .with_hint(
+        "Check that the required native module is installed and autolinked for iOS.\n\
+         For a SwiftPM product with the same name, add its name, HTTPS git URL and version \
+         to `apple.extraPods` in `ios/Podfile.properties.json`.\n\
+         If the names differ, report the pod name, version and SwiftPM product to xdev.",
+    ))
 }
 
 /// Shared paths and flags passed into target generators.
@@ -4894,6 +5007,51 @@ struct PodspecRemoteDeps {
     prefix_headers: Vec<PathBuf>,
 }
 
+/// React Native ships these CocoaPods components together in its prebuilt frameworks.
+pub(crate) fn react_native_supplies_pod(pod: &str) -> bool {
+    pod.starts_with("React-")
+        || matches!(
+            pod,
+            "React"
+                | "ReactCommon"
+                | "ReactNativeDependencies"
+                | "ReactCodegen"
+                | "ReactAppDependencyProvider"
+                | "FBReactNativeSpec"
+                | "FBLazyVector"
+                | "RCT-Folly"
+                | "RCTDeprecation"
+                | "RCTRequired"
+                | "RCTTypeSafety"
+                | "RCTSwiftUI"
+                | "RCTSwiftUIWrapper"
+                | "Yoga"
+                | "hermes-engine"
+                | "DoubleConversion"
+                | "boost"
+                | "fast_float"
+                | "fmt"
+                | "glog"
+        )
+}
+
+fn needs_pod_provider(ctx: &BuildContext<'_>, spec: &PodSpec, pod: &str) -> bool {
+    if pod.is_empty()
+        || pod == spec.name
+        || react_native_supplies_pod(pod)
+        || ctx.installed_pod_names.contains(pod)
+        || ctx.pod_target_aliases.contains_key(pod)
+        || (pod == "RNWorklets" && !ctx.installed_rn_packages.contains("react-native-worklets"))
+    {
+        return false;
+    }
+    !std::iter::once(spec)
+        .chain(active_subspecs(spec))
+        .flat_map(|s| &s.spm_dependencies)
+        .flat_map(|dep| &dep.products)
+        .any(|name| name.trim() == pod)
+}
+
 fn stage_remote_compat_shims(
     ctx: &BuildContext<'_>,
     remote: &crate::pod_quirks::RemoteSpmProduct,
@@ -4969,6 +5127,12 @@ fn collect_podspec_remote_deps(
             out.remote_packages.insert(pkg_clause);
             push_unique_clause(&mut deps.clauses, remote.product_clause);
             stage_remote_compat_shims(ctx, &remote, &mut deps)?;
+        } else if needs_pod_provider(ctx, spec, pod_base) {
+            out.pending_pods.insert(PodRequirement::new(
+                &spec.name,
+                dep_name,
+                dep_reqs.map_or(&[], Vec::as_slice),
+            ));
         }
     }
     append_podspec_spm_deps(spec_base, spec, out, &mut deps.clauses)?;
@@ -6676,12 +6840,14 @@ fn header_imports_own_swift_header(text: &str, spec: &PodSpec, target_name: &str
 }
 
 fn append_remote_product_clauses(
-    products: &[String],
+    target: &SpmTarget,
     spm_pkg_map: &BTreeMap<String, Option<String>>,
+    ctx: &BuildContext<'_>,
     out: &mut GeneratedTargetSet,
     remote_clauses: &mut Vec<String>,
 ) {
-    for prod in products {
+    let extra = std::cell::LazyCell::new(|| read_extra_pod_remotes(ctx.project_ios_dir));
+    for prod in &target.products {
         match spm_pkg_map.get(prod) {
             Some(Some(pkg_slug)) => {
                 let clause = format!(".product(name: {prod:?}, package: {pkg_slug:?})");
@@ -6692,6 +6858,12 @@ fn append_remote_product_clauses(
                 if let Some(remote) = lookup_remote_spm_product(prod) {
                     out.remote_packages.insert(remote.package_clause.to_owned());
                     push_unique_clause(remote_clauses, remote.product_clause);
+                } else if let Some((package, product)) = extra.get(prod) {
+                    out.remote_packages.insert(package.clone());
+                    push_unique_clause(remote_clauses, product);
+                } else if !react_native_supplies_pod(prod) {
+                    out.pending_pods
+                        .insert(PodRequirement::new(&target.name, prod, &[]));
                 }
             }
         }
@@ -6745,7 +6917,7 @@ fn resolve_target_dependencies(
             push_unique_dep(&mut local_deps, dep);
         }
     }
-    append_remote_product_clauses(&target.products, spm_pkg_map, out, &mut remote_clauses);
+    append_remote_product_clauses(target, spm_pkg_map, ctx, out, &mut remote_clauses);
     (deps.into_iter().collect(), local_deps, remote_clauses)
 }
 
@@ -11385,6 +11557,13 @@ let package = Package(
         .unwrap();
         assert!(staged_emoji.contains("import React\n"));
         assert!(staged_emoji.contains("import ExpoModulesCore\n"));
+        let err = out.check_pod_dependencies(&ctx).unwrap_err();
+        assert!(
+            err.message()
+                .contains("EmojiPickerModule requires UntrustedPod")
+        );
+        assert!(!err.message().contains("MCEmojiPicker"));
+        assert!(!err.message().contains("evil.git"));
     }
 
     #[test]
@@ -11622,6 +11801,101 @@ let package = Package(
     }
 
     #[test]
+    fn reports_only_active_missing_pods_once_with_versions() {
+        let h = PodFallbackHarness::new(&[], &["Local"]);
+        let ctx = h.ctx();
+        let spec = PodSpec {
+            name: "Demo".into(),
+            dependencies: vec!["Demo/Main".into(), "Unknown".into(), "Local/Part".into()],
+            default_subspecs: vec!["Main".into()],
+            subspecs: vec![
+                PodSpec {
+                    name: "Main".into(),
+                    dependencies: vec!["Unknown".into(), "Codec/Video".into()],
+                    dependency_requirements: BTreeMap::from([(
+                        "Codec/Video".into(),
+                        vec![">= 3".into(), "< 4".into()],
+                    )]),
+                    ..Default::default()
+                },
+                PodSpec {
+                    name: "Disabled".into(),
+                    dependencies: vec!["Inactive".into()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut out = GeneratedTargetSet::default();
+        collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
+        let err = out.check_pod_dependencies(&ctx).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::UnresolvedNativeDependency);
+        assert_eq!(
+            err.message(),
+            "Unresolved iOS dependencies:\n  Demo requires Codec/Video (>= 3, < 4)\n  Demo requires Unknown"
+        );
+    }
+
+    #[test]
+    fn checks_the_whole_graph_before_reporting_a_missing_provider() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let ctx = h.ctx();
+        let spec = PodSpec {
+            name: "Demo".into(),
+            dependencies: [
+                "React-Core",
+                "ReactCommon/turbomodule/core",
+                "RCT-Folly",
+                "Yoga",
+                "hermes-engine",
+                "ExpoModulesCore",
+                "Binary",
+                "Source",
+                "Explicit",
+                "RNWorklets",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            spm_dependencies: vec![make_test_spm_dep(
+                "https://example.org/SDK.git",
+                "exactVersion",
+                Some(("version", "1.0.0")),
+                &["Explicit"],
+            )],
+            ..Default::default()
+        };
+        let mut part = GeneratedTargetSet::default();
+        collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut part).unwrap();
+        let mut graph = GeneratedTargetSet::default();
+        graph.merge(part);
+        let err = graph.check_pod_dependencies(&ctx).unwrap_err();
+        assert!(err.message().contains("requires Binary"));
+        assert!(err.message().contains("requires Source"));
+        graph
+            .binary_targets
+            .insert("Binary".into(), h.project_dir.join("Binary.xcframework"));
+        graph
+            .targets
+            .push(r#".target(name: "Source", dependencies: [])"#.into());
+        graph.check_pod_dependencies(&ctx).unwrap();
+    }
+
+    #[test]
+    fn missing_spm_products_are_reported_unless_explicitly_disabled() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let ctx = h.ctx();
+        let (_, product) = sample_opt_autolink_product(&h.project_dir);
+        let target = &product.targets[0];
+        let mut graph = GeneratedTargetSet::default();
+        let disabled = BTreeMap::from([("OptProduct".to_owned(), None)]);
+        append_remote_product_clauses(target, &disabled, &ctx, &mut graph, &mut Vec::new());
+        graph.check_pod_dependencies(&ctx).unwrap();
+        append_remote_product_clauses(target, &BTreeMap::new(), &ctx, &mut graph, &mut Vec::new());
+        let err = graph.check_pod_dependencies(&ctx).unwrap_err();
+        assert!(err.message().contains("DemoMod requires OptProduct"));
+    }
+
+    #[test]
     fn webrtc_pod_links_jitsi_product_with_the_requested_milestone() {
         let h = PodFallbackHarness::new(&[], &[]);
         let ctx = h.ctx();
@@ -11643,6 +11917,7 @@ let package = Package(
             };
             let mut out = GeneratedTargetSet::default();
             let deps = collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
+            out.check_pod_dependencies(&ctx).unwrap();
             let Some(version) = remote_version else {
                 assert_eq!(deps.clauses, [r#""WebRTC""#]);
                 assert!(out.remote_packages.is_empty());
