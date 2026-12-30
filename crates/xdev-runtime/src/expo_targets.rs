@@ -6912,11 +6912,19 @@ fn render_linker_settings(frameworks: &[String], libraries: &[String], with_objc
             parts.push(format!(".linkedFramework({fw:?})"));
         }
     }
+    // Older podspecs still request libstdc++, which modern Apple SDKs no longer ship.
+    let mut link_cxx = with_objc;
     for lib in libraries {
-        parts.push(format!(".linkedLibrary({lib:?})"));
+        if matches!(lib.as_str(), "stdc++" | "c++") {
+            link_cxx = true;
+        } else {
+            parts.push(format!(".linkedLibrary({lib:?})"));
+        }
+    }
+    if link_cxx {
+        parts.push(".linkedLibrary(\"c++\")".to_owned());
     }
     if with_objc {
-        parts.push(".linkedLibrary(\"c++\")".to_owned());
         parts.push(".unsafeFlags([\"-Xlinker\", \"-ObjC\"])".to_owned());
     }
     format!("[{}]", parts.join(", "))
@@ -11588,6 +11596,21 @@ let package = Package(
             ),
             "import Foundation\nimport UIKit\ninternal import React\nimport ExpoModulesCore\n"
         );
+    }
+
+    #[test]
+    fn legacy_cxx_library_links_libcxx_once_without_forcing_objc() {
+        let legacy_only = render_linker_settings(&[], &["stdc++".to_owned()], false);
+        assert!(legacy_only.contains(r#".linkedLibrary("c++")"#));
+        let libraries = ["c", "sqlite3", "stdc++", "c++"].map(str::to_owned);
+        for objc in [false, true] {
+            let flags = render_linker_settings(&[], &libraries, objc);
+            assert!(!flags.contains("stdc++"));
+            assert_eq!(flags.matches(r#".linkedLibrary("c++")"#).count(), 1);
+            assert!(flags.contains(r#".linkedLibrary("sqlite3")"#));
+            assert_eq!(flags.contains("-ObjC"), objc);
+        }
+        assert!(!render_linker_settings(&[], &[], false).contains("c++"));
     }
 
     #[test]
