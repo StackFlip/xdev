@@ -4954,6 +4954,14 @@ fn collect_podspec_remote_deps(
             && let Some(remote) =
                 lookup_remote_spm_product(dep_name).or_else(|| lookup_remote_spm_product(pod_base))
         {
+            if dep_name == "JitsiWebRTC"
+                && let Some(target) =
+                    dep_reqs.and_then(|reqs| crate::pod_quirks::jitsi_binary_target(reqs))
+            {
+                push_unique_clause(&mut out.targets, target);
+                push_unique_clause(&mut deps.clauses, r#""WebRTC""#);
+                continue;
+            }
             let pkg_clause = dep_reqs.map_or_else(
                 || remote.package_clause.to_owned(),
                 |reqs| remote.resolve_package_clause(reqs),
@@ -11611,6 +11619,49 @@ let package = Package(
             assert_eq!(flags.contains("-ObjC"), objc);
         }
         assert!(!render_linker_settings(&[], &[], false).contains("c++"));
+    }
+
+    #[test]
+    fn webrtc_pod_links_jitsi_product_with_the_requested_milestone() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let ctx = h.ctx();
+        let pod = "JitsiWebRTC";
+        for (requirement, remote_version) in [
+            ("~> 155.0.0", None),
+            ("155.0.1", None),
+            ("155.0.0", Some(r#"exact: "155.0.0""#)),
+            ("~> 137.0.0", Some(r#".upToNextMinor(from: "137.0.0")"#)),
+        ] {
+            let spec = PodSpec {
+                name: "react-native-webrtc".to_owned(),
+                dependencies: vec!["React-Core".to_owned(), pod.to_owned()],
+                dependency_requirements: BTreeMap::from([(
+                    pod.to_owned(),
+                    vec![requirement.to_owned()],
+                )]),
+                ..Default::default()
+            };
+            let mut out = GeneratedTargetSet::default();
+            let deps = collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
+            let Some(version) = remote_version else {
+                assert_eq!(deps.clauses, [r#""WebRTC""#]);
+                assert!(out.remote_packages.is_empty());
+                assert!(out.targets[0].contains("v155.0.1/WebRTC.xcframework.zip"));
+                assert!(out.targets[0].contains("checksum:"));
+                continue;
+            };
+            assert_eq!(out.targets, Vec::<String>::new());
+            assert_eq!(
+                deps.clauses,
+                [r#".product(name: "WebRTC", package: "webrtc")"#]
+            );
+            assert_eq!(
+                out.remote_packages,
+                BTreeSet::from([format!(
+                    r#".package(url: "https://github.com/jitsi/webrtc.git", {version})"#
+                )])
+            );
+        }
     }
 
     #[test]
