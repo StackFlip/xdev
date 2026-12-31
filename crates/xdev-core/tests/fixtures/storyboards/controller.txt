@@ -1,0 +1,21 @@
+classes: NSObject, NSArray, UIProxyObject, NSString, UIClassSwapper, NSDictionary, UIRuntimeOutletConnection
+@0 NSObject: UINibTopLevelObjectsKey=@1; UINibObjectsKey=@13; UINibConnectionsKey=@14; UINibVisibleWindowsKey=@19; UINibAccessibilityConfigurationsKey=@19; UINibTraitStorageListsKey=@19; UINibKeyValuePairsKey=@19; IBUINibLNEVersionKey=int 1
+@1 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@8
+@2 UIProxyObject: UIProxiedObjectIdentifier=@3
+@3 NSString: NS.bytes='IBFilesOwner'
+@4 UIProxyObject: UIProxiedObjectIdentifier=@5
+@5 NSString: NS.bytes='IBFirstResponder'
+@6 UIProxyObject: UIProxiedObjectIdentifier=@7
+@7 NSString: NS.bytes='UIStoryboardPlaceholder'
+@8 UIClassSwapper: UIExternalObjectsTableForViewLoading=@9; UINibName=@10; UIStoryboardIdentifier=@11; UIClassName=@12; UIOriginalClassName=@12
+@9 NSDictionary: NSInlinedValue=yes
+@10 NSString: NS.bytes='EXPO-VIEWCONTROLLER-1-view-EXPO-ContainerView'
+@11 NSString: NS.bytes='SplashScreenViewController'
+@12 NSString: NS.bytes='UIViewController'
+@13 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@8
+@14 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@15; UINibEncoderEmptyKey=@17
+@15 UIRuntimeOutletConnection: UILabel=@16; UISource=@8; UIDestination=@6
+@16 NSString: NS.bytes='storyboard'
+@17 UIRuntimeOutletConnection: UILabel=@18; UISource=@2; UIDestination=@8
+@18 NSString: NS.bytes='sceneViewController'
+@19 NSArray: NSInlinedValue=yes

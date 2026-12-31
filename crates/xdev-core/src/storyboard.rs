@@ -1,634 +1,131 @@
-//! Minimal pure-Rust launch/splash `.storyboard` to `.storyboardc` `NIBArchive` compiler.
+//! Compiler for launch screens: `.storyboard` to `.storyboardc` and `.xib` to `.nib`, without
+//! `ibtool`.
 //!
-//! Produces `Info.plist`, `UIViewController-<id>.nib`, and `<vc>-view-<view>.nib` matching
-//! `UIStoryboard` runtime expectations on iOS/iPadOS without requiring macOS `ibtool`.
-//! Format reference: public `NIBArchive` binary layout (MIT-licensed `joshuaswarren/omarchy-apple-dev`
-//! reference format corpus).
+//! A `.storyboardc` holds an `Info.plist`, an archive for the view controller and one for its
+//! view. `iOS` draws the launch screen from them, and `expo-splash-screen` shows the same view
+//! until the app is ready.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use plist::{Dictionary, Value};
 
 use crate::error::{ErrorCode, XdevError};
 use crate::overlay::SafeOutputRoot;
+use crate::storyboard_nib::{NibBuilder, NibValue};
+use crate::storyboard_views::{archive_props, encode_view_nib};
+use crate::storyboard_xml::XmlTree;
 
 const DEFAULT_VC_ID: &str = "splash-controller";
 const DEFAULT_VIEW_ID: &str = "splash-view";
-const DEFAULT_WIDTH: f64 = 393.0;
-const DEFAULT_HEIGHT: f64 = 852.0;
+/// The size of a view that names none, in points. `iOS` fits it to the screen.
+const DEFAULT_SIZE: (f64, f64) = (393.0, 852.0);
 
-const NIB_MAGIC: &[u8; 10] = b"NIBArchive";
-const NIB_TRAILER: &[u8; 4] = b"LNE\x00";
-const NIB_HEADER_LEN: usize = 50;
-
-const VTYPE_INT8: u8 = 0;
-const VTYPE_TRUE: u8 = 4;
-const VTYPE_FALSE: u8 = 5;
-const VTYPE_FLOAT: u8 = 6;
-const VTYPE_DATA: u8 = 8;
-const VTYPE_NIL: u8 = 9;
-const VTYPE_OBJREF: u8 = 10;
-
-/// Extracted launch storyboard identifiers and initial canvas dimensions.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StoryboardMetadata {
-    /// Entry-point view controller identifier (`initialViewController` or first `<viewController>`).
-    pub initial_vc_id: String,
-    /// Root view identifier on the entry-point controller (`<view key="view" id="...">`).
-    pub root_view_id: String,
-    /// Design frame width in points (`393.0` default).
-    pub width: f64,
-    /// Design frame height in points (`852.0` default).
-    pub height: f64,
+/// The view controller that a storyboard starts with, and the names of its files.
+#[derive(Debug, PartialEq, Eq)]
+struct LaunchScene {
+    /// Name of the archive of the view controller, without `.nib`.
+    controller_nib: String,
+    /// What the app calls the view controller, if it has a name.
+    identifier: Option<String>,
+    view_nib: String,
+    view: usize,
 }
 
-/// Parses launch storyboard XML metadata with path-safe fallback identifiers.
-#[must_use]
-pub fn parse_launch_storyboard_metadata(xml: &str) -> StoryboardMetadata {
-    let raw_vc = find_xml_tags(xml, "document")
-        .into_iter()
-        .find_map(|tag| xml_attr(tag, "initialViewController"))
-        .or_else(|| {
-            find_xml_tags(xml, "viewController")
-                .into_iter()
-                .find_map(|tag| xml_attr(tag, "id"))
-        })
-        .unwrap_or(DEFAULT_VC_ID);
-    let view_tags = find_xml_tags(xml, "view");
-    let raw_view = view_tags
-        .iter()
-        .find(|tag| xml_attr(tag, "key") == Some("view"))
-        .and_then(|tag| xml_attr(tag, "id"))
-        .or_else(|| view_tags.iter().find_map(|tag| xml_attr(tag, "id")))
-        .unwrap_or(DEFAULT_VIEW_ID);
-
-    let frame_rect = find_xml_tags(xml, "rect")
-        .into_iter()
-        .find(|tag| xml_attr(tag, "key") == Some("frame"));
-    let width = frame_rect
-        .and_then(|tag| parse_positive_dim(xml_attr(tag, "width")))
-        .unwrap_or(DEFAULT_WIDTH);
-    let height = frame_rect
-        .and_then(|tag| parse_positive_dim(xml_attr(tag, "height")))
-        .unwrap_or(DEFAULT_HEIGHT);
-
-    StoryboardMetadata {
-        initial_vc_id: sanitize_storyboard_id(raw_vc, DEFAULT_VC_ID),
-        root_view_id: sanitize_storyboard_id(raw_view, DEFAULT_VIEW_ID),
-        width,
-        height,
+fn launch_scene(tree: &mut XmlTree) -> LaunchScene {
+    let initial = tree
+        .all("document")
+        .find_map(|document| tree.attr(document, "initialViewController"));
+    let controller = tree
+        .all("viewController")
+        .find(|&c| initial.is_some() && tree.attr(c, "id") == initial)
+        .or_else(|| tree.all("viewController").next());
+    let id = controller
+        .and_then(|controller| tree.attr(controller, "id"))
+        .or(initial);
+    let id = safe_name(id.unwrap_or_default()).unwrap_or_else(|| DEFAULT_VC_ID.to_owned());
+    let identifier = controller
+        .and_then(|controller| tree.attr(controller, "storyboardIdentifier"))
+        .and_then(safe_name);
+    let view = controller.and_then(|controller| tree.keyed(controller, "view", "view"));
+    let view_id = view
+        .and_then(|view| tree.attr(view, "id"))
+        .and_then(safe_name)
+        .unwrap_or_else(|| DEFAULT_VIEW_ID.to_owned());
+    LaunchScene {
+        controller_nib: identifier
+            .clone()
+            .unwrap_or_else(|| format!("UIViewController-{id}")),
+        identifier,
+        view_nib: format!("{id}-view-{view_id}"),
+        view: view.unwrap_or_else(|| add_plain_view(tree)),
     }
 }
 
-fn sanitize_storyboard_id(raw: &str, fallback: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
-        return fallback.to_owned();
+/// An empty view in the background colour of `iOS`, for a document without a view.
+fn add_plain_view(tree: &mut XmlTree) -> usize {
+    let attr = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+    let view = tree.add("view", vec![attr("key", "view")], None);
+    let color = vec![
+        attr("key", "backgroundColor"),
+        attr("systemColor", "systemBackgroundColor"),
+    ];
+    tree.add("color", color, Some(view));
+    view
+}
+
+/// A name from the document, made safe for a file name.
+fn safe_name(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.contains(['/', '\\']) || raw.contains("..") {
+        return None;
     }
-    let filtered: String = trimmed
+    let name: String = raw
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
         .collect();
-    if filtered.is_empty() || filtered.starts_with('.') || filtered.contains("..") {
-        fallback.to_owned()
-    } else {
-        filtered
-    }
+    let usable = !name.is_empty() && !name.starts_with('.') && !name.contains("..");
+    usable.then_some(name)
 }
 
-fn parse_positive_dim(raw: Option<&str>) -> Option<f64> {
-    let value = raw?.trim().parse::<f64>().ok()?;
-    (value.is_finite() && value > 0.0).then_some(value)
-}
+fn encode_controller_nib(scene: &LaunchScene) -> Result<Vec<u8>, XdevError> {
+    let mut nib = NibBuilder::default();
+    let archive = nib.reserve("NSObject");
+    let owner = nib.proxy("IBFilesOwner");
+    let responder = nib.proxy("IBFirstResponder");
+    let storyboard = nib.proxy("UIStoryboardPlaceholder");
 
-fn find_xml_tags<'a>(xml: &'a str, tag_name: &str) -> Vec<&'a str> {
-    let mut tags = Vec::new();
-    let mut rest = xml;
-    while let Some(lt) = rest.find('<') {
-        let Some(after_lt) = rest.get(lt.saturating_add(1)..) else {
-            break;
-        };
-        let Some(gt) = find_tag_end(after_lt) else {
-            break;
-        };
-        if let Some(tag_inner) = after_lt.get(..gt)
-            && let Some(after_name) = tag_inner.strip_prefix(tag_name)
-            && after_name
-                .bytes()
-                .next()
-                .is_none_or(|b| b.is_ascii_whitespace() || b == b'/')
-        {
-            tags.push(tag_inner);
-        }
-        rest = after_lt.get(gt.saturating_add(1)..).unwrap_or("");
-    }
-    tags
-}
-
-fn find_tag_end(text: &str) -> Option<usize> {
-    let mut quote: Option<char> = None;
-    for (idx, ch) in text.char_indices() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch == '>' => return Some(idx),
-            Some(_) | None => {}
-        }
-    }
-    None
-}
-
-fn xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
-    let ws = tag.find(char::is_whitespace)?;
-    let mut cur = tag.get(ws..)?.trim_start();
-    while !cur.is_empty() && !cur.starts_with('/') {
-        let (raw_key, after_eq) = cur.split_once('=')?;
-        let after_eq = after_eq.trim_start();
-        let quote = after_eq.chars().next().filter(|&c| c == '"' || c == '\'')?;
-        let after_open = after_eq.get(quote.len_utf8()..)?;
-        let (val, tail) = after_open.split_once(quote)?;
-        if raw_key.trim() == name {
-            return Some(val);
-        }
-        cur = tail.trim_start();
-    }
-    None
-}
-
-#[derive(Debug, Clone)]
-enum NibValue {
-    Int8(i8),
-    Bool(bool),
-    Float(f32),
-    Data(Vec<u8>),
-    Nil,
-    ObjRef(u32),
-}
-
-struct NibObject {
-    class_idx: usize,
-    props: Vec<(&'static str, NibValue)>,
-}
-
-struct NibBuilder {
-    keys: Vec<&'static str>,
-    key_map: BTreeMap<&'static str, usize>,
-    classes: Vec<(&'static str, Vec<u32>)>,
-    objects: Vec<NibObject>,
-}
-
-impl NibBuilder {
-    fn new() -> Self {
-        Self {
-            keys: Vec::new(),
-            key_map: BTreeMap::new(),
-            classes: Vec::new(),
-            objects: Vec::new(),
-        }
-    }
-
-    fn intern_key(&mut self, key: &'static str) -> usize {
-        if let Some(&idx) = self.key_map.get(key) {
-            return idx;
-        }
-        let idx = self.keys.len();
-        self.keys.push(key);
-        self.key_map.insert(key, idx);
-        idx
-    }
-
-    fn add_class(&mut self, name: &'static str, extras: Vec<u32>) -> usize {
-        let idx = self.classes.len();
-        self.classes.push((name, extras));
-        idx
-    }
-
-    fn push_object(
-        &mut self,
-        class_idx: usize,
-        props: Vec<(&'static str, NibValue)>,
-    ) -> Result<u32, XdevError> {
-        for (key, _) in &props {
-            self.intern_key(key);
-        }
-        let idx = to_u32(self.objects.len())?;
-        self.objects.push(NibObject { class_idx, props });
-        Ok(idx)
-    }
-
-    fn set_props(
-        &mut self,
-        idx: u32,
-        props: Vec<(&'static str, NibValue)>,
-    ) -> Result<(), XdevError> {
-        for (key, _) in &props {
-            self.intern_key(key);
-        }
-        let slot_idx = usize::try_from(idx).map_err(|_| nib_limit_error("object index"))?;
-        let slot = self
-            .objects
-            .get_mut(slot_idx)
-            .ok_or_else(|| nib_limit_error("object slot"))?;
-        slot.props = props;
-        Ok(())
-    }
-
-    fn push_string(&mut self, str_cls: usize, text: &[u8]) -> Result<u32, XdevError> {
-        self.push_object(str_cls, vec![("NS.bytes", NibValue::Data(text.to_vec()))])
-    }
-
-    fn push_proxy(
-        &mut self,
-        proxy_cls: usize,
-        str_cls: usize,
-        ident: &[u8],
-    ) -> Result<u32, XdevError> {
-        let p = self.push_object(proxy_cls, Vec::new())?;
-        let s = self.push_string(str_cls, ident)?;
-        self.set_props(p, vec![("UIProxiedObjectIdentifier", NibValue::ObjRef(s))])?;
-        Ok(p)
-    }
-
-    fn push_array(&mut self, array_cls: usize, refs: &[u32]) -> Result<u32, XdevError> {
-        let mut props = Vec::with_capacity(refs.len().saturating_add(1));
-        props.push(("NSInlinedValue", NibValue::Bool(false)));
-        for &target in refs {
-            props.push(("UINibEncoderEmptyKey", NibValue::ObjRef(target)));
-        }
-        self.push_object(array_cls, props)
-    }
-
-    fn push_outlet(
-        &mut self,
-        conn_cls: usize,
-        str_cls: usize,
-        label: &[u8],
-        source: u32,
-        dest: u32,
-    ) -> Result<u32, XdevError> {
-        let conn = self.push_object(conn_cls, Vec::new())?;
-        let lbl = self.push_string(str_cls, label)?;
-        self.set_props(
-            conn,
-            vec![
-                ("UILabel", NibValue::ObjRef(lbl)),
-                ("UISource", NibValue::ObjRef(source)),
-                ("UIDestination", NibValue::ObjRef(dest)),
-            ],
-        )?;
-        Ok(conn)
-    }
-
-    fn encode(&self) -> Result<Vec<u8>, XdevError> {
-        let (objs, vals, val_count) = self.encode_objects_and_values()?;
-        let keys = encode_keys(&self.keys);
-        let clss = encode_classes(&self.classes);
-
-        let obj_off = NIB_HEADER_LEN;
-        let key_off = obj_off.saturating_add(objs.len());
-        let val_off = key_off.saturating_add(keys.len());
-        let cls_off = val_off.saturating_add(vals.len());
-        let total_len = cls_off
-            .saturating_add(clss.len())
-            .saturating_add(NIB_TRAILER.len());
-
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(NIB_MAGIC);
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&10u32.to_le_bytes());
-        for num in [
-            self.objects.len(),
-            obj_off,
-            self.keys.len(),
-            key_off,
-            val_count,
-            val_off,
-            self.classes.len(),
-            cls_off,
-        ] {
-            out.extend_from_slice(&to_u32(num)?.to_le_bytes());
-        }
-        out.extend_from_slice(&objs);
-        out.extend_from_slice(&keys);
-        out.extend_from_slice(&vals);
-        out.extend_from_slice(&clss);
-        out.extend_from_slice(NIB_TRAILER);
-        Ok(out)
-    }
-
-    fn encode_objects_and_values(&self) -> Result<(Vec<u8>, Vec<u8>, usize), XdevError> {
-        let mut objs = Vec::new();
-        let mut vals = Vec::new();
-        let mut val_count = 0usize;
-        for obj in &self.objects {
-            encode_vint(obj.class_idx, &mut objs);
-            encode_vint(val_count, &mut objs);
-            encode_vint(obj.props.len(), &mut objs);
-            for (key, value) in &obj.props {
-                let &key_idx = self
-                    .key_map
-                    .get(key)
-                    .ok_or_else(|| nib_limit_error("missing interned key"))?;
-                encode_vint(key_idx, &mut vals);
-                encode_nib_value(value, &mut vals);
-                val_count = val_count.saturating_add(1);
-            }
-        }
-        Ok((objs, vals, val_count))
-    }
-}
-
-fn to_u32(value: usize) -> Result<u32, XdevError> {
-    u32::try_from(value).map_err(|_| nib_limit_error("u32 overflow"))
-}
-
-fn nib_limit_error(detail: &str) -> XdevError {
-    XdevError::new(
-        ErrorCode::InvalidManifest,
-        format!("storyboard NIBArchive encoding error: {detail}"),
-    )
-}
-
-fn encode_vint(mut val: usize, out: &mut Vec<u8>) {
-    loop {
-        let chunk = u8::try_from(val & 0x7F).unwrap_or(0);
-        val >>= 7;
-        if val == 0 {
-            out.push(chunk | 0x80);
-            break;
-        }
-        out.push(chunk);
-    }
-}
-
-fn encode_nib_value(value: &NibValue, out: &mut Vec<u8>) {
-    match value {
-        NibValue::Int8(v) => {
-            out.push(VTYPE_INT8);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        NibValue::Bool(true) => out.push(VTYPE_TRUE),
-        NibValue::Bool(false) => out.push(VTYPE_FALSE),
-        NibValue::Float(v) => {
-            out.push(VTYPE_FLOAT);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        NibValue::Data(bytes) => {
-            out.push(VTYPE_DATA);
-            encode_vint(bytes.len(), out);
-            out.extend_from_slice(bytes);
-        }
-        NibValue::Nil => out.push(VTYPE_NIL),
-        NibValue::ObjRef(idx) => {
-            out.push(VTYPE_OBJREF);
-            out.extend_from_slice(&idx.to_le_bytes());
-        }
-    }
-}
-
-fn encode_keys(keys: &[&str]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for key in keys {
-        encode_vint(key.len(), &mut out);
-        out.extend_from_slice(key.as_bytes());
-    }
-    out
-}
-
-fn encode_classes(classes: &[(&str, Vec<u32>)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (name, extras) in classes {
-        let name_len = name.len().saturating_add(1);
-        encode_vint(name_len, &mut out);
-        encode_vint(extras.len(), &mut out);
-        for extra in extras {
-            out.extend_from_slice(&extra.to_le_bytes());
-        }
-        out.extend_from_slice(name.as_bytes());
-        out.push(0);
-    }
-    out
-}
-
-fn root_props(top: u32, objs: u32, conns: u32, empty: u32) -> Vec<(&'static str, NibValue)> {
-    vec![
-        ("UINibTopLevelObjectsKey", NibValue::ObjRef(top)),
-        ("UINibObjectsKey", NibValue::ObjRef(objs)),
-        ("UINibConnectionsKey", NibValue::ObjRef(conns)),
-        ("UINibVisibleWindowsKey", NibValue::ObjRef(empty)),
+    let external = nib.collection("NSDictionary", &[]);
+    let view_nib = nib.string(&scene.view_nib);
+    let mut props = vec![
         (
-            "UINibAccessibilityConfigurationsKey",
-            NibValue::ObjRef(empty),
+            "UIExternalObjectsTableForViewLoading",
+            NibValue::Object(external),
         ),
-        ("UINibTraitStorageListsKey", NibValue::ObjRef(empty)),
-        ("UINibKeyValuePairsKey", NibValue::ObjRef(empty)),
-        ("IBUINibLNEVersionKey", NibValue::Int8(1)),
-    ]
-}
-
-fn encode_f64_rect_data(width: f64, height: f64) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(33);
-    buf.push(0x07);
-    for num in [0.0_f64, 0.0_f64, width, height] {
-        buf.extend_from_slice(&num.to_le_bytes());
+        ("UINibName", NibValue::Object(view_nib)),
+    ];
+    if let Some(identifier) = &scene.identifier {
+        let identifier = nib.string(identifier);
+        props.push(("UIStoryboardIdentifier", NibValue::Object(identifier)));
     }
-    buf
-}
+    let class = nib.string("UIViewController");
+    props.push(("UIClassName", NibValue::Object(class)));
+    props.push(("UIOriginalClassName", NibValue::Object(class)));
+    let controller = nib.object("UIClassSwapper", props);
 
-fn encode_f64_point_data(x: f64, y: f64) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(17);
-    buf.push(0x07);
-    for num in [x, y] {
-        buf.extend_from_slice(&num.to_le_bytes());
-    }
-    buf
-}
-
-fn encode_scene_vc_nib(view_nib_name: &str) -> Result<Vec<u8>, XdevError> {
-    let mut b = NibBuilder::new();
-    let cls_obj = b.add_class("NSObject", Vec::new());
-    let cls_arr = b.add_class("NSArray", Vec::new());
-    let cls_proxy = b.add_class("UIProxyObject", Vec::new());
-    let cls_str = b.add_class("NSString", Vec::new());
-    let cls_swap = b.add_class("UIClassSwapper", Vec::new());
-    let cls_dict = b.add_class("NSDictionary", Vec::new());
-    let cls_conn = b.add_class("UIRuntimeOutletConnection", Vec::new());
-
-    let root = b.push_object(cls_obj, Vec::new())?;
-    let top = b.push_object(cls_arr, Vec::new())?;
-    let fo = b.push_proxy(cls_proxy, cls_str, b"IBFilesOwner")?;
-    let fr = b.push_proxy(cls_proxy, cls_str, b"IBFirstResponder")?;
-    let sbph = b.push_proxy(cls_proxy, cls_str, b"UIStoryboardPlaceholder")?;
-
-    let swap = b.push_object(cls_swap, Vec::new())?;
-    let ext = b.push_object(cls_dict, vec![("NSInlinedValue", NibValue::Bool(false))])?;
-    let nib_s = b.push_string(cls_str, view_nib_name.as_bytes())?;
-    let vc_s = b.push_string(cls_str, b"UIViewController")?;
-    b.set_props(
-        swap,
-        vec![
-            (
-                "UIExternalObjectsTableForViewLoading",
-                NibValue::ObjRef(ext),
-            ),
-            ("UINibName", NibValue::ObjRef(nib_s)),
-            ("UIClassName", NibValue::ObjRef(vc_s)),
-            ("UIOriginalClassName", NibValue::ObjRef(vc_s)),
-        ],
-    )?;
-
-    let decode_refs = [fo, fr, sbph, swap];
-    let top_props: Vec<(&'static str, NibValue)> =
-        std::iter::once(("NSInlinedValue", NibValue::Bool(false)))
-            .chain(
-                decode_refs
-                    .iter()
-                    .map(|&r| ("UINibEncoderEmptyKey", NibValue::ObjRef(r))),
-            )
-            .collect();
-    b.set_props(top, top_props)?;
-    let objs = b.push_array(cls_arr, &decode_refs)?;
-
-    let conns = b.push_object(cls_arr, Vec::new())?;
-    let c1 = b.push_outlet(cls_conn, cls_str, b"storyboard", swap, sbph)?;
-    let c2 = b.push_outlet(cls_conn, cls_str, b"sceneViewController", fo, swap)?;
-    b.set_props(
-        conns,
-        vec![
-            ("NSInlinedValue", NibValue::Bool(false)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(c1)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(c2)),
-        ],
-    )?;
-
-    let empty = b.push_array(cls_arr, &[])?;
-    b.set_props(root, root_props(top, objs, conns, empty))?;
-    b.encode()
-}
-
-fn push_launch_view_and_bg(
-    b: &mut NibBuilder,
-    cls_view: usize,
-    cls_color: usize,
-    cls_str: usize,
-    width: f64,
-    height: f64,
-) -> Result<u32, XdevError> {
-    let view = b.push_object(cls_view, Vec::new())?;
-    let bg = b.push_object(cls_color, Vec::new())?;
-    let bg_name = b.push_string(cls_str, b"systemBackgroundColor")?;
-    b.set_props(
-        bg,
-        vec![
-            ("UISystemColorName", NibValue::ObjRef(bg_name)),
-            ("UIColorComponentCount", NibValue::Int8(2)),
-            ("UIWhite", NibValue::Float(1.0)),
-            ("UIAlpha", NibValue::Float(1.0)),
-            ("NSWhite", NibValue::Data(b"1".to_vec())),
-            ("NSColorSpace", NibValue::Int8(4)),
-        ],
-    )?;
-    b.set_props(
-        view,
-        vec![
-            (
-                "UIBounds",
-                NibValue::Data(encode_f64_rect_data(width, height)),
-            ),
-            (
-                "UICenter",
-                NibValue::Data(encode_f64_point_data(width * 0.5, height * 0.5)),
-            ),
-            ("UIBackgroundColor", NibValue::ObjRef(bg)),
-            ("UIDeepDrawRect", NibValue::Bool(false)),
-            ("UIOpaque", NibValue::Bool(false)),
-            ("UIAutoresizeSubviews", NibValue::Bool(false)),
-            ("UIAutoresizingMask", NibValue::Int8(18)),
-            ("UIViewSemanticContentAttribute", NibValue::Int8(0)),
-            ("UIViewLargeContentStoredProperties", NibValue::Nil),
-        ],
-    )?;
-    Ok(view)
-}
-
-fn push_launch_guide(
-    b: &mut NibBuilder,
-    cls_guide: usize,
-    cls_str: usize,
-) -> Result<u32, XdevError> {
-    let guide = b.push_object(cls_guide, Vec::new())?;
-    let empty_str = b.push_string(cls_str, b"")?;
-    b.set_props(
-        guide,
-        vec![
-            ("UILayoutGuideOwningView", NibValue::Nil),
-            ("UILayoutGuideIdentifier", NibValue::ObjRef(empty_str)),
-            ("UILayoutGuideOwningViewIsLocked", NibValue::Bool(true)),
-            ("UILayoutGuideShouldBeArchived", NibValue::Bool(true)),
-            (
-                "UILayoutGuideAllowsNegativeDimensions",
-                NibValue::Bool(true),
-            ),
-        ],
-    )?;
-    Ok(guide)
-}
-
-fn encode_scene_view_nib(width: f64, height: f64) -> Result<Vec<u8>, XdevError> {
-    let mut b = NibBuilder::new();
-    let cls_obj = b.add_class("NSObject", Vec::new());
-    let cls_arr = b.add_class("NSArray", Vec::new());
-    let cls_proxy = b.add_class("UIProxyObject", Vec::new());
-    let cls_str = b.add_class("NSString", Vec::new());
-    let cls_view = b.add_class("UIView", Vec::new());
-    let cls_color = b.add_class("UIColor", vec![8]);
-    let cls_guide = b.add_class("UILayoutGuide", Vec::new());
-    let cls_conn = b.add_class("UIRuntimeOutletConnection", Vec::new());
-    let _cls_nscolor = b.add_class("NSColor", Vec::new());
-
-    let root = b.push_object(cls_obj, Vec::new())?;
-    let top = b.push_object(cls_arr, Vec::new())?;
-    let fo = b.push_proxy(cls_proxy, cls_str, b"IBFilesOwner")?;
-    let fr = b.push_proxy(cls_proxy, cls_str, b"IBFirstResponder")?;
-    let view = push_launch_view_and_bg(&mut b, cls_view, cls_color, cls_str, width, height)?;
-
-    b.set_props(
-        top,
-        vec![
-            ("NSInlinedValue", NibValue::Bool(false)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(fo)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(fr)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(view)),
-        ],
-    )?;
-
-    let objs = b.push_object(cls_arr, Vec::new())?;
-    let guide = push_launch_guide(&mut b, cls_guide, cls_str)?;
-    b.set_props(
-        objs,
-        vec![
-            ("NSInlinedValue", NibValue::Bool(false)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(fo)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(fr)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(view)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(guide)),
-        ],
-    )?;
-
-    let conns = b.push_object(cls_arr, Vec::new())?;
-    let outlet = b.push_outlet(cls_conn, cls_str, b"view", fo, view)?;
-    b.set_props(
-        conns,
-        vec![
-            ("NSInlinedValue", NibValue::Bool(false)),
-            ("UINibEncoderEmptyKey", NibValue::ObjRef(outlet)),
-        ],
-    )?;
-
-    let empty = b.push_array(cls_arr, &[])?;
-    b.set_props(root, root_props(top, objs, conns, empty))?;
-    b.encode()
+    let all = [owner, responder, storyboard, controller];
+    let top = nib.collection("NSArray", &all);
+    let objects = nib.collection("NSArray", &all);
+    let outlets = [
+        nib.outlet("storyboard", controller, storyboard),
+        nib.outlet("sceneViewController", owner, controller),
+    ];
+    let connections = nib.collection("NSArray", &outlets);
+    let empty = nib.collection("NSArray", &[]);
+    nib.fill(
+        archive,
+        archive_props([top, objects, connections, empty], false),
+    );
+    nib.encode()
 }
 
 fn encode_storyboard_info_plist(vc_nib_name: &str) -> Result<Vec<u8>, XdevError> {
@@ -660,255 +157,297 @@ fn encode_storyboard_info_plist(vc_nib_name: &str) -> Result<Vec<u8>, XdevError>
     Ok(buf)
 }
 
-/// Compiles a launch/splash `.storyboard` XML document into a `.storyboardc` directory inside
-/// `out_root` (`Info.plist` plus controller and view `NIBArchive` `.nib` binaries).
+/// Compiles the launch storyboard `storyboard_xml` into the directory `bundle_rel_dir` inside
+/// `out_root` (`Info.plist` and the archives of the view controller and its view).
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if `bundle_rel_dir` escapes `out_root`, binary plist/NIBArchive encoding
-/// fails, or writing output files fails.
+/// Returns [`XdevError`] if the document isn't well-formed XML or beyond the limits, if
+/// `bundle_rel_dir` escapes `out_root`, or if writing fails.
 pub fn compile_launch_storyboard_to_dir(
     storyboard_xml: &str,
     out_root: &SafeOutputRoot,
     bundle_rel_dir: &Path,
 ) -> Result<PathBuf, XdevError> {
-    let meta = parse_launch_storyboard_metadata(storyboard_xml);
-    let vc_nib = format!("UIViewController-{}", meta.initial_vc_id);
-    let view_nib = format!("{}-view-{}", meta.initial_vc_id, meta.root_view_id);
+    let mut tree = XmlTree::parse(storyboard_xml)?;
+    let scene = launch_scene(&mut tree);
+    let controller = &scene.controller_nib;
 
-    let plist_bytes = encode_storyboard_info_plist(&vc_nib)?;
-    let vc_bytes = encode_scene_vc_nib(&view_nib)?;
-    let view_bytes = encode_scene_view_nib(meta.width, meta.height)?;
+    let plist_bytes = encode_storyboard_info_plist(controller)?;
+    let controller_bytes = encode_controller_nib(&scene)?;
+    let view_bytes = encode_view_nib(&tree, scene.view, DEFAULT_SIZE)?;
 
     let dir = out_root.open_subdir(bundle_rel_dir)?;
     dir.write_if_changed(Path::new("Info.plist"), &plist_bytes)?;
-    dir.write_if_changed(Path::new(&format!("{vc_nib}.nib")), &vc_bytes)?;
-    dir.write_if_changed(Path::new(&format!("{view_nib}.nib")), &view_bytes)?;
+    dir.write_if_changed(Path::new(&format!("{controller}.nib")), &controller_bytes)?;
+    dir.write_if_changed(Path::new(&format!("{}.nib", scene.view_nib)), &view_bytes)?;
     Ok(dir.path().to_path_buf())
 }
 
-/// Compiles a standalone `.xib` document into a `NIBArchive` `.nib` binary using its canvas
-/// frame dimensions (`393x852` fallback).
+/// Compiles the launch screen of a `.xib` document into a `.nib` archive.
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if `NIBArchive` encoding fails.
+/// Returns [`XdevError`] if the document isn't well-formed XML or is beyond the limits.
 pub fn compile_launch_xib_to_bytes(xib_xml: &str) -> Result<Vec<u8>, XdevError> {
-    let meta = parse_launch_storyboard_metadata(xib_xml);
-    encode_scene_view_nib(meta.width, meta.height)
+    let mut tree = XmlTree::parse(xib_xml)?;
+    let view = tree
+        .all("objects")
+        .find_map(|objects| tree.child(objects, "view"));
+    let view = view.unwrap_or_else(|| add_plain_view(&mut tree));
+    encode_view_nib(&tree, view, DEFAULT_SIZE)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use tempfile::TempDir;
 
     use super::*;
 
-    fn read_u32(buf: &[u8], off: usize) -> u32 {
-        u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+    /// Reads an archive in the order of its bytes.
+    struct NibReader<'a> {
+        bytes: &'a [u8],
+        at: usize,
     }
 
-    fn read_vint(buf: &[u8], pos: &mut usize) -> usize {
-        let mut out = 0usize;
-        let mut shift = 0usize;
-        loop {
-            let b = buf[*pos];
-            *pos += 1;
-            out |= usize::from(b & 0x7F) << shift;
-            if b & 0x80 != 0 {
-                return out;
-            }
-            shift += 7;
+    impl NibReader<'_> {
+        fn take<const N: usize>(&mut self) -> [u8; N] {
+            let bytes = self.bytes[self.at..self.at + N].try_into().unwrap();
+            self.at += N;
+            bytes
         }
-    }
 
-    fn assert_nib_values_and_classes(
-        buf: &[u8],
-        pos: &mut usize,
-        obj_count: usize,
-        key_count: usize,
-        val_count: usize,
-        cls_count: usize,
-        cls_off: usize,
-    ) {
-        for _ in 0..val_count {
-            let kidx = read_vint(buf, pos);
-            assert!(kidx < key_count);
-            let vt = buf[*pos];
-            *pos += 1;
-            match vt {
-                0 => *pos += 1,
-                4 | 5 | 9 => {}
-                6 => *pos += 4,
+        fn number(&mut self) -> usize {
+            let (mut number, mut shift) = (0, 0);
+            loop {
+                let [byte] = self.take();
+                number |= usize::from(byte & 0x7F) << shift;
+                shift += 7;
+                if byte & 0x80 != 0 {
+                    return number;
+                }
+            }
+        }
+
+        fn data(&mut self) -> &[u8] {
+            let length = self.number();
+            self.at += length;
+            &self.bytes[self.at - length..self.at]
+        }
+
+        fn value(&mut self) -> String {
+            let [kind] = self.take();
+            match kind {
+                0 => format!("int {}", i8::from_le_bytes(self.take())),
+                1 => format!("int {}", i16::from_le_bytes(self.take())),
+                3 => format!("int {}", i64::from_le_bytes(self.take())),
+                4 => "no".to_owned(),
+                5 => "yes".to_owned(),
+                6 => format!("f32 {:?}", f64::from(f32::from_le_bytes(self.take()))),
+                7 => format!("f64 {:?}", f64::from_le_bytes(self.take())),
                 8 => {
-                    let dlen = read_vint(buf, pos);
-                    *pos += dlen;
+                    let data = self.data();
+                    if data.first() != Some(&7) {
+                        let text = std::str::from_utf8(data).unwrap();
+                        return format!("'{}'", text.replace('\n', "\\n"));
+                    }
+                    let (numbers, []) = data[1..].as_chunks::<8>() else {
+                        panic!("half a number");
+                    };
+                    let numbers = numbers
+                        .iter()
+                        .map(|n| format!("{:?}", f64::from_le_bytes(*n)));
+                    format!("({})", numbers.collect::<Vec<_>>().join(", "))
                 }
-                10 => {
-                    let oref = read_u32(buf, *pos) as usize;
-                    *pos += 4;
-                    assert!(oref < obj_count);
-                }
-                other => panic!("unexpected value type {other}"),
+                9 => "nil".to_owned(),
+                10 => format!("@{}", u32::from_le_bytes(self.take())),
+                other => panic!("value type {other}"),
             }
-        }
-        assert_eq!(*pos, cls_off);
-
-        let mut cls_names = Vec::new();
-        let mut cls_extras = Vec::new();
-        for _ in 0..cls_count {
-            let nlen = read_vint(buf, pos);
-            let ecnt = read_vint(buf, pos);
-            let mut extras = Vec::new();
-            for _ in 0..ecnt {
-                let extra = read_u32(buf, *pos) as usize;
-                *pos += 4;
-                assert!(extra < cls_count);
-                extras.push(extra);
-            }
-            assert_eq!(buf[*pos + nlen - 1], 0);
-            cls_names.push(String::from_utf8_lossy(&buf[*pos..*pos + nlen - 1]).into_owned());
-            cls_extras.push(extras);
-            *pos += nlen;
-        }
-        assert_eq!(*pos, buf.len() - 4);
-        if let Some(uicolor_idx) = cls_names.iter().position(|n| n == "UIColor") {
-            let nscolor_idx = cls_names.iter().position(|n| n == "NSColor").unwrap();
-            assert_eq!(cls_extras[uicolor_idx], vec![nscolor_idx]);
         }
     }
 
-    fn assert_valid_nibarchive(buf: &[u8], expected_objs: usize, expected_clss: usize) {
-        assert!(buf.len() >= 54);
-        assert_eq!(&buf[0..10], b"NIBArchive");
-        assert_eq!(read_u32(buf, 10), 1);
-        assert_eq!(read_u32(buf, 14), 10);
-        assert_eq!(&buf[buf.len() - 4..], b"LNE\x00");
-
-        let obj_count = read_u32(buf, 18) as usize;
-        let obj_off = read_u32(buf, 22) as usize;
-        let key_count = read_u32(buf, 26) as usize;
-        let key_off = read_u32(buf, 30) as usize;
-        let val_count = read_u32(buf, 34) as usize;
-        let val_off = read_u32(buf, 38) as usize;
-        let cls_count = read_u32(buf, 42) as usize;
-        let cls_off = read_u32(buf, 46) as usize;
-
-        assert_eq!(obj_count, expected_objs);
-        assert_eq!(cls_count, expected_clss);
-        assert_eq!(obj_off, 50);
-
-        let mut pos = obj_off;
-        for idx in 0..obj_count {
-            let cidx = read_vint(buf, &mut pos);
-            let vstart = read_vint(buf, &mut pos);
-            let vcnt = read_vint(buf, &mut pos);
-            assert!(cidx < cls_count);
-            assert!(vstart + vcnt <= val_count);
-            if idx == 0 {
-                assert_eq!(cidx, 0);
+    /// The archive as text, one object per line, as in the fixtures.
+    fn describe(bytes: &[u8]) -> String {
+        assert_eq!(&bytes[..10], b"NIBArchive");
+        assert_eq!(&bytes[bytes.len() - 4..], b"LNE\0");
+        let mut reader = NibReader { bytes, at: 10 };
+        let header: [usize; 10] =
+            std::array::from_fn(|_| u32::from_le_bytes(reader.take()) as usize);
+        assert_eq!(header[..2], [1, 10]);
+        let part = |index: usize| (header[index], header[index + 1]);
+        let mut read = |(count, at): (usize, usize), step: &mut dyn FnMut(&mut NibReader<'_>)| {
+            assert_eq!(reader.at, at);
+            for _ in 0..count {
+                step(&mut reader);
             }
+        };
+        let (mut objects, mut keys) = (Vec::new(), Vec::new());
+        let (mut values, mut classes) = (Vec::new(), Vec::new());
+        read(part(2), &mut |r| {
+            objects.push([r.number(), r.number(), r.number()]);
+        });
+        read(part(4), &mut |r| {
+            keys.push(String::from_utf8(r.data().to_vec()).unwrap());
+        });
+        read(part(6), &mut |r| {
+            let key = r.number();
+            values.push(format!("{}={}", keys[key], r.value()));
+        });
+        read(part(8), &mut |r| {
+            let (length, fallbacks) = (r.number(), r.number());
+            let fallbacks: Vec<u32> = (0..fallbacks)
+                .map(|_| u32::from_le_bytes(r.take()))
+                .collect();
+            r.at += length;
+            let name = std::str::from_utf8(&bytes[r.at - length..r.at - 1]).unwrap();
+            classes.push((name, fallbacks));
+        });
+        assert_eq!(reader.at, bytes.len() - 4);
+        let names = classes.iter().map(|(name, fallbacks)| match fallbacks[..] {
+            [] => (*name).to_owned(),
+            _ => format!("{name}{fallbacks:?}"),
+        });
+        let mut text = format!("classes: {}\n", names.collect::<Vec<_>>().join(", "));
+        for (number, [class, first, count]) in objects.into_iter().enumerate() {
+            let props = values[first..first + count].join("; ");
+            writeln!(text, "@{number} {}: {props}", classes[class].0).unwrap();
         }
-        assert_eq!(pos, key_off);
-
-        for _ in 0..key_count {
-            let klen = read_vint(buf, &mut pos);
-            assert!(!buf[pos..pos + klen].contains(&0));
-            pos += klen;
-        }
-        assert_eq!(pos, val_off);
-
-        assert_nib_values_and_classes(
-            buf, &mut pos, obj_count, key_count, val_count, cls_count, cls_off,
-        );
+        text
     }
 
-    #[test]
-    fn parses_launch_storyboard_metadata_and_sanitizes_hostile_ids() {
-        let c25_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
-<document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" initialViewController="splash-controller">
-  <scenes><scene><objects>
-    <viewController id="splash-controller" sceneMemberID="viewController">
-      <view key="view" contentMode="scaleToFill" id="splash-view">
-        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
-      </view>
-    </viewController>
-  </objects></scene></scenes>
-</document>"#;
-        let meta = parse_launch_storyboard_metadata(c25_xml);
-        assert_eq!(meta.initial_vc_id, "splash-controller");
-        assert_eq!(meta.root_view_id, "splash-view");
-        assert!((meta.width - 393.0).abs() < f64::EPSILON);
-        assert!((meta.height - 852.0).abs() < f64::EPSILON);
-
-        let fallback = parse_launch_storyboard_metadata("<document/>");
-        assert_eq!(fallback.initial_vc_id, "splash-controller");
-        assert_eq!(fallback.root_view_id, "splash-view");
-
-        let hostile = r#"<document initialViewController="../../evil"><scenes><scene><objects>
-<viewController id="../../evil"><view id="..bad" key="view"><rect width="-5" key="frame" height="nan"/></view></viewController>
-</objects></scene></scenes></document>"#;
-        let sanitized = parse_launch_storyboard_metadata(hostile);
-        assert_eq!(sanitized.initial_vc_id, "splash-controller");
-        assert_eq!(sanitized.root_view_id, "splash-view");
-        assert!((sanitized.width - 393.0).abs() < f64::EPSILON);
-        assert!((sanitized.height - 852.0).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn compiles_launch_storyboardc_with_valid_plist_and_nibs() {
+    fn compile(xml: &str) -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
         let root = SafeOutputRoot::open_or_create(dir.path()).unwrap();
-        let xml = r#"<document initialViewController="splash-controller">
-  <scenes><scene><objects>
-    <viewController id="splash-controller">
-      <view key="view" id="splash-view">
-        <rect key="frame" x="0.0" y="0.0" width="393" height="852"/>
-      </view>
-    </viewController>
-  </objects></scene></scenes>
-</document>"#;
+        let out = compile_launch_storyboard_to_dir(xml, &root, Path::new("Launch.storyboardc"));
+        (dir, out.unwrap())
+    }
 
-        let out_dir =
-            compile_launch_storyboard_to_dir(xml, &root, Path::new("launch_screen.storyboardc"))
-                .unwrap();
-
-        let plist_doc = Value::from_file(out_dir.join("Info.plist")).unwrap();
-        let dict = plist_doc.as_dictionary().unwrap();
-        assert_eq!(
-            dict.get("UIStoryboardVersion")
-                .and_then(Value::as_signed_integer),
-            Some(1)
-        );
-        assert_eq!(
-            dict.get("UIStoryboardDesignatedEntryPointIdentifier")
-                .and_then(Value::as_string),
-            Some("UIViewController-splash-controller")
-        );
-        let id_map = dict
-            .get("UIViewControllerIdentifiersToNibNames")
-            .and_then(Value::as_dictionary)
+    fn compile_view(xml: &str) -> String {
+        let (_dir, out) = compile(xml);
+        let mut files = std::fs::read_dir(out).unwrap().map(|e| e.unwrap().path());
+        let view = files
+            .find(|path| path.to_string_lossy().contains("-view-"))
             .unwrap();
-        assert_eq!(
-            id_map
-                .get("UIViewController-splash-controller")
-                .and_then(Value::as_string),
-            Some("UIViewController-splash-controller")
-        );
+        describe(&std::fs::read(view).unwrap())
+    }
 
-        let vc_nib = std::fs::read(out_dir.join("UIViewController-splash-controller.nib")).unwrap();
-        let view_nib =
-            std::fs::read(out_dir.join("splash-controller-view-splash-view.nib")).unwrap();
-        assert_valid_nibarchive(&vc_nib, 19, 7);
-        assert_valid_nibarchive(&view_nib, 16, 9);
+    macro_rules! compare_with_xcode {
+        ($($name:ident: $file:literal,)*) => {$(
+            #[test]
+            fn $name() {
+                let path = concat!("../tests/fixtures/storyboards/", $file);
+                let ours = compile_view(include_str!(concat!(
+                    "../tests/fixtures/storyboards/", $file, ".storyboard"
+                )));
+                let xcodes = include_str!(concat!("../tests/fixtures/storyboards/", $file, ".txt"));
+                for (ours, xcodes) in ours.lines().zip(xcodes.lines()) {
+                    assert_eq!(ours, xcodes, "{path}");
+                }
+                assert_eq!(ours.lines().count(), xcodes.lines().count(), "{path}");
+            }
+        )*};
+    }
+
+    compare_with_xcode! {
+        an_empty_view_is_like_xcodes: "plain",
+        a_colour_is_like_xcodes: "rgb",
+        a_gray_is_like_xcodes: "gray",
+        a_colour_of_the_catalog_is_like_xcodes: "named",
+        a_logo_in_the_centre_is_like_xcodes: "logo",
+        an_image_that_fills_its_view_is_like_xcodes: "cover",
+        an_image_at_all_edges_is_like_xcodes: "full",
+        an_image_with_a_size_is_like_xcodes: "sized",
+        labels_in_the_safe_area_are_like_xcodes: "labels",
     }
 
     #[test]
-    fn compiles_standalone_launch_xib_to_valid_nibarchive() {
-        let xib = r#"<document><objects>
-  <view key="view" id="root-view"><rect key="frame" x="0.0" y="0.0" width="430" height="932"/></view>
-</objects></document>"#;
-        let bytes = compile_launch_xib_to_bytes(xib).unwrap();
-        assert_valid_nibarchive(&bytes, 16, 9);
+    fn the_view_controller_is_like_xcodes() {
+        let (_dir, out) = compile(include_str!(
+            "../tests/fixtures/storyboards/plain.storyboard"
+        ));
+        let controller = std::fs::read(out.join("SplashScreenViewController.nib")).unwrap();
+        let expected = include_str!("../tests/fixtures/storyboards/controller.txt");
+        assert_eq!(describe(&controller), expected);
+        let info = Value::from_file(out.join("Info.plist")).unwrap();
+        let info = info.as_dictionary().unwrap();
+        let name = "SplashScreenViewController";
+        let start = info.get("UIStoryboardDesignatedEntryPointIdentifier");
+        assert_eq!(start.unwrap().as_string(), Some(name));
+        assert_eq!(
+            info.get("UIStoryboardVersion").unwrap().as_signed_integer(),
+            Some(1)
+        );
+        let nibs = info.get("UIViewControllerIdentifiersToNibNames").unwrap();
+        let nib = nibs.as_dictionary().unwrap().get(name).unwrap();
+        assert_eq!(nib.as_string(), Some(name));
+    }
+
+    fn scene(xml: &str) -> LaunchScene {
+        launch_scene(&mut XmlTree::parse(xml).unwrap())
+    }
+
+    #[test]
+    fn the_initial_view_controller_wins_over_the_first() {
+        let xml = "<document initialViewController='two'><scenes><scene><objects>
+            <viewController id='one'><view key='view' id='a'/></viewController></objects></scene>
+            <scene><objects><viewController id='two'><view key='view' id='b'/></viewController>
+            </objects></scene></scenes></document>";
+        let found = scene(xml);
+        assert_eq!(found.controller_nib, "UIViewController-two");
+        assert_eq!(found.view_nib, "two-view-b");
+        let first = scene(&xml.replace("initialViewController='two'", ""));
+        assert_eq!(first.view_nib, "one-view-a");
+    }
+
+    #[test]
+    fn names_from_the_document_never_leave_the_folder() {
+        let hostile = scene(
+            "<document initialViewController='../../evil'><viewController id='../../evil'
+            storyboardIdentifier='a/b'><view id='..bad' key='view'/></viewController></document>",
+        );
+        assert_eq!(hostile.controller_nib, "UIViewController-splash-controller");
+        assert_eq!(hostile.identifier, None);
+        assert_eq!(hostile.view_nib, "splash-controller-view-splash-view");
+    }
+
+    #[test]
+    fn a_document_without_a_view_gives_an_empty_one() {
+        let text = compile_view("<document/>");
+        assert!(text.contains("UIBounds=(0.0, 0.0, 393.0, 852.0)"));
+        assert!(text.contains("NS.bytes='systemBackgroundColor'"));
+        let xib = "<document><objects><view key='view' id='v'>
+            <rect key='frame' width='430' height='932'/></view></objects></document>";
+        let text = describe(&compile_launch_xib_to_bytes(xib).unwrap());
+        assert!(text.contains("UIBounds=(0.0, 0.0, 430.0, 932.0)"));
+        let empty = describe(&compile_launch_xib_to_bytes("<document/>").unwrap());
+        assert!(empty.contains("NS.bytes='systemBackgroundColor'"));
+    }
+
+    #[test]
+    fn a_broken_document_is_an_error() {
+        let dir = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(dir.path()).unwrap();
+        let out = compile_launch_storyboard_to_dir("<document>", &root, Path::new("L.storyboardc"));
+        assert_eq!(out.unwrap_err().code(), ErrorCode::InvalidManifest);
+        assert!(!dir.path().join("L.storyboardc").exists());
+        assert!(compile_launch_xib_to_bytes("<a></b>").is_err());
+    }
+
+    #[test]
+    fn constraints_with_elements_that_are_not_compiled_are_left_out() {
+        let text = compile_view(
+            "<document><viewController id='c'><view key='view' id='v'><subviews>
+            <button id='b'/><imageView id='i' image='Logo'/></subviews><constraints>
+            <constraint firstItem='b' firstAttribute='top' secondItem='v' secondAttribute='top'/>
+            <constraint firstItem='i' firstAttribute='top' secondItem='b' secondAttribute='top'/>
+            <constraint firstItem='i' firstAttribute='somewhere' constant='1'/>
+            <constraint firstItem='i' firstAttribute='width' constant='70'/>
+            </constraints></view></viewController></document>",
+        );
+        assert_eq!(text.matches(" NSLayoutConstraint: ").count(), 1);
+        assert!(text.contains("NSConstant=f64 70.0"));
+        assert!(!text.contains("Button"));
     }
 }

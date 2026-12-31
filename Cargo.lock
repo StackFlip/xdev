@@ -2365,6 +2365,7 @@ version = "0.1.0-preview.3"
 dependencies = [
  "flate2",
  "plist",
+ "quick-xml",
  "serde",
  "serde_json",
  "sha1",

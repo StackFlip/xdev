@@ -1,0 +1,24 @@
+classes: NSObject, NSArray, UIProxyObject, NSString, UIView, NSMutableArray, UIImageView, UIImageNibPlaceholder, UIColor[12], NSLayoutConstraint, UILayoutGuide, UIRuntimeOutletConnection, NSColor
+@0 NSObject: UINibTopLevelObjectsKey=@1; UINibObjectsKey=@16; UINibConnectionsKey=@19; UINibVisibleWindowsKey=@22; UINibAccessibilityConfigurationsKey=@22; UINibTraitStorageListsKey=@22; UINibKeyValuePairsKey=@22
+@1 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6
+@2 UIProxyObject: UIProxiedObjectIdentifier=@3
+@3 NSString: NS.bytes='IBFilesOwner'
+@4 UIProxyObject: UIProxiedObjectIdentifier=@5
+@5 NSString: NS.bytes='IBFirstResponder'
+@6 UIView: UIBounds=(0.0, 0.0, 393.0, 852.0); UICenter=(196.5, 426.0); UISubviews=@7; UIBackgroundColor=@11; UIDeepDrawRect=yes; UIOpaque=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIViewAutolayoutConstraints=@13; UIViewInsetsLayoutMarginsFromSafeArea=int 0; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@7 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@8
+@8 UIImageView: UIBounds=(0.0, 0.0, 100.0, 100.0); UICenter=(196.5, 426.0); UIDeepDrawRect=yes; UIOpaque=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 2; UIClipsToBounds=yes; UIViewDoesNotTranslateAutoresizingMaskIntoConstraints=yes; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIImage=@9
+@9 UIImageNibPlaceholder: UIImageWidth=f32 1.0; UIImageHeight=f32 1.0; UIResourceName=@10; UISystemSymbolResourceName=nil; UISymbolImageConfiguration=nil; UIResourceCatalogName=nil
+@10 NSString: NS.bytes='SplashScreenLogo'
+@11 UIColor: UIDynamicCatalogName=@12; UIDynamicCatalogUseNibBundle=yes; UIColorComponentCount=int 4; UIRed=f32 0.9019607901573181; UIRed-Double=f64 0.901960784313726; UIGreen=f32 0.250980406999588; UIGreen-Double=f64 0.250980392156863; UIBlue=f32 0.125490203499794; UIBlue-Double=f64 0.125490196078431; UIAlpha=f32 1.0; NSRGB='0.902 0.251 0.125'; NSColorSpace=int 2
+@12 NSString: NS.bytes='SplashScreenBackground'
+@13 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@15
+@14 NSLayoutConstraint: NSFirstItem=@8; NSFirstAttributeV2=int 9; NSFirstAttribute=int 9; NSSecondItem=@6; NSSecondAttributeV2=int 9; NSSecondAttribute=int 9; NSShouldBeArchived=yes
+@15 NSLayoutConstraint: NSFirstItem=@8; NSFirstAttributeV2=int 10; NSFirstAttribute=int 10; NSSecondItem=@6; NSSecondAttributeV2=int 10; NSSecondAttribute=int 10; NSShouldBeArchived=yes
+@16 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@17; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@15; UINibEncoderEmptyKey=@8
+@17 UILayoutGuide: UILayoutGuideOwningView=nil; UILayoutGuideIdentifier=@18; UILayoutGuideOwningViewIsLocked=no; UILayoutGuideShouldBeArchived=no; UILayoutGuideAllowsNegativeDimensions=no
+@18 NSString: NS.bytes=''
+@19 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@20
+@20 UIRuntimeOutletConnection: UILabel=@21; UISource=@2; UIDestination=@6
+@21 NSString: NS.bytes='view'
+@22 NSArray: NSInlinedValue=yes
