@@ -25,6 +25,8 @@ pub struct RemoteSpmProduct {
     /// Optional `(relative_path, content)` header shim written under a `-iquote` compat directory
     /// when CocoaPods consumers use quoted imports that differ from SwiftPM's public header layout.
     pub quoted_header_shim: Option<(&'static str, &'static str)>,
+    /// Forward a namespaced CocoaPods import to a flat SwiftPM public header.
+    pub namespaced_header_shim: Option<(&'static str, &'static str)>,
     /// Optional `(relative_path, content)` prefix header written under `Headers/QuotedCompat` and
     /// passed via `-include` when a CocoaPods subspec exposes symbols that SwiftPM places in an
     /// explicit submodule (such as `Sentry/HybridSDK` -> `Sentry._Hybrid`).
@@ -68,6 +70,7 @@ const fn remote_spm(
         product_clause,
         min_spm_version: None,
         quoted_header_shim: None,
+        namespaced_header_shim: None,
         prefix_header_shim: None,
     }
 }
@@ -155,10 +158,6 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             ".package(url: \"https://github.com/guoyingtao/Mantis.git\", from: \"2.20.0\")",
             ".product(name: \"Mantis\", package: \"Mantis\")",
         )),
-        "BitdriftCapture" => Some(remote_spm(
-            ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
-            ".product(name: \"Capture\", package: \"capture-ios\")",
-        )),
         "MCEmojiPicker" => Some(remote_spm(
             ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
             ".product(name: \"MCEmojiPicker\", package: \"MCEmojiPicker\")",
@@ -202,6 +201,16 @@ fn lookup_google_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
 
 fn lookup_image_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
     match product_name {
+        "TOCropViewController" => Some(RemoteSpmProduct {
+            namespaced_header_shim: Some((
+                "TOCropViewController/TOCropViewController.h",
+                "#import <TOCropViewController.h>\n",
+            )),
+            ..remote_spm(
+                ".package(url: \"https://github.com/TimOliver/TOCropViewController.git\", .upToNextMinor(from: \"2.8.0\"))",
+                ".product(name: \"TOCropViewController\", package: \"TOCropViewController\")",
+            )
+        }),
         "SDWebImage" => Some(remote_spm(
             ".package(url: \"https://github.com/SDWebImage/SDWebImage.git\", from: \"5.21.0\")",
             ".product(name: \"SDWebImage\", package: \"SDWebImage\")",
@@ -218,12 +227,24 @@ fn lookup_image_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
             ".package(url: \"https://github.com/SDWebImage/SDWebImageWebPCoder.git\", from: \"0.14.6\")",
             ".product(name: \"SDWebImageWebPCoder\", package: \"SDWebImageWebPCoder\")",
         )),
-        other => lookup_crypto_or_sentry_spm_product(other),
+        other => lookup_service_spm_product(other),
     }
 }
 
-fn lookup_crypto_or_sentry_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
+fn lookup_service_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
     match product_name {
+        "BitdriftCapture" => Some(remote_spm(
+            ".package(url: \"https://github.com/bitdriftlabs/capture-ios.git\", exact: \"0.17.26\")",
+            ".product(name: \"Capture\", package: \"capture-ios\")",
+        )),
+        "JOSESwift" => Some(remote_spm(
+            ".package(url: \"https://github.com/airsidemobile/JOSESwift.git\", from: \"2.3.0\")",
+            ".product(name: \"JOSESwift\", package: \"JOSESwift\")",
+        )),
+        "PurchasesHybridCommon" => Some(remote_spm(
+            ".package(url: \"https://github.com/RevenueCat/purchases-hybrid-common.git\", exact: \"19.17.0\")",
+            ".product(name: \"PurchasesHybridCommon\", package: \"purchases-hybrid-common\")",
+        )),
         "OpenSSL-Universal" | "OpenSSL-Universal/Framework" => Some(remote_spm(
             ".package(url: \"https://github.com/krzyzanowskim/OpenSSL-Package.git\", from: \"3.6.5000\")",
             ".product(name: \"OpenSSL\", package: \"OpenSSL-Package\")",
@@ -487,7 +508,15 @@ pub fn lookup_rn_quirk_with_packages(
         "react-native-gesture-handler" => Some(rn_gesture_handler_quirk(
             installed_packages.contains("react-native-worklets"),
         )),
-        "react-native-uitextview" => Some(rn_uitextview_quirk()),
+        // The Objective-C++ distribution has no Swift target. Its podspec also
+        // lets the normal staging path discard the package's stale ReactCodegen.
+        "react-native-uitextview"
+            if pkg_root
+                .join("ios/RNUITextView-Bridging-Header.h")
+                .is_file() =>
+        {
+            Some(rn_uitextview_quirk())
+        }
         "react-native-keyboard-controller" => Some(rn_keyboard_controller_quirk()),
         "react-native-pager-view" => Some(rn_pager_view_quirk()),
         _ => None,
@@ -974,6 +1003,42 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn resolves_crop_oauth_and_purchase_products_with_podspec_versions() {
+        for (name, requirement, expected) in [
+            (
+                "TOCropViewController",
+                "~> 2.8.1",
+                ".upToNextMinor(from: \"2.8.1\")",
+            ),
+            ("JOSESwift", "~> 2.4", "from: \"2.4.0\""),
+            ("PurchasesHybridCommon", "19.16.0", "exact: \"19.16.0\""),
+        ] {
+            let remote = lookup_remote_spm_product(name).unwrap();
+            assert_eq!(remote.product_name(), Some(name));
+            assert!(
+                remote
+                    .resolve_package_clause(&[requirement.to_owned()])
+                    .contains(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn uitextview_uses_podspec_unless_the_swift_bridge_exists() {
+        let root = TempDir::new().unwrap();
+        let ios = root.path().join("ios");
+        std::fs::create_dir(&ios).unwrap();
+        std::fs::write(ios.join("RNUITextView.mm"), "").unwrap();
+        let lookup = || lookup_rn_quirk("react-native-uitextview", root.path());
+        assert!(lookup().is_none());
+        std::fs::write(ios.join("RNUITextView-Bridging-Header.h"), "").unwrap();
+        std::fs::write(ios.join("Text.swift"), "").unwrap();
+        let product = lookup().unwrap();
+        assert_eq!(product.targets[0].name, "RNUITextViewSwift");
+        assert_eq!(product.targets[1].dependencies, ["RNUITextViewSwift"]);
+    }
 
     #[test]
     fn matches_mmkv_v3_only_when_core_asm_exists_and_resolves_remote_products() {

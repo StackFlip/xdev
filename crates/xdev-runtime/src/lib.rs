@@ -34,6 +34,7 @@ mod install_stall;
 pub mod lazy_toolchain;
 pub mod macos_sim;
 pub mod metro;
+mod metro_startup;
 #[cfg(test)]
 mod mock_usbmuxd;
 mod momc;

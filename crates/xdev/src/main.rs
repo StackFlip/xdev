@@ -152,6 +152,7 @@ fn collect_env_snapshot() -> EnvSnapshot {
         xtoolbox_home: std::env::var_os("XTOOLBOX_HOME").map(PathBuf::from),
         xtoolbox_data_dir: std::env::var_os("XTOOLBOX_DATA_DIR").map(PathBuf::from),
         xtoolbox_xtool: std::env::var_os("XTOOLBOX_XTOOL").map(PathBuf::from),
+        xtl_omnisette_url_set: std::env::var_os("XTL_OMNISETTE_URL").is_some(),
         xtoolbox_swift: std::env::var_os("XTOOLBOX_SWIFT").map(PathBuf::from),
         xtoolbox_darwin_sdk: std::env::var_os("XTOOLBOX_DARWIN_SDK").map(PathBuf::from),
         xtoolbox_cache_dir: std::env::var_os("XTOOLBOX_CACHE_DIR").map(PathBuf::from),

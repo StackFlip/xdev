@@ -160,31 +160,38 @@ pub fn classify_xtool_install_failure(
     }
 }
 
+// Explicit authentication failures take priority over a nested gateway error.
+const AUTH_FAILURES: &[&str] = &[
+    "not logged in",
+    "logged out",
+    "please log in",
+    "auth login",
+    "session expired",
+    "session has expired",
+    "token expired",
+    "token has expired",
+    "http 401",
+    "status 401",
+    "unauthorized",
+    "two-factor",
+    "verification code",
+    "invalid credentials",
+    "incorrect password",
+    "invalid password",
+    "apple id or password is incorrect",
+    "incorrect apple id or password",
+    "apple account or password is incorrect",
+    "two factor",
+    "http 403",
+    "status 403",
+];
+
 /// Known output phrases, most specific first: a missing Anisette header also surfaces as an auth
 /// error, and a locked device also surfaces as a lockdown error.
 const PHRASES: &[(XtoolFailureClass, &[&str])] = &[
     (
         XtoolFailureClass::AnisetteOrAuthServiceChanged,
         &["x-apple-i-md", "developerapixcodeauthmiddleware"],
-    ),
-    (
-        XtoolFailureClass::AuthSessionInvalid,
-        &[
-            "not logged in",
-            "logged out",
-            "please log in",
-            "auth login",
-            "session expired",
-            "session has expired",
-            "token expired",
-            "token has expired",
-            "http 401",
-            "status 401",
-            "unauthorized",
-            "two-factor",
-            "2fa",
-            "verification code",
-        ],
     ),
     (
         XtoolFailureClass::UntrustedCertificate,
@@ -221,6 +228,9 @@ const PHRASES: &[(XtoolFailureClass, &[&str])] = &[
 
 fn classify_lowercase_output(text: &str) -> XtoolFailureClass {
     use XtoolFailureClass as Class;
+    if has_token(text, "2fa") || AUTH_FAILURES.iter().any(|phrase| text.contains(phrase)) {
+        return Class::AuthSessionInvalid;
+    }
     if is_anisette_server_busy(text) {
         return Class::AnisetteServerBusy;
     }
@@ -250,7 +260,9 @@ fn is_anisette_server_busy(text: &str) -> bool {
     }
     let mentions_anisette = text.contains("anisette")
         || text.contains("ani.sidestore.io")
-        || text.contains("/get_headers");
+        || text.contains("/get_headers")
+        || text.contains("/v3/client_info")
+        || text.contains("/v3/provisioning_session");
     if !mentions_anisette {
         return false;
     }
@@ -612,9 +624,70 @@ impl<'a> XtoolInstallContext<'a> {
     }
 }
 
+// Only the SideStore-operated HTTPS endpoints from https://servers.sidestore.io/servers.json.
+// Never take a replacement URL from a diagnostic, a remote list, or the app being installed.
+const SIDESTORE_DEFAULT: &str = "https://ani.sidestore.io";
+const SIDESTORE_APP: &str = "https://ani.sidestore.app";
+const SIDESTORE_ZIP: &str = "https://ani.sidestore.zip";
+
+/// Only switch on a gateway failure or timeout for the actual server in this attempt.
+/// Other busy responses (including rate limits) keep the existing same-server backoff.
+fn anisette_fallback(
+    ctx: &XtoolInstallContext<'_>,
+    current: Option<&str>,
+    run: &CapturedRun,
+) -> Option<&'static str> {
+    if ctx.env.xtl_omnisette_url_set {
+        return None;
+    }
+    let version = semver::Version::parse(ctx.xtool_version?).ok()?;
+    if version.major != 1 || version < semver::Version::new(1, 26, 0) {
+        return None;
+    }
+    let (server, next) = match current {
+        None => (SIDESTORE_DEFAULT, SIDESTORE_APP),
+        Some(SIDESTORE_APP) => (SIDESTORE_APP, SIDESTORE_ZIP),
+        Some(_) => return None,
+    };
+    let prefix = format!("{server}/v3/");
+    [&run.stderr, &run.stdout]
+        .into_iter()
+        .any(|output| {
+            String::from_utf8_lossy(output)
+                .lines()
+                .any(|line| is_gateway_failure(line, &prefix))
+        })
+        .then_some(next)
+}
+
+fn is_gateway_failure(line: &str, prefix: &str) -> bool {
+    let Some((request, reason)) = line.rsplit_once(" failed: ") else {
+        return false;
+    };
+    let Some(path) = request
+        .split_whitespace()
+        .next_back()
+        .and_then(|url| url.strip_prefix(prefix))
+    else {
+        return false;
+    };
+    if !matches!(path, "get_headers" | "client_info" | "provisioning_session") {
+        return false;
+    }
+    let lower = reason.to_ascii_lowercase();
+    if let Some(status) = lower.strip_prefix("http ") {
+        return matches!(
+            status.split(|c: char| !c.is_ascii_digit()).next(),
+            Some("502" | "503" | "504")
+        );
+    }
+    lower.contains("timed out") || lower.contains("timeout")
+}
+
 /// Failed `xtool install` attempt: its class decides whether another attempt is useful.
 pub(crate) struct XtoolInstallError {
     pub(crate) class: XtoolFailureClass,
+    pub(crate) fallback: Option<&'static str>,
     pub(crate) error: XdevError,
 }
 
@@ -622,6 +695,7 @@ impl From<XdevError> for XtoolInstallError {
     fn from(error: XdevError) -> Self {
         Self {
             class: XtoolFailureClass::Unknown,
+            fallback: None,
             error,
         }
     }
@@ -632,9 +706,13 @@ pub(crate) fn run_xtool_install_attempt(
     ctx: &XtoolInstallContext<'_>,
     artifact_path: &Path,
     device: &DeviceSelector,
+    server: Option<&str>,
 ) -> Result<(), XtoolInstallError> {
     let resolved = resolve_install_artifact_path(artifact_path, None);
     let mut cmd = Command::new(ctx.xtool_bin);
+    if let Some(url) = server {
+        cmd.env("XTL_OMNISETTE_URL", url);
+    }
     cmd.arg("install");
     match device {
         DeviceSelector::Named(udid) => {
@@ -665,6 +743,7 @@ pub(crate) fn run_xtool_install_attempt(
     })
     .map_err(|err| XtoolInstallError {
         class: XtoolFailureClass::Unknown,
+        fallback: None,
         error: XdevError::new(
             ErrorCode::IoError,
             format!("failed running {} install: {err}", ctx.xtool_bin.display()),
@@ -684,6 +763,11 @@ pub(crate) fn run_xtool_install_attempt(
     let log = ctx.write_failure_log(&failure, &run);
     Err(XtoolInstallError {
         class: failure.class,
+        fallback: if failure.class == XtoolFailureClass::AnisetteServerBusy {
+            anisette_fallback(ctx, server, &run)
+        } else {
+            None
+        },
         error: ctx.failure_error(&failure, log.as_deref()),
     })
 }
@@ -986,6 +1070,57 @@ mod tests {
             ),
         ] {
             assert_classified(stderr, expected);
+        }
+    }
+
+    #[test]
+    fn explicit_auth_failures_stop_even_with_a_gateway_error() {
+        for reason in [
+            "2FA required",
+            "invalid credentials",
+            "HTTP 401",
+            "verification code",
+        ] {
+            let text =
+                format!("POST https://ani.sidestore.io/v3/get_headers failed: HTTP 502, {reason}");
+            assert_classified(&text, XtoolFailureClass::AuthSessionInvalid);
+        }
+    }
+
+    #[test]
+    fn failover_requires_a_matching_request_and_supported_xtool() {
+        let env = EnvSnapshot::default();
+        let fallback = |version, current, diagnostic: &str| {
+            let ctx =
+                XtoolInstallContext::new(Path::new("xtool"), "", &env).with_xtool_version(version);
+            let run = CapturedRun {
+                status: None,
+                stdout: Vec::new(),
+                stderr: diagnostic.as_bytes().to_vec(),
+            };
+            anisette_fallback(&ctx, current, &run)
+        };
+        let version = Some("1.26.0");
+        let busy = "POST https://ani.sidestore.io/v3/get_headers failed: HTTP 502";
+        assert_eq!(fallback(None, None, busy), None);
+        assert_eq!(fallback(Some("1.25.1"), None, busy), None);
+        assert_eq!(fallback(version, Some(SIDESTORE_APP), busy), None);
+        for reason in [
+            "timed out",
+            "HTTPClientError.connectTimeout",
+            "HTTP 504 Gateway Timeout",
+        ] {
+            let text = format!("GET https://ani.sidestore.io/v3/client_info failed: {reason}");
+            assert_eq!(fallback(version, None, &text), Some(SIDESTORE_APP));
+        }
+        for diagnostic in [
+            "POST https://ani.example.com/v3/get_headers failed: HTTP 502",
+            "POST https://ani.sidestore.io/v3/get_headers failed: HTTP 429",
+            "POST https://ani.sidestore.io/v3/get_headers failed: HTTP 5020",
+            "POST https://ani.sidestore.io/v3/get_headers failed: HTTP 401\nError: timeout",
+            "POST https://ani.sidestore.io/v3/other failed: HTTP 503",
+        ] {
+            assert_eq!(fallback(version, None, diagnostic), None, "{diagnostic}");
         }
     }
 

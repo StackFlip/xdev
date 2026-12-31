@@ -157,6 +157,13 @@ your original xdev command.
 If launch reports a missing app, xdev checks the signed bundle ID on the same device.
 An inconclusive or negative lookup returns `install_unverified` instead of reporting success.
 
+When signing with an Apple Account, `xtool` sends Anisette provisioning data to a server.
+With `xtool` 1.26 or later in the 1.x series, if `ani.sidestore.io` times out or returns HTTP
+502, 503 or 504 during installation, xdev retries with `ani.sidestore.app`, then `ani.sidestore.zip`.
+These are [SideStore endpoints](https://servers.sidestore.io/servers.json). Each switch appears on
+stderr and applies only to that install. To keep all attempts on one server, set
+`XTL_OMNISETTE_URL` explicitly, for example `XTL_OMNISETTE_URL=https://ani.sidestore.io xdev run:ios -d`.
+
 ### Release builds
 
 React Native and Expo apps are compiled to Hermes bytecode when the installed `hermesc` matches the

@@ -680,17 +680,7 @@ fn stage_bare_rn_package(
         }
     }
 
-    let project_ios = ctx.project_dir.join("ios");
-    copy_app_sources_and_objc_helper(
-        ctx,
-        &project_ios,
-        &discovered.app_ios_src,
-        &discovered.app_name,
-        &mut merged,
-    )?;
-    merged
-        .app_swift_flags
-        .extend(release_swift_flags(ctx.configuration));
+    stage_bare_app_sources(ctx, discovered, &mut merged, target, embed_js, metro_port)?;
     let mut resources = stage_bare_rn_resources(
         ctx.app_root,
         discovered,
@@ -720,6 +710,28 @@ fn stage_bare_rn_package(
         nitro_modules,
         swift_objc_guard_dir: staged_spm.and_then(|spm| spm.swift_objc_guard_dir),
     })
+}
+
+fn stage_bare_app_sources(
+    ctx: &BuildContext<'_>,
+    discovered: &DiscoveredIosTarget,
+    merged: &mut GeneratedTargetSet,
+    target: LinuxBuildTarget,
+    embed_js: bool,
+    metro_port: u16,
+) -> Result<(), XdevError> {
+    let project_ios = ctx.project_dir.join("ios");
+    copy_app_sources_and_objc_helper(
+        ctx,
+        &project_ios,
+        &discovered.app_ios_src,
+        &discovered.app_name,
+        merged,
+    )?;
+    merged
+        .app_swift_flags
+        .extend(release_swift_flags(ctx.configuration));
+    crate::metro_startup::stage(ctx.app_root, merged, target, embed_js, metro_port, None)
 }
 
 fn merge_bare_rn_targets(

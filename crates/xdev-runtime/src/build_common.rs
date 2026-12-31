@@ -2600,8 +2600,8 @@ pub(crate) fn install_with_retry(
     artifact_path: &Path,
     device: &DeviceSelector,
 ) -> Result<(), XdevError> {
-    retry_transient_install(ctx.retry_backoff, || {
-        run_xtool_install_attempt(ctx, artifact_path, device)
+    retry_transient_install(ctx.retry_backoff, |server| {
+        run_xtool_install_attempt(ctx, artifact_path, device, server)
     })
 }
 
@@ -2621,33 +2621,40 @@ fn install_staged_with_retry(
     } else {
         None
     };
-    retry_transient_install(ctx.retry_backoff, || {
+    retry_transient_install(ctx.retry_backoff, |server| {
         let staged = stage_unsigned_app_for_xtool_install(artifact_path)?;
         if staged.1.is_some()
             && let Some(prefix) = app_group_prefix.as_deref()
         {
             rewrite_staged_app_group_plists(&staged.0, prefix)?;
         }
-        run_xtool_install_attempt(ctx, &staged.0, device)?;
+        run_xtool_install_attempt(ctx, &staged.0, device, server)?;
         Ok(staged)
     })
 }
 
 fn retry_transient_install<T>(
     backoff: Duration,
-    mut attempt: impl FnMut() -> Result<T, XtoolInstallError>,
+    mut attempt: impl FnMut(Option<&'static str>) -> Result<T, XtoolInstallError>,
 ) -> Result<T, XdevError> {
     let mut attempts = 1;
+    let mut server = None;
     loop {
-        match attempt() {
+        match attempt(server) {
             Ok(installed) => return Ok(installed),
             Err(failed) if attempts < failed.class.max_install_attempts() => {
                 if failed.class == XtoolFailureClass::AnisetteServerBusy {
                     let delay = backoff.saturating_mul(attempts);
+                    let action = if let Some(url) = failed.fallback {
+                        server = Some(url);
+                        format!("switching to {url}")
+                    } else {
+                        "retrying install".to_owned()
+                    };
                     if !delay.is_zero() {
                         drop(writeln!(
                             std::io::stderr(),
-                            "note: Anisette sign-in server is temporarily busy; retrying install in {}s (attempt {}/{})...",
+                            "note: Anisette sign-in server is temporarily busy; {action} in {}s (attempt {}/{})...",
                             delay.as_secs(),
                             attempts + 1,
                             failed.class.max_install_attempts(),

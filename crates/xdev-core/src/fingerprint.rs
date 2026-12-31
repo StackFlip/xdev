@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use crate::error::{ErrorCode, XdevError};
 use crate::model::{BuildConfiguration, BundlerPolicy, ProjectKind};
 
+/// Shared physical-device Debug startup source. Include changes in the native cache key.
+pub const METRO_STARTUP_SOURCE: &str = include_str!("metro_startup.m");
+
 /// Canonical native fingerprint schema tag.
 const FINGERPRINT_SCHEMA: &str = "xdev-native-fingerprint-v5";
 
@@ -351,6 +354,13 @@ fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
         .bundler_policy
         .map_or_else(|| "none".to_owned(), |b| format!("{b:?}"));
     hash_tagged_str(hasher, "bundler_policy", &bundler_str);
+    if matches!(ctx.kind, ProjectKind::Expo | ProjectKind::BareReactNative)
+        && ctx.configuration == BuildConfiguration::Debug
+        && ctx.bundler_policy == Some(BundlerPolicy::Start)
+        && ctx.target_triple.is_none()
+    {
+        hash_tagged_str(hasher, "metro_startup", METRO_STARTUP_SOURCE);
+    }
     hash_tagged_str(
         hasher,
         "swift",

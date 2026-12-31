@@ -940,7 +940,7 @@ fn stage_all_expo_manifests(
     js_stage: &PreparedJsAndCodegen,
     core_frameworks: &CoreFrameworkPaths,
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
-    merged: GeneratedTargetSet,
+    mut merged: GeneratedTargetSet,
     node_bin: &Path,
     target: LinuxBuildTarget,
     packager_host: Option<&str>,
@@ -955,6 +955,14 @@ fn stage_all_expo_manifests(
         options,
         target,
         js_stage,
+    )?;
+    crate::metro_startup::stage(
+        app_root,
+        &mut merged,
+        target,
+        should_embed_js_bundle(options, target),
+        options.port,
+        Some(&js_stage.expo_manifest),
     )?;
     let expo_updates_root =
         resolve_node_package_root(node_bin, expo_root, "expo-updates/package.json").ok();

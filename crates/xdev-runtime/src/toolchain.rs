@@ -57,6 +57,8 @@ pub struct EnvSnapshot {
     pub xtoolbox_data_dir: Option<PathBuf>,
     /// Optional explicit `XTOOLBOX_XTOOL` executable path injected by `xtoolbox xdev`.
     pub xtoolbox_xtool: Option<PathBuf>,
+    /// Whether the user pinned an Anisette server. Only xtool needs the actual URL.
+    pub xtl_omnisette_url_set: bool,
     /// Optional explicit `XTOOLBOX_SWIFT` executable path injected by `xtoolbox xdev`.
     pub xtoolbox_swift: Option<PathBuf>,
     /// Optional explicit `XTOOLBOX_DARWIN_SDK` bundle path injected by `xtoolbox xdev`.
