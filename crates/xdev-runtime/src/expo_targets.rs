@@ -7191,7 +7191,7 @@ fn read_pkg_version(pkg_root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn walk_package_files(root: &Path) -> Result<Vec<PathBuf>, XdevError> {
+pub(crate) fn walk_package_files(root: &Path) -> Result<Vec<PathBuf>, XdevError> {
     if !root.is_dir() {
         return Ok(Vec::new());
     }

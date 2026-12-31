@@ -1026,7 +1026,8 @@ fn build_merged_expo_targets(
     configuration: BuildConfiguration,
     target: LinuxBuildTarget,
 ) -> Result<GeneratedTargetSet, XdevError> {
-    let macro_flags = resolve_expo_macro_plugin_flags(tc.node_bin, expo_root);
+    let macro_flags =
+        resolve_expo_macro_plugin_flags(tc.node_bin, expo_root, tc.swift_bin, app_root)?;
     let react_header_subdirs = collect_header_dirs(&header_bridge.react_headers_dir)?;
     let installed_rn_packages: BTreeSet<String> =
         js_stage.rn_manifest.dependencies.keys().cloned().collect();
@@ -2761,25 +2762,124 @@ fn copy_app_swift_sources(
     )
 }
 
-fn resolve_expo_macro_plugin_flags(node_bin: &Path, expo_root: &Path) -> Vec<String> {
+fn resolve_expo_macro_plugin_flags(
+    node_bin: &Path,
+    expo_root: &Path,
+    swift: &Path,
+    app: &SafeOutputRoot,
+) -> Result<Vec<String>, XdevError> {
     let expo_pkg = expo_root.join("package.json");
     let script = format!(
         "const m=require('node:module'); const er=m.createRequire({:?}); const cr=m.createRequire(er.resolve('expo-modules-core/package.json')); console.log(cr('expo-modules-macros').getScannerBinaryPath());",
         expo_pkg.to_string_lossy()
     );
-    let Ok(out) = capture_checked_cmd(node_bin, &["-e", &script], expo_root) else {
-        return Vec::new();
+    let scanner = capture_checked_cmd(node_bin, &["-e", &script], expo_root)
+        .ok()
+        .map(|out| PathBuf::from(String::from_utf8_lossy(&out).trim()))
+        .filter(|path| path.is_absolute() && crate::toolchain::executable(path));
+    let tool = if let Some(scanner) = scanner {
+        scanner
+    } else {
+        let Ok(core) =
+            resolve_node_package_root(node_bin, expo_root, "expo-modules-core/package.json")
+        else {
+            return Ok(Vec::new());
+        };
+        let Ok(plugin) = resolve_node_package_root(
+            node_bin,
+            &core,
+            "@expo/expo-modules-macros-plugin/package.json",
+        ) else {
+            return Ok(Vec::new());
+        };
+        build_host_macros(swift, &plugin.join("apple"), app)?
     };
-    let tool = String::from_utf8_lossy(&out).trim().to_owned();
-    if tool.is_empty() || !Path::new(&tool).is_file() {
-        return Vec::new();
-    }
-    vec![
+    Ok(vec![
         "-Xfrontend".to_owned(),
         "-load-plugin-executable".to_owned(),
         "-Xfrontend".to_owned(),
-        format!("{tool}#ExpoModulesMacros"),
-    ]
+        format!("{}#ExpoModulesMacros", tool.display()),
+    ])
+}
+
+// Expo 57 ships a Darwin executable. Stage only the package inputs so SwiftPM
+// can update its lockfile and scratch directory without touching node_modules.
+fn build_host_macros(
+    swift: &Path,
+    source: &Path,
+    app: &SafeOutputRoot,
+) -> Result<PathBuf, XdevError> {
+    use crate::build_common::read_bounded_bytes;
+    const INPUT_BYTES_MAX: u64 = 8 * 1024 * 1024;
+    let mut files = crate::expo_targets::walk_package_files(&source.join("Sources"))?;
+    files.push(source.join("Package.swift"));
+    if source.join("Package.resolved").is_file() {
+        files.push(source.join("Package.resolved"));
+    }
+    let mut remaining = INPUT_BYTES_MAX;
+    let mut inputs = Vec::new();
+    let mut hash = Sha256::new();
+    hash.update(capture_checked_cmd(swift, &["--version"], app.path())?);
+    for path in &files {
+        let rel = path.strip_prefix(source).map_err(|_| {
+            XdevError::new(ErrorCode::InvalidManifest, "invalid Expo macro source path")
+        })?;
+        let bytes = read_bounded_bytes(path, remaining).map_err(|e| XdevError::io(path, &e))?;
+        remaining = remaining.saturating_sub(bytes.len() as u64);
+        let name = rel.as_os_str().as_encoded_bytes();
+        hash.update((name.len() as u64).to_be_bytes());
+        hash.update(name);
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(&bytes);
+        inputs.push((rel, bytes));
+    }
+    let root = app.open_subdir(Path::new(&format!(".xdev-macros/{:x}", hash.finalize())))?;
+    let binary = root.assert_contained(Path::new("ExpoModulesMacros"))?;
+    if crate::toolchain::executable(&binary) && binary.metadata().is_ok_and(|m| m.len() > 0) {
+        return Ok(binary);
+    }
+
+    // The build lock covers this cache. Keep SwiftPM away from stale scratch
+    // files and publish only the final executable after a successful build.
+    let stage = xdev_core::overlay::StagingDir::create(root.path())?;
+    let package = root.open_subdir(&stage.path().join("apple"))?;
+    for (rel, bytes) in inputs {
+        package.write_regenerable_if_changed(rel, &bytes)?;
+    }
+    let product = compile_host_macros(swift, &package)?;
+    fs::File::open(&product)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| XdevError::io(&product, &err))?;
+    fs::rename(&product, &binary).map_err(|err| XdevError::io(&binary, &err))?;
+    Ok(binary)
+}
+
+fn compile_host_macros(swift: &Path, package: &SafeOutputRoot) -> Result<PathBuf, XdevError> {
+    let mut args = vec![
+        "build",
+        "--configuration",
+        "release",
+        "--static-swift-stdlib",
+    ];
+    run_checked_cmd(swift, &args, package.path(), &[]).map_err(|err| {
+        err.with_hint(
+            "Expo 57 needs a Linux host build of ExpoModulesMacros. Check that SwiftPM can resolve SwiftSyntax.",
+        )
+    })?;
+    // SwiftBuild and the older SwiftPM backend use different product layouts.
+    args.push("--show-bin-path");
+    let output = capture_checked_cmd(swift, &args, package.path())?;
+    let bin = PathBuf::from(String::from_utf8_lossy(&output).trim());
+    for name in ["ExpoModulesMacros", "ExpoModulesMacros-tool"] {
+        let product = package.assert_contained(&bin.join(name))?;
+        if crate::toolchain::executable(&product) && product.metadata().is_ok_and(|m| m.len() > 0) {
+            return Ok(product);
+        }
+    }
+    Err(XdevError::new(
+        ErrorCode::IoError,
+        "SwiftPM did not produce an executable ExpoModulesMacros host plugin",
+    ))
 }
 
 fn insert_rel_binary(map: &mut BTreeMap<String, String>, base: &Path, name: &str, path: &Path) {
@@ -2810,6 +2910,103 @@ mod tests {
     use crate::build_common::resolve_linux_build_target as resolve_expo_build_target;
     #[cfg(unix)]
     use crate::usbmux::encode_usbmux_plist_packet;
+
+    #[cfg(unix)]
+    #[test]
+    fn expo_57_builds_macros_outside_node_modules_and_reuses_only_matching_sources() {
+        use crate::nitro_ui::write_executable_shim;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = SafeOutputRoot::open_or_create(tmp.path()).unwrap();
+        let app = root.open_subdir(Path::new("app")).unwrap();
+        let expo = root.path().join("node_modules/expo");
+        let core = expo.join("node_modules/expo-modules-core");
+        let plugin = core.join("node_modules/@expo/expo-modules-macros-plugin");
+        let source = plugin.join("apple/Sources/ExpoModulesMacros/Plugin.swift");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        for package in [&expo, &core, &plugin] {
+            fs::write(package.join("package.json"), "{}").unwrap();
+        }
+        fs::write(plugin.join("apple/Package.swift"), "manifest").unwrap();
+        fs::write(&source, "first").unwrap();
+        let node = write_executable_shim(&root, "node", "#!/bin/sh\nexit 1\n").unwrap();
+        let swift = write_executable_shim(
+            &root,
+            "swift",
+            r#"#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo Swift; exit 0; fi
+test "$1" = build
+test "$4" = --static-swift-stdlib
+bin="$PWD/.build/out/Products/Release-linux-x86_64"
+if [ "${5:-}" = --show-bin-path ]; then echo "$bin"; exit 0; fi
+input=Sources/ExpoModulesMacros/Plugin.swift
+name=ExpoModulesMacros
+if [ "$(cat "$input")" = second ]; then name=ExpoModulesMacros-tool; fi
+mkdir -p "$bin"
+cp "$input" "$bin/$name"
+chmod +x "$bin/$name"
+echo built >> "$0.calls"
+"#,
+        )
+        .unwrap();
+        let flags = || resolve_expo_macro_plugin_flags(&node, &expo, &swift, &app).unwrap();
+        let first = flags();
+        assert!(first[3].contains(".xdev-macros/"));
+        assert_eq!(first, flags());
+        fs::write(&source, "second").unwrap();
+        let second = flags();
+        assert_ne!(first, second);
+        assert_eq!(second, flags());
+        assert_eq!(
+            fs::read_to_string(swift.with_extension("calls")).unwrap(),
+            "built\nbuilt\n"
+        );
+        assert!(!plugin.join("apple/.build").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expo_57_rejects_macro_products_outside_the_staged_package() {
+        let tmp = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(tmp.path()).unwrap();
+        let package = root.open_subdir(Path::new("apple")).unwrap();
+        let swift = crate::nitro_ui::write_executable_shim(
+            &root,
+            "swift",
+            r#"#!/bin/sh
+set -eu
+if [ "${5:-}" = --show-bin-path ]; then echo "$PWD"; exit 0; fi
+ln -s "$0" ExpoModulesMacros
+"#,
+        )
+        .unwrap();
+        let err = compile_host_macros(&swift, &package).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidArgument);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expo_58_uses_the_scanner_without_a_swift_build() {
+        let tmp = TempDir::new().unwrap();
+        let root = SafeOutputRoot::open_or_create(tmp.path()).unwrap();
+        let node = crate::nitro_ui::write_executable_shim(
+            &root,
+            "node",
+            r#"#!/bin/sh
+echo "$0"
+"#,
+        )
+        .unwrap();
+        let flags = resolve_expo_macro_plugin_flags(
+            &node,
+            root.path(),
+            &root.path().join("missing-swift"),
+            &root,
+        )
+        .unwrap();
+        assert_eq!(flags[3], format!("{}#ExpoModulesMacros", node.display()));
+        assert!(!root.path().join(".xdev-macros").exists());
+    }
 
     #[test]
     fn bundle_workers_share_cpus_and_bound_memory() {

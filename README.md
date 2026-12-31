@@ -103,6 +103,11 @@ xdev can map them. For example, the `JitsiWebRTC` pod maps to the `WebRTC` produ
 
 ### Linux build tools
 
+Expo SDK 57 includes the Swift macro sources. If the newer scanner is unavailable,
+xdev builds the host plugin in the isolated build directory and reuses it while
+the sources and Swift compiler version match. SwiftPM may fetch SwiftSyntax on
+the first build.
+
 xdev compiles Core Data models and generates their classes on Linux using
 [Paron’s Rust library](https://github.com/matinzd/paron/tree/v0.1.0-alpha.6).
 If the SDK lacks a runnable `momc`, the isolated platform overlay uses xdev’s
