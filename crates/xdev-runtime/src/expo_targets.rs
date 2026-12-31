@@ -4300,11 +4300,7 @@ fn collect_podspec_alias_candidates(
             candidates.push((pod.pod_name.clone(), pkg_root, podspec, true));
         }
     }
-    let expo_packages: BTreeSet<&str> = expo_manifest
-        .modules
-        .iter()
-        .map(|m| m.package_name.as_str())
-        .collect();
+    let expo_packages = expo_manifest.packages_covering_rn(rn_manifest);
     collect_rn_alias_candidates(
         ctx,
         rn_manifest,
@@ -4318,12 +4314,12 @@ fn collect_podspec_alias_candidates(
 fn collect_rn_alias_candidates(
     ctx: &PodAliasDiscoveryContext<'_>,
     rn_manifest: &RnAutolinkingManifest,
-    expo_packages: &BTreeSet<&str>,
+    expo_packages: &BTreeSet<String>,
     seen_pods: &mut BTreeSet<String>,
     candidates: &mut Vec<(String, PathBuf, PathBuf, bool)>,
 ) -> Result<(), XdevError> {
     for (pkg_name, dep) in &rn_manifest.dependencies {
-        if pkg_name == "expo" || expo_packages.contains(pkg_name.as_str()) {
+        if pkg_name == "expo" || expo_packages.contains(pkg_name) {
             continue;
         }
         let Some(ios) = &dep.platforms.ios else {

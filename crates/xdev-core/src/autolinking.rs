@@ -5,7 +5,7 @@
 //! directly on Linux where upstream skips scanning off macOS; on Expo SDK <= 57, it resolves
 //! module configs directly without requiring `moduleScanner`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::error::{ErrorCode, XdevError};
@@ -69,6 +69,29 @@ pub struct ExpoAutolinkingManifest {
     /// Resolved Expo native modules.
     #[serde(default)]
     pub modules: Vec<ExpoModuleEntry>,
+}
+
+impl ExpoAutolinkingManifest {
+    /// Packages whose React Native pod is already built as an Expo module.
+    ///
+    /// A package can ship an Expo module next to a separate React Native pod (for example
+    /// `@react-native-google-signin/google-signin`); that one needs both and is left out here.
+    #[must_use]
+    pub fn packages_covering_rn(&self, rn: &RnAutolinkingManifest) -> BTreeSet<String> {
+        self.modules
+            .iter()
+            .filter(|module| {
+                let rn_pod = rn
+                    .dependencies
+                    .get(&module.package_name)
+                    .and_then(|dep| dep.platforms.ios.as_ref())
+                    .and_then(|ios| ios.podspec_path.file_stem())
+                    .and_then(|stem| stem.to_str());
+                rn_pod.is_none_or(|name| module.pods.iter().any(|pod| pod.pod_name == name))
+            })
+            .map(|module| module.package_name.clone())
+            .collect()
+    }
 }
 
 /// Swift module class entry supporting both Expo SDK <= 57 strings and SDK 58+ `{ name, class }`.
@@ -264,5 +287,27 @@ mod tests {
         assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("platforms/apple/moduleScanner.js"));
         assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("groupScannedPackageClasses"));
         assert!(EXPO_LINUX_PROVIDER_SCRIPT.contains("groupScannedModules"));
+    }
+
+    #[test]
+    fn keeps_a_react_native_pod_shipped_next_to_an_expo_module() {
+        let expo = parse_expo_autolinking(
+            br#"{"modules":[
+              {"packageName":"both","packageVersion":"1.0.0","pods":[{"podName":"ExpoAdapter","podspecDir":"/both/expo/ios"}]},
+              {"packageName":"one","packageVersion":"1.0.0","pods":[{"podName":"One","podspecDir":"/one/ios"}]}
+            ]}"#,
+        )
+        .unwrap();
+        let rn = parse_rn_autolinking(
+            br#"{"dependencies":{
+              "both":{"root":"/both","platforms":{"ios":{"podspecPath":"/both/RNBoth.podspec"}}},
+              "one":{"root":"/one","platforms":{"ios":{"podspecPath":"/one/ios/One.podspec"}}}
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            expo.packages_covering_rn(&rn),
+            BTreeSet::from(["one".to_owned()])
+        );
     }
 }

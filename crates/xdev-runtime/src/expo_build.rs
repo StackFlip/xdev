@@ -1075,7 +1075,9 @@ fn build_merged_expo_targets(
     merged.merge(prepare_codegen_targets(&ctx)?);
     merged.merge(prepare_expo_bootstrap_targets(&ctx, expo_root)?);
     merged.merge(prepare_expo_module_targets(&ctx, &js_stage.expo_manifest)?);
-    let expo_packages = collect_expo_package_names(&js_stage.expo_manifest);
+    let expo_packages = js_stage
+        .expo_manifest
+        .packages_covering_rn(&js_stage.rn_manifest);
     merged.merge(prepare_rn_library_targets(
         &ctx,
         &js_stage.rn_manifest,
@@ -1086,14 +1088,6 @@ fn build_merged_expo_targets(
     merged.check_pod_dependencies(&ctx)?;
     propagate_swift_bridge_flags(&mut merged);
     Ok(merged)
-}
-
-fn collect_expo_package_names(manifest: &ExpoAutolinkingManifest) -> BTreeSet<String> {
-    manifest
-        .modules
-        .iter()
-        .map(|module| module.package_name.clone())
-        .collect()
 }
 
 fn check_no_pending_packages(pending: &[String]) -> Result<(), XdevError> {
