@@ -4153,11 +4153,21 @@ fn apply_podspec_module_name(spec: &PodSpec, planned: &mut [DerivedPodTarget]) {
     if let Some(swift) = planned.get_mut(s_idx) {
         mod_name.clone_into(&mut swift.name);
     }
-    let _ = o_idx;
+    // SwiftPM normalizes punctuation in Clang module names. Preserve the Swift
+    // import name and give its Objective-C sibling a distinct generated name.
+    let objc_name = format!("{}_ObjC", spec.name);
+    let rename_objc = sanitize_module_ident(&spec.name) == mod_name
+        && planned.get(o_idx).is_some_and(|t| t.name == spec.name)
+        && !planned.iter().any(|t| t.name == objc_name);
+    if rename_objc && let Some(objc) = planned.get_mut(o_idx) {
+        objc.name.clone_from(&objc_name);
+    }
     for target in planned.iter_mut() {
         for dep in &mut target.internal_dependencies {
             if dep == &old_name {
                 mod_name.clone_into(dep);
+            } else if rename_objc && *dep == spec.name {
+                dep.clone_from(&objc_name);
             }
         }
     }
@@ -4173,6 +4183,12 @@ fn planned_podspec_public_targets(spec: &PodSpec, planned: &[DerivedPodTarget]) 
             }
             if planned.iter().any(|t| t.name == spec.name) && spec.name != mod_name {
                 base.push(spec.name.clone());
+            } else if let Some(objc) = planned.iter().find(|t| {
+                t.name == format!("{}_ObjC", spec.name)
+                    && t.kind == DerivedTargetKind::ObjcCxx
+                    && sanitize_module_ident(&spec.name) == mod_name
+            }) {
+                base.push(objc.name.clone());
             }
             if base.is_empty() {
                 vec![spec.name.clone()]
@@ -11794,6 +11810,25 @@ let package = Package(
             assert_eq!(flags.contains("-ObjC"), objc);
         }
         assert!(!render_linker_settings(&[], &[], false).contains("c++"));
+    }
+
+    #[test]
+    fn stripe_mixed_pod_has_distinct_module_names() {
+        let spec = PodSpec {
+            name: "stripe-react-native".into(),
+            header_dir: Some("stripe_react_native".into()),
+            source_files: vec!["ios/**/*.{swift,mm}".into()],
+            ..Default::default()
+        };
+        let mut targets =
+            plan_targets_from_podspec(&spec, &["ios/Foo.swift".into(), "ios/Foo.mm".into()]);
+        apply_podspec_module_name(&spec, &mut targets);
+        assert_eq!(
+            planned_podspec_public_targets(&spec, &targets),
+            ["stripe_react_native", "stripe-react-native_ObjC"]
+        );
+        assert_eq!(targets[1].internal_dependencies, ["stripe_react_native"]);
+        assert_ne!(sanitize_module_ident(&targets[1].name), targets[0].name);
     }
 
     #[test]
