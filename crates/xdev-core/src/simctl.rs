@@ -794,7 +794,7 @@ fn resolve_booted_candidate(
     if booted.is_empty() {
         return Err(XdevError::new(
             ErrorCode::ProjectNotFound,
-            "no booted simulator device found (simctl exit 164: No devices are booted)",
+            "no booted simulator device found (simctl exit 148: No devices are booted)",
         )
         .with_hint(
             "boot a simulator first with `xdev sim boot <device>` or pass `-d <name|udid>`",
@@ -1416,7 +1416,9 @@ pub fn args_macos_log_stream(
     args
 }
 
-/// Apple `simctl` exit code classification matching `CoreSimulator` & BSD `sysexits`.
+/// Apple `simctl` exit code classification.
+///
+/// Older versions of `xsim` exit with `64` and `164` where Apple's tool has `117` and `148`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", content = "code", rename_all = "snake_case")]
 pub enum SimctlExitClass {
@@ -1424,11 +1426,11 @@ pub enum SimctlExitClass {
     Ok,
     /// Exit `2`: requested bridge/operation is unsupported.
     Unsupported,
-    /// Exit `64` (`EX_USAGE`): invalid CLI flags or arguments.
+    /// Exit `117`: invalid CLI flags or arguments.
     Usage,
     /// Exit `149`: invalid device state (for example already booted or already shutdown).
     InvalidState,
-    /// Exit `164`: invalid or missing device (`No devices are booted` / `Invalid device`).
+    /// Exit `148`: invalid or missing device (`No devices are booted` / `Invalid device`).
     InvalidDevice,
     /// Any other non-zero exit status.
     Other(i32),
@@ -1441,9 +1443,9 @@ impl SimctlExitClass {
         match code {
             0 => Self::Ok,
             2 => Self::Unsupported,
-            64 => Self::Usage,
+            64 | 117 => Self::Usage,
             149 => Self::InvalidState,
-            164 => Self::InvalidDevice,
+            148 | 164 => Self::InvalidDevice,
             other => Self::Other(other),
         }
     }
@@ -1454,9 +1456,9 @@ impl SimctlExitClass {
         match self {
             Self::Ok => 0,
             Self::Unsupported => 2,
-            Self::Usage => 64,
+            Self::Usage => 117,
             Self::InvalidState => 149,
-            Self::InvalidDevice => 164,
+            Self::InvalidDevice => 148,
             Self::Other(code) => code,
         }
     }
@@ -2475,15 +2477,19 @@ Test Suite 'All tests' failed at 2026-12-11 10:00:00.125 +0000.\n";
     fn classifies_exit_codes_launch_pids_and_transient_errors() {
         assert_eq!(SimctlExitClass::from_code(0), SimctlExitClass::Ok);
         assert_eq!(SimctlExitClass::from_code(2), SimctlExitClass::Unsupported);
-        assert_eq!(SimctlExitClass::from_code(64), SimctlExitClass::Usage);
+        for code in [117, 64] {
+            assert_eq!(SimctlExitClass::from_code(code), SimctlExitClass::Usage);
+        }
         assert_eq!(
             SimctlExitClass::from_code(149),
             SimctlExitClass::InvalidState
         );
-        assert_eq!(
-            SimctlExitClass::from_code(164),
-            SimctlExitClass::InvalidDevice
-        );
+        for code in [148, 164] {
+            assert_eq!(
+                SimctlExitClass::from_code(code),
+                SimctlExitClass::InvalidDevice
+            );
+        }
         assert!(
             SimctlExitClass::InvalidState
                 .is_already_booted("Unable to boot device in current state: Booted")
@@ -2498,7 +2504,7 @@ Test Suite 'All tests' failed at 2026-12-11 10:00:00.125 +0000.\n";
             1,
             "FBSSystemService failed to open application"
         ));
-        assert!(!is_transient_launch_error(164, "Invalid device: foo"));
+        assert!(!is_transient_launch_error(148, "Invalid device: foo"));
         assert!(!is_transient_launch_error(1, "app is not installed"));
     }
 

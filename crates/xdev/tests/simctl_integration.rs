@@ -174,7 +174,7 @@ fn mock_simctl_lifecycle_cases() -> &'static str {
     : > "$STATE/booted-$dev"
     ;;
   bootstatus)
-    echo "Monitoring Device: $1"
+    echo "Monitoring boot status for $1."
     ;;
   shutdown)
     dev="$1"
@@ -189,11 +189,11 @@ fn mock_simctl_lifecycle_cases() -> &'static str {
   unpair)
     if [ "$1" = "missing-pair" ]; then
       echo "Invalid device pair: $1" >&2
-      exit 164
+      exit 148
     fi
     if [ "$1" = "bad-usage" ]; then
       echo "Usage: simctl unpair <pair uuid>" >&2
-      exit 64
+      exit 117
     fi
     ;;
 "#
@@ -1526,7 +1526,7 @@ fn negative_space_maps_simctl_exit_164_and_64() {
     assert_eq!(invalid_dev.stderr, [] as [u8; 0]);
     let dev_json: serde_json::Value = serde_json::from_slice(&invalid_dev.stdout).unwrap();
     assert_eq!(dev_json["code"], "project_not_found");
-    assert!(dev_json["message"].as_str().unwrap().contains("exit 164"));
+    assert!(dev_json["message"].as_str().unwrap().contains("exit 148"));
 
     let usage_err = run_xdev_isolated(
         &["sim", "unpair", "bad-usage", "--json"],
@@ -1539,7 +1539,7 @@ fn negative_space_maps_simctl_exit_164_and_64() {
     assert_eq!(usage_err.stderr, [] as [u8; 0]);
     let usage_json: serde_json::Value = serde_json::from_slice(&usage_err.stdout).unwrap();
     assert_eq!(usage_json["code"], "invalid_argument");
-    assert!(usage_json["message"].as_str().unwrap().contains("exit 64"));
+    assert!(usage_json["message"].as_str().unwrap().contains("exit 117"));
 }
 
 #[cfg(unix)]

@@ -81,7 +81,7 @@ and `LC_BUILD_VERSION` / `LC_RPATH` consistency.
 - `xdev-core::simctl` parses `simctl list --json` inventory with a bounded `16 MiB` limit,
   resolves devices across `iOS`, `iPadOS`, `tvOS`, `watchOS` (paired pairs), and `visionOS`,
   enforces architecture slices (`x86_64`, `arm64`, `universal`) while rejecting `x86_64` on
-  `arm64`-only `iOS 27+` runtimes, and classifies Apple exit codes (`0`, `2`, `64`, `149`, `164`).
+  `arm64`-only `iOS 27+` runtimes, and classifies Apple exit codes (`0`, `2`, `117`, `148`, `149`).
 - `xdev-runtime::simctl` executes `boot_if_needed` (idempotent exit `149` + `bootstatus -b`),
   `clone`, `pair`/`unpair`, `install`, bounded transient-retry `launch`, bounded log streaming,
   and `xdev test` (`XCTest`/`XCUITest` with `SIMCTL_CHILD_LLVM_PROFILE_FILE` coverage and

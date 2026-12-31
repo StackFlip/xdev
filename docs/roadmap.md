@@ -129,7 +129,7 @@ installed cleanly on Linux. Repeating `xdev run:ios` after JS edits took under 5
 Metro live in `xsim`; `xdev sim`, `xdev test` (`simctl xctest run`), unencrypted `.ipa` install,
 and `xdev run:ios --simulator` across all `ProjectKind`s pass offline hermetic mock `simctl`
 verification across `x86_64` and `arm64` slices (`iOS 26.5` and `arm64`-only `iOS 27`), multi-OS
-targets, zero-event fail-closed enforcement, exit-code classifications (`0`/`2`/`64`/`149`/`164`),
+targets, zero-event fail-closed enforcement, exit-code classifications (`0`/`2`/`117`/`148`/`149`),
 and `xcrun simctl` / `xcodebuild` macOS argument planning.
 
 ## Stage 5: Full Ecosystem Builders, Debugging & Release Pipeline (NitroUI Live on USB iPad, Remaining Canaries Pending)

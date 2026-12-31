@@ -17,7 +17,7 @@ case "$sub" in
     : > "$STATE/booted-$dev"
     ;;
   bootstatus)
-    echo "Monitoring Device: $1"
+    echo "Monitoring boot status for $1."
     ;;
   shutdown)
     dev="$1"
@@ -32,7 +32,7 @@ case "$sub" in
   unpair)
     if [ "$1" = "missing-pair" ]; then
       echo "Invalid device pair: $1" >&2
-      exit 164
+      exit 148
     fi
     ;;
   install)
