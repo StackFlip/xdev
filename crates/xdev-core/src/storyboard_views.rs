@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::XdevError;
+use crate::storyboard_colors::to_f32;
 use crate::storyboard_nib::{NibBuilder, NibProps, NibRef, NibValue};
 use crate::storyboard_xml::XmlTree;
 
@@ -58,6 +59,18 @@ const LAYOUT_ATTRIBUTES: [&str; 20] = [
     "centerYWithinMargins",
 ];
 
+/// The margins: the attribute, its edge, and the usual distance between the two.
+const MARGINS: [(i64, i64, f64); 8] = [
+    (13, 1, 8.0),
+    (14, 2, -8.0),
+    (15, TOP, 8.0),
+    (16, BOTTOM, -8.0),
+    (17, 5, 8.0),
+    (18, 6, -8.0),
+    (19, 9, 0.0),
+    (20, 10, 0.0),
+];
+
 /// The order in which `ibtool` writes the constraints of one view: sizes, centres, then edges.
 const ATTRIBUTE_ORDER: [i64; 8] = [7, 8, 9, 10, 6, 5, 4, 3];
 
@@ -77,27 +90,35 @@ const GUIDE_NAME: &str = "UIViewSafeAreaLayoutGuide";
 const TOP: i64 = 3;
 const BOTTOM: i64 = 4;
 
-/// `NSLineBreakMode`, in its numeric order.
-const LINE_BREAK_MODES: [&str; 6] = [
-    "wordWrap",
-    "characterWrap",
-    "clip",
-    "headTruncation",
-    "tailTruncation",
-    "middleTruncation",
+/// `UIStackView.Distribution`, in its numeric order.
+const DISTRIBUTIONS: [&str; 5] = [
+    "fill",
+    "fillEqually",
+    "fillProportionally",
+    "equalSpacing",
+    "equalCentering",
 ];
-const LINE_BREAK_DEFAULT: i64 = 4;
-/// `NSTextAlignment`. `natural` is what a label has anyway.
-const TEXT_ALIGNMENTS: [&str; 4] = ["left", "center", "right", "justified"];
-const FONT_SIZE: f64 = 17.0;
+/// `UIStackView.Alignment`, whose names depend on the axis.
+const STACK_ALIGNMENTS: [(&str, i64); 8] = [
+    ("fill", 0),
+    ("leading", 1),
+    ("top", 1),
+    ("firstBaseline", 2),
+    ("center", 3),
+    ("trailing", 4),
+    ("bottom", 4),
+    ("lastBaseline", 5),
+];
 
-fn position(names: &[&str], name: &str) -> Option<i64> {
+pub(crate) fn position(names: &[&str], name: &str) -> Option<i64> {
     let index = names.iter().position(|known| *known == name)?;
     i64::try_from(index).ok()
 }
 
 struct LaunchView {
     element: usize,
+    /// Constraints or a stack give the view its place, not its frame.
+    placed: bool,
     object: NibRef,
     subviews: Vec<NibRef>,
     constraints: Vec<NibRef>,
@@ -108,7 +129,8 @@ struct LaunchView {
 struct Constraint {
     /// The view that holds it.
     view: usize,
-    order: ((bool, usize), Option<usize>),
+    order: ((bool, usize), bool, Option<usize>),
+    items: [Option<NibRef>; 2],
     object: NibRef,
 }
 
@@ -121,12 +143,12 @@ enum LayoutItem {
 }
 
 pub(crate) struct ViewEncoder<'a> {
-    tree: &'a XmlTree,
-    nib: NibBuilder,
+    pub(crate) tree: &'a XmlTree,
+    pub(crate) nib: NibBuilder,
     views: Vec<LaunchView>,
     items: BTreeMap<&'a str, LayoutItem>,
     /// Equal colours and fonts are one object.
-    shared: BTreeMap<String, NibRef>,
+    pub(crate) shared: BTreeMap<String, NibRef>,
 }
 
 /// Compiles `root` and the views in it. `size` is the size of the root view if it names none.
@@ -162,13 +184,18 @@ impl ViewEncoder<'_> {
         self.add_view(root);
         let mut next = 0;
         while let Some(element) = self.views.get(next).map(|view| view.element) {
+            let stack = self.tree.name(element) == "stackView";
             let subviews = self.tree.child(element, "subviews");
             let found: Vec<usize> =
                 subviews.map_or_else(Vec::new, |list| self.tree.children(list).collect());
             for child in found {
-                if let Some(object) = self.add_view(child)
-                    && let Some(view) = self.views.get_mut(next)
-                {
+                let Some(object) = self.add_view(child) else {
+                    continue;
+                };
+                if let Some(added) = self.views.last_mut() {
+                    added.placed |= stack;
+                }
+                if let Some(view) = self.views.get_mut(next) {
                     view.subviews.push(object);
                 }
             }
@@ -185,6 +212,7 @@ impl ViewEncoder<'_> {
         }
         self.views.push(LaunchView {
             element,
+            placed: name == "stackView",
             object,
             subviews: Vec::new(),
             constraints: Vec::new(),
@@ -254,6 +282,9 @@ impl ViewEncoder<'_> {
         // `ibtool`'s order, so that its output can be compared with this.
         encoded.sort_by_key(|constraint| constraint.order);
         for constraint in encoded {
+            for view in &mut self.views {
+                view.placed |= constraint.items.contains(&Some(view.object));
+            }
             if let Some(view) = self.views.get_mut(constraint.view) {
                 view.constraints.push(constraint.object);
             }
@@ -288,30 +319,50 @@ impl ViewEncoder<'_> {
             let name = tree.attr(element, "firstAttribute")?;
             (owner, position(&LAYOUT_ATTRIBUTES, name)?.checked_add(1)?)
         };
-        let mut props = vec![
-            ("NSFirstItem", NibValue::Object(first)),
-            ("NSFirstAttributeV2", NibValue::Int(first_attribute)),
-            ("NSFirstAttribute", NibValue::Int(first_attribute)),
-        ];
-        match tree.attr(element, "relation") {
-            Some("lessThanOrEqual") => props.push(("NSRelation", NibValue::Int(-1))),
-            Some("greaterThanOrEqual") => props.push(("NSRelation", NibValue::Int(1))),
-            _ => {}
-        }
+        let second = match tree.attr(element, "secondItem") {
+            Some(item) => Some(self.side(element, item, "secondAttribute")?),
+            None => None,
+        };
+        let relation = match tree.attr(element, "relation") {
+            Some("lessThanOrEqual") => Some(-1),
+            Some("greaterThanOrEqual") => Some(1),
+            _ => None,
+        };
+        let mut props = vec![("NSFirstItem", NibValue::Object(first))];
+        props.extend(attribute_props(FIRST_KEYS, first_attribute));
+        props.extend(relation.map(|relation| ("NSRelation", NibValue::Int(relation))));
         if let Some(multiplier) = tree.attr(element, "multiplier").and_then(parse_ratio) {
             let multiplier = f64::from(to_f32(multiplier));
             props.push(("NSMultiplier", NibValue::Double(multiplier)));
         }
-        if let Some(item) = tree.attr(element, "secondItem") {
-            let (second, attribute) = self.side(element, item, "secondAttribute")?;
-            props.extend([
-                ("NSSecondItem", NibValue::Object(second)),
-                ("NSSecondAttributeV2", NibValue::Int(attribute)),
-                ("NSSecondAttribute", NibValue::Int(attribute)),
-            ]);
+        if let Some((second, attribute)) = second {
+            props.push(("NSSecondItem", NibValue::Object(second)));
+            props.extend(attribute_props(SECOND_KEYS, attribute));
         }
-        let constant = tree.number(element, "constant").filter(|c| *c != 0.0);
-        if let Some(constant) = constant {
+        let second_attribute = second.map(|(_, attribute)| attribute);
+        props.extend(self.amounts(element, first_attribute, second_attribute));
+        let item = self.item_order(first);
+        let second = second.map(|(item, _)| item);
+        // A fixed size or shape belongs to the view itself, wherever the document has it.
+        let alone = item.0 && relation.is_none() && second.is_none_or(|second| second == first);
+        let in_guide = second.is_some_and(|second| !self.item_order(second).0);
+        let rank = ATTRIBUTE_ORDER.iter().position(|a| *a == first_attribute);
+        Some(Constraint {
+            view: if alone { item.1 } else { view },
+            order: (item, in_guide, rank),
+            items: [Some(first), second],
+            object: self.nib.object("NSLayoutConstraint", props),
+        })
+    }
+
+    /// The numbers of a constraint. Readers from before iOS 8 know no margins: for them, a margin
+    /// is an edge at a distance.
+    fn amounts(&mut self, element: usize, first: i64, second: Option<i64>) -> NibProps {
+        let tree = self.tree;
+        let constant = tree.number(element, "constant").unwrap_or(0.0);
+        let old = constant + second.map_or(0.0, margin_inset) - margin_inset(first);
+        let mut props = Vec::new();
+        if constant != 0.0 {
             props.push(("NSConstantV2", NibValue::Double(constant)));
         }
         if tree.flag(element, "symbolic") == Some(true) {
@@ -319,22 +370,33 @@ impl ViewEncoder<'_> {
             props.push(("NSSymbolicConstant", NibValue::Object(space)));
         }
         props.push(("NSShouldBeArchived", NibValue::Bool(true)));
-        if let Some(constant) = constant {
-            props.push(("NSConstant", NibValue::Double(constant)));
+        if let Some(priority) = tree.number(element, "priority").and_then(whole) {
+            props.push(("NSPriority", NibValue::Int(priority)));
         }
-        if let Some(priority) = tree.number(element, "priority") {
-            props.push(("NSPriority", NibValue::Double(priority)));
+        if old != 0.0 {
+            props.push(("NSConstant", NibValue::Double(old)));
         }
-        let item = self.item_order(first);
-        // A size of its own belongs to the view itself, wherever the document has it.
-        let alone = tree.attr(element, "secondItem").is_none() && item.0;
-        let rank = ATTRIBUTE_ORDER.iter().position(|a| *a == first_attribute);
-        Some(Constraint {
-            view: if alone { item.1 } else { view },
-            order: (item, rank),
-            object: self.nib.object("NSLayoutConstraint", props),
-        })
+        props
     }
+}
+
+/// The two keys of an attribute: the present one, and the one that knows no margins.
+type AttributeKeys = [&'static str; 2];
+const FIRST_KEYS: AttributeKeys = ["NSFirstAttributeV2", "NSFirstAttribute"];
+const SECOND_KEYS: AttributeKeys = ["NSSecondAttributeV2", "NSSecondAttribute"];
+
+fn attribute_props([key, old_key]: AttributeKeys, attribute: i64) -> NibProps {
+    let edge = MARGINS.iter().find(|(margin, ..)| *margin == attribute);
+    let edge = edge.map_or(attribute, |(_, edge, _)| *edge);
+    vec![
+        (key, NibValue::Int(attribute)),
+        (old_key, NibValue::Int(edge)),
+    ]
+}
+
+fn margin_inset(attribute: i64) -> f64 {
+    let margin = MARGINS.iter().find(|(margin, ..)| *margin == attribute);
+    margin.map_or(0.0, |(_, _, inset)| *inset)
 }
 
 /// `16:9`, `1/3` or `0.5`.
@@ -354,18 +416,18 @@ impl ViewEncoder<'_> {
         };
         let (element, object) = (view.element, view.object);
         let (subviews, constraints) = (view.subviews.clone(), view.constraints.clone());
-        let guide = view.guide;
+        let (guide, placed) = (view.guide, view.placed);
         let name = self.tree.name(element);
 
         let mut props = self.frame(element, size);
-        if !subviews.is_empty() && name != "stackView" {
+        if !subviews.is_empty() {
             let list = self.nib.collection("NSMutableArray", &subviews);
             props.push(("UISubviews", NibValue::Object(list)));
         }
         if let Some(color) = self.color_of(element, "backgroundColor") {
             props.push(("UIBackgroundColor", NibValue::Object(color)));
         }
-        props.extend(self.behaviour(element));
+        props.extend(self.behaviour(element, placed));
         if !constraints.is_empty() {
             let list = self.nib.collection("NSMutableArray", &constraints);
             props.push(("UIViewAutolayoutConstraints", NibValue::Object(list)));
@@ -379,11 +441,16 @@ impl ViewEncoder<'_> {
         if self.tree.flag(element, "insetsLayoutMarginsFromSafeArea") == Some(false) {
             props.push(("UIViewInsetsLayoutMarginsFromSafeArea", NibValue::Int(0)));
         }
+        if name == "stackView" {
+            let margins = NibValue::doubles(&[0.0; 4]);
+            props.push(("UIViewLayoutMargins", margins));
+        }
         props.push(("UIViewSemanticContentAttribute", NibValue::Int(0)));
         props.push(("UIViewLargeContentStoredProperties", NibValue::Nil));
         match name {
             "imageView" => props.extend(self.image(element)),
             "label" => props.extend(self.label(element)),
+            "stackView" => props.extend(self.stack(element, &subviews)),
             _ => {}
         }
         self.nib.fill(object, props);
@@ -404,14 +471,18 @@ impl ViewEncoder<'_> {
         ]
     }
 
-    fn behaviour(&self, element: usize) -> NibProps {
-        let flag = |name| self.tree.flag(element, name);
+    fn behaviour(&mut self, element: usize, placed: bool) -> NibProps {
+        let tree = self.tree;
+        let flag = |name| tree.flag(element, name);
         let mut props = vec![("UIDeepDrawRect", NibValue::Bool(true))];
         if flag("opaque") != Some(false) {
             props.push(("UIOpaque", NibValue::Bool(true)));
         }
         if flag("userInteractionEnabled") == Some(false) {
             props.push(("UIUserInteractionDisabled", NibValue::Bool(true)));
+        }
+        if flag("hidden") == Some(true) {
+            props.push(("UIHidden", NibValue::Bool(true)));
         }
         if flag("autoresizesSubviews") != Some(false) {
             props.push(("UIAutoresizeSubviews", NibValue::Bool(true)));
@@ -425,10 +496,17 @@ impl ViewEncoder<'_> {
         {
             props.push(("UIContentMode", NibValue::Int(mode)));
         }
+        if let Some(alpha) = tree.number(element, "alpha") {
+            props.push(("UIAlpha", NibValue::Float(to_f32(alpha))));
+        }
         if flag("clipsSubviews") == Some(true) {
             props.push(("UIClipsToBounds", NibValue::Bool(true)));
         }
-        if flag("translatesAutoresizingMaskIntoConstraints") == Some(false) {
+        if let Some(color) = self.color_of(element, "tintColor") {
+            props.push(("UITintColor", NibValue::Object(color)));
+        }
+        // Without this, iOS places the view by its frame, which is all it has otherwise.
+        if placed && flag("translatesAutoresizingMaskIntoConstraints") == Some(false) {
             let key = "UIViewDoesNotTranslateAutoresizingMaskIntoConstraints";
             props.push((key, NibValue::Bool(true)));
         }
@@ -497,61 +575,23 @@ impl ViewEncoder<'_> {
         self.nib.fill(guide, props);
     }
 
-    /// The colour in the role `key` of an element.
-    fn color_of(&mut self, element: usize, key: &str) -> Option<NibRef> {
-        let color = self.tree.keyed(element, "color", key)?;
-        self.color(color)
-    }
-
-    /// A colour, with its name if it comes from iOS or from the asset catalog. The numbers beside a
-    /// name are those that Interface Builder shows.
-    fn color(&mut self, element: usize) -> Option<NibRef> {
-        let tree = self.tree;
-        let system = tree.attr(element, "systemColor");
-        let named = tree.attr(element, "name");
-        let shown = match (system, named) {
-            (Some(name), _) => self.resource_color("systemColor", name),
-            (None, Some(name)) => self.resource_color("namedColor", name),
-            (None, None) => Some(element),
-        };
-        let mut props = Vec::new();
-        if let Some(name) = system {
-            props.push(("UISystemColorName", NibValue::Object(self.nib.string(name))));
-        } else if let Some(name) = named {
-            let name = self.nib.string(name);
-            props.push(("UIDynamicCatalogName", NibValue::Object(name)));
-            props.push(("UIDynamicCatalogUseNibBundle", NibValue::Bool(true)));
-        }
-        let components = shown.and_then(|shown| components(tree, shown, named.is_some()));
-        props.extend(match (components, props.is_empty()) {
-            (Some(components), _) => components,
-            // A colour of iOS needs no numbers, an unknown one can't be drawn.
-            (None, true) => return None,
-            (None, false) => white(1.0, 1.0, false),
-        });
-        Some(self.share("UIColor", props))
-    }
-
-    fn resource_color(&self, kind: &str, name: &str) -> Option<usize> {
-        let tree = self.tree;
-        let resource = tree
-            .all("resources")
-            .flat_map(|resources| tree.children(resources))
-            .find(|&r| tree.name(r) == kind && tree.attr(r, "name") == Some(name))?;
-        tree.child(resource, "color")
-    }
-
-    /// The image is found by its name when the view is read.
+    /// The image is found by its name when the view is read, a symbol of iOS among those of iOS.
     fn image(&mut self, element: usize) -> NibProps {
         let Some(name) = self.tree.attr(element, "image") else {
             return Vec::new();
         };
-        let name = self.nib.string(name);
+        let name = NibValue::Object(self.nib.string(name));
+        let system = self.tree.attr(element, "catalog") == Some("system");
+        let (size, symbol) = if system {
+            (0.0, name.clone())
+        } else {
+            (1.0, NibValue::Nil)
+        };
         let props = vec![
-            ("UIImageWidth", NibValue::Float(1.0)),
-            ("UIImageHeight", NibValue::Float(1.0)),
-            ("UIResourceName", NibValue::Object(name)),
-            ("UISystemSymbolResourceName", NibValue::Nil),
+            ("UIImageWidth", NibValue::Float(size)),
+            ("UIImageHeight", NibValue::Float(size)),
+            ("UIResourceName", name),
+            ("UISystemSymbolResourceName", symbol),
             ("UISymbolImageConfiguration", NibValue::Nil),
             ("UIResourceCatalogName", NibValue::Nil),
         ];
@@ -559,12 +599,52 @@ impl ViewEncoder<'_> {
         vec![("UIImage", NibValue::Object(image))]
     }
 
+    fn stack(&mut self, element: usize, arranged: &[NibRef]) -> NibProps {
+        let tree = self.tree;
+        let read = |name| tree.attr(element, name);
+        let vertical = read("axis") == Some("vertical");
+        let distribution = read("distribution").and_then(|name| position(&DISTRIBUTIONS, name));
+        let alignment = read("alignment")
+            .and_then(|name| STACK_ALIGNMENTS.iter().find(|(known, _)| *known == name))
+            .map_or(0, |(_, number)| *number);
+        let arranged = self.nib.collection("NSArray", arranged);
+        let spacing = tree.number(element, "spacing").unwrap_or(0.0);
+        let by_baseline = tree.flag(element, "baselineRelativeArrangement") == Some(true);
+        vec![
+            ("UIStackViewArrangedSubviews", NibValue::Object(arranged)),
+            ("UIStackViewAxis", NibValue::Int(i64::from(vertical))),
+            (
+                "UIStackViewDistribution",
+                NibValue::Int(distribution.unwrap_or(0)),
+            ),
+            ("UIStackViewAlignment", NibValue::Int(alignment)),
+            ("UIStackViewSpacing", NibValue::Double(spacing)),
+            ("UIStackViewBaselineRelative", NibValue::Bool(by_baseline)),
+            ("UIStackViewLayoutMarginsRelative", NibValue::Bool(false)),
+        ]
+    }
+
+    /// The object with these properties. Equal colours and fonts are one object.
+    pub(crate) fn share(&mut self, class: &'static str, props: NibProps) -> NibRef {
+        let key = format!("{class} {props:?}");
+        if let Some(&known) = self.shared.get(&key) {
+            return known;
+        }
+        let object = self.nib.object(class, props);
+        self.shared.insert(key, object);
+        object
+    }
+
     /// Everything that `UINib` expects around the views.
     fn finish(&mut self, archive: NibRef) {
         let Some(root) = self.views.first() else {
             return;
         };
-        let (root, has_subviews) = (root.object, !root.subviews.is_empty());
+        let root = root.object;
+        let plain = self
+            .views
+            .iter()
+            .all(|view| self.tree.name(view.element) == "view");
         let owner = self.nib.proxy("IBFilesOwner");
         let responder = self.nib.proxy("IBFirstResponder");
         let top = self.nib.collection("NSArray", &[owner, responder, root]);
@@ -578,7 +658,7 @@ impl ViewEncoder<'_> {
         let outlet = self.nib.outlet("view", owner, root);
         let connections = self.nib.collection("NSArray", &[outlet]);
         let empty = self.nib.collection("NSArray", &[]);
-        let props = archive_props([top, objects, connections, empty], has_subviews);
+        let props = archive_props([top, objects, connections, empty], plain);
         self.nib.fill(archive, props);
     }
 }
@@ -604,7 +684,7 @@ fn guide_props(owner: NibValue, name: NibRef, placeholder: bool) -> NibProps {
 
 /// The properties of the first object: the top level objects, all objects, the connections and an
 /// empty list for everything that launch screens don't have.
-pub(crate) fn archive_props(lists: [NibRef; 4], has_subviews: bool) -> NibProps {
+pub(crate) fn archive_props(lists: [NibRef; 4], plain: bool) -> NibProps {
     let [top, objects, connections, empty] = lists.map(NibValue::Object);
     let mut props = vec![
         ("UINibTopLevelObjectsKey", top),
@@ -615,223 +695,12 @@ pub(crate) fn archive_props(lists: [NibRef; 4], has_subviews: bool) -> NibProps 
         ("UINibTraitStorageListsKey", empty.clone()),
         ("UINibKeyValuePairsKey", empty),
     ];
-    if !has_subviews {
+    if plain {
         props.push(("IBUINibLNEVersionKey", NibValue::Int(1)));
     }
     props
 }
 
-/// The numbers of a `<color>` element.
-fn components(tree: &XmlTree, color: usize, exact: bool) -> Option<NibProps> {
-    let alpha = tree.number(color, "alpha").unwrap_or(1.0);
-    if let Some(level) = tree.number(color, "white") {
-        return Some(white(level, alpha, exact));
-    }
-    let [red, green, blue] = ["red", "green", "blue"].map(|name| tree.number(color, name));
-    let (red, green, blue) = (red?, green?, blue?);
-    let mut props = vec![("UIColorComponentCount", NibValue::Int(4))];
-    push_component(&mut props, ("UIRed", "UIRed-Double"), red, exact);
-    push_component(&mut props, ("UIGreen", "UIGreen-Double"), green, exact);
-    push_component(&mut props, ("UIBlue", "UIBlue-Double"), blue, exact);
-    push_component(&mut props, ("UIAlpha", "UIAlpha-Double"), alpha, exact);
-    let text = short_numbers(&[red, green, blue], alpha);
-    props.push(("NSRGB", NibValue::Data(text.into_bytes())));
-    props.push(("NSColorSpace", NibValue::Int(2)));
-    Some(props)
-}
-
-fn white(level: f64, alpha: f64, exact: bool) -> NibProps {
-    let mut props = vec![("UIColorComponentCount", NibValue::Int(2))];
-    push_component(&mut props, ("UIWhite", "UIWhite-Double"), level, exact);
-    push_component(&mut props, ("UIAlpha", "UIAlpha-Double"), alpha, exact);
-    let text = short_numbers(&[level], alpha);
-    props.push(("NSWhite", NibValue::Data(text.into_bytes())));
-    props.push(("NSColorSpace", NibValue::Int(4)));
-    props
-}
-
-/// A component as a small number, and as a precise one where that says more.
-fn push_component(
-    props: &mut NibProps,
-    (key, precise_key): (&'static str, &'static str),
-    value: f64,
-    exact: bool,
-) {
-    let small = to_f32(value);
-    props.push((key, NibValue::Float(small)));
-    // Interface Builder rounds the colours that it doesn't look up to ten places.
-    let precise = if exact {
-        value
-    } else {
-        format!("{value:.10}").parse().unwrap_or(value)
-    };
-    if f64::from(small).total_cmp(&precise).is_ne() {
-        props.push((precise_key, NibValue::Double(precise)));
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the format stores a rounded copy beside the precise number"
-)]
-const fn to_f32(value: f64) -> f32 {
-    value as f32
-}
-
-/// The components as text with three digits, the alpha only if it isn't 1.
-fn short_numbers(components: &[f64], alpha: f64) -> String {
-    let mut numbers: Vec<String> = components.iter().copied().map(short_number).collect();
-    if alpha.total_cmp(&1.0).is_ne() {
-        numbers.push(short_number(alpha));
-    }
-    numbers.join(" ")
-}
-
-fn short_number(number: f64) -> String {
-    let text = format!("{number:.3}");
-    text.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-/// Labels.
-impl ViewEncoder<'_> {
-    fn label(&mut self, element: usize) -> NibProps {
-        let tree = self.tree;
-        let mut props = Vec::new();
-        if let Some(text) = tree.attr(element, "text") {
-            props.push(("UIText", NibValue::Object(self.nib.string(text))));
-        }
-        let font = tree.keyed(element, "fontDescription", "fontDescription");
-        let font = Font::read(tree, font);
-        props.push(("UIFont", NibValue::Object(self.font(&font))));
-        let color = self
-            .color_of(element, "textColor")
-            .unwrap_or_else(|| self.label_color());
-        props.push(("UITextColor", NibValue::Object(color)));
-        props.push(("UIShadowOffset", NibValue::doubles(&[0.0, -1.0])));
-        if let Some(lines) = tree.number(element, "numberOfLines").and_then(whole) {
-            props.push(("UINumberOfLines", NibValue::Int(lines)));
-        }
-        if tree.flag(element, "adjustsFontSizeToFit") != Some(false) {
-            props.push(("UIAdjustsFontSizeToFit", NibValue::Bool(true)));
-        }
-        let smallest = tree.number(element, "minimumFontSize");
-        if let Some(smallest) = smallest {
-            props.push(("UIMinimumFontSize", NibValue::Float(to_f32(smallest))));
-        }
-        let mode = tree.attr(element, "lineBreakMode");
-        if let Some(mode) = mode
-            .and_then(|mode| position(&LINE_BREAK_MODES, mode))
-            .filter(|mode| *mode != LINE_BREAK_DEFAULT)
-        {
-            props.push(("UILineBreakMode", NibValue::Int(mode)));
-        }
-        let alignment = tree.attr(element, "textAlignment");
-        if let Some(alignment) = alignment.and_then(|name| position(&TEXT_ALIGNMENTS, name)) {
-            props.push(("UITextAlignment", NibValue::Int(alignment)));
-        }
-        if let Some(smallest) = smallest {
-            let scale = to_f32(smallest / font.size);
-            props.push(("UIMinimumScaleFactor", NibValue::Float(scale)));
-        }
-        let key = "UIDisableUpdateTextColorOnTraitCollectionChange";
-        props.push((key, NibValue::Bool(true)));
-        props
-    }
-
-    fn label_color(&mut self) -> NibRef {
-        let name = self.nib.string("labelColor");
-        let mut props = vec![("UISystemColorName", NibValue::Object(name))];
-        props.extend(white(0.0, 1.0, false));
-        self.share("UIColor", props)
-    }
-
-    /// The object with these properties. Equal colours and fonts are one object.
-    fn share(&mut self, class: &'static str, props: NibProps) -> NibRef {
-        let key = format!("{class} {props:?}");
-        if let Some(&known) = self.shared.get(&key) {
-            return known;
-        }
-        let object = self.nib.object(class, props);
-        self.shared.insert(key, object);
-        object
-    }
-
-    fn font(&mut self, font: &Font) -> NibRef {
-        let name = self.nib.string(font.name);
-        let usage = [
-            ("NSCTFontUIUsageAttribute", font.usage),
-            ("NSCTFontUIUsageOverrideAttribute", font.usage_override),
-        ];
-        let mut entries = Vec::new();
-        for (key, value) in usage {
-            if let Some(value) = value {
-                entries.push(self.nib.string(key));
-                entries.push(self.nib.string(value));
-            }
-        }
-        entries.push(self.nib.string("NSFontSizeAttribute"));
-        let size = NibValue::Double(font.size);
-        entries.push(self.share("NSNumber", vec![("NS.dblval", size.clone())]));
-        let class = if font.usage_override.is_some() {
-            "NSMutableDictionary"
-        } else {
-            "NSDictionary"
-        };
-        let attributes = self.nib.collection(class, &entries);
-        let descriptor = self.nib.object(
-            "UIFontDescriptor",
-            vec![
-                ("UIFontDescriptorAttributes", NibValue::Object(attributes)),
-                ("UIFontDescriptorOptions", NibValue::Int(font.options)),
-            ],
-        );
-        let props = vec![
-            ("UIFontName", NibValue::Object(name)),
-            ("UIFontDescriptor", NibValue::Object(descriptor)),
-            ("UIFontPointSize", size.clone()),
-            ("UIFontTextStyleForScaling", NibValue::Nil),
-            ("UIFontPointSizeForScaling", NibValue::Double(0.0)),
-            ("UIFontMaximumPointSizeAfterScaling", NibValue::Double(0.0)),
-            ("UIFontTraits", NibValue::Int(font.traits)),
-            ("UISystemFont", NibValue::Bool(true)),
-            ("NSName", NibValue::Object(name)),
-            ("NSSize", size),
-        ];
-        self.nib.object("UIFont", props)
-    }
-}
-
-/// A font as `UIKit` describes it.
-struct Font {
-    name: &'static str,
-    usage: Option<&'static str>,
-    usage_override: Option<&'static str>,
-    options: i64,
-    traits: i64,
-    size: f64,
-}
-
-impl Font {
-    fn read(tree: &XmlTree, description: Option<usize>) -> Self {
-        let read = |name| description.and_then(|element| tree.attr(element, name));
-        let size = description.and_then(|element| tree.number(element, "pointSize"));
-        let size = size.filter(|size| *size > 0.0).unwrap_or(FONT_SIZE);
-        let bold = read("type") == Some("boldSystem");
-        Self {
-            name: if bold { ".SFUI-Bold" } else { ".SFUI-Regular" },
-            usage: Some(if bold {
-                "CTFontEmphasizedUsage"
-            } else {
-                "CTFontRegularUsage"
-            }),
-            usage_override: bold.then_some("CTFontBoldUsage"),
-            options: 0x8000_8404,
-            traits: if bold { 2 } else { 0 },
-            size,
-        }
-    }
-}
-
-fn whole(number: f64) -> Option<i64> {
+pub(crate) fn whole(number: f64) -> Option<i64> {
     format!("{number:.0}").parse().ok()
 }

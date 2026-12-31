@@ -1,0 +1,26 @@
+classes: NSObject, NSArray, UIProxyObject, NSString, UIView, NSMutableArray, UIImageView, UIColor[11], UIImageNibPlaceholder, UILayoutGuide, UIRuntimeOutletConnection, NSColor
+@0 NSObject: UINibTopLevelObjectsKey=@1; UINibObjectsKey=@18; UINibConnectionsKey=@21; UINibVisibleWindowsKey=@24; UINibAccessibilityConfigurationsKey=@24; UINibTraitStorageListsKey=@24; UINibKeyValuePairsKey=@24
+@1 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6
+@2 UIProxyObject: UIProxiedObjectIdentifier=@3
+@3 NSString: NS.bytes='IBFilesOwner'
+@4 UIProxyObject: UIProxiedObjectIdentifier=@5
+@5 NSString: NS.bytes='IBFirstResponder'
+@6 UIView: UIBounds=(0.0, 0.0, 393.0, 852.0); UICenter=(196.5, 426.0); UISubviews=@7; UIBackgroundColor=@16; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 18; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@7 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@13
+@8 UIImageView: UIBounds=(0.0, 0.0, 60.0, 60.0); UICenter=(50.0, 230.0); UIDeepDrawRect=yes; UIOpaque=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 4; UITintColor=@9; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIImage=@11
+@9 UIColor: UISystemColorName=@10; UIColorComponentCount=int 4; UIRed=f32 0.23529411852359772; UIRed-Double=f64 0.23529411764705882; UIGreen=f32 0.23529411852359772; UIGreen-Double=f64 0.23529411764705882; UIBlue=f32 0.26274511218070984; UIBlue-Double=f64 0.2627450980392157; UIAlpha=f32 0.6000000238418579; UIAlpha-Double=f64 0.6; NSRGB='0.235 0.235 0.263 0.6'; NSColorSpace=int 2
+@10 NSString: NS.bytes='secondaryLabelColor'
+@11 UIImageNibPlaceholder: UIImageWidth=f32 0.0; UIImageHeight=f32 0.0; UIResourceName=@12; UISystemSymbolResourceName=@12; UISymbolImageConfiguration=nil; UIResourceCatalogName=nil
+@12 NSString: NS.bytes='star.fill'
+@13 UIImageView: UIBounds=(0.0, 0.0, 60.0, 60.0); UICenter=(50.0, 230.0); UIDeepDrawRect=yes; UIOpaque=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 1; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIImage=@14
+@14 UIImageNibPlaceholder: UIImageWidth=f32 1.0; UIImageHeight=f32 1.0; UIResourceName=@15; UISystemSymbolResourceName=nil; UISymbolImageConfiguration=nil; UIResourceCatalogName=nil
+@15 NSString: NS.bytes='Logo'
+@16 UIColor: UISystemColorName=@17; UIColorComponentCount=int 2; UIWhite=f32 1.0; UIAlpha=f32 1.0; NSWhite='1'; NSColorSpace=int 4
+@17 NSString: NS.bytes='systemBackgroundColor'
+@18 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@19; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@13
+@19 UILayoutGuide: UILayoutGuideOwningView=nil; UILayoutGuideIdentifier=@20; UILayoutGuideOwningViewIsLocked=no; UILayoutGuideShouldBeArchived=no; UILayoutGuideAllowsNegativeDimensions=no
+@20 NSString: NS.bytes=''
+@21 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@22
+@22 UIRuntimeOutletConnection: UILabel=@23; UISource=@2; UIDestination=@6
+@23 NSString: NS.bytes='view'
+@24 NSArray: NSInlinedValue=yes

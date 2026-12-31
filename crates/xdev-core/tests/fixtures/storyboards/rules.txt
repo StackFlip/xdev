@@ -1,0 +1,27 @@
+classes: NSObject, NSArray, UIProxyObject, NSString, UIView, NSMutableArray, UIColor[10], NSLayoutConstraint, UILayoutGuide, UIRuntimeOutletConnection, NSColor
+@0 NSObject: UINibTopLevelObjectsKey=@1; UINibObjectsKey=@19; UINibConnectionsKey=@22; UINibVisibleWindowsKey=@25; UINibAccessibilityConfigurationsKey=@25; UINibTraitStorageListsKey=@25; UINibKeyValuePairsKey=@25; IBUINibLNEVersionKey=int 1
+@1 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6
+@2 UIProxyObject: UIProxiedObjectIdentifier=@3
+@3 NSString: NS.bytes='IBFilesOwner'
+@4 UIProxyObject: UIProxiedObjectIdentifier=@5
+@5 NSString: NS.bytes='IBFirstResponder'
+@6 UIView: UIBounds=(0.0, 0.0, 393.0, 852.0); UICenter=(196.5, 426.0); UISubviews=@7; UIBackgroundColor=@12; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 18; UIViewAutolayoutConstraints=@14; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@7 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@8
+@8 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIBackgroundColor=@9; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIViewDoesNotTranslateAutoresizingMaskIntoConstraints=yes; UIViewAutolayoutConstraints=@10; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@9 UIColor: UIColorComponentCount=int 4; UIRed=f32 0.8999999761581421; UIRed-Double=f64 0.9; UIGreen=f32 0.25; UIBlue=f32 0.125; UIAlpha=f32 1.0; NSRGB='0.9 0.25 0.125'; NSColorSpace=int 2
+@10 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@11
+@11 NSLayoutConstraint: NSFirstItem=@8; NSFirstAttributeV2=int 7; NSFirstAttribute=int 7; NSMultiplier=f64 1.7777777910232544; NSSecondItem=@8; NSSecondAttributeV2=int 8; NSSecondAttribute=int 8; NSShouldBeArchived=yes
+@12 UIColor: UISystemColorName=@13; UIColorComponentCount=int 2; UIWhite=f32 1.0; UIAlpha=f32 1.0; NSWhite='1'; NSColorSpace=int 4
+@13 NSString: NS.bytes='systemBackgroundColor'
+@14 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@15; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@17; UINibEncoderEmptyKey=@18
+@15 NSLayoutConstraint: NSFirstItem=@8; NSFirstAttributeV2=int 9; NSFirstAttribute=int 9; NSSecondItem=@6; NSSecondAttributeV2=int 9; NSSecondAttribute=int 9; NSShouldBeArchived=yes; NSPriority=int 999
+@16 NSLayoutConstraint: NSFirstItem=@8; NSFirstAttributeV2=int 7; NSFirstAttribute=int 7; NSRelation=int 1; NSConstantV2=f64 40.0; NSShouldBeArchived=yes; NSConstant=f64 40.0
+@17 NSLayoutConstraint: NSFirstItem=@6; NSFirstAttributeV2=int 4; NSFirstAttribute=int 4; NSSecondItem=@8; NSSecondAttributeV2=int 4; NSSecondAttribute=int 4; NSConstantV2=f64 12.0; NSShouldBeArchived=yes; NSConstant=f64 12.0
+@18 NSLayoutConstraint: NSFirstItem=@8; NSFirstAttributeV2=int 8; NSFirstAttribute=int 8; NSRelation=int -1; NSConstantV2=f64 80.0; NSShouldBeArchived=yes; NSPriority=int 750; NSConstant=f64 80.0
+@19 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@20; UINibEncoderEmptyKey=@15; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@17; UINibEncoderEmptyKey=@18; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@11
+@20 UILayoutGuide: UILayoutGuideOwningView=nil; UILayoutGuideIdentifier=@21; UILayoutGuideOwningViewIsLocked=no; UILayoutGuideShouldBeArchived=no; UILayoutGuideAllowsNegativeDimensions=no
+@21 NSString: NS.bytes=''
+@22 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@23
+@23 UIRuntimeOutletConnection: UILabel=@24; UISource=@2; UIDestination=@6
+@24 NSString: NS.bytes='view'
+@25 NSArray: NSInlinedValue=yes

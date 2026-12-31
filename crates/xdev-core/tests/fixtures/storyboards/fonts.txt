@@ -1,0 +1,112 @@
+classes: NSObject, NSArray, UIProxyObject, NSString, UIView, NSMutableArray, UILabel, UIFont[16], UIFontDescriptor, NSDictionary, NSNumber, UIColor[15], NSMutableDictionary, UILayoutGuide, UIRuntimeOutletConnection, NSColor, NSFont
+@0 NSObject: UINibTopLevelObjectsKey=@1; UINibObjectsKey=@104; UINibConnectionsKey=@107; UINibVisibleWindowsKey=@110; UINibAccessibilityConfigurationsKey=@110; UINibTraitStorageListsKey=@110; UINibKeyValuePairsKey=@110
+@1 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6
+@2 UIProxyObject: UIProxiedObjectIdentifier=@3
+@3 NSString: NS.bytes='IBFilesOwner'
+@4 UIProxyObject: UIProxiedObjectIdentifier=@5
+@5 NSString: NS.bytes='IBFirstResponder'
+@6 UIView: UIBounds=(0.0, 0.0, 393.0, 852.0); UICenter=(196.5, 426.0); UISubviews=@7; UIBackgroundColor=@102; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 18; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@7 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@20; UINibEncoderEmptyKey=@28; UINibEncoderEmptyKey=@35; UINibEncoderEmptyKey=@42; UINibEncoderEmptyKey=@49; UINibEncoderEmptyKey=@58; UINibEncoderEmptyKey=@69; UINibEncoderEmptyKey=@73; UINibEncoderEmptyKey=@81; UINibEncoderEmptyKey=@88; UINibEncoderEmptyKey=@95
+@8 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 110.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@9; UIFont=@10; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@9 NSString: NS.bytes='Text 0'
+@10 UIFont: UIFontName=@11; UIFontDescriptor=@12; UIFontPointSize=f64 17.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 0; UISystemFont=yes; NSName=@11; NSSize=f64 17.0
+@11 NSString: NS.bytes='.SFUI-Regular'
+@12 UIFontDescriptor: UIFontDescriptorAttributes=@13; UIFontDescriptorOptions=int 2147517444
+@13 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@15; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@17
+@14 NSString: NS.bytes='NSCTFontUIUsageAttribute'
+@15 NSString: NS.bytes='CTFontRegularUsage'
+@16 NSString: NS.bytes='NSFontSizeAttribute'
+@17 NSNumber: NS.dblval=f64 17.0
+@18 UIColor: UISystemColorName=@19; UIColorComponentCount=int 2; UIWhite=f32 0.0; UIAlpha=f32 1.0; NSWhite='0'; NSColorSpace=int 4
+@19 NSString: NS.bytes='labelColor'
+@20 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 140.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@21; UIFont=@22; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@21 NSString: NS.bytes='Text 1'
+@22 UIFont: UIFontName=@23; UIFontDescriptor=@24; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 8; UISystemFont=yes; NSName=@23; NSSize=f64 20.0
+@23 NSString: NS.bytes='.SFUI-Light'
+@24 UIFontDescriptor: UIFontDescriptorAttributes=@25; UIFontDescriptorOptions=int 2147517444
+@25 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@26; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@26 NSString: NS.bytes='CTFontLightUsage'
+@27 NSNumber: NS.dblval=f64 20.0
+@28 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 170.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@29; UIFont=@30; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@29 NSString: NS.bytes='Text 2'
+@30 UIFont: UIFontName=@31; UIFontDescriptor=@32; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 0; UISystemFont=yes; NSName=@31; NSSize=f64 20.0
+@31 NSString: NS.bytes='.SFUI-Medium'
+@32 UIFontDescriptor: UIFontDescriptorAttributes=@33; UIFontDescriptorOptions=int 2147517444
+@33 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@34; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@34 NSString: NS.bytes='CTFontMediumUsage'
+@35 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 200.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@36; UIFont=@37; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@36 NSString: NS.bytes='Text 3'
+@37 UIFont: UIFontName=@38; UIFontDescriptor=@39; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 2; UISystemFont=yes; NSName=@38; NSSize=f64 20.0
+@38 NSString: NS.bytes='.SFUI-Semibold'
+@39 UIFontDescriptor: UIFontDescriptorAttributes=@40; UIFontDescriptorOptions=int 2147517444
+@40 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@41; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@41 NSString: NS.bytes='CTFontDemiUsage'
+@42 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 230.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@43; UIFont=@44; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@43 NSString: NS.bytes='Text 4'
+@44 UIFont: UIFontName=@45; UIFontDescriptor=@46; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 2; UISystemFont=yes; NSName=@45; NSSize=f64 20.0
+@45 NSString: NS.bytes='.SFUI-Heavy'
+@46 UIFontDescriptor: UIFontDescriptorAttributes=@47; UIFontDescriptorOptions=int 2147517444
+@47 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@48; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@48 NSString: NS.bytes='CTFontHeavyUsage'
+@49 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 260.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@50; UIFont=@51; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@50 NSString: NS.bytes='Text 5'
+@51 UIFont: UIFontName=@52; UIFontDescriptor=@53; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 2; UISystemFont=yes; NSName=@52; NSSize=f64 20.0
+@52 NSString: NS.bytes='.SFUI-Bold'
+@53 UIFontDescriptor: UIFontDescriptorAttributes=@54; UIFontDescriptorOptions=int 2147517444
+@54 NSMutableDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@55; UINibEncoderEmptyKey=@56; UINibEncoderEmptyKey=@57; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@55 NSString: NS.bytes='CTFontEmphasizedUsage'
+@56 NSString: NS.bytes='NSCTFontUIUsageOverrideAttribute'
+@57 NSString: NS.bytes='CTFontBoldUsage'
+@58 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 290.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@59; UIFont=@60; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@59 NSString: NS.bytes='Text 6'
+@60 UIFont: UIFontName=@61; UIFontDescriptor=@62; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 1; UISystemFont=yes; NSName=@61; NSSize=f64 20.0
+@61 NSString: NS.bytes='.SFUI-RegularItalic'
+@62 UIFontDescriptor: UIFontDescriptorAttributes=@63; UIFontDescriptorOptions=int 2147517444
+@63 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@64; UINibEncoderEmptyKey=@65; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@68; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@64 NSString: NS.bytes='NSCTFontTraitsAttribute'
+@65 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@66; UINibEncoderEmptyKey=@67
+@66 NSString: NS.bytes='NSCTFontSymbolicTrait'
+@67 NSNumber: NS.intval=int 1
+@68 NSString: NS.bytes='CTFontObliqueUsage'
+@69 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 320.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@70; UIFont=@71; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@70 NSString: NS.bytes='Text 7'
+@71 UIFont: UIFontName=@38; UIIBTextStyle=@72; UIFontPointSize=f64 0.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 2; UISystemFont=yes; NSName=@38; NSSize=f64 14.0
+@72 NSString: NS.bytes='UICTFontTextStyleHeadline'
+@73 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 350.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@74; UIFont=@75; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@74 NSString: NS.bytes='Text 8'
+@75 UIFont: UIFontName=@76; UIFontDescriptor=@77; UIFontPointSize=f64 22.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 2; UISystemFont=no; NSName=@76; NSSize=f64 22.0
+@76 NSString: NS.bytes='HelveticaNeue-Bold'
+@77 UIFontDescriptor: UIFontDescriptorAttributes=@78; UIFontDescriptorOptions=int 2147483648
+@78 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@79; UINibEncoderEmptyKey=@76; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@80
+@79 NSString: NS.bytes='NSFontNameAttribute'
+@80 NSNumber: NS.dblval=f64 22.0
+@81 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 380.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@82; UIFont=@83; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@82 NSString: NS.bytes='Text 9'
+@83 UIFont: UIFontName=@84; UIFontDescriptor=@85; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 4; UISystemFont=yes; NSName=@84; NSSize=f64 20.0
+@84 NSString: NS.bytes='.SFUI-Thin'
+@85 UIFontDescriptor: UIFontDescriptorAttributes=@86; UIFontDescriptorOptions=int 2147517444
+@86 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@87; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@87 NSString: NS.bytes='CTFontThinUsage'
+@88 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 410.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@89; UIFont=@90; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@89 NSString: NS.bytes='Text 10'
+@90 UIFont: UIFontName=@91; UIFontDescriptor=@92; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 16; UISystemFont=yes; NSName=@91; NSSize=f64 20.0
+@91 NSString: NS.bytes='.SFUI-Ultralight'
+@92 UIFontDescriptor: UIFontDescriptorAttributes=@93; UIFontDescriptorOptions=int 2147517444
+@93 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@94; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@94 NSString: NS.bytes='CTFontUltraLightUsage'
+@95 UILabel: UIBounds=(0.0, 0.0, 200.0, 21.0); UICenter=(120.0, 440.5); UIDeepDrawRect=yes; UIUserInteractionDisabled=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIContentMode=int 7; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil; UIText=@96; UIFont=@97; UITextColor=@18; UIShadowOffset=(0.0, -1.0); UITextAlignment=int 0; UIDisableUpdateTextColorOnTraitCollectionChange=yes
+@96 NSString: NS.bytes='Text 11'
+@97 UIFont: UIFontName=@98; UIFontDescriptor=@99; UIFontPointSize=f64 20.0; UIFontTextStyleForScaling=nil; UIFontPointSizeForScaling=f64 0.0; UIFontMaximumPointSizeAfterScaling=f64 0.0; UIFontTraits=int 2; UISystemFont=yes; NSName=@98; NSSize=f64 20.0
+@98 NSString: NS.bytes='.SFUI-Black'
+@99 UIFontDescriptor: UIFontDescriptorAttributes=@100; UIFontDescriptorOptions=int 2147517444
+@100 NSDictionary: NSInlinedValue=yes; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@101; UINibEncoderEmptyKey=@16; UINibEncoderEmptyKey=@27
+@101 NSString: NS.bytes='CTFontBlackUsage'
+@102 UIColor: UISystemColorName=@103; UIColorComponentCount=int 2; UIWhite=f32 1.0; UIAlpha=f32 1.0; NSWhite='1'; NSColorSpace=int 4
+@103 NSString: NS.bytes='systemBackgroundColor'
+@104 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@105; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@20; UINibEncoderEmptyKey=@28; UINibEncoderEmptyKey=@35; UINibEncoderEmptyKey=@42; UINibEncoderEmptyKey=@49; UINibEncoderEmptyKey=@58; UINibEncoderEmptyKey=@69; UINibEncoderEmptyKey=@73; UINibEncoderEmptyKey=@81; UINibEncoderEmptyKey=@88; UINibEncoderEmptyKey=@95
+@105 UILayoutGuide: UILayoutGuideOwningView=nil; UILayoutGuideIdentifier=@106; UILayoutGuideOwningViewIsLocked=no; UILayoutGuideShouldBeArchived=no; UILayoutGuideAllowsNegativeDimensions=no
+@106 NSString: NS.bytes=''
+@107 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@108
+@108 UIRuntimeOutletConnection: UILabel=@109; UISource=@2; UIDestination=@6
+@109 NSString: NS.bytes='view'
+@110 NSArray: NSInlinedValue=yes

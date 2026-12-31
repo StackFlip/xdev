@@ -1,0 +1,27 @@
+classes: NSObject, NSArray, UIProxyObject, NSString, UIView, NSMutableArray, UIColor[9], UILayoutGuide, UIRuntimeOutletConnection, NSColor
+@0 NSObject: UINibTopLevelObjectsKey=@1; UINibObjectsKey=@19; UINibConnectionsKey=@22; UINibVisibleWindowsKey=@25; UINibAccessibilityConfigurationsKey=@25; UINibTraitStorageListsKey=@25; UINibKeyValuePairsKey=@25; IBUINibLNEVersionKey=int 1
+@1 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6
+@2 UIProxyObject: UIProxiedObjectIdentifier=@3
+@3 NSString: NS.bytes='IBFilesOwner'
+@4 UIProxyObject: UIProxiedObjectIdentifier=@5
+@5 NSString: NS.bytes='IBFirstResponder'
+@6 UIView: UIBounds=(0.0, 0.0, 393.0, 852.0); UICenter=(196.5, 426.0); UISubviews=@7; UIBackgroundColor=@17; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 18; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@7 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@10; UINibEncoderEmptyKey=@11; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@16
+@8 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIBackgroundColor=@9; UIDeepDrawRect=yes; UIOpaque=yes; UIHidden=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@9 UIColor: UIColorComponentCount=int 4; UIRed=f32 0.8999999761581421; UIRed-Double=f64 0.9; UIGreen=f32 0.25; UIBlue=f32 0.125; UIAlpha=f32 1.0; NSRGB='0.9 0.25 0.125'; NSColorSpace=int 2
+@10 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIBackgroundColor=@9; UIDeepDrawRect=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIAlpha=f32 0.5; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@11 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIBackgroundColor=@12; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIClipsToBounds=yes; UIViewContentCompressionResistancePriority=@13; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@12 UIColor: UIColorComponentCount=int 4; UIRed=f32 0.9791105389595032; UIGreen=f32 0.15115520358085632; UIBlue=f32 -0.0472462922334671; UIAlpha=f32 0.5; NSRGB='0.979 0.151 -0.0472 0.5'; NSColorSpace=int 2
+@13 NSString: NS.bytes='{750, 749}'
+@14 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIBackgroundColor=@9; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UITintColor=@15; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@15 UIColor: UIColorComponentCount=int 4; UIRed=f32 0.0; UIGreen=f32 1.0; UIBlue=f32 0.0; UIAlpha=f32 1.0; NSRGB='0 1 0'; NSColorSpace=int 2
+@16 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 36; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@17 UIColor: UISystemColorName=@18; UIColorComponentCount=int 2; UIWhite=f32 1.0; UIAlpha=f32 1.0; NSWhite='1'; NSColorSpace=int 4
+@18 NSString: NS.bytes='systemBackgroundColor'
+@19 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@20; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@10; UINibEncoderEmptyKey=@11; UINibEncoderEmptyKey=@14; UINibEncoderEmptyKey=@16
+@20 UILayoutGuide: UILayoutGuideOwningView=nil; UILayoutGuideIdentifier=@21; UILayoutGuideOwningViewIsLocked=no; UILayoutGuideShouldBeArchived=no; UILayoutGuideAllowsNegativeDimensions=no
+@21 NSString: NS.bytes=''
+@22 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@23
+@23 UIRuntimeOutletConnection: UILabel=@24; UISource=@2; UIDestination=@6
+@24 NSString: NS.bytes='view'
+@25 NSArray: NSInlinedValue=yes

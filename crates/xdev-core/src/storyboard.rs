@@ -123,7 +123,7 @@ fn encode_controller_nib(scene: &LaunchScene) -> Result<Vec<u8>, XdevError> {
     let empty = nib.collection("NSArray", &[]);
     nib.fill(
         archive,
-        archive_props([top, objects, connections, empty], false),
+        archive_props([top, objects, connections, empty], true),
     );
     nib.encode()
 }
@@ -333,6 +333,16 @@ mod tests {
         describe(&std::fs::read(view).unwrap())
     }
 
+    /// A line whose list of all objects is sorted: its order has no meaning, and Xcode's follows no
+    /// rule that we know.
+    fn unordered(line: &str) -> String {
+        let mut parts: Vec<&str> = line.split("; ").collect();
+        if line.contains(" NSArray: ") && parts.len() > 4 {
+            parts.sort_unstable();
+        }
+        parts.join("; ")
+    }
+
     macro_rules! compare_with_xcode {
         ($($name:ident: $file:literal,)*) => {$(
             #[test]
@@ -343,7 +353,7 @@ mod tests {
                 )));
                 let xcodes = include_str!(concat!("../tests/fixtures/storyboards/", $file, ".txt"));
                 for (ours, xcodes) in ours.lines().zip(xcodes.lines()) {
-                    assert_eq!(ours, xcodes, "{path}");
+                    assert_eq!(unordered(ours), unordered(xcodes), "{path}");
                 }
                 assert_eq!(ours.lines().count(), xcodes.lines().count(), "{path}");
             }
@@ -360,6 +370,111 @@ mod tests {
         an_image_at_all_edges_is_like_xcodes: "full",
         an_image_with_a_size_is_like_xcodes: "sized",
         labels_in_the_safe_area_are_like_xcodes: "labels",
+        views_in_views_are_like_xcodes: "nested",
+        views_that_keep_their_frame_are_like_xcodes: "springs",
+        stacks_are_like_xcodes: "stack",
+        images_of_ios_are_like_xcodes: "images",
+        texts_are_like_xcodes: "texts",
+        fonts_are_like_xcodes: "fonts",
+    }
+
+    /// The numbers of the text `name=f32 …` in a description.
+    fn floats(line: &str) -> Vec<f64> {
+        let parts = line.split("=f32 ").skip(1);
+        parts
+            .map(|part| part.split(';').next().unwrap().parse().unwrap())
+            .collect()
+    }
+
+    /// Xcode converts wide colours with the rounded tables of a colour profile, so the last digits
+    /// differ.
+    #[test]
+    fn the_looks_of_views_are_like_xcodes() {
+        let ours = compile_view(include_str!(
+            "../tests/fixtures/storyboards/looks.storyboard"
+        ));
+        let xcodes = include_str!("../tests/fixtures/storyboards/looks.txt");
+        assert_eq!(ours.lines().count(), xcodes.lines().count());
+        for (ours, xcodes) in ours.lines().zip(xcodes.lines()) {
+            if !xcodes.contains("-0.0472") {
+                assert_eq!(unordered(ours), unordered(xcodes));
+                continue;
+            }
+            let (ours, xcodes) = (floats(ours), floats(xcodes));
+            assert_eq!((ours.len(), xcodes.len()), (4, 4));
+            for (ours, xcodes) in ours.iter().zip(xcodes) {
+                assert!((ours - xcodes).abs() < 0.000_2, "{ours} {xcodes}");
+            }
+        }
+    }
+
+    /// Xcode's order of the constraints in a view follows no rule that we know, and has no meaning.
+    #[test]
+    fn constraints_with_a_relation_or_priority_are_like_xcodes() {
+        let lines = |text: &str| {
+            let (rules, others): (Vec<_>, Vec<_>) = text
+                .lines()
+                .map(unordered)
+                .partition(|line| line.contains(" NSLayoutConstraint: "));
+            let rules = rules.iter().map(|rule| rule.split_once(' ').unwrap().1);
+            let mut rules: Vec<String> = rules.map(str::to_owned).collect();
+            rules.sort();
+            (rules, others)
+        };
+        let ours = compile_view(include_str!(
+            "../tests/fixtures/storyboards/rules.storyboard"
+        ));
+        let xcodes = include_str!("../tests/fixtures/storyboards/rules.txt");
+        assert_eq!(lines(&ours), lines(xcodes));
+    }
+
+    #[test]
+    fn unknown_words_and_loose_views_do_no_harm() {
+        let text = compile_view(
+            "<document><viewController id='c'><view key='view' id='v'><subviews>
+            <stackView id='s' axis='sideways' distribution='odd' alignment='odd'/>
+            <view id='loose' translatesAutoresizingMaskIntoConstraints='NO'/>
+            <label id='l' textAlignment='odd'><fontDescription key='fontDescription' type='odd'
+            weight='odd' pointSize='-3'/></label></subviews></view></viewController></document>",
+        );
+        for part in ["Axis", "Distribution", "Alignment"] {
+            assert!(text.contains(&format!("UIStackView{part}=int 0")), "{part}");
+        }
+        assert!(text.contains("UITextAlignment=int 0"));
+        assert!(text.contains(".SFUI-Regular"));
+        assert!(text.contains("UIFontPointSize=f64 17.0"));
+        // Without constraints, this view has only its frame.
+        assert!(!text.contains("UIViewDoesNotTranslateAutoresizingMaskIntoConstraints"));
+    }
+
+    #[test]
+    fn a_margin_is_an_edge_at_a_distance_for_old_readers() {
+        let text = compile_view(
+            "<document><viewController id='c'><view key='view' id='v'><subviews><view id='a'/>
+            </subviews><constraints><constraint firstItem='v' firstAttribute='bottomMargin'
+            secondItem='a' secondAttribute='bottom' constant='3'/></constraints></view>
+            </viewController></document>",
+        );
+        assert!(text.contains("NSFirstAttributeV2=int 16; NSFirstAttribute=int 4;"));
+        assert!(text.contains("NSConstantV2=f64 3.0; NSShouldBeArchived=yes; NSConstant=f64 11.0"));
+    }
+
+    /// Xcode writes views of a private class for the old guides. We take the safe area, which has
+    /// the same edges.
+    #[test]
+    fn old_guides_stand_for_the_safe_area() {
+        let text = compile_view(include_str!(
+            "../tests/fixtures/storyboards/guides.storyboard"
+        ));
+        assert!(!text.contains("_UILayoutGuide"));
+        let guide = text.lines().find(|line| {
+            line.contains(" UILayoutGuide: ") && line.contains("OwningViewIsLocked=yes")
+        });
+        let (guide, _) = guide.unwrap().split_once(' ').unwrap();
+        let rules = text.lines().filter(|line| {
+            line.contains("NSShouldBeArchived=yes") && line.contains(&format!("Item={guide};"))
+        });
+        assert_eq!(rules.count(), 2);
     }
 
     #[test]

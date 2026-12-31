@@ -1,0 +1,20 @@
+classes: NSObject, NSArray, UIProxyObject, NSString, UIView, NSMutableArray, UIColor[9], UILayoutGuide, UIRuntimeOutletConnection, NSColor
+@0 NSObject: UINibTopLevelObjectsKey=@1; UINibObjectsKey=@12; UINibConnectionsKey=@15; UINibVisibleWindowsKey=@18; UINibAccessibilityConfigurationsKey=@18; UINibTraitStorageListsKey=@18; UINibKeyValuePairsKey=@18; IBUINibLNEVersionKey=int 1
+@1 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6
+@2 UIProxyObject: UIProxiedObjectIdentifier=@3
+@3 NSString: NS.bytes='IBFilesOwner'
+@4 UIProxyObject: UIProxiedObjectIdentifier=@5
+@5 NSString: NS.bytes='IBFirstResponder'
+@6 UIView: UIBounds=(0.0, 0.0, 393.0, 852.0); UICenter=(196.5, 426.0); UISubviews=@7; UIBackgroundColor=@10; UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 18; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@7 NSMutableArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@9
+@8 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 45; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@9 UIView: UIBounds=(0.0, 0.0, 100.0, 50.0); UICenter=(70.0, 85.0); UIDeepDrawRect=yes; UIOpaque=yes; UIAutoresizeSubviews=yes; UIAutoresizingMask=int 34; UIViewSemanticContentAttribute=int 0; UIViewLargeContentStoredProperties=nil
+@10 UIColor: UISystemColorName=@11; UIColorComponentCount=int 2; UIWhite=f32 1.0; UIAlpha=f32 1.0; NSWhite='1'; NSColorSpace=int 4
+@11 NSString: NS.bytes='systemBackgroundColor'
+@12 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@2; UINibEncoderEmptyKey=@4; UINibEncoderEmptyKey=@6; UINibEncoderEmptyKey=@13; UINibEncoderEmptyKey=@8; UINibEncoderEmptyKey=@9
+@13 UILayoutGuide: UILayoutGuideOwningView=nil; UILayoutGuideIdentifier=@14; UILayoutGuideOwningViewIsLocked=no; UILayoutGuideShouldBeArchived=no; UILayoutGuideAllowsNegativeDimensions=no
+@14 NSString: NS.bytes=''
+@15 NSArray: NSInlinedValue=yes; UINibEncoderEmptyKey=@16
+@16 UIRuntimeOutletConnection: UILabel=@17; UISource=@2; UIDestination=@6
+@17 NSString: NS.bytes='view'
+@18 NSArray: NSInlinedValue=yes

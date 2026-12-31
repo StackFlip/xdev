@@ -37,6 +37,8 @@ pub mod release;
 pub mod simctl;
 pub mod spm_config;
 pub mod storyboard;
+mod storyboard_colors;
+mod storyboard_labels;
 mod storyboard_nib;
 mod storyboard_views;
 mod storyboard_xml;
