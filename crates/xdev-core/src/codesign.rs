@@ -959,7 +959,9 @@ fn read_xml_entitlements_blob(
     Ok(Some(xml_bytes))
 }
 
-fn parse_app_group_entitlements_xml(xml_bytes: &[u8]) -> Vec<String> {
+/// Returns the App Groups of an XML entitlements property list, without duplicates.
+#[must_use]
+pub fn parse_app_group_entitlements_xml(xml_bytes: &[u8]) -> Vec<String> {
     let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_reader_xml(Cursor::new(xml_bytes))
     else {
         return Vec::new();

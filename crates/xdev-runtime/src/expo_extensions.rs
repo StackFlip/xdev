@@ -10,7 +10,9 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use xdev_core::app_extension::app_extension_bundles;
-use xdev_core::codesign::{embed_entitlements, has_entitlements_section};
+use xdev_core::codesign::{
+    embed_entitlements, has_entitlements_section, parse_app_group_entitlements_xml,
+};
 use xdev_core::ecosystem::{
     ECOSYSTEM_MANIFEST_BYTES_MAX, PodfilePodDep, parse_podfile_target_pods,
 };
@@ -235,6 +237,26 @@ pub(crate) fn stage_app_extensions(
     Ok(staged)
 }
 
+/// Returns the App Groups that the app's entitlements name, for Expo's generated Swift code.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the Xcode project or the entitlements cannot be read.
+pub(crate) fn app_groups(
+    project_dir: &Path,
+    app_name: &str,
+    app_bundle_id: &str,
+    configuration: BuildConfiguration,
+    target: LinuxBuildTarget,
+) -> Result<Vec<String>, XdevError> {
+    let Some(project) = XcodeProject::find(project_dir, app_name)? else {
+        return Ok(Vec::new());
+    };
+    let settings = project.app_settings(configuration, app_bundle_id);
+    let entitlements = project.entitlements(&settings, app_bundle_id, target)?;
+    Ok(entitlements.map_or_default(|xml| parse_app_group_entitlements_xml(&xml)))
+}
+
 /// Reports whether a cached app holds exactly the extensions that the project declares.
 pub(crate) fn cache_matches_extensions(project_dir: &Path, cached_app_path: &Path) -> bool {
     let app_name = cached_app_path
@@ -408,6 +430,32 @@ impl XcodeProject {
         settings
     }
 
+    /// Build settings of the app, or only its bundle identifier when the project has no app target.
+    fn app_settings(&self, configuration: BuildConfiguration, bundle_id: &str) -> BuildSettings {
+        let mut settings = self
+            .app_target()
+            .map_or_default(|target| self.settings(target, configuration));
+        settings.set("PRODUCT_BUNDLE_IDENTIFIER", bundle_id);
+        settings
+    }
+
+    /// Expands the entitlements named by `CODE_SIGN_ENTITLEMENTS`, if they grant anything.
+    fn entitlements(
+        &self,
+        settings: &BuildSettings,
+        bundle_id: &str,
+        target: LinuxBuildTarget,
+    ) -> Result<Option<Vec<u8>>, XdevError> {
+        let source = self
+            .setting_path(settings, "CODE_SIGN_ENTITLEMENTS")
+            .filter(|path| path.is_file());
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let raw = read_plist_file(&source)?;
+        render_entitlements(&raw, &source, settings, bundle_id, target)
+    }
+
     /// Resolves a path-valued build setting against `SRCROOT`.
     fn setting_path(&self, settings: &BuildSettings, name: &str) -> Option<PathBuf> {
         settings.get(name).map(|path| self.srcroot.join(path))
@@ -419,10 +467,7 @@ fn stage_app_entitlements(
     project: &XcodeProject,
     context: &ExtensionContext<'_>,
 ) -> Result<Vec<String>, XdevError> {
-    let mut settings = project
-        .app_target()
-        .map_or_default(|target| project.settings(target, context.configuration));
-    settings.set("PRODUCT_BUNDLE_IDENTIFIER", context.app_bundle_id);
+    let settings = project.app_settings(context.configuration, context.app_bundle_id);
     stage_entitlements(
         app_root,
         project,
@@ -447,16 +492,7 @@ fn stage_entitlements(
     target: LinuxBuildTarget,
     dest: &str,
 ) -> Result<Vec<String>, XdevError> {
-    let source = project
-        .setting_path(settings, "CODE_SIGN_ENTITLEMENTS")
-        .filter(|path| path.is_file());
-    let entitlements = match source {
-        Some(source) => {
-            let raw = read_plist_file(&source)?;
-            render_entitlements(&raw, &source, settings, bundle_id, target)?
-        }
-        None => None,
-    };
+    let entitlements = project.entitlements(settings, bundle_id, target)?;
     if let Some(bytes) = &entitlements {
         app_root.write_if_changed(&app_root.path().join(dest), bytes)?;
     }
@@ -1403,6 +1439,35 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_app_groups_of_the_app() {
+        let fixture = Fixture::new(&[]);
+        let groups = |target| {
+            let project = fixture.project();
+            app_groups(
+                &project,
+                "Demo",
+                "dev.renamed",
+                BuildConfiguration::Debug,
+                target,
+            )
+            .unwrap()
+        };
+        assert_eq!(groups(LinuxBuildTarget::DeviceArm64), Vec::<String>::new());
+
+        fixture.write_plist(
+            "ios/Demo/Demo.entitlements",
+            "<key>com.apple.security.application-groups</key><array>\
+             <string>group.$(PRODUCT_BUNDLE_IDENTIFIER)</string><string>group.b</string></array>",
+        );
+        for target in [
+            LinuxBuildTarget::DeviceArm64,
+            LinuxBuildTarget::SimulatorArm64,
+        ] {
+            assert_eq!(groups(target), ["group.dev.renamed", "group.b"]);
+        }
+    }
+
+    #[test]
     fn device_programs_are_linked_without_entitlements() {
         let fixture = Fixture::new(&[]);
         let staged = fixture.stage(&[]).unwrap();
@@ -1492,9 +1557,8 @@ mod tests {
             "dev.demo.app.My-Ext"
         );
 
-        let staged = fixture
-            .stage_for(LinuxBuildTarget::SimulatorX86_64, &[])
-            .unwrap();
+        let target = LinuxBuildTarget::SimulatorX86_64;
+        let staged = fixture.stage_for(target, &[]).unwrap();
         let entitlements = fixture.staged("App.entitlements");
         assert!(entitlements.contains("aps-environment"));
         assert!(entitlements.contains("0000000000.dev.demo.app"));

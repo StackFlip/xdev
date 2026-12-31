@@ -68,7 +68,7 @@ use crate::darwin_tools::{
 use crate::expo_dev_launcher_autoconnect::{cache_matches_autoconnect, stage_modules_provider};
 use crate::expo_extension_plist::c99_identifier;
 use crate::expo_extensions::{
-    ExtensionContext, PackageModules, PodfileRemoteDeps, cache_matches_extensions,
+    ExtensionContext, PackageModules, PodfileRemoteDeps, app_groups, cache_matches_extensions,
     deduplicate_extension_frameworks, embed_staged_entitlements, stage_app_extensions,
 };
 use crate::expo_resources::{ResourceStageRequest, stage_expo_app_resources};
@@ -943,8 +943,15 @@ fn stage_all_expo_manifests(
     sdk_version: &str,
     env: &EnvSnapshot,
 ) -> Result<(), XdevError> {
-    let dev_launcher_autoconnect =
-        copy_app_swift_sources(app_root, app_ios_src, app_name, options, target, js_stage)?;
+    let dev_launcher_autoconnect = copy_app_swift_sources(
+        app_root,
+        app_ios_src,
+        app_name,
+        bundle_id,
+        options,
+        target,
+        js_stage,
+    )?;
     let expo_updates_root =
         resolve_node_package_root(node_bin, expo_root, "expo-updates/package.json").ok();
     let mut staged = stage_expo_app_resources(
@@ -2727,6 +2734,7 @@ fn copy_app_swift_sources(
     app_root: &SafeOutputRoot,
     app_ios_src: &Path,
     app_name: &str,
+    bundle_id: &str,
     options: &RunIosOptions,
     target: LinuxBuildTarget,
     js_stage: &PreparedJsAndCodegen,
@@ -2754,6 +2762,13 @@ fn copy_app_swift_sources(
         options.configuration,
         should_embed_js_bundle(options, target),
         &js_stage.expo_manifest,
+        &app_groups(
+            &options.project_dir,
+            app_name,
+            bundle_id,
+            options.configuration,
+            target,
+        )?,
     )
 }
 
@@ -3776,7 +3791,16 @@ exports.findModulesAsync = async ({ appRoot }) => ({
         let sources = app_root.path().join("Sources/Demo");
         let stage = |opts: &RunIosOptions| {
             let target = LinuxBuildTarget::DeviceArm64;
-            copy_app_swift_sources(&app_root, &app_src, "Demo", opts, target, &js_stage).unwrap()
+            copy_app_swift_sources(
+                &app_root,
+                &app_src,
+                "Demo",
+                "dev.demo.app",
+                opts,
+                target,
+                &js_stage,
+            )
+            .unwrap()
         };
         let provider = || fs::read_to_string(sources.join("ExpoModulesProvider.swift")).unwrap();
         let subscriber = sources.join("XdevDevLauncherAutoConnect.swift");

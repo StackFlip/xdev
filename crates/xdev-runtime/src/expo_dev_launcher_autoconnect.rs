@@ -28,6 +28,9 @@ pub(crate) fn autoconnect_source_digest() -> String {
     hex.get(..16).unwrap_or(&hex).to_owned()
 }
 
+/// What Expo's generator writes for an app without entitlements.
+const NO_ENTITLEMENTS: &str = "AppCodeSignEntitlements.from(json: #\"{}\"#)";
+
 const PROVIDER_FILE: &str = "ExpoModulesProvider.swift";
 const SUBSCRIBER_FILE: &str = "XdevDevLauncherAutoConnect.swift";
 const CODEGEN_RECORD_FILE: &str = "codegen-stamp.json";
@@ -253,8 +256,28 @@ pub fn inject_subscriber_into_provider_swift(provider_swift: &str) -> Option<Str
     ))
 }
 
-/// Stages `ExpoModulesProvider.swift` into `target_dir`, adding the auto-connect subscriber when
-/// this build needs it and removing a stale one otherwise. Returns whether it was added.
+/// Tells Expo's modules the app's App Groups. Expo's own generator reads them with `plutil`, which
+/// only a Mac has.
+fn with_app_groups(provider: &str, app_groups: &[String]) -> String {
+    let is_plain = |group: &&String| {
+        group
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    let app_groups: Vec<&String> = app_groups.iter().filter(is_plain).collect();
+    if app_groups.is_empty() {
+        return provider.to_owned();
+    }
+    let entitlements = serde_json::json!({ "appGroups": app_groups });
+    provider.replace(
+        NO_ENTITLEMENTS,
+        &format!("AppCodeSignEntitlements.from(json: #\"{entitlements}\"#)"),
+    )
+}
+
+/// Stages `ExpoModulesProvider.swift` with the App Groups into `target_dir`, adding the
+/// auto-connect subscriber when this build needs it and removing a stale one otherwise. Returns
+/// whether it was added.
 ///
 /// # Errors
 ///
@@ -266,10 +289,12 @@ pub(crate) fn stage_modules_provider(
     configuration: BuildConfiguration,
     embed_js_bundle: bool,
     expo_manifest: &ExpoAutolinkingManifest,
+    app_groups: &[String],
 ) -> Result<bool, XdevError> {
     let source = codegen_dir.join(PROVIDER_FILE);
     let provider = if source.is_file() {
-        Some(fs::read_to_string(&source).map_err(|err| XdevError::io(&source, &err))?)
+        let swift = fs::read_to_string(&source).map_err(|err| XdevError::io(&source, &err))?;
+        Some(with_app_groups(&swift, app_groups))
     } else {
         None
     };
@@ -393,6 +418,20 @@ mod tests {
                 app_delegate_subscribers: Vec::new(),
                 react_delegate_handlers: Vec::new(),
             }],
+        }
+    }
+
+    #[test]
+    fn the_provider_names_the_app_groups() {
+        let provider = format!("func entitlements() {{ return {NO_ENTITLEMENTS} }}");
+        let groups = ["group.dev.demo", "group.dev.demo-2"].map(str::to_owned);
+        assert_eq!(
+            with_app_groups(&provider, &groups),
+            "func entitlements() { return AppCodeSignEntitlements.from(json: \
+             #\"{\"appGroups\":[\"group.dev.demo\",\"group.dev.demo-2\"]}\"#) }"
+        );
+        for groups in [vec![], vec!["group.\"# + evil".to_owned()]] {
+            assert_eq!(with_app_groups(&provider, &groups), provider);
         }
     }
 
