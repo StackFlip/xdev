@@ -16,7 +16,7 @@ use crate::error::{ErrorCode, XdevError};
 use crate::model::{BuildConfiguration, BundlerPolicy, ProjectKind};
 
 /// Canonical native fingerprint schema tag.
-const FINGERPRINT_SCHEMA: &str = "xdev-native-fingerprint-v4";
+const FINGERPRINT_SCHEMA: &str = "xdev-native-fingerprint-v5";
 
 /// Maximum number of native files hashed into one fingerprint.
 pub const FINGERPRINT_FILES_MAX: usize = 32_768;

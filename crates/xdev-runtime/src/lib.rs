@@ -24,6 +24,7 @@ pub mod expo_build;
 pub mod expo_dev_launcher_autoconnect;
 mod expo_extension_plist;
 pub mod expo_extensions;
+mod expo_release;
 pub mod expo_resources;
 pub mod expo_shim;
 pub mod expo_targets;

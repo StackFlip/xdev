@@ -863,6 +863,10 @@ fn assemble_and_compile_app(
         target,
     )?;
     timings.swift = t_swift.elapsed();
+    if options.configuration == BuildConfiguration::Release && !target.is_simulator() {
+        let built = app_root.assert_contained(Path::new(&format!("xtool/{app_name}.app")))?;
+        crate::expo_release::stamp_release(&built, &tc.sdk.bundle_root, &tc.sdk.sdk_root)?;
+    }
 
     let t_verify = Instant::now();
     let report = verify_and_install_built_app(
