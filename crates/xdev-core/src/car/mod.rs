@@ -1063,48 +1063,83 @@ fn build_bitmap_csi(
     }))
 }
 
+#[cfg(test)]
+mod bitmap_tests;
+
+// Match the decoded RGBA limit used by the PNG reader.
+const BITMAP_BYTES_MAX: usize = 64 * 1024 * 1024;
+const RAW_STREAM_OVERHEAD: usize = 12;
+
 fn build_mlec_chunks(bgra: &[u8], height: u32, stride: usize) -> Result<Vec<u8>, String> {
-    let height_usize = usize::try_from(height).map_err(|_| "height overflow".to_owned())?;
+    let height = height as usize;
+    if bgra.is_empty()
+        || bgra.len() > BITMAP_BYTES_MAX
+        || height.checked_mul(stride) != Some(bgra.len())
+    {
+        return Err("invalid bitmap strip dimensions".to_owned());
+    }
     let chunk_max_bytes = MAX_ROWS_PER_CHUNK
         .checked_mul(stride)
         .ok_or_else(|| "chunk byte size overflow".to_owned())?;
-    let chunk_count = height_usize.div_ceil(MAX_ROWS_PER_CHUNK);
-    let count_u32 =
-        u32::try_from(chunk_count).map_err(|_| "bitmap chunk count overflow".to_owned())?;
+    let count = u32::try_from(height.div_ceil(MAX_ROWS_PER_CHUNK))
+        .map_err(|_| "bitmap chunk count overflow".to_owned())?;
 
-    let mut out = Vec::with_capacity(16 + chunk_count * 32 + bgra.len());
+    let mut out = Vec::new();
     out.extend_from_slice(b"MLEC");
     out.extend_from_slice(&1u32.to_le_bytes());
     out.extend_from_slice(&4u32.to_le_bytes());
-    out.extend_from_slice(&count_u32.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
 
-    let mut row_cursor = 0usize;
-    while row_cursor < height_usize {
-        let rows = (height_usize - row_cursor).min(MAX_ROWS_PER_CHUNK);
-        let byte_start = row_cursor * stride;
-        let byte_len = rows * stride;
-        let slice = bgra
-            .get(byte_start..byte_start + byte_len)
-            .ok_or_else(|| "bitmap strip out of range".to_owned())?;
-        let lzfse_len = u32::try_from(8 + slice.len() + 4)
-            .ok()
-            .filter(|_| slice.len() <= chunk_max_bytes)
-            .ok_or_else(|| "KCBC chunk length overflow".to_owned())?;
-        let rows_u32 = u32::try_from(rows).map_err(|_| "KCBC row count overflow".to_owned())?;
-
+    let mut encoder = None;
+    for strip in bgra.chunks(chunk_max_bytes) {
+        let rows = u32::try_from(strip.len() / stride)
+            .map_err(|_| "KCBC row count overflow".to_owned())?;
         out.extend_from_slice(b"KCBC");
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&rows_u32.to_le_bytes());
-        out.extend_from_slice(&lzfse_len.to_le_bytes());
-        out.extend_from_slice(b"bvx-");
-        let raw_u32 = u32::try_from(slice.len()).map_err(|_| "bvx- len overflow".to_owned())?;
-        out.extend_from_slice(&raw_u32.to_le_bytes());
-        out.extend_from_slice(slice);
-        out.extend_from_slice(b"bvx$");
-        row_cursor += rows;
+        out.extend_from_slice(&rows.to_le_bytes());
+        let length_at = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let start = out.len();
+        append_lzfse_stream(strip, &mut encoder, &mut out)?;
+        let len = u32::try_from(out.len() - start)
+            .map_err(|_| "KCBC chunk length overflow".to_owned())?;
+        out.get_mut(length_at..start)
+            .ok_or_else(|| "missing KCBC length field".to_owned())?
+            .copy_from_slice(&len.to_le_bytes());
     }
     Ok(out)
+}
+
+fn append_lzfse_stream(
+    strip: &[u8],
+    encoder: &mut Option<lzfse_rust::LzfseEncoder>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    // Avoid initializing a match table for a handful of pixels. Each strip must
+    // decode independently, but the encoder can reuse its scratch space.
+    const COMPRESSION_BYTES_MIN: usize = 128;
+    if strip.len() >= COMPRESSION_BYTES_MIN {
+        let start = out.len();
+        encoder
+            .get_or_insert_default()
+            .encode_bytes(strip, out)
+            .map_err(|err| format!("LZFSE bitmap compression failed: {err}"))?;
+        if out.len() - start < strip.len() + RAW_STREAM_OVERHEAD
+            || out
+                .get(start..)
+                .is_some_and(|bytes| bytes.starts_with(b"bvx-"))
+        {
+            return Ok(());
+        }
+        out.truncate(start);
+    }
+    let raw_len = u32::try_from(strip.len()).map_err(|_| "bvx- len overflow".to_owned())?;
+    out.extend_from_slice(b"bvx-");
+    out.extend_from_slice(&raw_len.to_le_bytes());
+    out.extend_from_slice(strip);
+    out.extend_from_slice(b"bvx$");
+    Ok(())
 }
 
 struct ParsedBom<'a> {
@@ -1426,7 +1461,7 @@ fn verify_csi_block(csi: &[u8]) -> Result<(), String> {
 
 fn verify_mlec_body(
     body: &[u8],
-    _width: u32,
+    width: u32,
     height: u32,
     stride_opt: Option<usize>,
 ) -> Result<(), String> {
@@ -1435,55 +1470,76 @@ fn verify_mlec_body(
         return Err(format!("unsupported MLEC layout {mlec_layout}"));
     }
     let stride = stride_opt.ok_or_else(|| "MLEC bitmap missing TVL 1007 stride".to_owned())?;
+    let height = height as usize;
+    if width == 0
+        || height == 0
+        || (width as usize).checked_mul(4) != Some(stride)
+        || height.saturating_mul(stride) > BITMAP_BYTES_MAX
+    {
+        return Err("invalid MLEC bitmap dimensions or stride".to_owned());
+    }
     let count = read_u32_be_to_le(body, 12)? as usize;
-    let mut pos = 16usize;
+    let mut remaining = body.get(16..).unwrap_or_default();
     let mut total_rows = 0usize;
+    let mut decoder = None;
     for chunk_idx in 0..count {
-        if body.get(pos..pos + 4) != Some(b"KCBC".as_slice()) {
+        if !remaining.starts_with(b"KCBC") {
             return Err(format!("chunk {chunk_idx} missing KCBC magic"));
         }
-        let rows = read_u32_be_to_le(body, pos + 12)? as usize;
-        let len = read_u32_be_to_le(body, pos + 16)? as usize;
-        let stream = body
-            .get(pos + 20..pos + 20 + len)
-            .ok_or_else(|| format!("chunk {chunk_idx} LZFSE payload truncated"))?;
-        let raw_bytes = lzfse_uncompressed_bytes(stream)?;
-        if raw_bytes != rows.saturating_mul(stride) {
-            return Err(format!(
-                "chunk {chunk_idx}: decoded {raw_bytes} bytes != {rows} * {stride}"
-            ));
+        let rows = read_u32_be_to_le(remaining, 12)? as usize;
+        if !(1..=MAX_ROWS_PER_CHUNK).contains(&rows) || rows > height - total_rows {
+            return Err(format!("chunk {chunk_idx} has invalid row count {rows}"));
         }
+        let len = read_u32_be_to_le(remaining, 16)? as usize;
+        let (stream, tail) = remaining
+            .get(20..)
+            .and_then(|bytes| bytes.split_at_checked(len))
+            .ok_or_else(|| format!("chunk {chunk_idx} LZFSE payload truncated"))?;
+        verify_lzfse_stream(stream, rows * stride, &mut decoder)
+            .map_err(|err| format!("chunk {chunk_idx}: {err}"))?;
         total_rows += rows;
-        pos += 20 + len;
+        remaining = tail;
     }
-    if total_rows != height as usize {
+    if total_rows != height {
         return Err(format!(
             "KCBC chunks cover {total_rows} rows != height {height}"
         ));
     }
+    if !remaining.is_empty() {
+        return Err("trailing bytes after KCBC chunks".to_owned());
+    }
     Ok(())
 }
 
-fn lzfse_uncompressed_bytes(stream: &[u8]) -> Result<usize, String> {
-    let mut pos = 0usize;
-    let mut total = 0usize;
-    while pos + 4 <= stream.len() {
-        let magic = stream.get(pos..pos + 4).unwrap_or_default();
-        match magic {
-            b"bvx$" => return Ok(total),
-            b"bvx-" => {
-                let n = read_u32_be_to_le(stream, pos + 4)? as usize;
-                let end = pos
-                    .checked_add(8 + n)
-                    .filter(|&e| e <= stream.len())
-                    .ok_or_else(|| "truncated bvx- block".to_owned())?;
-                total += n;
-                pos = end;
-            }
-            _ => return Err("unsupported LZFSE block magic".to_owned()),
-        }
+fn verify_lzfse_stream(
+    stream: &[u8],
+    expected: usize,
+    decoder: &mut Option<lzfse_rust::LzfseRingDecoder>,
+) -> Result<(), String> {
+    use std::io::{self, Read as _};
+
+    if stream.starts_with(b"bvx-")
+        && stream.len() == expected + RAW_STREAM_OVERHEAD
+        && stream.ends_with(b"bvx$")
+        && read_u32_be_to_le(stream, 4)? as usize == expected
+    {
+        return Ok(());
     }
-    Err("missing LZFSE bvx$ terminator".to_owned())
+    // Read one extra byte to detect expansion beyond the declared rows and
+    // require the decoder to consume the terminator on an exact match.
+    let expected = expected as u64;
+    let mut reader = decoder
+        .get_or_insert_default()
+        .reader_bytes(stream)
+        .take(expected + 1);
+    let bytes_written = io::copy(&mut reader, &mut io::sink())
+        .map_err(|err| format!("invalid LZFSE payload: {err}"))?;
+    if bytes_written != expected {
+        return Err(format!(
+            "decoded {bytes_written} bitmap bytes, expected {expected}"
+        ));
+    }
+    Ok(())
 }
 
 fn verify_bitmap_keys(
