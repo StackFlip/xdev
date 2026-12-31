@@ -35,6 +35,7 @@ pub mod macos_sim;
 pub mod metro;
 #[cfg(test)]
 mod mock_usbmuxd;
+mod momc;
 mod native_cache;
 pub mod nitro_shim;
 pub mod nitro_ui;

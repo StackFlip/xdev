@@ -101,6 +101,13 @@ Replace the example URL and version with the package's own HTTPS Git URL and rel
 If the product and pod names differ, report both names and the requested version so
 xdev can map them. For example, the `JitsiWebRTC` pod maps to the `WebRTC` product.
 
+### Linux build tools
+
+xdev compiles Core Data models and generates their classes on Linux using
+[Paron’s Rust library](https://github.com/matinzd/paron/tree/v0.1.0-alpha.6).
+If the SDK lacks a runnable `momc`, the isolated platform overlay uses xdev’s
+built-in compiler. No separate installation or SDK changes are required.
+
 ### If signing stops before installation
 
 After a reinstall or a change of computer, Apple sign-in can work even when the private key

@@ -10,6 +10,7 @@ description = "Linux/macOS build runtime, artifact fetcher, USB tunnel, and Metr
 [dependencies]
 flate2 = { workspace = true }
 idevice = { workspace = true }
+paron = { workspace = true }
 plist = { workspace = true }
 rustix = { workspace = true }
 semver = { workspace = true }
