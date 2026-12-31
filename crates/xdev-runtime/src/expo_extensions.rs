@@ -28,7 +28,9 @@ use crate::expo_extension_plist::{
     render_extension_info_plist,
 };
 use crate::expo_resources::{stage_asset_catalogs, stage_one_pbxproj_resource};
-use crate::expo_targets::read_extra_pod_remotes;
+use crate::expo_targets::{
+    PodRequirement, check_missing_pods, react_native_supplies_pod, read_extra_pod_remotes,
+};
 use crate::expo_widgets_bundle::{
     EXPO_WIDGETS_BUNDLE, EXPO_WIDGETS_MODULE, ExpoWidgetsRequest, LAYOUT_CONFIG_FILE,
     stage_expo_widgets_bundle,
@@ -117,22 +119,33 @@ impl PodfileRemoteDeps {
         &[]
     }
 
-    pub(crate) fn resolve_pod(&self, dep: &PodfilePodDep) -> Option<ResolvedPodfilePod> {
+    pub(crate) fn resolve_pod(
+        &self,
+        owner: &str,
+        dep: &PodfilePodDep,
+    ) -> Result<Option<ResolvedPodfilePod>, XdevError> {
         let pod_base = dep.name.split('/').next().unwrap_or(&dep.name).trim();
         if let Some((pkg_clause, prod_clause)) = self.extra_pods.get(pod_base) {
-            return Some(ResolvedPodfilePod {
+            return Ok(Some(ResolvedPodfilePod {
                 package_clause: pkg_clause.clone(),
                 product_clause: prod_clause.clone(),
                 quoted_header_shim: None,
-            });
+            }));
         }
-        let remote =
-            lookup_remote_spm_product(&dep.name).or_else(|| lookup_remote_spm_product(pod_base))?;
-        Some(ResolvedPodfilePod {
+        let Some(remote) =
+            lookup_remote_spm_product(&dep.name).or_else(|| lookup_remote_spm_product(pod_base))
+        else {
+            if !dep.conditional && !react_native_supplies_pod(pod_base) {
+                let missing = PodRequirement::new(owner, &dep.name, &dep.requirements);
+                check_missing_pods(std::iter::once(&missing))?;
+            }
+            return Ok(None);
+        };
+        Ok(Some(ResolvedPodfilePod {
             package_clause: remote.resolve_package_clause(&dep.requirements),
             product_clause: remote.product_clause.to_owned(),
             quoted_header_shim: remote.quoted_header_shim,
-        })
+        }))
     }
 }
 
@@ -610,7 +623,7 @@ impl<'a> Extension<'a> {
             if known.contains_key(&c99_identifier(pod_base)) {
                 continue;
             }
-            let Some(resolved) = podfile.resolve_pod(dep) else {
+            let Some(resolved) = podfile.resolve_pod(&self.target.name, dep)? else {
                 continue;
             };
             remote_packages.insert(resolved.package_clause);
@@ -1636,6 +1649,23 @@ mod tests {
                 "Extensions/NotificationServiceExtension/Headers/CaseCompat/openssl/hmac.h"
             ),
             "#include <OpenSSL/hmac.h>\n"
+        );
+        fixture.write(
+            "ios/Podfile",
+            "target 'NotificationServiceExtension' do
+              if ENV['DEBUG']
+                pod 'DebugTools'
+                pod 'MissingSDK'
+              end
+              pod 'OptionalSDK' unless ENV['CI']
+              pod 'MissingSDK', '~> 1.2'
+            end\n",
+        );
+        let err = fixture.stage(&[]).err().unwrap();
+        assert_eq!(err.code(), ErrorCode::UnresolvedNativeDependency);
+        assert!(
+            err.message()
+                .contains("NotificationServiceExtension requires MissingSDK (~> 1.2)")
         );
     }
 }

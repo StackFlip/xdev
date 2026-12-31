@@ -733,23 +733,13 @@ fn merge_bare_rn_targets(
     } else {
         prepare_codegen_targets(ctx)?
     };
-    let rn_targets = prepare_rn_library_targets(ctx, rn_manifest, None, skip_packages)?;
-    merged.targets.extend(rn_targets.targets);
-    merged.app_dependencies.extend(rn_targets.app_dependencies);
-    merged.binary_targets.extend(rn_targets.binary_targets);
-    merged.remote_packages.extend(rn_targets.remote_packages);
-    merged.app_swift_flags.extend(rn_targets.app_swift_flags);
-    merged.app_linker_flags.extend(rn_targets.app_linker_flags);
-    merged.pending_packages.extend(rn_targets.pending_packages);
-    merged
-        .pod_resource_bundles
-        .extend(rn_targets.pod_resource_bundles);
-    merged
-        .swift_bridge_flags
-        .extend(rn_targets.swift_bridge_flags);
-    merged
-        .swift_target_deps
-        .extend(rn_targets.swift_target_deps);
+    merged.merge(prepare_rn_library_targets(
+        ctx,
+        rn_manifest,
+        None,
+        skip_packages,
+    )?);
+    merged.check_pod_dependencies(ctx)?;
     propagate_swift_bridge_flags(&mut merged);
     Ok(merged)
 }

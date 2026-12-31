@@ -1321,9 +1321,16 @@ fn run_usb_launch(
 
     let rewritten =
         rewrite_usb_launch_args(&req.launch_args, ctx.shim_env.advertise_host.as_deref());
-    let msg = attempt_usb_xtool_launch(clean_env, real_udid, &req.bundle_id, &rewritten);
-    write_usb_launch_note(req.stdout_file.as_deref(), &msg, stderr);
-    0
+    match attempt_usb_xtool_launch(clean_env, real_udid, &req.bundle_id, &rewritten) {
+        Ok(msg) => {
+            write_usb_launch_note(req.stdout_file.as_deref(), &msg, stderr);
+            0
+        }
+        Err(msg) => {
+            drop(writeln!(stderr, "{msg}"));
+            1
+        }
+    }
 }
 
 fn attempt_usb_xtool_launch(
@@ -1331,12 +1338,12 @@ fn attempt_usb_xtool_launch(
     real_udid: &str,
     bundle_id: &str,
     launch_args: &[String],
-) -> String {
+) -> Result<String, String> {
     let probe = probe_toolchain(HostPlatform::Linux, clean_env);
     let Some(xtool_bin) = probe.xtool_bin.as_deref() else {
-        return format!(
+        return Ok(format!(
             "[xdev] note: xtool not found; open {bundle_id} manually on USB device {real_udid}.\n"
-        );
+        ));
     };
     let swift_path = probe.swift_bin.as_deref().map_or_else(
         || clean_env.path.clone(),
@@ -1344,7 +1351,7 @@ fn attempt_usb_xtool_launch(
     );
     let launch_bundle_id = resolve_xtool_bundle_identifier(xtool_bin, bundle_id, &swift_path);
     let arg_refs: Vec<&str> = launch_args.iter().map(String::as_str).collect();
-    match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
+    let note = match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
         xtool_bin,
         &launch_bundle_id,
         &DeviceSelector::Named(real_udid.to_owned()),
@@ -1354,6 +1361,11 @@ fn attempt_usb_xtool_launch(
     )) {
         UsbLaunchOutcome::Launched => {
             format!("[xdev] launched {launch_bundle_id} on USB device {real_udid}.\n")
+        }
+        UsbLaunchOutcome::AppNotFound => {
+            return Err(format!(
+                "[xdev] Could not find {launch_bundle_id} on the device. Install the app and try again."
+            ));
         }
         UsbLaunchOutcome::UnavailableExpected => {
             format!(
@@ -1370,7 +1382,8 @@ fn attempt_usb_xtool_launch(
                 "[xdev] warning: automatic USB launch failed ({detail}); open the app on your device.\n"
             )
         }
-    }
+    };
+    Ok(note)
 }
 
 fn rewrite_usb_launch_args(launch_args: &[String], advertise_host: Option<&str>) -> Vec<String> {
@@ -2225,7 +2238,7 @@ mod tests {
             &dir.path().join("bin/xtool"),
             "#!/bin/sh\necho 'xtool 1.26.0'\n",
         );
-        let msg = attempt_usb_xtool_launch(&env, "USB-1", "dev.nitro.app", &[]);
+        let msg = attempt_usb_xtool_launch(&env, "USB-1", "dev.nitro.app", &[]).unwrap();
         assert!(msg.contains("open the app on your device"), "{msg}");
         assert!(
             msg.contains("[xdev] hint: could not connect to `usbmuxd`"),

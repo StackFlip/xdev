@@ -80,6 +80,43 @@ In a terminal xdev asks before it contacts Apple. In scripts and with `--json`, 
 (ECID, chip and board) and a nonce to Apple for signing. Builds and launches never mount
 images automatically. See [developer images](docs/device/developer-images.md) for details.
 
+### If a native dependency is missing
+
+On Linux, Expo and React Native builds check native dependencies before compiling the app.
+For example, `DemoCamera requires CameraSDK/Video (~> 2.0)` means the DemoCamera podspec
+requests a subspec of CameraSDK and xdev could not find a provider for it. The JSON error
+code is `unresolved_native_dependency`.
+
+Check that the package providing the pod is installed and autolinked for iOS. If its
+upstream SwiftPM product has the same name as the pod, you can supply a mapping in
+`ios/Podfile.properties.json`. The `apple.extraPods` value is a JSON-encoded string.
+Replace the example URL and version with the package's own HTTPS Git URL and release.
+
+```json
+{
+  "apple.extraPods": "[{\"name\":\"CameraSDK\",\"git\":\"https://example.org/CameraSDK.git\",\"version\":\"2.0.0\"}]"
+}
+```
+
+If the product and pod names differ, report both names and the requested version so
+xdev can map them. For example, the `JitsiWebRTC` pod maps to the `WebRTC` product.
+
+### If signing stops before installation
+
+After a reinstall or a change of computer, Apple sign-in can work even when the private key
+for a development certificate is missing. If xtool asks to revoke a certificate, xdev stops
+before signing and reports `signing_confirmation_required` in JSON. It never approves revocation.
+
+Restore the original xtool signing identity from a trusted backup if available. Otherwise,
+run the read-only certificate list command shown in the error. Check the team, certificate ID
+and expiry before deciding whether to replace it. Revocation is permanent and can prevent
+other apps signed with that certificate from opening. If you choose to replace it, run
+`xtool ds certificates revoke <id>` with the reviewed ID, confirm the prompt, then repeat
+your original xdev command.
+
+If launch reports a missing app, xdev checks the signed bundle ID on the same device.
+An inconclusive or negative lookup returns `install_unverified` instead of reporting success.
+
 ### Release builds
 
 React Native and Expo apps are compiled to Hermes bytecode when the installed `hermesc` matches the

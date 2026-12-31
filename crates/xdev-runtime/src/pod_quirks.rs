@@ -72,6 +72,25 @@ const fn remote_spm(
     }
 }
 
+/// Jitsi's package lives in the full WebRTC source mirror. Use the binary target
+/// from the v155.0.1 Package.swift directly for the matching CocoaPods range.
+/// Other releases still resolve through the upstream package.
+pub(crate) fn jitsi_binary_target(requirements: &[String]) -> Option<&'static str> {
+    let [requirement] = requirements else {
+        return None;
+    };
+    let requirement = requirement.trim();
+    if requirement != "155.0.1" && requirement.strip_prefix("~>").map(str::trim) != Some("155.0.0")
+    {
+        return None;
+    }
+    Some(concat!(
+        ".binaryTarget(name: \"WebRTC\", ",
+        "url: \"https://github.com/jitsi/webrtc/releases/download/v155.0.1/WebRTC.xcframework.zip\", ",
+        "checksum: \"5189cc5864d917400174f5bcee3a62f27c55524a28bccec783575d5efbda2ae5\")",
+    ))
+}
+
 /// Resolves a well-known remote SwiftPM product name used by pod dependencies.
 #[must_use]
 pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
@@ -91,6 +110,10 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
                 ".product(name: \"MMKVCore\", package: \"MMKV\")",
             )
         }),
+        "JitsiWebRTC" => Some(remote_spm(
+            ".package(url: \"https://github.com/jitsi/webrtc.git\", .upToNextMinor(from: \"155.0.0\"))",
+            ".product(name: \"WebRTC\", package: \"webrtc\")",
+        )),
         "lottie-ios" => Some(remote_spm(
             ".package(url: \"https://github.com/airbnb/lottie-spm.git\", from: \"4.5.0\")",
             ".product(name: \"Lottie\", package: \"lottie-spm\")",

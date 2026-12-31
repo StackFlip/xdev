@@ -2116,6 +2116,8 @@ pub fn run_xtool_launch(
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UsbLaunchOutcome {
     Launched,
+    /// Launch reported a missing app and the device did not confirm installation.
+    AppNotFound,
     UnavailableExpected,
     /// Launch is unavailable; the text says what the user can do about it.
     UnavailableWithGuidance(String),
@@ -2142,10 +2144,10 @@ fn classify_xtool_launch_failure(
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        if lower.contains("could not find an installed app with bundle id")
-            || lower.contains("debugserver")
-            || lower.contains("lockdown")
-        {
+        if lower.contains("could not find an installed app with bundle id") {
+            return UsbLaunchOutcome::AppNotFound;
+        }
+        if lower.contains("debugserver") || lower.contains("lockdown") {
             return UsbLaunchOutcome::UnavailableExpected;
         }
         if line.starts_with("Error:") && first_error.is_none() {
@@ -2432,7 +2434,7 @@ fn launch_installed_usb_app_quiet_with_id(
     launch_bundle_id: &str,
     device: &DeviceSelector,
     launch_args: &[&str],
-) {
+) -> Result<(), XdevError> {
     match launch_usb_app_with_fallback(&UsbLaunchRequest::new(
         ctx.xtool_bin,
         launch_bundle_id,
@@ -2442,6 +2444,17 @@ fn launch_installed_usb_app_quiet_with_id(
         ctx.env,
     )) {
         UsbLaunchOutcome::Launched => {}
+        UsbLaunchOutcome::AppNotFound => {
+            let mut hint = "Unlock the device and retry with the same command. If this repeats, check the signing team and bundle ID.".to_owned();
+            if let Some(cache) = ctx.keep_cached_build() {
+                hint.push('\n');
+                hint.push_str(&cache);
+            }
+            return Err(XdevError::new(
+                ErrorCode::InstallUnverified,
+                format!("Could not verify installation. The device could not find {launch_bundle_id} at launch."),
+            ).with_hint(hint));
+        }
         UsbLaunchOutcome::UnavailableExpected => {
             drop(writeln!(
                 std::io::stderr(),
@@ -2463,6 +2476,7 @@ fn launch_installed_usb_app_quiet_with_id(
             ));
         }
     }
+    Ok(())
 }
 
 /// Installs an `.app` or `.ipa`, invokes optional `before_launch`, and attempts to launch
@@ -2481,7 +2495,8 @@ fn launch_installed_usb_app_quiet_with_id(
 ///
 /// # Errors
 ///
-/// Returns [`XdevError`] if installation or `before_launch` fails.
+/// Returns [`XdevError`] if installation fails, cannot be verified after a missing app
+/// response, or `before_launch` fails.
 pub fn install_and_launch_app_in_context(
     ctx: &XtoolInstallContext<'_>,
     artifact_path: &Path,
@@ -2507,8 +2522,7 @@ pub fn install_and_launch_app_in_context(
             bundle_id: &launch_bundle_id,
         })?;
     }
-    launch_installed_usb_app_quiet_with_id(ctx, &launch_bundle_id, device, launch_args);
-    Ok(())
+    launch_installed_usb_app_quiet_with_id(ctx, &launch_bundle_id, device, launch_args)
 }
 
 /// Installs `artifact_path` as is, repeating only transient failures.
@@ -3584,7 +3598,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn install_and_launch_warns_and_succeeds_when_usb_launch_fails() {
+    fn install_and_launch_rejects_an_unverified_install_after_app_not_found() {
         let dir = TempDir::new().unwrap();
         let app_dir = dir.path().join("Demo.app");
         fs::create_dir_all(&app_dir).unwrap();
@@ -3608,7 +3622,7 @@ mod tests {
             hook_ran |= matches!(stage, LaunchStage::Launching { .. });
             Ok(())
         };
-        install_and_launch_app_in_context(
+        let error = install_and_launch_app_in_context(
             &XtoolInstallContext::new(&mock_xtool, "", &env_with_ios16_device(dir.path(), "USB-1")),
             &app_dir,
             "com.example.Demo",
@@ -3616,7 +3630,9 @@ mod tests {
             &["-NitroUIDevServerURL", "http://127.0.0.1:8081"],
             Some(&mut hook),
         )
-        .unwrap();
+        .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::InstallUnverified);
+        assert!(error.message().contains("com.example.Demo"));
         assert!(hook_ran);
         let logged = fs::read_to_string(&log_path).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
@@ -3725,7 +3741,7 @@ mod tests {
                 b"",
                 Some(1),
             ),
-            UsbLaunchOutcome::UnavailableExpected
+            UsbLaunchOutcome::AppNotFound
         );
         assert_eq!(
             classify_xtool_launch_failure(b"Error: lockdownd denied debugserver\n", b"", Some(1)),

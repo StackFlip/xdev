@@ -4174,6 +4174,8 @@ pub struct PodfilePodDep {
     pub name: String,
     /// Version constraint strings before any Ruby symbol options.
     pub requirements: Vec<String>,
+    /// Ruby control flow may disable this declaration. xdev does not evaluate the Podfile.
+    pub conditional: bool,
 }
 
 /// Parses `pod '<name>'` declarations scoped to each `target '...' do` block in a `Podfile`.
@@ -4210,10 +4212,15 @@ pub fn parse_podfile_target_pods(
         } else if opens_non_target_ruby_block(stmt) && !ends_with_ruby_end(stmt) {
             block_stack.push(None);
         } else if let Some(target_name) = block_stack.iter().rev().find_map(Option::as_deref)
-            && let Some(dep) = parse_podfile_pod_dep(stmt)
+            && let Some(mut dep) = parse_podfile_pod_dep(stmt)
         {
+            dep.conditional |= block_stack.contains(&None);
             let target_deps = result.entry(target_name.to_owned()).or_default();
-            if !target_deps.iter().any(|existing| existing.name == dep.name) {
+            if let Some(existing) = target_deps.iter_mut().find(|item| item.name == dep.name) {
+                if existing.conditional && !dep.conditional {
+                    *existing = dep;
+                }
+            } else {
                 target_deps.push(dep);
             }
         }
@@ -4304,7 +4311,14 @@ fn parse_podfile_pod_dep(stmt: &str) -> Option<PodfilePodDep> {
         .map(|req| req.trim().to_owned())
         .filter(|req| !req.is_empty())
         .collect();
-    Some(PodfilePodDep { name, requirements })
+    let conditional = stmt.split_ascii_whitespace().any(|word| {
+        matches!(word, "if" | "unless") || word.starts_with("if(") || word.starts_with("unless(")
+    });
+    Some(PodfilePodDep {
+        name,
+        requirements,
+        conditional,
+    })
 }
 
 fn first_unquoted_colon(stmt: &str) -> Option<usize> {
@@ -5885,18 +5899,22 @@ end
                 PodfilePodDep {
                     name: "OpenSSL-Universal".to_owned(),
                     requirements: vec![],
+                    conditional: false,
                 },
                 PodfilePodDep {
                     name: "PinnedPod".to_owned(),
                     requirements: vec!["~> 3.6".to_owned()],
+                    conditional: false,
                 },
                 PodfilePodDep {
                     name: "RangePod".to_owned(),
                     requirements: vec![">= 1.0".to_owned(), "< 2.0".to_owned()],
+                    conditional: false,
                 },
                 PodfilePodDep {
                     name: "AfterPostInstall".to_owned(),
                     requirements: vec!["1.2.3".to_owned()],
+                    conditional: false,
                 },
             ])
         );
@@ -5906,10 +5924,12 @@ end
                 PodfilePodDep {
                     name: "OpenSSL-Universal".to_owned(),
                     requirements: vec![],
+                    conditional: false,
                 },
                 PodfilePodDep {
                     name: "QuotedPod".to_owned(),
                     requirements: vec![],
+                    conditional: false,
                 },
             ])
         );

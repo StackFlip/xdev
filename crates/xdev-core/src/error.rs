@@ -13,10 +13,16 @@ pub enum ErrorCode {
     ProjectNotFound,
     /// Project manifest (`package.json`) failed JSON parsing or structure checks.
     InvalidManifest,
+    /// An iOS pod required by a native module has no provider in the build graph.
+    UnresolvedNativeDependency,
     /// Project manifest exceeded the bounded read cap.
     ManifestTooLarge,
     /// Filesystem read failed.
     IoError,
+    /// Signing stopped before installation to protect existing development certificates.
+    SigningConfirmationRequired,
+    /// The device could not find the app after the installer reported success.
+    InstallUnverified,
     /// Valid command recognized by Stage 0 whose runtime backend lands in a later stage.
     StageUnimplemented,
 }
