@@ -45,7 +45,7 @@ use crate::build_common::{
     reset_generated, resolve_build_root, resolve_cache_base,
     resolve_default_packager_host_for_target, resolve_node_package_root, resolve_shared_cache_dir,
     resolve_shared_frameworks_dir, run_checked_cmd, run_xtool_build_for_triple_with_output,
-    should_embed_js_bundle, verify_rpath_for_target,
+    should_embed_js_bundle, simulator_app_linker_flags, verify_rpath_for_target,
     write_app_package_swift_and_invalidate_resolved,
 };
 use crate::codegen_cache::{
@@ -1526,12 +1526,11 @@ fn collect_bare_rn_binaries_and_deps(
     (binaries, deps)
 }
 
-fn collect_bare_rn_flags(
-    target: LinuxBuildTarget,
+fn collect_bare_rn_swift_flags(
     header_bridge: &xdev_core::overlay::ReactHeaderBridge,
     merged: &GeneratedTargetSet,
     has_staged_spm: bool,
-) -> (Vec<String>, Vec<String>) {
+) -> Vec<String> {
     let mut swift_flags = if has_staged_spm {
         Vec::new()
     } else {
@@ -1558,15 +1557,7 @@ fn collect_bare_rn_flags(
     };
     swift_flags.extend(merged.app_swift_flags.clone());
 
-    let mut linker_flags = Vec::new();
-    if target.is_simulator() {
-        linker_flags.push("-Xlinker".to_owned());
-        linker_flags.push("-adhoc_codesign".to_owned());
-    }
-    linker_flags.push("-Xlinker".to_owned());
-    linker_flags.push("-ObjC".to_owned());
-    linker_flags.extend(merged.app_linker_flags.clone());
-    (swift_flags, linker_flags)
+    swift_flags
 }
 
 #[expect(
@@ -1586,8 +1577,14 @@ fn write_bare_rn_manifests(
     resources: &[String],
 ) -> Result<(), XdevError> {
     let (binaries, deps) = collect_bare_rn_binaries_and_deps(app_root, core_fw, merged, staged_spm);
-    let (swift_flags, linker_flags) =
-        collect_bare_rn_flags(target, header_bridge, merged, staged_spm.is_some());
+    let swift_flags = collect_bare_rn_swift_flags(header_bridge, merged, staged_spm.is_some());
+    let mut linker_flags = if target.is_simulator() {
+        simulator_app_linker_flags(app_root, app_name, bundle_id)?
+    } else {
+        Vec::new()
+    };
+    linker_flags.extend(["-Xlinker".to_owned(), "-ObjC".to_owned()]);
+    linker_flags.extend(merged.app_linker_flags.iter().cloned());
 
     let mut remote_pkgs = staged_spm.map_or_default(|spm| spm.package_clauses.clone());
     remote_pkgs.extend(deduplicate_remote_package_clauses(&merged.remote_packages));

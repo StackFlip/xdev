@@ -51,9 +51,12 @@ const CODE_PAGE_SHIFT: u8 = 12;
 const STRIP_WALK_ENTRIES_MAX: usize = 250_000;
 const SIMULATOR_TEAM_PREFIX: &str = "0000000000";
 
-/// Default iOS Simulator ad-hoc entitlements embedded into an app's main executable so
-/// `securityd` grants Keychain access (`SecItem` APIs) and debug attach (`get-task-allow`)
-/// without `-34018` (`errSecMissingEntitlement`).
+/// Default iOS Simulator entitlements of an app's main executable so `securityd` grants Keychain
+/// access (`SecItem` APIs) and debug attach (`get-task-allow`) without `-34018`
+/// (`errSecMissingEntitlement`).
+///
+/// They belong in the program's `__TEXT,__entitlements` section, as Xcode links them. macOS refuses
+/// to start an ad-hoc signed app whose signature holds them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimulatorEntitlements {
     /// `application-identifier` value (for example `"0000000000.com.example.app"`).
@@ -74,6 +77,15 @@ impl SimulatorEntitlements {
             keychain_access_groups: vec![app_id],
             get_task_allow: true,
         }
+    }
+
+    /// Encodes the entitlements as the XML property list the linker embeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XdevError`] when the property list cannot be encoded.
+    pub fn to_xml_plist(&self) -> Result<Vec<u8>, XdevError> {
+        encode_xml_plist(&plist::Value::Dictionary(self.to_dictionary()))
     }
 
     fn to_dictionary(&self) -> plist::Dictionary {
@@ -151,6 +163,28 @@ struct SigPatch {
 struct CodeDirBlobs<'a> {
     xml_entitlements: Option<&'a [u8]>,
     der_entitlements: Option<&'a [u8]>,
+    /// Marks the signature as one a linker made, which any later signer may replace.
+    is_linker_signed: bool,
+}
+
+impl CodeDirBlobs<'_> {
+    /// The bare signature that a linker makes.
+    const LINKER: Self = Self {
+        xml_entitlements: None,
+        der_entitlements: None,
+        is_linker_signed: true,
+    };
+}
+
+/// What the ad-hoc signature of a binary has to hold.
+#[derive(Debug, Clone, Copy)]
+enum SignatureContent<'a> {
+    /// Any signature will do, as for frameworks and dylibs.
+    Any,
+    /// The bundle's identifier alone. The program holds its entitlements in a section.
+    Identifier,
+    /// The bundle's identifier and these entitlements.
+    Entitlements(&'a SimulatorEntitlements),
 }
 
 /// Ensures every Mach-O executable and embedded framework/dylib in `app_bundle_dir`, including
@@ -158,9 +192,13 @@ struct CodeDirBlobs<'a> {
 ///
 /// Only mutates files strictly inside `app_bundle_dir`. Strips build-only framework artifacts via
 /// [`strip_embedded_framework_dev_files`], thins all universal fat binaries to the single
-/// `target_cputype` slice in place, and embeds [`SimulatorEntitlements`] (XML slot 5 + DER slot 7)
-/// on the main executable when `Info.plist` defines `CFBundleIdentifier` (replacing any bare
-/// linker signature in place). Each App Extension executable gets the same for its own identifier. Embedded frameworks and dylibs remain signed without app entitlements.
+/// `target_cputype` slice in place, and signs the main executable with the `CFBundleIdentifier` of
+/// `Info.plist` (replacing any bare linker signature in place).
+///
+/// An executable linked with an `__TEXT,__entitlements` section gets a signature without
+/// entitlements, the only form that starts on a Mac as well. For any other executable the signature
+/// holds [`SimulatorEntitlements`] (XML slot 5 + DER slot 7). Each App Extension executable gets the
+/// same for its own identifier. Embedded frameworks and dylibs remain signed without entitlements.
 ///
 /// # Errors
 ///
@@ -182,22 +220,17 @@ pub fn adhoc_sign_app_bundle(
     }
 
     let bundle_id = read_bundle_identifier(app_bundle_dir, &canonical_bundle)?;
-    let main_entitlements = bundle_id
-        .as_deref()
-        .map(SimulatorEntitlements::for_bundle_id);
-    let main_ident = bundle_id.as_deref().unwrap_or(executable_name);
-
     let mut report = AdhocSignReport {
         stripped_entries,
         bytes_saved: stripped_bytes,
         ..AdhocSignReport::default()
     };
-    sign_bundle_target(
+    sign_bundle_program(
         &canonical_bundle,
         &main_bin,
-        main_ident,
+        bundle_id.as_deref(),
+        executable_name,
         target_cputype,
-        main_entitlements.as_ref(),
         &mut report,
     )?;
 
@@ -230,17 +263,57 @@ fn sign_app_extension(
             format!("App Extension executable missing: {}", executable.display()),
         ));
     }
-    let bundle_id = extension.bundle_id.as_deref();
-    let entitlements = bundle_id.map(SimulatorEntitlements::for_bundle_id);
-    sign_bundle_target(
+    sign_bundle_program(
         canonical_bundle,
         &executable,
-        bundle_id.unwrap_or(&extension.executable),
+        extension.bundle_id.as_deref(),
+        &extension.executable,
         target_cputype,
-        entitlements.as_ref(),
         report,
     )?;
     sign_bundle_frameworks(canonical_bundle, &extension.path, target_cputype, report)
+}
+
+/// Signs the executable of the app or of one of its extensions as `bundle_id`.
+fn sign_bundle_program(
+    canonical_bundle: &Path,
+    path: &Path,
+    bundle_id: Option<&str>,
+    executable_name: &str,
+    target_cputype: u32,
+    report: &mut AdhocSignReport,
+) -> Result<(), XdevError> {
+    assert_inside_bundle(canonical_bundle, path)?;
+    let entitlements = bundle_id.map(SimulatorEntitlements::for_bundle_id);
+    let content = match &entitlements {
+        None => SignatureContent::Any,
+        Some(_) if has_entitlements_section(path, Some(target_cputype))? => {
+            SignatureContent::Identifier
+        }
+        Some(entitlements) => SignatureContent::Entitlements(entitlements),
+    };
+    sign_bundle_target(
+        canonical_bundle,
+        path,
+        bundle_id.unwrap_or(executable_name),
+        target_cputype,
+        content,
+        report,
+    )
+}
+
+/// Reports whether the linker placed entitlements in the `__TEXT,__entitlements` section of the
+/// Mach-O file at `path`.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when `path` cannot be read or is not a 64-bit Mach-O for `target_cputype`.
+pub fn has_entitlements_section(
+    path: &Path,
+    target_cputype: Option<u32>,
+) -> Result<bool, XdevError> {
+    inspect_macho_file_for_cputype(path, target_cputype, false)
+        .map(|inspection| inspection.has_entitlements_section)
 }
 
 /// Signs everything in `<owner>/Frameworks/`, where `owner` is the app or one of its extensions.
@@ -257,7 +330,14 @@ fn sign_bundle_frameworks(
     let mut frameworks = Vec::new();
     collect_bundle_frameworks(&frameworks_dir, &mut frameworks)?;
     for (ident, path) in &frameworks {
-        sign_bundle_target(canonical_bundle, path, ident, target_cputype, None, report)?;
+        sign_bundle_target(
+            canonical_bundle,
+            path,
+            ident,
+            target_cputype,
+            SignatureContent::Any,
+            report,
+        )?;
     }
     Ok(())
 }
@@ -267,12 +347,12 @@ fn sign_bundle_target(
     path: &Path,
     ident: &str,
     target_cputype: u32,
-    entitlements: Option<&SimulatorEntitlements>,
+    content: SignatureContent<'_>,
     report: &mut AdhocSignReport,
 ) -> Result<(), XdevError> {
     assert_inside_bundle(canonical_bundle, path)?;
     let (signed, thinned, saved) =
-        ensure_file_adhoc_signed(path, ident, Some(target_cputype), entitlements)?;
+        ensure_file_adhoc_signed(path, ident, Some(target_cputype), content)?;
     report.binaries_checked = report.binaries_checked.saturating_add(1);
     if signed {
         report.binaries_signed = report.binaries_signed.saturating_add(1);
@@ -405,6 +485,7 @@ pub fn embed_entitlements(
     let blobs = CodeDirBlobs {
         xml_entitlements: Some(&blobs.xml),
         der_entitlements: Some(&blobs.der),
+        is_linker_signed: false,
     };
     let signed = write_adhoc_signature(&bytes, &layout, identifier, blobs)?;
     write_atomic_executable(path, &signed)
@@ -459,7 +540,8 @@ fn read_adhoc_signature(bytes: &[u8]) -> Option<AdhocSignature<'_>> {
         return None;
     }
     let directory = blob(CSSLOT_CODEDIRECTORY)?;
-    if read_be_u32(directory, 12).ok()? & CS_ADHOC == 0 {
+    let flags = read_be_u32(directory, 12).ok()?;
+    if flags & CS_ADHOC == 0 {
         return None;
     }
     let ident_offset = usize::try_from(read_be_u32(directory, 20).ok()?).ok()?;
@@ -470,6 +552,7 @@ fn read_adhoc_signature(bytes: &[u8]) -> Option<AdhocSignature<'_>> {
     let blobs = CodeDirBlobs {
         xml_entitlements: blob(CSSLOT_ENTITLEMENTS),
         der_entitlements: blob(CSSLOT_DER_ENTITLEMENTS),
+        is_linker_signed: flags & CS_ADHOC_LINKER_SIGNED == CS_ADHOC_LINKER_SIGNED,
     };
     // The writer hashes both entitlement forms or neither.
     (blobs.xml_entitlements.is_some() == blobs.der_entitlements.is_some())
@@ -512,9 +595,12 @@ fn sign_thin_slice(
     let blobs = build_optional_entitlement_blobs(entitlements)?;
     let blobs = blobs
         .as_ref()
-        .map_or_else(CodeDirBlobs::default, |built| CodeDirBlobs {
-            xml_entitlements: Some(&built.xml),
-            der_entitlements: Some(&built.der),
+        .map_or(CodeDirBlobs::LINKER, |EntitlementBlobs { xml, der }| {
+            CodeDirBlobs {
+                xml_entitlements: Some(xml),
+                der_entitlements: Some(der),
+                is_linker_signed: false,
+            }
         });
     let signed = write_adhoc_signature(bytes, &layout, identifier, blobs)?;
     Ok((signed, true))
@@ -718,20 +804,33 @@ fn ensure_file_adhoc_signed(
     path: &Path,
     identifier: &str,
     target_cputype: Option<u32>,
-    entitlements: Option<&SimulatorEntitlements>,
+    content: SignatureContent<'_>,
 ) -> Result<(bool, bool, u64), XdevError> {
-    let already_ok = if entitlements.is_some() {
-        is_already_signed_with_entitlements(path, identifier, target_cputype)?
-    } else {
-        is_already_signed_thin_macho(path, target_cputype)?
+    let already_ok = match content {
+        SignatureContent::Any => is_already_signed_thin_macho(path, target_cputype)?,
+        SignatureContent::Identifier => {
+            is_already_signed_as(path, identifier, target_cputype, false)?
+        }
+        SignatureContent::Entitlements(_) => {
+            is_already_signed_as(path, identifier, target_cputype, true)?
+        }
     };
     if already_ok {
         ensure_executable_mode(path)?;
         return Ok((false, false, 0));
     }
     let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
-    let (updated, signed, thinned) =
+    let entitlements = match content {
+        SignatureContent::Entitlements(entitlements) => Some(entitlements),
+        SignatureContent::Any | SignatureContent::Identifier => None,
+    };
+    let (mut updated, mut signed, thinned) =
         adhoc_sign_macho_bytes_with_entitlements(&raw, identifier, target_cputype, entitlements)?;
+    if matches!(content, SignatureContent::Identifier) {
+        let layout = scan_thin_macho(&updated, identifier, target_cputype)?;
+        updated = write_adhoc_signature(&updated, &layout, identifier, CodeDirBlobs::default())?;
+        signed = true;
+    }
     if signed || thinned {
         write_atomic_executable(path, &updated)?;
     } else {
@@ -882,12 +981,14 @@ fn parse_app_group_entitlements_xml(xml_bytes: &[u8]) -> Vec<String> {
     out
 }
 
-/// Bounded seek-based check for whether an existing thin Mach-O already contains `SuperBlob`
-/// slots `0`, `5`, and `7` with a `CodeDirectory` identifier matching `identifier`.
-fn is_already_signed_with_entitlements(
+/// Bounded seek-based check for whether an existing thin Mach-O already has a `CodeDirectory`
+/// (`SuperBlob` slot `0`) for `identifier`, and either both forms of entitlements (slots `5` and
+/// `7`) or none.
+fn is_already_signed_as(
     path: &Path,
     identifier: &str,
     target_cputype: Option<u32>,
+    with_entitlements: bool,
 ) -> Result<bool, XdevError> {
     let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
     let mut header = [0u8; 32];
@@ -913,7 +1014,7 @@ fn is_already_signed_with_entitlements(
     let Some(dataoff) = find_codesig_dataoff(&cmds_buf, ncmds) else {
         return Ok(false);
     };
-    read_entitlement_superblob_slots(&mut file, path, dataoff, identifier)
+    read_entitlement_superblob_slots(&mut file, path, dataoff, identifier, with_entitlements)
 }
 
 fn read_exact_or_eof(file: &mut File, path: &Path, buf: &mut [u8]) -> Result<bool, XdevError> {
@@ -950,6 +1051,7 @@ fn read_entitlement_superblob_slots(
     path: &Path,
     dataoff: u64,
     identifier: &str,
+    with_entitlements: bool,
 ) -> Result<bool, XdevError> {
     file.seek(SeekFrom::Start(dataoff))
         .map_err(|err| XdevError::io(path, &err))?;
@@ -969,7 +1071,13 @@ fn read_entitlement_superblob_slots(
         return Ok(false);
     }
     let (cd_off, xml_off, der_off) = parse_superblob_offsets(&index, count);
-    let (Some(cd_rel), Some(xml_rel), Some(der_rel)) = (cd_off, xml_off, der_off) else {
+    let codedir = cd_off.and_then(|cd_rel| dataoff.checked_add(u64::from(cd_rel)));
+    if !with_entitlements {
+        return Ok(xml_off.is_none()
+            && der_off.is_none()
+            && check_codedir_ident(file, path, codedir, identifier)?);
+    }
+    let (Some(xml_rel), Some(der_rel)) = (xml_off, der_off) else {
         return Ok(false);
     };
     if !check_blob_magic(
@@ -988,12 +1096,7 @@ fn read_entitlement_superblob_slots(
     )? {
         return Ok(false);
     }
-    check_codedir_ident(
-        file,
-        path,
-        dataoff.checked_add(u64::from(cd_rel)),
-        identifier,
-    )
+    check_codedir_ident(file, path, codedir, identifier)
 }
 
 fn parse_superblob_offsets(index: &[u8], count: usize) -> (Option<u32>, Option<u32>, Option<u32>) {
@@ -1669,10 +1772,10 @@ fn build_code_directory(
     } else {
         0
     };
-    let flags = if ent_pair.is_some() {
-        CS_ADHOC
-    } else {
+    let flags = if blobs.is_linker_signed {
         CS_ADHOC_LINKER_SIGNED
+    } else {
+        CS_ADHOC
     };
     let ident_len = identifier.len().saturating_add(1);
     let special_bytes = usize::try_from(n_special)
@@ -2645,10 +2748,11 @@ mod tests {
         let xml = extract_superblob_slot(&signed, sig_off, CSSLOT_ENTITLEMENTS);
         assert!(String::from_utf8_lossy(xml).contains("0000000000.dev.demo.app.widgets"));
         assert!(
-            is_already_signed_with_entitlements(
+            is_already_signed_as(
                 &appex.join("Widgets"),
                 "dev.demo.app.widgets",
-                Some(CPU_TYPE_X86_64)
+                Some(CPU_TYPE_X86_64),
+                true
             )
             .unwrap()
         );
@@ -2659,6 +2763,71 @@ mod tests {
 
         fs::remove_file(appex.join("Widgets")).unwrap();
         assert!(adhoc_sign_app_bundle(&app, "Demo", CPU_TYPE_X86_64).is_err());
+    }
+
+    #[test]
+    fn programs_with_linked_entitlements_get_a_signature_without_any() {
+        let dir = TempDir::new().unwrap();
+        let app = dir.path().join("Demo.app");
+        let appex = app.join("PlugIns/Widgets.appex");
+        fs::create_dir_all(&appex).unwrap();
+        let mut program = build_synthetic_segment_macho(CPU_TYPE_X86_64, false);
+        // The one section of `__TEXT`, after the Mach-O header and the segment command.
+        let section = 32 + 72;
+        program[section..section + 14].copy_from_slice(b"__entitlements");
+        program[section + 40..section + 48].copy_from_slice(&8u64.to_le_bytes());
+        let (program, _, _) = adhoc_sign_macho_bytes(&program, "Linked", None).unwrap();
+        for (bundle, name, id) in [
+            (&app, "Demo", "dev.demo.app"),
+            (&appex, "Widgets", "dev.demo.app.widgets"),
+        ] {
+            fs::write(bundle.join(name), &program).unwrap();
+            fs::write(
+                bundle.join("Info.plist"),
+                format!(
+                    "<plist version=\"1.0\"><dict><key>CFBundleExecutable</key>\
+                     <string>{name}</string><key>CFBundleIdentifier</key><string>{id}</string>\
+                     </dict></plist>"
+                ),
+            )
+            .unwrap();
+        }
+
+        let report = adhoc_sign_app_bundle(&app, "Demo", CPU_TYPE_X86_64).unwrap();
+        assert_eq!((report.binaries_checked, report.binaries_signed), (2, 2));
+        for (path, id) in [
+            (app.join("Demo"), "dev.demo.app"),
+            (appex.join("Widgets"), "dev.demo.app.widgets"),
+        ] {
+            assert!(has_entitlements_section(&path, None).unwrap());
+            let signed = fs::read(&path).unwrap();
+            let signature = read_adhoc_signature(&signed).unwrap();
+            assert_eq!(signature.identifier, id);
+            assert!(signature.blobs.xml_entitlements.is_none());
+            assert!(signature.blobs.der_entitlements.is_none());
+            assert!(!signature.blobs.is_linker_signed);
+            assert_eq!(restore_adhoc_signature(&signed, &signed).unwrap(), signed);
+        }
+        let again = adhoc_sign_app_bundle(&app, "Demo", CPU_TYPE_X86_64).unwrap();
+        assert_eq!(again.binaries_signed, 0);
+    }
+
+    #[test]
+    fn a_program_that_already_holds_entitlements_in_its_signature_loses_them_once_linked() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("Demo");
+        let entitlements = SimulatorEntitlements::for_bundle_id("dev.demo.app");
+        fs::write(&path, build_synthetic_segment_macho(CPU_TYPE_ARM64, false)).unwrap();
+        embed_entitlements(&path, "dev.demo.app", &entitlements.to_xml_plist().unwrap()).unwrap();
+        assert!(!is_already_signed_as(&path, "dev.demo.app", None, false).unwrap());
+
+        let (signed, _, _) =
+            ensure_file_adhoc_signed(&path, "dev.demo.app", None, SignatureContent::Identifier)
+                .unwrap();
+        assert!(signed);
+        assert!(is_already_signed_as(&path, "dev.demo.app", None, false).unwrap());
+        assert!(!is_already_signed_as(&path, "dev.demo.app", None, true).unwrap());
+        assert!(!is_already_signed_as(&path, "dev.demo.other", None, false).unwrap());
     }
 
     #[test]
@@ -2691,7 +2860,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(&der[8..], expected);
-        assert!(is_already_signed_with_entitlements(&path, "dev.demo.app", None).unwrap());
+        assert!(is_already_signed_as(&path, "dev.demo.app", None, true).unwrap());
 
         embed_entitlements(&path, "dev.demo.app", &entitlements).unwrap();
         assert_eq!(fs::read(&path).unwrap(), signed);

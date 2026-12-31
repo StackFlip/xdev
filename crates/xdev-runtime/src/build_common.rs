@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use plist::Value;
 use sha2::{Digest, Sha256};
 use xdev_core::app_extension::app_extension_bundles;
-use xdev_core::codesign::{adhoc_sign_app_bundle, read_app_group_entitlements};
+use xdev_core::codesign::{
+    SimulatorEntitlements, adhoc_sign_app_bundle, read_app_group_entitlements,
+};
 use xdev_core::ecosystem::{EcosystemIosTarget, read_xcworkspace};
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::FingerprintContext;
@@ -889,6 +891,73 @@ fn prune_static_frameworks_in_dir(
         }
     }
     Ok(())
+}
+
+/// Folder of the build root for the entitlements that the linker reads.
+const LINKED_ENTITLEMENTS_DIR: &str = "LinkedEntitlements";
+
+/// Writes `entitlements` for the linker and returns the Swift linker flags that place them in the
+/// program's `__TEXT,__entitlements` section, where a simulator reads them.
+///
+/// A signature cannot hold them for a Mac: macOS refuses to start an ad-hoc signed app whose
+/// signature has, for example, an `application-identifier`. The file name depends on the content,
+/// so `SwiftPM` links again when the entitlements change.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the file cannot be written inside `root`.
+fn linked_entitlements_flags(
+    root: &SafeOutputRoot,
+    product: &str,
+    entitlements: &[u8],
+) -> Result<Vec<String>, XdevError> {
+    let digest = format!("{:x}", Sha256::digest(entitlements));
+    let digest = digest.get(..16).unwrap_or(&digest);
+    let path = root
+        .path()
+        .join(LINKED_ENTITLEMENTS_DIR)
+        .join(format!("{product}-{digest}.plist"));
+    root.write_if_changed(&path, entitlements)?;
+    let path = path.to_string_lossy();
+    Ok(["-sectcreate", "__TEXT", "__entitlements", &path]
+        .iter()
+        .flat_map(|flag| ["-Xlinker".to_owned(), (*flag).to_owned()])
+        .collect())
+}
+
+/// Returns the linker flags of a simulator app that has the entitlements of every simulator app.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the entitlements cannot be written inside `root`.
+pub(crate) fn simulator_app_linker_flags(
+    root: &SafeOutputRoot,
+    app_name: &str,
+    bundle_id: &str,
+) -> Result<Vec<String>, XdevError> {
+    simulator_linker_flags(root, app_name, bundle_id, None)
+}
+
+/// Returns the linker flags of the simulator program `product`: an ad-hoc signature, and
+/// `entitlements` or those of every simulator app.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when the entitlements cannot be written inside `root`.
+pub(crate) fn simulator_linker_flags(
+    root: &SafeOutputRoot,
+    product: &str,
+    bundle_id: &str,
+    entitlements: Option<&[u8]>,
+) -> Result<Vec<String>, XdevError> {
+    let default = SimulatorEntitlements::for_bundle_id(bundle_id).to_xml_plist()?;
+    let mut flags = vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()];
+    flags.extend(linked_entitlements_flags(
+        root,
+        product,
+        entitlements.unwrap_or(&default),
+    )?);
+    Ok(flags)
 }
 
 /// Prepares a simulator `.app` bundle by pruning statically linked `.framework` archives,

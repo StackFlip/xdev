@@ -29,7 +29,7 @@ use crate::build_common::{
     finalize_app_bundle_info_plist, install_and_launch_app_in_context,
     install_and_launch_on_simulator, lock_build, prepare_simulator_app_bundle, require_bundle,
     reset_generated, resolve_build_root, resolve_default_packager_host_for_target, run_checked_cmd,
-    run_xtool_build_for_triple_with_output, verify_rpath_for_target,
+    run_xtool_build_for_triple_with_output, simulator_app_linker_flags, verify_rpath_for_target,
 };
 use crate::darwin_tools::run_rasterizer;
 use crate::toolchain::{EnvSnapshot, ToolchainProbe, find_executable_in_env, resolve_js_runtime};
@@ -1425,7 +1425,8 @@ fn stage_nitro_wrapper_package_with_sdk(
     let has_dev_pkg = local_products
         .iter()
         .any(|p| p.package_name == "nitro-ui-dev" || p.product_name == "NitroUIDev");
-    let linker_flags = nitro_wrapper_linker_flags(target);
+    let linker_flags =
+        nitro_wrapper_linker_flags(build_root, &xcode.app_name, &xcode.bundle_id, target)?;
     let pkg_swift = render_nitro_ui_wrapper_package_with_products(
         &xcode.app_name,
         &xcode.deployment_target,
@@ -1467,13 +1468,17 @@ fn stage_nitro_wrapper_package_with_sdk(
     Ok(())
 }
 
-fn nitro_wrapper_linker_flags(target: LinuxBuildTarget) -> Vec<String> {
+fn nitro_wrapper_linker_flags(
+    build_root: &SafeOutputRoot,
+    app_name: &str,
+    bundle_id: &str,
+    target: LinuxBuildTarget,
+) -> Result<Vec<String>, XdevError> {
     let mut flags = vec!["-Xlinker".to_owned(), "-ObjC".to_owned()];
     if target.is_simulator() {
-        flags.push("-Xlinker".to_owned());
-        flags.push("-adhoc_codesign".to_owned());
+        flags.extend(simulator_app_linker_flags(build_root, app_name, bundle_id)?);
     }
-    flags
+    Ok(flags)
 }
 
 pub(crate) fn shell_single_quote(raw: &str) -> String {
@@ -2054,21 +2059,19 @@ mod tests {
         assert_eq!(swift_module_name("NitroUIExample"), "NitroUIExample");
         assert_eq!(swift_module_name("123App"), "_123App");
         assert_eq!(swift_module_name(""), "App");
-        assert_eq!(
-            nitro_wrapper_linker_flags(LinuxBuildTarget::DeviceArm64),
-            vec!["-Xlinker".to_owned(), "-ObjC".to_owned()]
-        );
-        assert_eq!(
-            nitro_wrapper_linker_flags(LinuxBuildTarget::SimulatorX86_64),
-            vec![
-                "-Xlinker".to_owned(),
-                "-ObjC".to_owned(),
-                "-Xlinker".to_owned(),
-                "-adhoc_codesign".to_owned()
-            ]
-        );
 
         let dir = TempDir::new().unwrap();
+        let flags = |target| {
+            let root = SafeOutputRoot::open_or_create(&dir.path().join("flags")).unwrap();
+            nitro_wrapper_linker_flags(&root, "NitroUI Example", "dev.demo.nitro", target).unwrap()
+        };
+        assert_eq!(flags(LinuxBuildTarget::DeviceArm64), ["-Xlinker", "-ObjC"]);
+        let simulator = flags(LinuxBuildTarget::SimulatorX86_64);
+        assert_eq!(
+            simulator[..4],
+            ["-Xlinker", "-ObjC", "-Xlinker", "-adhoc_codesign"]
+        );
+        assert_eq!(simulator[5], "-sectcreate");
         let proj = dir.path().join("proj");
         let app_src = proj.join("NitroUI Example");
         fs::create_dir_all(proj.join(".nitro/app")).unwrap();

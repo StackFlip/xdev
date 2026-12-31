@@ -1288,12 +1288,6 @@ fn write_app_manifests(
     app_swift_flags.extend(release_swift_flags(app.configuration));
     app_swift_flags.extend(merged.app_swift_flags);
 
-    let mut linker_flags: Vec<String> = if app.target.is_simulator() {
-        vec!["-Xlinker".to_owned(), "-adhoc_codesign".to_owned()]
-    } else {
-        Vec::new()
-    };
-    linker_flags.extend(merged.app_linker_flags);
     let extensions = stage_app_extensions(
         app_root,
         app,
@@ -1303,6 +1297,8 @@ fn write_app_manifests(
             swift_flags: &app_swift_flags,
         },
     )?;
+    let mut linker_flags = extensions.app_linker_flags;
+    linker_flags.extend(merged.app_linker_flags);
     merged.remote_packages.extend(extensions.remote_packages);
     let extension_products: Vec<String> = extensions
         .manifests
@@ -1333,7 +1329,7 @@ fn write_app_manifests(
         // xtool cannot pick the app's library itself once extensions add theirs.
         product: (!extensions.manifests.is_empty()).then_some(app.app_name),
         info_path: Some("Info.plist"),
-        // `embed_staged_entitlements` applies them instead.
+        // The linker or `embed_staged_entitlements` applies them instead.
         entitlements_path: None,
         icon_path,
         resources: &resources,

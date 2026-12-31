@@ -10,7 +10,7 @@ use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use xdev_core::app_extension::app_extension_bundles;
-use xdev_core::codesign::embed_entitlements;
+use xdev_core::codesign::{embed_entitlements, has_entitlements_section};
 use xdev_core::ecosystem::{
     ECOSYSTEM_MANIFEST_BYTES_MAX, PodfilePodDep, parse_podfile_target_pods,
 };
@@ -22,6 +22,7 @@ use xdev_core::plist_util::INFO_PLIST_BYTES_MAX;
 
 use crate::build_common::{
     LinuxBuildTarget, find_ios_pbxproj, read_bounded_bytes, reset_generated,
+    simulator_app_linker_flags, simulator_linker_flags,
 };
 use crate::expo_extension_plist::{
     BuildSettings, ExtensionIdentity, c99_identifier, device_families, render_entitlements,
@@ -80,6 +81,8 @@ pub(crate) struct StagedExtensions {
     pub manifests: Vec<XtoolExtensionManifest>,
     /// Resources the app needs in addition to its own.
     pub app_resources: Vec<String>,
+    /// Linker flags for the app's signature and entitlements, for a simulator only.
+    pub app_linker_flags: Vec<String>,
     /// Remote SwiftPM `.package(...)` clauses required by extension `Podfile` dependencies.
     pub remote_packages: BTreeSet<String>,
 }
@@ -181,12 +184,16 @@ pub(crate) fn stage_app_extensions(
 ) -> Result<StagedExtensions, XdevError> {
     reset_generated(app_root, EXTENSIONS_DIR)?;
     reset_generated(app_root, APP_ENTITLEMENTS)?;
+    let mut staged = StagedExtensions::default();
     let Some(project) = XcodeProject::find(context.project_dir, context.app_name)? else {
-        return Ok(StagedExtensions::default());
+        if context.target.is_simulator() {
+            staged.app_linker_flags =
+                simulator_app_linker_flags(app_root, context.app_name, context.app_bundle_id)?;
+        }
+        return Ok(staged);
     };
     let podfile = PodfileRemoteDeps::load(&project.srcroot)?;
-    stage_app_entitlements(app_root, &project, context)?;
-    let mut staged = StagedExtensions::default();
+    staged.app_linker_flags = stage_app_entitlements(app_root, &project, context)?;
     let known = known_modules(modules);
     let mut layout_configs = Vec::new();
     for (product, target) in project.extension_products()? {
@@ -290,7 +297,8 @@ pub fn deduplicate_extension_frameworks(app_bundle_path: &Path) -> Result<usize,
     Ok(removed)
 }
 
-/// Signs the built app and its extensions ad hoc with the entitlements staged for them.
+/// Signs the built app and its extensions ad hoc with the entitlements staged for them, except
+/// programs that were linked with theirs.
 ///
 /// `xtool dev build` can do this for an `entitlementsPath`, but it then signs every embedded
 /// framework too and crashes on universal static ones, such as Sentry's, which it embeds by
@@ -312,6 +320,9 @@ pub(crate) fn embed_staged_entitlements(
             return Ok(());
         }
         let executable = bundle.assert_contained(executable)?;
+        if has_entitlements_section(&executable, None)? {
+            return Ok(());
+        }
         embed_entitlements(&executable, bundle_id, &read_plist_file(&entitlements)?)
     };
     embed(APP_ENTITLEMENTS, Path::new(app_name), app_bundle_id)?;
@@ -407,16 +418,16 @@ fn stage_app_entitlements(
     app_root: &SafeOutputRoot,
     project: &XcodeProject,
     context: &ExtensionContext<'_>,
-) -> Result<(), XdevError> {
-    let Some(target) = project.app_target() else {
-        return Ok(());
-    };
-    let mut settings = project.settings(target, context.configuration);
+) -> Result<Vec<String>, XdevError> {
+    let mut settings = project
+        .app_target()
+        .map_or_default(|target| project.settings(target, context.configuration));
     settings.set("PRODUCT_BUNDLE_IDENTIFIER", context.app_bundle_id);
     stage_entitlements(
         app_root,
         project,
         &settings,
+        context.app_name,
         context.app_bundle_id,
         context.target,
         APP_ENTITLEMENTS,
@@ -424,26 +435,35 @@ fn stage_app_entitlements(
 }
 
 /// Writes the entitlements named by `CODE_SIGN_ENTITLEMENTS` to `dest`, if they grant anything.
+///
+/// Returns the linker flags that give a simulator program these entitlements, or those of every
+/// simulator app. A device build gets them from its signature.
 fn stage_entitlements(
     app_root: &SafeOutputRoot,
     project: &XcodeProject,
     settings: &BuildSettings,
+    product: &str,
     bundle_id: &str,
     target: LinuxBuildTarget,
     dest: &str,
-) -> Result<(), XdevError> {
+) -> Result<Vec<String>, XdevError> {
     let source = project
         .setting_path(settings, "CODE_SIGN_ENTITLEMENTS")
         .filter(|path| path.is_file());
-    let Some(source) = source else {
-        return Ok(());
+    let entitlements = match source {
+        Some(source) => {
+            let raw = read_plist_file(&source)?;
+            render_entitlements(&raw, &source, settings, bundle_id, target)?
+        }
+        None => None,
     };
-    let raw = read_plist_file(&source)?;
-    let Some(bytes) = render_entitlements(&raw, &source, settings, bundle_id, target)? else {
-        return Ok(());
-    };
-    app_root.write_if_changed(&app_root.path().join(dest), &bytes)?;
-    Ok(())
+    if let Some(bytes) = &entitlements {
+        app_root.write_if_changed(&app_root.path().join(dest), bytes)?;
+    }
+    if !target.is_simulator() {
+        return Ok(Vec::new());
+    }
+    simulator_linker_flags(app_root, product, bundle_id, entitlements.as_deref())
 }
 
 fn read_plist_file(path: &Path) -> Result<Vec<u8>, XdevError> {
@@ -549,10 +569,11 @@ impl<'a> Extension<'a> {
         if widgets_import {
             resources.push(EXPO_WIDGETS_BUNDLE.to_owned());
         }
-        stage_entitlements(
+        let link_flags = stage_entitlements(
             app_root,
             self.project,
             &self.settings,
+            &self.product,
             &self.bundle_id,
             context.target,
             &format!("{base}/{EXTENSION_ENTITLEMENTS}"),
@@ -586,16 +607,22 @@ impl<'a> Extension<'a> {
             if !dependencies.is_empty() {
                 flags.extend_from_slice(module_flags);
             }
-            render_swift_target(&self.product, &dependencies, &flags, facts.has_main)
+            render_swift_target(
+                &self.product,
+                &dependencies,
+                &flags,
+                &link_flags,
+                facts.has_main,
+            )
         } else {
-            render_objc_target(&self.product, &dependencies, &c_flags)
+            render_objc_target(&self.product, &dependencies, &c_flags, &link_flags)
         });
         staged.manifests.push(XtoolExtensionManifest {
             product: self.product.clone(),
             bundle_id: Some(self.bundle_id.clone()),
             info_path,
             resources,
-            // `embed_staged_entitlements` applies them instead.
+            // The linker or `embed_staged_entitlements` applies them instead.
             entitlements_path: None,
         });
         Ok(facts.imports)
@@ -970,31 +997,40 @@ fn render_swift_target(
     product: &str,
     dependencies: &[String],
     swift_flags: &[String],
+    link_flags: &[String],
     has_main: bool,
 ) -> String {
     // xtool links extensions with `-e _NSExtensionMain` and `-dead_strip`. Nothing then refers to a
     // Swift `@main` type, and the linker would drop the whole extension.
-    let linker_flags: &[&str] = if has_main {
-        &["-Xlinker", "-u", "-Xlinker", "_main"]
+    let mut linker_flags = if has_main {
+        vec!["-Xlinker", "-u", "-Xlinker", "_main"]
     } else {
-        &["-Xlinker", "-ObjC"]
+        vec!["-Xlinker", "-ObjC"]
     };
+    linker_flags.extend(link_flags.iter().map(String::as_str));
     let deps_expr = format_swiftpm_dependency_list(dependencies);
     format!(
         ".target(name: {product:?}, dependencies: {deps_expr}, swiftSettings: [.swiftLanguageMode(.v5), .unsafeFlags({swift_flags:?})], linkerSettings: [.unsafeFlags({linker_flags:?})])"
     )
 }
 
-fn render_objc_target(product: &str, dependencies: &[String], c_flags: &[String]) -> String {
+fn render_objc_target(
+    product: &str,
+    dependencies: &[String],
+    c_flags: &[String],
+    link_flags: &[String],
+) -> String {
     let deps_expr = format_swiftpm_dependency_list(dependencies);
+    let mut linker_flags = vec!["-Xlinker", "-ObjC"];
+    linker_flags.extend(link_flags.iter().map(String::as_str));
     if c_flags.is_empty() {
         return format!(
-            ".target(name: {product:?}, dependencies: {deps_expr}, publicHeadersPath: \".\", linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
+            ".target(name: {product:?}, dependencies: {deps_expr}, publicHeadersPath: \".\", linkerSettings: [.unsafeFlags({linker_flags:?})])"
         );
     }
     let flags_json = serde_json::to_string(c_flags).unwrap_or_else(|_| "[]".to_owned());
     format!(
-        ".target(name: {product:?}, dependencies: {deps_expr}, publicHeadersPath: \".\", cSettings: [.unsafeFlags({flags_json})], cxxSettings: [.unsafeFlags({flags_json})], linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
+        ".target(name: {product:?}, dependencies: {deps_expr}, publicHeadersPath: \".\", cSettings: [.unsafeFlags({flags_json})], cxxSettings: [.unsafeFlags({flags_json})], linkerSettings: [.unsafeFlags({linker_flags:?})])"
     )
 }
 
@@ -1367,6 +1403,51 @@ mod tests {
     }
 
     #[test]
+    fn device_programs_are_linked_without_entitlements() {
+        let fixture = Fixture::new(&[]);
+        let staged = fixture.stage(&[]).unwrap();
+        assert_eq!(staged.app_linker_flags, Vec::<String>::new());
+
+        let staged = fixture
+            .stage_for(LinuxBuildTarget::SimulatorArm64, &[])
+            .unwrap();
+        let default = linked_entitlements(&staged.app_linker_flags);
+        assert!(default.contains("<string>0000000000.dev.demo.app</string>"));
+        assert!(!fixture.app_root.path().join("App.entitlements").exists());
+    }
+
+    /// One Objective-C extension with the entitlements of every simulator app, not those of its app.
+    fn assert_objc_service_target(targets: &[String]) {
+        let [service] = targets else {
+            panic!("one extension");
+        };
+        let (target, flags) = service
+            .split_once("linkerSettings: [.unsafeFlags(")
+            .unwrap();
+        assert_eq!(
+            target,
+            ".target(name: \"Service\", dependencies: [\"React\"], publicHeadersPath: \".\", "
+        );
+        let flags: Vec<String> = serde_json::from_str(flags.strip_suffix(")])").unwrap()).unwrap();
+        assert_eq!(flags[..2], ["-Xlinker", "-ObjC"]);
+        let service = linked_entitlements(&flags);
+        assert!(service.contains("<string>0000000000.dev.demo.app.service</string>"));
+        assert!(!service.contains("aps-environment"));
+    }
+
+    /// Reads the file that `flags` place in the `__TEXT,__entitlements` section.
+    fn linked_entitlements(flags: &[String]) -> String {
+        let start = flags.iter().position(|flag| flag == "-sectcreate").unwrap();
+        let arguments: Vec<&str> = flags[start..]
+            .iter()
+            .map(String::as_str)
+            .filter(|flag| *flag != "-Xlinker")
+            .collect();
+        assert_eq!(arguments[1..3], ["__TEXT", "__entitlements"]);
+        fs::read_to_string(arguments[3]).unwrap()
+    }
+
+    #[test]
     fn stages_app_entitlements_and_rebases_identifiers() {
         let fixture = Fixture::new(&[Target::extension(
             "Service",
@@ -1418,12 +1499,11 @@ mod tests {
         assert!(entitlements.contains("aps-environment"));
         assert!(entitlements.contains("0000000000.dev.demo.app"));
         assert_eq!(
-            staged.targets,
-            [
-                ".target(name: \"Service\", dependencies: [\"React\"], publicHeadersPath: \".\", \
-              linkerSettings: [.unsafeFlags([\"-Xlinker\", \"-ObjC\"])])"
-            ]
+            linked_entitlements(&staged.app_linker_flags),
+            entitlements,
+            "the program holds what the project asks for"
         );
+        assert_objc_service_target(&staged.targets);
         assert!(
             fixture
                 .app_root

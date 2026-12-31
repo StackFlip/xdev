@@ -76,6 +76,10 @@ pub struct MachOInspection {
     /// Size of the `__TEXT,__text` section, zero when the linker stripped all code.
     #[serde(skip)]
     pub text_bytes: u64,
+    /// True when the linker placed entitlements in `__TEXT,__entitlements`, where a simulator reads
+    /// them.
+    #[serde(skip)]
+    pub has_entitlements_section: bool,
     /// Dynamic libraries required by `LC_LOAD_DYLIB` and `LC_REEXPORT_DYLIB`.
     pub required_dylibs: Vec<String>,
     /// Weakly linked dynamic libraries (`LC_LOAD_WEAK_DYLIB`).
@@ -903,6 +907,8 @@ fn parse_load_commands(
                 inspection.text_bytes = inspection
                     .text_bytes
                     .saturating_add(section_bytes(cmd_slice, b"__text\0"));
+                inspection.has_entitlements_section |=
+                    section_bytes(cmd_slice, b"__entitlements\0") > 0;
             }
             LC_BUILD_VERSION if cmd_slice.len() >= 12 => {
                 parse_build_version_command(cmd_slice, inspection)?;
