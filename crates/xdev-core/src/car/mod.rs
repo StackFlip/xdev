@@ -4,6 +4,9 @@
 //! Xcode `actool` fixtures and structural validation documented in `joshuaswarren/omarchy-apple-dev`
 //! (MIT). Built strictly under `#![forbid(unsafe_code)]` with zero external native libraries.
 
+pub(crate) mod jpeg;
+pub(crate) mod vector;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest as _, Sha256};
@@ -20,6 +23,7 @@ const CSI_NAME_LEN: usize = 128;
 const MAX_ROWS_PER_CHUNK: usize = 256;
 
 const LOOK_DEFAULT: u16 = 85;
+const PART_VECTOR_SOURCE: u16 = 42;
 const PART_IMAGE: u16 = 181;
 const PART_COLOR: u16 = 217;
 const PART_MSIS: u16 = 218;
@@ -29,7 +33,10 @@ const CSI_LAYOUT_BITMAP: u16 = 12;
 const CSI_LAYOUT_COLOR: u16 = 1009;
 const CSI_LAYOUT_MSIS: u16 = 1010;
 
-const CSI_FLAG_TEMPLATE: u32 = 0x10;
+pub(crate) const CSI_FLAG_TEMPLATE: u32 = 0x08;
+pub(crate) const CSI_FLAG_AUTOMATIC: u32 = 0x10;
+pub(crate) const CSI_FLAG_FROM_VECTOR: u32 = 0x04;
+pub(crate) const CSI_FLAG_PRESERVED: u32 = 0x100;
 const PIXFMT_ARGB: u32 = 0x4152_4742;
 
 const TVL_PART_INFO: u32 = 1001;
@@ -130,21 +137,62 @@ pub struct CarColorRendition {
     pub system_reference: Option<String>,
 }
 
-/// One bitmap rendition inside an `.imageset`.
+/// One scale, appearance and device variant of a named image.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CarBitmapRendition {
-    /// Source filename stored in the `CSI` name field (`128` bytes max).
-    pub rendition_name: String,
+pub struct CarImageRendition {
     /// Appearance token.
     pub appearance: CarAppearance,
     /// Target device idiom.
     pub idiom: CarIdiom,
-    /// Scale factor (`1`, `2`, or `3`).
+    /// Key scale, including zero for a PDF without vector scaling.
     pub scale: u16,
-    /// Whether template rendering is enabled (`flags |= 0x10`).
-    pub is_template: bool,
-    /// Straight RGBA8 image payload.
-    pub image: RgbaImage,
+    /// Decoded pixels or an original source wrapped in a CSI record.
+    pub content: CarImageContent,
+}
+
+/// Image payloads emitted by the asset catalog compiler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CarImageContent {
+    /// Raster image or vector fallback, encoded in bitmap strips.
+    Bitmap {
+        /// Filename stored in the CSI header.
+        name: String,
+        /// Template intent and vector rasterization flags.
+        flags: u32,
+        /// Straight RGBA8 pixels.
+        image: RgbaImage,
+    },
+    /// Original JPEG, SVG or PDF bytes and metadata.
+    Source(CarSource),
+}
+
+/// A validated source rendition. Its lookup slot can differ from the bitmap slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CarSource {
+    csi: Vec<u8>,
+    part: u16,
+}
+
+impl CarImageRendition {
+    pub(crate) fn source(
+        appearance: CarAppearance,
+        idiom: CarIdiom,
+        scale: u16,
+        vector_slot: bool,
+        csi: Vec<u8>,
+    ) -> Self {
+        let part = if vector_slot {
+            PART_VECTOR_SOURCE
+        } else {
+            PART_IMAGE
+        };
+        Self {
+            appearance,
+            idiom,
+            scale,
+            content: CarImageContent::Source(CarSource { csi, part }),
+        }
+    }
 }
 
 /// One icon slot rendition inside an `.appiconset`.
@@ -176,12 +224,12 @@ pub enum CarAsset {
         /// Color renditions.
         renditions: Vec<CarColorRendition>,
     },
-    /// Named bitmap image asset (`.imageset`).
+    /// Named image asset (`.imageset`).
     Image {
         /// Asset name (including optional namespace prefix).
         name: String,
         /// Bitmap renditions across scales, idioms, and appearances.
-        renditions: Vec<CarBitmapRendition>,
+        renditions: Vec<CarImageRendition>,
     },
     /// App icon asset (`.appiconset`).
     AppIcon {
@@ -593,21 +641,27 @@ fn collect_color_renditions(
 
 fn collect_image_renditions(
     ident: u16,
-    renditions: &[CarBitmapRendition],
+    renditions: &[CarImageRendition],
     out: &mut BTreeMap<[u8; 18], PreparedRendition>,
     appearances_used: &mut BTreeSet<CarAppearance>,
 ) -> Result<(), String> {
-    for bmp in renditions {
-        appearances_used.insert(bmp.appearance);
-        let scale = bmp.scale.max(1);
-        let (key, key_bytes) =
-            encode_rendition_key(bmp.appearance, scale, bmp.idiom, 0, ident, PART_IMAGE);
-        let flags = if bmp.is_template {
-            CSI_FLAG_TEMPLATE
-        } else {
-            0
+    for rendition in renditions {
+        let CarImageRendition {
+            appearance,
+            idiom,
+            scale,
+            content,
+        } = rendition;
+        appearances_used.insert(*appearance);
+        let (part, scale, csi_bytes) = match content {
+            CarImageContent::Bitmap { name, flags, image } => (
+                PART_IMAGE,
+                (*scale).max(1),
+                build_bitmap_csi(name, image, *scale, *flags)?,
+            ),
+            CarImageContent::Source(source) => (source.part, *scale, source.csi.clone()),
         };
-        let csi_bytes = build_bitmap_csi(&bmp.rendition_name, &bmp.image, scale, flags)?;
+        let (key, key_bytes) = encode_rendition_key(*appearance, scale, *idiom, 0, ident, part);
         out.insert(
             key_bytes,
             PreparedRendition {
@@ -958,7 +1012,7 @@ fn build_simple_tvls(opacity: f32) -> Vec<u8> {
     out
 }
 
-fn build_bitmap_tvls(width: u32, height: u32, stride: u32) -> Vec<u8> {
+fn build_image_tvls(width: u32, height: u32, orientation: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(104);
     let mut part_info = Vec::with_capacity(20);
     for w in [1u32, 0, 0, width, height] {
@@ -975,9 +1029,41 @@ fn build_bitmap_tvls(width: u32, height: u32, stride: u32) -> Vec<u8> {
     let mut op = [0u8; 8];
     op[4..8].copy_from_slice(&1.0f32.to_le_bytes());
     push_tvl(&mut out, TVL_OPACITY, &op);
-    push_tvl(&mut out, TVL_EXIF_ORIENTATION, &1u32.to_le_bytes());
+    push_tvl(&mut out, TVL_EXIF_ORIENTATION, &orientation.to_le_bytes());
+    out
+}
+
+fn build_bitmap_tvls(width: u32, height: u32, stride: u32) -> Vec<u8> {
+    let mut out = build_image_tvls(width, height, 1);
     push_tvl(&mut out, TVL_ROW_BYTES, &stride.to_le_bytes());
     out
+}
+
+// In CoreUI's DWAR envelope, flag 1 means that the payload is an LZFSE stream.
+fn build_dwar(payload: &[u8], compressed: bool) -> Result<Vec<u8>, String> {
+    let len = u32::try_from(payload.len()).map_err(|_| "DWAR payload too large")?;
+    let mut body = Vec::with_capacity(payload.len() + 12);
+    body.extend_from_slice(b"DWAR");
+    body.extend_from_slice(&u32::from(compressed).to_le_bytes());
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(payload);
+    Ok(body)
+}
+
+fn dwar_payload(csi: &[u8]) -> Result<(&[u8], bool), String> {
+    let tvls = read_u32_be_to_le(csi, 168)? as usize;
+    let body = csi
+        .get(CSI_HEADER_LEN.saturating_add(tvls)..)
+        .ok_or("missing DWAR header")?;
+    if !body.starts_with(b"DWAR") || read_u32_be_to_le(csi, 180)? as usize != body.len() {
+        return Err("invalid DWAR header".to_owned());
+    }
+    let flags = read_u32_be_to_le(body, 4)?;
+    let payload = body.get(12..).ok_or("truncated DWAR envelope")?;
+    if flags > 1 || read_u32_be_to_le(body, 8)? as usize != payload.len() {
+        return Err("invalid DWAR flags or length".to_owned());
+    }
+    Ok((payload, flags == 1))
 }
 
 fn build_color_body(color: &CarColorRendition) -> Vec<u8> {
@@ -1065,6 +1151,8 @@ fn build_bitmap_csi(
 
 #[cfg(test)]
 mod bitmap_tests;
+#[cfg(test)]
+mod catalog_tests;
 
 // Match the decoded RGBA limit used by the PNG reader.
 const BITMAP_BYTES_MAX: usize = 64 * 1024 * 1024;
@@ -1453,10 +1541,18 @@ fn verify_csi_block(csi: &[u8]) -> Result<(), String> {
     }
 
     let body = csi.get(body_off..).unwrap_or_default();
-    if layout == CSI_LAYOUT_BITMAP && body.get(..4) == Some(b"MLEC".as_slice()) {
-        verify_mlec_body(body, width, height, stride)?;
+    if pos != body_off || read_u32_be_to_le(csi, 180)? as usize != body.len() {
+        return Err("invalid CSI TVL or body length".to_owned());
     }
-    Ok(())
+    match (layout, read_u32_be_to_le(csi, 24)?) {
+        (vector::LAYOUT, _) => vector::verify(csi),
+        (CSI_LAYOUT_BITMAP, jpeg::PIXEL_FORMAT) => jpeg::verify(csi),
+        (CSI_LAYOUT_BITMAP, PIXFMT_ARGB) if body.starts_with(b"MLEC") => {
+            verify_mlec_body(body, width, height, stride)
+        }
+        (CSI_LAYOUT_COLOR | CSI_LAYOUT_MSIS, 0) if !body.starts_with(b"DWAR") => Ok(()),
+        _ => Err("unsupported CSI layout or pixel format".to_owned()),
+    }
 }
 
 fn verify_mlec_body(
@@ -1706,21 +1802,25 @@ mod tests {
             CarAsset::Image {
                 name: "Icons/Logo".to_owned(),
                 renditions: vec![
-                    CarBitmapRendition {
-                        rendition_name: "logo.png".to_owned(),
+                    CarImageRendition {
                         appearance: CarAppearance::Any,
                         idiom: CarIdiom::Universal,
                         scale: 1,
-                        is_template: false,
-                        image: sample_rgba(4, 300, ColorSpaceHint::Srgb),
+                        content: CarImageContent::Bitmap {
+                            name: "logo.png".to_owned(),
+                            flags: CSI_FLAG_AUTOMATIC,
+                            image: sample_rgba(4, 300, ColorSpaceHint::Srgb),
+                        },
                     },
-                    CarBitmapRendition {
-                        rendition_name: "logo@2x-dark.png".to_owned(),
+                    CarImageRendition {
                         appearance: CarAppearance::Dark,
                         idiom: CarIdiom::Universal,
                         scale: 2,
-                        is_template: true,
-                        image: sample_rgba(8, 8, ColorSpaceHint::DisplayP3),
+                        content: CarImageContent::Bitmap {
+                            name: "logo@2x-dark.png".to_owned(),
+                            flags: CSI_FLAG_TEMPLATE,
+                            image: sample_rgba(8, 8, ColorSpaceHint::DisplayP3),
+                        },
                     },
                 ],
             },
@@ -1806,13 +1906,15 @@ mod tests {
     fn single_facet_and_appearance_trees_encode_uniform_inline_keys() {
         let asset = CarAsset::Image {
             name: "SingleAsset".to_owned(),
-            renditions: vec![CarBitmapRendition {
-                rendition_name: "single.png".to_owned(),
+            renditions: vec![CarImageRendition {
                 appearance: CarAppearance::Any,
                 idiom: CarIdiom::Universal,
                 scale: 1,
-                is_template: false,
-                image: sample_rgba(4, 4, ColorSpaceHint::Srgb),
+                content: CarImageContent::Bitmap {
+                    name: "single.png".to_owned(),
+                    flags: CSI_FLAG_AUTOMATIC,
+                    image: sample_rgba(4, 4, ColorSpaceHint::Srgb),
+                },
             }],
         };
         let compiled = compile_car(&[asset], &CarCompileOptions::default()).unwrap();
@@ -1857,13 +1959,15 @@ mod tests {
         let compiled = compile_car(
             &[CarAsset::Image {
                 name: "Dot".to_owned(),
-                renditions: vec![CarBitmapRendition {
-                    rendition_name: "dot.png".to_owned(),
+                renditions: vec![CarImageRendition {
                     appearance: CarAppearance::Any,
                     idiom: CarIdiom::Universal,
                     scale: 2,
-                    is_template: false,
-                    image: sample_rgba(4, 4, ColorSpaceHint::Srgb),
+                    content: CarImageContent::Bitmap {
+                        name: "dot.png".to_owned(),
+                        flags: CSI_FLAG_AUTOMATIC,
+                        image: sample_rgba(4, 4, ColorSpaceHint::Srgb),
+                    },
                 }],
             }],
             &CarCompileOptions::default(),

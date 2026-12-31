@@ -13,8 +13,9 @@ use plist::{Dictionary, Value as PlistValue};
 use serde_json::Value as JsonValue;
 
 use crate::car::{
-    CarAppIconEntry, CarAppearance, CarAsset, CarBitmapRendition, CarColorRendition, CarColorSpace,
-    CarCompileOptions, CarIdiom, compile_car,
+    CSI_FLAG_AUTOMATIC, CSI_FLAG_FROM_VECTOR, CSI_FLAG_PRESERVED, CSI_FLAG_TEMPLATE,
+    CarAppIconEntry, CarAppearance, CarAsset, CarColorRendition, CarColorSpace, CarCompileOptions,
+    CarIdiom, CarImageContent, CarImageRendition, compile_car, jpeg, vector,
 };
 use crate::png_codec::{RgbaImage, decode_png, downsample_rgba, encode_png};
 use crate::vector_pool::{convert_ordered, vector_workers};
@@ -781,6 +782,12 @@ fn read_bounded_asset_bytes(path: &Path) -> Result<Vec<u8>, String> {
     file.take(ASSET_FILE_BYTES_MAX.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|err| format!("failed reading {}: {err}", path.display()))?;
+    if bytes.len() as u64 > ASSET_FILE_BYTES_MAX {
+        return Err(format!(
+            "asset {} exceeds {ASSET_FILE_BYTES_MAX} bytes",
+            path.display()
+        ));
+    }
     Ok(bytes)
 }
 
@@ -941,12 +948,13 @@ fn collect_colorset_car_asset(asset: &CatalogAsset) -> Option<CarAsset> {
 
 struct ImageStageCtx<'a> {
     asset: &'a CatalogAsset,
-    is_template: bool,
+    intent: u32,
+    preserve_pdf: bool,
     output_dir: &'a Path,
     has_rasterizer: bool,
     staged: &'a mut BTreeSet<String>,
     outputs: &'a mut Vec<PathBuf>,
-    car_renditions: &'a mut Vec<CarBitmapRendition>,
+    car_renditions: &'a mut Vec<CarImageRendition>,
     vector_jobs: &'a mut Vec<VectorJob>,
     asset_index: usize,
 }
@@ -967,7 +975,7 @@ struct VectorJob {
     rendition_name: String,
     appearance: CarAppearance,
     idiom: CarIdiom,
-    is_template: bool,
+    flags: u32,
 }
 
 /// Stages the bitmaps of one imageset and queues its vector images in `vector_jobs`.
@@ -988,16 +996,25 @@ fn collect_imageset_and_stage(
     let Some(images) = contents.get("images").and_then(JsonValue::as_array) else {
         return Ok(None);
     };
-    let is_template = contents
-        .get("properties")
-        .and_then(|p| p.get("template-rendering-intent"))
+    let properties = contents.get("properties").unwrap_or(&JsonValue::Null);
+    let intent = match properties
+        .get("template-rendering-intent")
         .and_then(JsonValue::as_str)
-        == Some("template");
+    {
+        Some("template") => CSI_FLAG_TEMPLATE,
+        Some("original") => 0,
+        _ => CSI_FLAG_AUTOMATIC,
+    };
+    let preserve_pdf = properties
+        .get("preserves-vector-representation")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let mut car_renditions = Vec::new();
     let queued_before = vector_jobs.len();
     let mut ctx = ImageStageCtx {
         asset,
-        is_template,
+        intent,
+        preserve_pdf,
         output_dir,
         has_rasterizer,
         staged,
@@ -1036,7 +1053,14 @@ fn stage_imageset_entry(ctx: &mut ImageStageCtx<'_>, item: &JsonValue) -> Result
         "png" | "jpg" | "jpeg" => {
             stage_bitmap_entry(ctx, item, safe_name, &src_path, &rel_base, &ext_lower)
         }
-        "svg" | "pdf" => stage_vector_entry(ctx, item, &src_path, &rel_base),
+        "svg" | "pdf" => stage_vector_entry(
+            ctx,
+            item,
+            safe_name,
+            &src_path,
+            &rel_base,
+            ext_lower == "pdf",
+        ),
         _ => Ok(()),
     }
 }
@@ -1058,17 +1082,26 @@ fn stage_bitmap_entry(
         write_safe_bytes(&dst, &bytes)?;
         ctx.outputs.push(dst);
     }
-    if ext_lower == "png"
-        && let Ok(image) = decode_png(&bytes)
-    {
-        ctx.car_renditions.push(CarBitmapRendition {
-            rendition_name: safe_name.to_owned(),
-            appearance: parse_car_appearance(item),
-            idiom: parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str)),
-            scale: u16::from(scale),
-            is_template: ctx.is_template,
-            image,
-        });
+    let appearance = parse_car_appearance(item);
+    let idiom = parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str));
+    let scale = u16::from(scale);
+    if ext_lower == "png" {
+        if let Ok(image) = decode_png(&bytes) {
+            ctx.car_renditions.push(CarImageRendition {
+                appearance,
+                idiom,
+                scale,
+                content: CarImageContent::Bitmap {
+                    name: safe_name.to_owned(),
+                    flags: ctx.intent,
+                    image,
+                },
+            });
+        }
+    } else if let Ok(csi) = jpeg::prepare(&bytes, safe_name, scale, ctx.intent) {
+        ctx.car_renditions.push(CarImageRendition::source(
+            appearance, idiom, scale, false, csi,
+        ));
     }
     Ok(())
 }
@@ -1076,14 +1109,33 @@ fn stage_bitmap_entry(
 fn stage_vector_entry(
     ctx: &mut ImageStageCtx<'_>,
     item: &JsonValue,
+    filename: &str,
     src_path: &Path,
     rel_base: &Path,
+    is_pdf: bool,
 ) -> Result<(), String> {
+    let appearance = parse_car_appearance(item);
+    let idiom = parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str));
+    let bytes = read_bounded_asset_bytes(src_path)?;
+    let mut flags = CSI_FLAG_FROM_VECTOR | ctx.intent;
+    // Untagged PDFs use scale zero on the image part. SVG and explicitly
+    // preserved PDFs have a separate vector key alongside the 1x bitmap.
+    if let Ok(csi) = vector::prepare(&bytes, is_pdf, filename) {
+        let preserved = !is_pdf || ctx.preserve_pdf;
+        if preserved {
+            flags |= CSI_FLAG_PRESERVED;
+        }
+        ctx.car_renditions.push(CarImageRendition::source(
+            appearance,
+            idiom,
+            u16::from(preserved),
+            preserved,
+            csi,
+        ));
+    }
     if !ctx.has_rasterizer {
         return Ok(());
     }
-    let appearance = parse_car_appearance(item);
-    let idiom = parse_car_idiom(item.get("idiom").and_then(JsonValue::as_str));
     let scales: Vec<u8> = parse_scale(item).map_or_else(|| vec![1, 2, 3], |s| vec![s]);
     for scale in scales {
         let suffix = scale_suffix(scale);
@@ -1100,7 +1152,7 @@ fn stage_vector_entry(
             rendition_name: format!("{}{suffix}.png", ctx.asset.name),
             appearance,
             idiom,
-            is_template: ctx.is_template,
+            flags,
         });
     }
     Ok(())
@@ -1166,13 +1218,15 @@ fn convert_vectors(
         {
             renditions.insert(
                 job.rendition_index,
-                CarBitmapRendition {
-                    rendition_name: job.rendition_name,
+                CarImageRendition {
                     appearance: job.appearance,
                     idiom: job.idiom,
                     scale: u16::from(job.scale),
-                    is_template: job.is_template,
-                    image,
+                    content: CarImageContent::Bitmap {
+                        name: job.rendition_name,
+                        flags: job.flags,
+                        image,
+                    },
                 },
             );
         }
@@ -1944,7 +1998,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(calls, expected);
         let car = fs::read(out_dir.join("Assets.car")).unwrap();
-        assert_eq!(crate::car::validate_car_bytes(&car).unwrap().renditions, 6);
+        assert_eq!(crate::car::validate_car_bytes(&car).unwrap().renditions, 8);
         // The loose files are the light variant, and nothing of the dark one stays behind.
         let mut loose: Vec<_> = fs::read_dir(&out_dir)
             .unwrap()
@@ -2023,7 +2077,13 @@ mod tests {
             .map(|asset| match asset {
                 CarAsset::Image { name, renditions } => (
                     name.as_str(),
-                    renditions.iter().map(|item| item.image.width).collect(),
+                    renditions
+                        .iter()
+                        .filter_map(|item| match &item.content {
+                            CarImageContent::Bitmap { image, .. } => Some(image.width),
+                            CarImageContent::Source(_) => None,
+                        })
+                        .collect(),
                 ),
                 other => panic!("unexpected asset {other:?}"),
             })

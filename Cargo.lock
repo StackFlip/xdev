@@ -2372,6 +2372,7 @@ dependencies = [
  "flate2",
  "lzfse_rust",
  "plist",
+ "quick-xml",
  "serde",
  "serde_json",
  "sha1",

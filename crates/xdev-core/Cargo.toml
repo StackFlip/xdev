@@ -11,6 +11,7 @@ description = "Core domain types, project detection, and CLI contract for StackF
 flate2 = { workspace = true }
 lzfse_rust = { workspace = true }
 plist = { workspace = true }
+quick-xml = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha1 = { workspace = true }
