@@ -35,6 +35,7 @@ pub struct DeviceChoice {
 /// Returns [`XdevError`] when the user gives no usable answer.
 pub fn choose_device(
     options: &RunIosOptions,
+    host: HostPlatform,
     env: &EnvSnapshot,
     input: Option<&mut dyn BufRead>,
     out: &mut dyn Write,
@@ -50,7 +51,7 @@ pub fn choose_device(
         return Ok(DeviceSelector::Auto);
     }
     // A failed lookup leaves the list empty, and the automatic choice then explains the problem.
-    let inventory = SimctlBackend::discover(HostPlatform::Linux, env)
+    let inventory = SimctlBackend::discover(host, env)
         .and_then(|backend| backend.list_inventory())
         .ok();
     let usb_devices = probe_usb_devices_best_effort(env);
@@ -283,7 +284,7 @@ mod tests {
         let mut choose = |args: &[&str], text: Option<&str>| {
             let mut bytes = text.unwrap_or_default().as_bytes();
             let input = text.is_some().then_some(&mut bytes as &mut dyn BufRead);
-            choose_device(&options(args), &env, input, &mut out).unwrap()
+            choose_device(&options(args), HostPlatform::Linux, &env, input, &mut out).unwrap()
         };
         assert_eq!(choose(&["-d"], None), DeviceSelector::Auto);
         assert_eq!(choose(&["-d", "--json"], Some("2\n")), DeviceSelector::Auto);

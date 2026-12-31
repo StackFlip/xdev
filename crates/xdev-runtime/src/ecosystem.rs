@@ -20,7 +20,7 @@ use xdev_core::fingerprint::{
     CachedBuildEntry, NativeBuildCache, compute_native_fingerprint, fingerprint_app_dir,
 };
 use xdev_core::macho::{RpathAuditReport, verify_app_rpath_dependencies};
-use xdev_core::model::{BuildConfiguration, ProjectKind, RunIosOptions};
+use xdev_core::model::{BuildConfiguration, OutputFormat, ProjectKind, RunIosOptions};
 use xdev_core::overlay::SafeOutputRoot;
 use xdev_core::plist_util::encode_xml_plist;
 
@@ -725,7 +725,7 @@ fn execute_swbuild_plan(
         .as_ref()
         .map(|s| s.toolset_swb_json.as_path());
     let plan = plan_swift_build(project_dir, parsed, build_root, toolset)?;
-    ensure_generated_swbuild_container(&plan)?;
+    require_generated_xcode_container(plan.container_kind, &plan.container_path)?;
     let eco_probe = probe_ecosystem_tools(env);
     let shims = ensure_ecosystem_shims(
         build_root,
@@ -860,6 +860,28 @@ pub fn run_linux_swift_package_build(
         xdev_core::overlay::artifact_destination(&output, dest)?;
     }
     stage_swift_app(&req, cache_state, &source, xtool_scalar(yaml, "bundleID"))
+}
+
+/// Builds the Swift package of an `xtool.yml` project for `triple` and returns its app bundle.
+pub(crate) fn build_xtool_app(
+    xtool: &Path,
+    project: &Path,
+    path_env: &str,
+    configuration: BuildConfiguration,
+    triple: &str,
+    output_format: OutputFormat,
+) -> Result<PathBuf, XdevError> {
+    let manifest = XtoolManifest::read(project)?;
+    let product = swift_product(project, &manifest.0)?;
+    run_xtool_build_for_triple_with_output(
+        xtool,
+        project,
+        path_env,
+        configuration,
+        Some(triple),
+        output_format,
+    )?;
+    locate_xtool_app(&project.join("xtool"), &product)
 }
 
 fn stage_swift_app(
@@ -1169,21 +1191,25 @@ fn finish_xcode_project_build(
     ))
 }
 
-fn ensure_generated_swbuild_container(plan: &SwiftBuildPlan) -> Result<(), XdevError> {
-    match plan.container_kind {
+/// Refuses a manifest from which the Xcode project has yet to be generated.
+pub(crate) fn require_generated_xcode_container(
+    kind: xdev_core::ecosystem::XcodeContainerKind,
+    path: &Path,
+) -> Result<(), XdevError> {
+    match kind {
         xdev_core::ecosystem::XcodeContainerKind::TuistManifest => Err(XdevError::new(
             ErrorCode::ProjectNotFound,
             format!(
-                "Tuist manifest {} requires generating an Xcode project before swbuild",
-                plan.container_path.display()
+                "Tuist manifest {} requires generating an Xcode project before the build",
+                path.display()
             ),
         )
         .with_hint("run `tuist generate` to materialize .xcworkspace / .xcodeproj first")),
         xdev_core::ecosystem::XcodeContainerKind::XcodeGenSpec => Err(XdevError::new(
             ErrorCode::ProjectNotFound,
             format!(
-                "XcodeGen spec {} requires generating an Xcode project before swbuild",
-                plan.container_path.display()
+                "XcodeGen spec {} requires generating an Xcode project before the build",
+                path.display()
             ),
         )
         .with_hint("run `xcodegen generate` to materialize .xcodeproj first")),

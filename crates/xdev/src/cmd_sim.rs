@@ -342,7 +342,7 @@ fn try_discover_prebuilt_sim(
     Ok((backend, resolved))
 }
 
-fn run_prebuilt_sim_install(
+pub(crate) fn run_prebuilt_sim_install(
     binary_path: &Path,
     options: &RunIosOptions,
     host: HostPlatform,
@@ -988,7 +988,7 @@ fn emit_json_str(
 
 #[cfg(all(test, unix))]
 #[path = "../../../test_support/executable.rs"]
-mod executable;
+pub(crate) mod executable;
 
 #[cfg(test)]
 mod tests {

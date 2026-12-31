@@ -9,6 +9,7 @@
 mod cmd_debug;
 mod cmd_device;
 mod cmd_ecosystem;
+mod cmd_macos;
 mod cmd_release;
 
 use std::fs;
@@ -900,13 +901,14 @@ fn checked_build_dir(dir: &Path) -> Result<PathBuf, XdevError> {
 /// Asks for a device when `--device` names none and a person is at the terminal.
 fn with_chosen_device(
     options: &RunIosOptions,
+    host: HostPlatform,
     env: &EnvSnapshot,
     stderr: &mut dyn Write,
 ) -> Result<RunIosOptions, XdevError> {
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
     let mut stdin = io::stdin().lock();
     let input = interactive.then_some(&mut stdin as &mut dyn io::BufRead);
-    let device = choose_device(options, env, input, stderr)?;
+    let device = choose_device(options, host, env, input, stderr)?;
     Ok(RunIosOptions {
         device,
         ..options.clone()
@@ -932,7 +934,7 @@ fn run_ios_command(
     if host != HostPlatform::MacOs
         && let Some(binary_path) = &options.binary
     {
-        let options = &match with_chosen_device(options, env, stderr) {
+        let options = &match with_chosen_device(options, host, env, stderr) {
             Ok(chosen) => chosen,
             Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
         };
@@ -956,15 +958,19 @@ fn run_ios_command(
     };
 
     if host == HostPlatform::MacOs {
-        return match plan_run_ios_passthrough(summary.kind, options)
-            .and_then(|inv| run_passthrough(&inv))
-        {
+        let result = if cmd_macos::handles(summary.kind) {
+            with_chosen_device(options, host, env, stderr)
+                .and_then(|chosen| cmd_macos::run_ios(summary.kind, &chosen, env, stdout, stderr))
+        } else {
+            run_passthrough(&plan_run_ios_passthrough(summary.kind, options))
+        };
+        return match result {
             Ok(code) => code,
             Err(err) => emit_error(&err, options.output_format, stdout, stderr),
         };
     }
 
-    let options = &match with_chosen_device(options, env, stderr) {
+    let options = &match with_chosen_device(options, host, env, stderr) {
         Ok(chosen) => chosen,
         Err(err) => return emit_error(&err, options.output_format, stdout, stderr),
     };

@@ -1679,7 +1679,6 @@ fi
                 ProjectKind::XcodeProject,
                 &make_run_ios_opts(dir.path(), BuildConfiguration::Debug)
             )
-            .unwrap()
             .program,
             "xcodebuild"
         );
@@ -1688,7 +1687,6 @@ fi
                 ProjectKind::Flutter,
                 &make_run_ios_opts(dir.path(), BuildConfiguration::Release)
             )
-            .unwrap()
             .program,
             "flutter"
         );
@@ -1697,15 +1695,13 @@ fi
                 ProjectKind::KotlinMultiplatform,
                 &make_run_ios_opts(dir.path(), BuildConfiguration::Debug)
             )
-            .unwrap()
             .program,
             "gradle"
         );
         let tauri_inv = plan_run_ios_passthrough(
             ProjectKind::RustIos,
             &make_run_ios_opts(dir.path(), BuildConfiguration::Debug),
-        )
-        .unwrap();
+        );
         assert_eq!(tauri_inv.program, "cargo");
         assert_eq!(tauri_inv.args.first().map(String::as_str), Some("tauri"));
         assert_eq!(
@@ -1713,7 +1709,6 @@ fi
                 ProjectKind::DotnetIos,
                 &make_run_ios_opts(dir.path(), BuildConfiguration::Release)
             )
-            .unwrap()
             .program,
             "dotnet"
         );

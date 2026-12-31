@@ -2079,6 +2079,34 @@ fn build_swbuild_args(spec: &SwbuildArgSpec<'_>) -> Vec<String> {
     args
 }
 
+/// Xcode container that `xcodebuild` opens for a project directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XcodeContainer {
+    /// Container type.
+    pub kind: XcodeContainerKind,
+    /// Path of the workspace, project or manifest.
+    pub path: PathBuf,
+    /// Shared or inferred scheme names.
+    pub schemes: Vec<String>,
+}
+
+/// Finds the workspace or project of `project_dir` and its schemes.
+///
+/// # Errors
+///
+/// Returns [`XdevError`] when no Xcode project/workspace can be resolved.
+pub fn inspect_xcode_container(project_dir: &Path) -> Result<XcodeContainer, XdevError> {
+    check_bazel_rules_apple_unsupported(project_dir)?;
+    let (kind, path, projects) =
+        resolve_xcode_container(project_dir, &XcodebuildCommand::default())?;
+    let schemes = collect_xcode_schemes(project_dir, &path, &projects);
+    Ok(XcodeContainer {
+        kind,
+        path,
+        schemes,
+    })
+}
+
 /// Inspects targets, configurations, and schemes for `xcodebuild -list` in pure Rust.
 ///
 /// # Errors

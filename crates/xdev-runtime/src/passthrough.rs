@@ -11,6 +11,8 @@ use xdev_core::model::{
     RebundlePolicy, RunIosOptions, StartOptions, StartRuntimeTarget, TransportScheme,
 };
 
+use crate::build_common::xtool_configuration_flag;
+
 /// Concrete subprocess invocation synthesized for macOS passthrough.
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PassthroughInvocation {
@@ -53,28 +55,21 @@ impl std::fmt::Debug for PassthroughInvocation {
 }
 
 /// Builds the upstream macOS command for `xdev run:ios` according to [`ProjectKind`].
-///
-/// # Errors
-///
-/// Returns [`XdevError`] for `ProjectKind::SwiftPackage` (which has no JS CLI runner).
+#[must_use]
 pub fn plan_run_ios_passthrough(
     kind: ProjectKind,
     options: &RunIosOptions,
-) -> Result<PassthroughInvocation, XdevError> {
+) -> PassthroughInvocation {
     match kind {
-        ProjectKind::Expo => Ok(plan_expo_run_ios(options)),
-        ProjectKind::BareReactNative => Ok(plan_rn_run_ios(options)),
-        ProjectKind::NitroUi => Ok(plan_nitro_ui_run_ios(options)),
-        ProjectKind::XcodeProject => Ok(plan_xcode_project_run_ios(options)),
-        ProjectKind::Flutter => Ok(plan_flutter_run_ios(options)),
-        ProjectKind::KotlinMultiplatform => Ok(plan_kmp_run_ios(options)),
-        ProjectKind::RustIos => Ok(plan_rust_ios_run_ios(options)),
-        ProjectKind::DotnetIos => Ok(plan_dotnet_ios_run_ios(options)),
-        ProjectKind::SwiftPackage => Err(XdevError::new(
-            ErrorCode::InvalidArgument,
-            "SwiftPM packages do not have an upstream JS CLI for macOS passthrough",
-        )
-        .with_hint("run `swift build` or `xtool dev build` directly inside a SwiftPackage")),
+        ProjectKind::Expo => plan_expo_run_ios(options),
+        ProjectKind::BareReactNative => plan_rn_run_ios(options),
+        ProjectKind::NitroUi => plan_nitro_ui_run_ios(options),
+        ProjectKind::XcodeProject => plan_xcode_project_run_ios(options),
+        ProjectKind::Flutter => plan_flutter_run_ios(options),
+        ProjectKind::KotlinMultiplatform => plan_kmp_run_ios(options),
+        ProjectKind::RustIos => plan_rust_ios_run_ios(options),
+        ProjectKind::DotnetIos => plan_dotnet_ios_run_ios(options),
+        ProjectKind::SwiftPackage => plan_swift_package_run_ios(options),
     }
 }
 
@@ -355,7 +350,11 @@ fn plan_xcode_project_run_ios(options: &RunIosOptions) -> PassthroughInvocation 
         }
         DeviceSelector::Named(name) => {
             args.push("-destination".to_owned());
-            args.push(format!("name={name}"));
+            args.push(if is_device_udid(name) {
+                format!("id={name}")
+            } else {
+                format!("name={name}")
+            });
         }
         DeviceSelector::Auto | DeviceSelector::Ask => {
             args.push("-sdk".to_owned());
@@ -365,6 +364,33 @@ fn plan_xcode_project_run_ios(options: &RunIosOptions) -> PassthroughInvocation 
     args.push("build".to_owned());
     PassthroughInvocation {
         program: "xcodebuild".to_owned(),
+        args,
+        cwd: options.project_dir.clone(),
+    }
+}
+
+/// Whether `text` has the form of a device or simulator identifier rather than a name.
+fn is_device_udid(text: &str) -> bool {
+    let groups: Vec<usize> = text.split('-').map(str::len).collect();
+    let known_form = matches!(groups.as_slice(), [40] | [8, 16] | [8, 4, 4, 4, 12]);
+    known_form && text.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+}
+
+fn plan_swift_package_run_ios(options: &RunIosOptions) -> PassthroughInvocation {
+    let build_only = options.install == InstallPolicy::SkipInstall
+        || options.device == DeviceSelector::GenericBuildOnly;
+    let mut args = vec![
+        "dev".to_owned(),
+        if build_only { "build" } else { "run" }.to_owned(),
+        "--configuration".to_owned(),
+        xtool_configuration_flag(options.configuration).to_owned(),
+    ];
+    if !build_only && let DeviceSelector::Named(udid) = &options.device {
+        args.push("--udid".to_owned());
+        args.push(udid.clone());
+    }
+    PassthroughInvocation {
+        program: "xtool".to_owned(),
         args,
         cwd: options.project_dir.clone(),
     }
@@ -513,7 +539,7 @@ mod tests {
             else {
                 panic!("expected RunIos");
             };
-            plan_run_ios_passthrough(kind, &options).unwrap().args
+            plan_run_ios_passthrough(kind, &options).args
         };
         let asked = plan(&["run:ios", "-d"], ProjectKind::Expo);
         assert_eq!(asked.last().map(String::as_str), Some("--device"));
@@ -539,14 +565,14 @@ mod tests {
         .unwrap() else {
             panic!("expected RunIos");
         };
-        let inv = plan_run_ios_passthrough(ProjectKind::Expo, &run_opts).unwrap();
+        let inv = plan_run_ios_passthrough(ProjectKind::Expo, &run_opts);
         assert_eq!(inv.program, "npx");
         assert!(inv.args.contains(&"run:ios".to_owned()));
         assert!(inv.args.contains(&"Release".to_owned()));
         assert!(inv.args.contains(&"--no-install".to_owned()));
         assert!(inv.args.contains(&"--no-bundler".to_owned()));
 
-        let inv_nitro = plan_run_ios_passthrough(ProjectKind::NitroUi, &run_opts).unwrap();
+        let inv_nitro = plan_run_ios_passthrough(ProjectKind::NitroUi, &run_opts);
         assert_eq!(inv_nitro.program, "bunx");
         assert_eq!(
             inv_nitro.args,
@@ -574,18 +600,39 @@ mod tests {
     }
 
     #[test]
-    fn rejects_swift_package_passthrough() {
-        let Command::RunIos(run_opts) =
-            parse_command(&to_vec(&["run:ios"]), Path::new("/pkg")).unwrap()
-        else {
-            panic!("expected RunIos");
+    fn swift_packages_and_xcode_projects_name_a_device_as_their_tools_expect() {
+        let plan = |args: &[&str], kind| {
+            let Command::RunIos(options) = parse_command(&to_vec(args), Path::new("/pkg")).unwrap()
+            else {
+                panic!("expected RunIos");
+            };
+            plan_run_ios_passthrough(kind, &options).args
         };
+        let swift = |args: &[&str]| plan(args, ProjectKind::SwiftPackage).join(" ");
+        assert_eq!(swift(&["run:ios"]), "dev run --configuration debug");
         assert_eq!(
-            plan_run_ios_passthrough(ProjectKind::SwiftPackage, &run_opts)
-                .unwrap_err()
-                .code(),
-            ErrorCode::InvalidArgument
+            swift(&["run:ios", "-d", "ABC", "--configuration", "Release"]),
+            "dev run --configuration release --udid ABC"
         );
+        assert_eq!(
+            swift(&["run:ios", "-d", "ABC", "--no-install"]),
+            "dev build --configuration debug"
+        );
+
+        let destination = |device: &str| {
+            let args = plan(&["run:ios", "-d", device], ProjectKind::XcodeProject);
+            args.get(3).cloned().unwrap()
+        };
+        for udid in [
+            "00008110-001A2B3C4D5E6F70",
+            "0A3AF1D8-8CF8-4B6F-9E0B-3E2C5C1B9D10",
+            "0123456789abcdef0123456789abcdef01234567",
+        ] {
+            assert_eq!(destination(udid), format!("id={udid}"));
+        }
+        for name in ["iPhone 17e", "My-Phone", "00008110-001A2B3C4D5E6F7Z"] {
+            assert_eq!(destination(name), format!("name={name}"));
+        }
     }
 
     #[test]

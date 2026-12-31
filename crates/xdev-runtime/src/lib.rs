@@ -31,6 +31,7 @@ mod expo_widgets_bundle;
 pub mod hermes;
 mod install_stall;
 pub mod lazy_toolchain;
+pub mod macos_sim;
 pub mod metro;
 #[cfg(test)]
 mod mock_usbmuxd;

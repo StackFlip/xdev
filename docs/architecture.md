@@ -61,6 +61,9 @@ and `LC_BUILD_VERSION` / `LC_RPATH` consistency.
 - **macOS (`HostPlatform::MacOs`)**: `xdev run:ios` and `xdev start` pass arguments through to
   native `expo`, `react-native`, or `nitro-ui` + Xcode tooling before evaluating Linux-only
   fast-paths (`--dev-client`, `--binary`).
+  Xcode projects and Swift packages have no upstream command that also runs the app. For a
+  simulator, `xdev` builds them with `xcodebuild` or `xtool dev build`, then installs and starts
+  the app through `simctl`. For a device it hands over to `xcodebuild` or `xtool dev run`.
 - **Linux (`HostPlatform::Linux`)**: `xdev` communicates directly with Apple's system
   `usbmuxd` UNIX domain socket (`USBMUXD_SOCKET_ADDRESS`, `/var/run/usbmuxd`, or
   `/run/usbmuxd`) using pure Rust (zero `unsafe`, zero `libimobiledevice-utils`), builds
