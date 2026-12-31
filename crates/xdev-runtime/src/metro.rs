@@ -2471,13 +2471,15 @@ exit 7
         );
         let nonzero = make_mock("watchman-fail", "exit 1");
         let slow = make_mock("watchman-slow", "sleep 2");
-        let timeout = Duration::from_millis(120);
+        // macOS can take a while to start a script that was just written.
+        let patient = Duration::from_secs(20);
 
-        assert!(diagnose_watchman_bypass_reason(&healthy, timeout).is_none());
-        let err_reason = diagnose_watchman_bypass_reason(&error_json, timeout).unwrap();
+        assert!(diagnose_watchman_bypass_reason(&healthy, patient).is_none());
+        let err_reason = diagnose_watchman_bypass_reason(&error_json, patient).unwrap();
         assert!(err_reason.contains("inotify"), "{err_reason}");
-        assert!(diagnose_watchman_bypass_reason(&nonzero, timeout).is_some());
-        let slow_reason = diagnose_watchman_bypass_reason(&slow, timeout).unwrap();
+        assert!(diagnose_watchman_bypass_reason(&nonzero, patient).is_some());
+        let slow_reason =
+            diagnose_watchman_bypass_reason(&slow, Duration::from_millis(120)).unwrap();
         assert!(slow_reason.contains("timed out"), "{slow_reason}");
     }
 

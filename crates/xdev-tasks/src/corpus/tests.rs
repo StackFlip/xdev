@@ -289,7 +289,7 @@ fn missing_sdk_and_secondary_tool_requirements() {
     let f = Fixture::new();
     let dir = &f.host.directory;
     for tool in ["gradle", "flutter", "cargo", "dotnet"] {
-        std::os::unix::fs::symlink("/bin/true", dir.join(tool)).unwrap();
+        std::os::unix::fs::symlink("/usr/bin/true", dir.join(tool)).unwrap();
     }
     let report = f.run("corpus-gate1", &[], &["--ids", "C46,C54,C62,C67"]);
     let rows = &report["results"];

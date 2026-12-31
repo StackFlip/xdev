@@ -400,7 +400,8 @@ fn spawn_loopback_cache_server(
     let auth_bg = Arc::clone(&auth_headers);
 
     let handle = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Longer than any test here needs, also when a slow computer starts xdev for the first time.
+        let deadline = Instant::now() + Duration::from_secs(120);
         while Instant::now() < deadline {
             match listener.accept() {
                 Ok((mut stream, _)) => {
