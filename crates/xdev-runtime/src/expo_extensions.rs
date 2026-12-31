@@ -29,7 +29,8 @@ use crate::expo_extension_plist::{
 };
 use crate::expo_resources::{stage_asset_catalogs, stage_one_pbxproj_resource};
 use crate::expo_targets::{
-    PodRequirement, check_missing_pods, react_native_supplies_pod, read_extra_pod_remotes,
+    PodRemotes, PodRequirement, PodSource, check_missing_pods, react_native_supplies_pod,
+    read_extra_pod_remotes,
 };
 use crate::expo_widgets_bundle::{
     EXPO_WIDGETS_BUNDLE, EXPO_WIDGETS_MODULE, ExpoWidgetsRequest, LAYOUT_CONFIG_FILE,
@@ -86,7 +87,7 @@ pub(crate) struct StagedExtensions {
 
 /// Resolved remote SwiftPM dependency for a `Podfile` entry.
 pub(crate) struct ResolvedPodfilePod {
-    pub package_clause: String,
+    pub source: PodSource,
     pub product_clause: String,
     pub quoted_header_shim: Option<(&'static str, &'static str)>,
 }
@@ -94,7 +95,7 @@ pub(crate) struct ResolvedPodfilePod {
 /// Target-scoped `Podfile` pods paired with `apple.extraPods` remote overrides.
 pub(crate) struct PodfileRemoteDeps {
     targets: BTreeMap<String, Vec<PodfilePodDep>>,
-    extra_pods: BTreeMap<String, (String, String)>,
+    extra_pods: PodRemotes,
 }
 
 impl PodfileRemoteDeps {
@@ -125,10 +126,15 @@ impl PodfileRemoteDeps {
         dep: &PodfilePodDep,
     ) -> Result<Option<ResolvedPodfilePod>, XdevError> {
         let pod_base = dep.name.split('/').next().unwrap_or(&dep.name).trim();
-        if let Some((pkg_clause, prod_clause)) = self.extra_pods.get(pod_base) {
+        if let Some((pkg_clause, prod_clause)) = self
+            .extra_pods
+            .get(pod_base)
+            .cloned()
+            .or_else(|| crate::expo_targets::mapped_binary(&dep.name, &dep.requirements))
+        {
             return Ok(Some(ResolvedPodfilePod {
-                package_clause: pkg_clause.clone(),
-                product_clause: prod_clause.clone(),
+                source: pkg_clause,
+                product_clause: prod_clause,
                 quoted_header_shim: None,
             }));
         }
@@ -142,7 +148,7 @@ impl PodfileRemoteDeps {
             return Ok(None);
         };
         Ok(Some(ResolvedPodfilePod {
-            package_clause: remote.resolve_package_clause(&dep.requirements),
+            source: PodSource::Package(remote.resolve_package_clause(&dep.requirements)),
             product_clause: remote.product_clause.to_owned(),
             quoted_header_shim: remote.quoted_header_shim,
         }))
@@ -571,7 +577,7 @@ impl<'a> Extension<'a> {
             known,
             &mut dependencies,
             &mut linked_modules,
-            &mut staged.remote_packages,
+            staged,
         )?;
         if !sources.is_swift {
             c_flags.extend(stage_case_compat_headers(
@@ -613,7 +619,7 @@ impl<'a> Extension<'a> {
         known: &BTreeMap<String, String>,
         dependencies: &mut Vec<String>,
         linked_modules: &mut BTreeSet<String>,
-        remote_packages: &mut BTreeSet<String>,
+        staged: &mut StagedExtensions,
     ) -> Result<Vec<String>, XdevError> {
         let mut c_flags = Vec::new();
         let mut wrote_quoted_shim = false;
@@ -626,7 +632,9 @@ impl<'a> Extension<'a> {
             let Some(resolved) = podfile.resolve_pod(&self.target.name, dep)? else {
                 continue;
             };
-            remote_packages.insert(resolved.package_clause);
+            resolved
+                .source
+                .register(&mut staged.remote_packages, &mut staged.targets);
             if !dependencies.contains(&resolved.product_clause) {
                 dependencies.push(resolved.product_clause.clone());
             }

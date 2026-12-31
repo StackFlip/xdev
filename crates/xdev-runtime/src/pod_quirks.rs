@@ -72,23 +72,48 @@ const fn remote_spm(
     }
 }
 
-/// Jitsi's package lives in the full WebRTC source mirror. Use the binary target
-/// from the v155.0.1 Package.swift directly for the matching CocoaPods range.
-/// Other releases still resolve through the upstream package.
-pub(crate) fn jitsi_binary_target(requirements: &[String]) -> Option<&'static str> {
-    let [requirement] = requirements else {
+/// Only select a prebuilt archive for a requirement it satisfies. Other versions
+/// fall through to the package mapping or the unresolved dependency diagnostic.
+pub(crate) struct BinaryPod {
+    pod: &'static str,
+    requirements: &'static [&'static str],
+    pub product: &'static str,
+    pub url: &'static str,
+    pub checksum: &'static str,
+}
+
+const BINARY_PODS: &[BinaryPod] = &[
+    BinaryPod {
+        // This release's Package.swift points at the archive in the full WebRTC mirror.
+        pod: "JitsiWebRTC",
+        requirements: &["155.0.1", "~>155.0.0"],
+        product: "WebRTC",
+        url: "https://github.com/jitsi/webrtc/releases/download/v155.0.1/WebRTC.xcframework.zip",
+        checksum: "5189cc5864d917400174f5bcee3a62f27c55524a28bccec783575d5efbda2ae5",
+    },
+    BinaryPod {
+        pod: "RTKWebRTC",
+        requirements: &["137.7151.10.2"],
+        product: "RTKWebRTC",
+        url: "https://sdk-assets.realtime.cloudflare.com/RTKWebRTC-137.7151.10.2.zip",
+        checksum: "2a56715d11dc3cbb722b43fc712fec68d9838b68b7297076e7ac3d0f8e9b6ccb",
+    },
+];
+
+pub(crate) fn binary_pod(name: &str, requirements: &[String]) -> Option<&'static BinaryPod> {
+    let [req] = requirements else {
         return None;
     };
-    let requirement = requirement.trim();
-    if requirement != "155.0.1" && requirement.strip_prefix("~>").map(str::trim) != Some("155.0.0")
-    {
-        return None;
-    }
-    Some(concat!(
-        ".binaryTarget(name: \"WebRTC\", ",
-        "url: \"https://github.com/jitsi/webrtc/releases/download/v155.0.1/WebRTC.xcframework.zip\", ",
-        "checksum: \"5189cc5864d917400174f5bcee3a62f27c55524a28bccec783575d5efbda2ae5\")",
-    ))
+    let req = req.trim();
+    BINARY_PODS.iter().find(|entry| {
+        entry.pod == name
+            && entry.requirements.iter().any(|version| {
+                req == *version
+                    || req
+                        .strip_prefix("~>")
+                        .is_some_and(|v| Some(v.trim()) == version.strip_prefix("~>"))
+            })
+    })
 }
 
 /// Resolves a well-known remote SwiftPM product name used by pod dependencies.
@@ -110,6 +135,14 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
                 ".product(name: \"MMKVCore\", package: \"MMKV\")",
             )
         }),
+        "openiap" => Some(remote_spm(
+            r#".package(url: "https://github.com/hyodotdev/openiap.git", exact: "3.6.0")"#,
+            r#".product(name: "OpenIAP", package: "openiap")"#,
+        )),
+        "SuperwallKit" => Some(remote_spm(
+            r#".package(url: "https://github.com/superwall/Superwall-iOS.git", exact: "4.17.0")"#,
+            r#".product(name: "SuperwallKit", package: "Superwall-iOS")"#,
+        )),
         "JitsiWebRTC" => Some(remote_spm(
             ".package(url: \"https://github.com/jitsi/webrtc.git\", .upToNextMinor(from: \"155.0.0\"))",
             ".product(name: \"WebRTC\", package: \"webrtc\")",
@@ -130,6 +163,45 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
             ".package(url: \"https://github.com/bluesky-social/MCEmojiPicker.git\", branch: \"main\")",
             ".product(name: \"MCEmojiPicker\", package: \"MCEmojiPicker\")",
         )),
+        "SSZipArchive" => Some(RemoteSpmProduct {
+            quoted_header_shim: Some(("SSZipArchive/SSZipArchive.h", "#import <ZipArchive.h>\n")),
+            ..remote_spm(
+                ".package(url: \"https://github.com/ZipArchive/ZipArchive.git\", from: \"2.5.5\")",
+                ".product(name: \"ZipArchive\", package: \"ZipArchive\")",
+            )
+        }),
+        "SwiftDraw" => Some(remote_spm(
+            ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")",
+            ".product(name: \"SwiftDraw\", package: \"SwiftDraw\")",
+        )),
+        other => lookup_google_spm_product(other),
+    }
+}
+
+fn lookup_google_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
+    match product_name {
+        "GoogleSignIn" => Some(remote_spm(
+            r#".package(url: "https://github.com/google/GoogleSignIn-iOS.git", exact: "9.2.0")"#,
+            r#".product(name: "GoogleSignIn", package: "GoogleSignIn-iOS")"#,
+        )),
+        "GoogleUtilities/Environment" => Some(remote_spm(
+            r#".package(url: "https://github.com/google/GoogleUtilities.git", from: "8.0.0")"#,
+            r#".product(name: "GULEnvironment", package: "GoogleUtilities")"#,
+        )),
+        "GoogleUtilities/UserDefaults" => Some(remote_spm(
+            r#".package(url: "https://github.com/google/GoogleUtilities.git", from: "8.0.0")"#,
+            r#".product(name: "GULUserDefaults", package: "GoogleUtilities")"#,
+        )),
+        "RecaptchaInterop" => Some(remote_spm(
+            r#".package(url: "https://github.com/google/interop-ios-for-google-sdks.git", from: "101.0.0")"#,
+            r#".product(name: "RecaptchaInterop", package: "interop-ios-for-google-sdks")"#,
+        )),
+        other => lookup_image_spm_product(other),
+    }
+}
+
+fn lookup_image_spm_product(product_name: &str) -> Option<RemoteSpmProduct> {
+    match product_name {
         "SDWebImage" => Some(remote_spm(
             ".package(url: \"https://github.com/SDWebImage/SDWebImage.git\", from: \"5.21.0\")",
             ".product(name: \"SDWebImage\", package: \"SDWebImage\")",
@@ -145,17 +217,6 @@ pub fn lookup_remote_spm_product(product_name: &str) -> Option<RemoteSpmProduct>
         "SDWebImageWebPCoder" => Some(remote_spm(
             ".package(url: \"https://github.com/SDWebImage/SDWebImageWebPCoder.git\", from: \"0.14.6\")",
             ".product(name: \"SDWebImageWebPCoder\", package: \"SDWebImageWebPCoder\")",
-        )),
-        "SSZipArchive" => Some(RemoteSpmProduct {
-            quoted_header_shim: Some(("SSZipArchive/SSZipArchive.h", "#import <ZipArchive.h>\n")),
-            ..remote_spm(
-                ".package(url: \"https://github.com/ZipArchive/ZipArchive.git\", from: \"2.5.5\")",
-                ".product(name: \"ZipArchive\", package: \"ZipArchive\")",
-            )
-        }),
-        "SwiftDraw" => Some(remote_spm(
-            ".package(url: \"https://github.com/swhitty/SwiftDraw.git\", from: \"0.27.0\")",
-            ".product(name: \"SwiftDraw\", package: \"SwiftDraw\")",
         )),
         other => lookup_crypto_or_sentry_spm_product(other),
     }

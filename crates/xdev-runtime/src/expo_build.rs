@@ -1237,7 +1237,7 @@ fn append_app_podfile_deps(
     app: &ExtensionContext<'_>,
     binary_map: &BTreeMap<String, String>,
     app_deps: &mut Vec<String>,
-    remote_packages: &mut BTreeSet<String>,
+    merged: &mut GeneratedTargetSet,
 ) -> Result<(), XdevError> {
     let podfile = PodfileRemoteDeps::load(&app.project_dir.join("ios"))?;
     let mut known_app_names: BTreeSet<String> = binary_map
@@ -1253,7 +1253,9 @@ fn append_app_podfile_deps(
         let Some(resolved) = podfile.resolve_pod(app.app_name, dep)? else {
             continue;
         };
-        remote_packages.insert(resolved.package_clause);
+        resolved
+            .source
+            .register(&mut merged.remote_packages, &mut merged.targets);
         if !app_deps.contains(&resolved.product_clause) {
             app_deps.push(resolved.product_clause);
         }
@@ -1279,7 +1281,7 @@ fn write_app_manifests(
             app_deps.push(dep.clone());
         }
     }
-    append_app_podfile_deps(app, &binary_map, &mut app_deps, &mut merged.remote_packages)?;
+    append_app_podfile_deps(app, &binary_map, &mut app_deps, &mut merged)?;
     let mut app_swift_flags = build_app_swift_flags(app_root.path(), header_bridge, app.target);
     if app.configuration == BuildConfiguration::Debug {
         app_swift_flags.push("-DEXPO_CONFIGURATION_DEBUG".to_owned());
@@ -1308,7 +1310,8 @@ fn write_app_manifests(
         .iter()
         .map(|extension| extension.product.clone())
         .collect();
-    let targets = [merged.targets, extensions.targets].concat();
+    let mut targets = merged.targets;
+    crate::expo_targets::extend_targets(&mut targets, extensions.targets);
     let remote_pkgs = deduplicate_remote_package_clauses(&merged.remote_packages);
     let pkg_swift = render_app_package_swift_with_extensions(
         app.app_name,

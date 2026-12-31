@@ -156,9 +156,18 @@ pub struct GeneratedTargetSet {
     pub swift_target_deps: BTreeMap<String, Vec<String>>,
 }
 
+/// A remote binary shared by several modules must be declared once per package.
+pub(crate) fn extend_targets(targets: &mut Vec<String>, more: Vec<String>) {
+    for target in more {
+        if !target.starts_with(".binaryTarget(") || !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+}
+
 impl GeneratedTargetSet {
     pub(crate) fn merge(&mut self, part: Self) {
-        self.targets.extend(part.targets);
+        extend_targets(&mut self.targets, part.targets);
         self.app_dependencies.extend(part.app_dependencies);
         self.binary_targets.extend(part.binary_targets);
         self.remote_packages.extend(part.remote_packages);
@@ -261,9 +270,8 @@ pub(crate) fn check_missing_pods<'a>(
     )
     .with_hint(
         "Check that the required native module is installed and autolinked for iOS.\n\
-         For a SwiftPM product with the same name, add its name, HTTPS git URL and version \
-         to `apple.extraPods` in `ios/Podfile.properties.json`.\n\
-         If the names differ, report the pod name, version and SwiftPM product to xdev.",
+         Map a SwiftPM package (git, version and optional product) or a binary XCFramework \
+         (HTTPS ZIP url and SHA-256 checksum) with `apple.extraPods` in `ios/Podfile.properties.json`.",
     ))
 }
 
@@ -4967,50 +4975,94 @@ fn format_extra_pod_package_clause(
     }
 }
 
-pub(crate) fn read_extra_pod_remotes(
-    project_ios_dir: Option<&Path>,
-) -> BTreeMap<String, (String, String)> {
+#[derive(Clone)]
+pub(crate) enum PodSource {
+    Package(String),
+    Binary(String),
+}
+
+impl PodSource {
+    pub(crate) fn register(&self, packages: &mut BTreeSet<String>, targets: &mut Vec<String>) {
+        match self {
+            Self::Package(clause) => {
+                packages.insert(clause.clone());
+            }
+            Self::Binary(clause) => push_unique_clause(targets, clause),
+        }
+    }
+}
+
+pub(crate) type PodRemotes = BTreeMap<String, (PodSource, String)>;
+
+fn binary_mapping(product: &str, url: &str, checksum: &str) -> (PodSource, String) {
+    let target = format!(".binaryTarget(name: {product:?}, url: {url:?}, checksum: {checksum:?})");
+    (
+        PodSource::Binary(target),
+        format!(".target(name: {product:?})"),
+    )
+}
+
+pub(crate) fn mapped_binary(pod: &str, reqs: &[String]) -> Option<(PodSource, String)> {
+    let entry = crate::pod_quirks::binary_pod(pod, reqs)?;
+    Some(binary_mapping(entry.product, entry.url, entry.checksum))
+}
+
+fn extra_pod_mapping(item: &serde_json::Value) -> Option<(String, (PodSource, String))> {
+    let obj = item.as_object()?;
+    let field = |key: &str| obj.get(key)?.as_str().map(str::trim);
+    let name = field("name").filter(|s| is_safe_extra_pod_name(s))?;
+    let product = match obj.get("product") {
+        None => name,
+        Some(_) => field("product").filter(|s| is_safe_extra_pod_name(s))?,
+    };
+    let binary = obj.contains_key("url") || obj.contains_key("checksum");
+    let url = field(if binary { "url" } else { "git" })?;
+    if !url.starts_with("https://")
+        || url.starts_with("https:///")
+        || url.contains(['"', '\\'])
+        || validate_podspec_spm_url(url).is_err()
+    {
+        return None;
+    }
+    let (source, dependency) = if binary {
+        let checksum = field("checksum")?;
+        if obj.contains_key("git")
+            || !Path::new(url)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            || checksum.len() != 64
+            || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        let checksum = checksum.to_ascii_lowercase();
+        binary_mapping(product, url, &checksum)
+    } else {
+        let slug = spm_package_slug(url);
+        if !is_safe_extra_pod_name(&slug) {
+            return None;
+        }
+        (
+            PodSource::Package(format_extra_pod_package_clause(obj, url)),
+            format!(".product(name: {product:?}, package: {slug:?})"),
+        )
+    };
+    Some((name.to_owned(), (source, dependency)))
+}
+
+pub(crate) fn read_extra_pod_remotes(project_ios_dir: Option<&Path>) -> PodRemotes {
     let props = read_podfile_properties(project_ios_dir);
     let Some(raw_json) = props.get("apple.extraPods") else {
         return BTreeMap::new();
     };
-    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_json)
-    else {
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(raw_json) else {
         return BTreeMap::new();
     };
-    let mut out = BTreeMap::new();
-    for item in items.iter().take(EXTRA_PODS_MAX) {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(name) = obj
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| is_safe_extra_pod_name(s))
-        else {
-            continue;
-        };
-        let Some(git) = obj
-            .get("git")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|g| g.starts_with("https://") && !g.contains('"'))
-        else {
-            continue;
-        };
-        if validate_podspec_spm_url(git).is_err() {
-            continue;
-        }
-        let slug = spm_package_slug(git);
-        if !is_safe_extra_pod_name(&slug) {
-            continue;
-        }
-        let pkg_clause = format_extra_pod_package_clause(obj, git);
-        let prod_clause = format!(".product(name: {name:?}, package: {slug:?})");
-        out.insert(name.to_owned(), (pkg_clause, prod_clause));
-    }
-    out
+    items
+        .iter()
+        .take(EXTRA_PODS_MAX)
+        .filter_map(extra_pod_mapping)
+        .collect()
 }
 
 struct PodspecRemoteDeps {
@@ -5118,20 +5170,18 @@ fn collect_podspec_remote_deps(
     for (dep_name, dep_reqs) in dep_pairs {
         let pod_base = dep_name.split('/').next().unwrap_or(dep_name).trim();
         if let Some((pkg_clause, prod_clause)) = extra_pods.get(pod_base) {
-            out.remote_packages.insert(pkg_clause.clone());
+            pkg_clause.register(&mut out.remote_packages, &mut out.targets);
             push_unique_clause(&mut deps.clauses, prod_clause);
+        } else if !ctx.installed_pod_names.contains(pod_base)
+            && let Some((source, dependency)) =
+                mapped_binary(dep_name, dep_reqs.map_or(&[], Vec::as_slice))
+        {
+            source.register(&mut out.remote_packages, &mut out.targets);
+            push_unique_clause(&mut deps.clauses, &dependency);
         } else if !ctx.installed_pod_names.contains(pod_base)
             && let Some(remote) =
                 lookup_remote_spm_product(dep_name).or_else(|| lookup_remote_spm_product(pod_base))
         {
-            if dep_name == "JitsiWebRTC"
-                && let Some(target) =
-                    dep_reqs.and_then(|reqs| crate::pod_quirks::jitsi_binary_target(reqs))
-            {
-                push_unique_clause(&mut out.targets, target);
-                push_unique_clause(&mut deps.clauses, r#""WebRTC""#);
-                continue;
-            }
             let pkg_clause = dep_reqs.map_or_else(
                 || remote.package_clause.to_owned(),
                 |reqs| remote.resolve_package_clause(reqs),
@@ -6867,12 +6917,12 @@ fn append_remote_product_clauses(
             }
             Some(None) => {}
             None => {
-                if let Some(remote) = lookup_remote_spm_product(prod) {
+                if let Some((source, product)) = extra.get(prod) {
+                    source.register(&mut out.remote_packages, &mut out.targets);
+                    push_unique_clause(remote_clauses, product);
+                } else if let Some(remote) = lookup_remote_spm_product(prod) {
                     out.remote_packages.insert(remote.package_clause.to_owned());
                     push_unique_clause(remote_clauses, remote.product_clause);
-                } else if let Some((package, product)) = extra.get(prod) {
-                    out.remote_packages.insert(package.clone());
-                    push_unique_clause(remote_clauses, product);
                 } else if !react_native_supplies_pod(prod) {
                     out.pending_pods
                         .insert(PodRequirement::new(&target.name, prod, &[]));
@@ -11832,6 +11882,121 @@ let package = Package(
     }
 
     #[test]
+    fn maps_named_products_and_checksum_verified_binaries() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let mut ctx = h.ctx();
+        let ios = h.project_dir.join("ios");
+        fs::create_dir_all(&ios).unwrap();
+        ctx.project_ios_dir = Some(&ios);
+        let items = serde_json::json!([
+            {"name":"billing","git":"https://example.org/openiap.git","product":"OpenIAP","version":"3.6.0"},
+            {"name":"video","product":"VideoSDK","url":"https://example.org/sdk.zip","checksum":"a".repeat(64)},
+            {"name":"bad","url":"https://example.org/sdk.zip","checksum":"b".repeat(63)},
+            {"name":"bad2","url":"http://example.org/sdk.zip","checksum":"b".repeat(64)},
+            {"name":"bad3","git":"https://example.org/sdk.git","product":"a\"b"},
+            {"name":"bad4","url":"https://example.org/sdk.zip","checksum":"g".repeat(64)}
+        ]);
+        fs::write(
+            ios.join("Podfile.properties.json"),
+            serde_json::json!({"apple.extraPods":items.to_string()}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(read_extra_pod_remotes(Some(&ios)).len(), 2);
+        let spec = PodSpec {
+            name: "Demo".into(),
+            dependencies: vec!["billing".into(), "video".into()],
+            ..Default::default()
+        };
+        let mut out = GeneratedTargetSet::default();
+        let deps = collect_podspec_remote_deps(&ctx, &ios, &spec, &mut out).unwrap();
+        assert_eq!(
+            deps.clauses,
+            [
+                r#".product(name: "OpenIAP", package: "openiap")"#,
+                r#".target(name: "VideoSDK")"#
+            ]
+        );
+        let mut second = GeneratedTargetSet::default();
+        collect_podspec_remote_deps(&ctx, &ios, &spec, &mut second).unwrap();
+        out.merge(second);
+        assert_eq!(out.targets.len(), 1);
+        assert!(out.targets[0].contains(".binaryTarget(name: \"VideoSDK\""));
+        assert_eq!(out.remote_packages.len(), 1);
+    }
+
+    #[test]
+    fn resolves_both_google_signin_pods_and_their_direct_dependencies() {
+        // The Expo adapter declares three additional CocoaPods dependencies
+        // even though AppCheckCore also imports these through SwiftPM.
+        let h = PodFallbackHarness::new(&[], &[]);
+        let ctx = h.ctx();
+        let mut out = GeneratedTargetSet::default();
+        let mut spec = PodSpec {
+            name: "RNGoogleSignin".into(),
+            dependencies: vec!["GoogleSignIn".into(), "React-Core".into()],
+            ..Default::default()
+        };
+        spec.dependency_requirements
+            .insert("GoogleSignIn".into(), vec!["~> 9.0".into()]);
+        let rn = collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
+        assert_eq!(rn.clauses.len(), 1);
+        spec.name = "ExpoAdapterGoogleSignIn".into();
+        spec.dependencies.extend([
+            "GoogleUtilities/Environment".into(),
+            "GoogleUtilities/UserDefaults".into(),
+            "RecaptchaInterop".into(),
+        ]);
+        let expo = collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
+        out.check_pod_dependencies(&ctx).unwrap();
+        assert_eq!(out.remote_packages.len(), 3);
+        assert_eq!(expo.clauses[0], rn.clauses[0]);
+        assert_eq!(
+            expo.clauses
+                .iter()
+                .filter_map(|c| crate::pod_quirks::extract_spm_product_name(c))
+                .collect::<Vec<_>>(),
+            [
+                "GoogleSignIn",
+                "GULEnvironment",
+                "GULUserDefaults",
+                "RecaptchaInterop"
+            ]
+        );
+    }
+
+    #[test]
+    fn reported_pods_work_without_overrides_and_respect_versions() {
+        let h = PodFallbackHarness::new(&[], &[]);
+        let ctx = h.ctx();
+        let mut spec = PodSpec {
+            name: "Demo".into(),
+            dependencies: ["openiap", "GoogleSignIn", "SuperwallKit", "RTKWebRTC"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..Default::default()
+        };
+        spec.dependency_requirements
+            .insert("openiap".into(), vec!["3.6.1".into()]);
+        spec.dependency_requirements
+            .insert("RTKWebRTC".into(), vec!["137.7151.10.2".into()]);
+        let mut out = GeneratedTargetSet::default();
+        let deps = collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
+        out.check_pod_dependencies(&ctx).unwrap();
+        assert_eq!(deps.clauses.len(), 4);
+        assert!(deps.clauses[0].contains("OpenIAP"));
+        assert!(
+            out.remote_packages
+                .iter()
+                .any(|p| p.contains("exact: \"3.6.1\""))
+        );
+        assert!(out.targets[0].contains("RTKWebRTC-137.7151.10.2.zip"));
+        spec.dependency_requirements.clear();
+        let mut other = GeneratedTargetSet::default();
+        collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut other).unwrap();
+        assert!(other.check_pod_dependencies(&ctx).is_err());
+    }
+
+    #[test]
     fn reports_only_active_missing_pods_once_with_versions() {
         let h = PodFallbackHarness::new(&[], &["Local"]);
         let ctx = h.ctx();
@@ -11950,7 +12115,7 @@ let package = Package(
             let deps = collect_podspec_remote_deps(&ctx, &h.project_dir, &spec, &mut out).unwrap();
             out.check_pod_dependencies(&ctx).unwrap();
             let Some(version) = remote_version else {
-                assert_eq!(deps.clauses, [r#""WebRTC""#]);
+                assert_eq!(deps.clauses, [r#".target(name: "WebRTC")"#]);
                 assert!(out.remote_packages.is_empty());
                 assert!(out.targets[0].contains("v155.0.1/WebRTC.xcframework.zip"));
                 assert!(out.targets[0].contains("checksum:"));
