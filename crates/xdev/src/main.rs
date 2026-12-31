@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod cmd_debug;
+mod cmd_device;
 mod cmd_ecosystem;
 mod cmd_release;
 
@@ -15,7 +16,7 @@ use std::io::{self, IsTerminal as _, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, execute, parse_command};
+use xdev_core::cli::{Command, EXIT_ERROR, EXIT_OK, OpenUrlOptions, execute, parse_command};
 use xdev_core::detect::detect_project;
 use xdev_core::error::{ErrorCode, XdevError};
 use xdev_core::fingerprint::{NativeBuildCache, compute_native_fingerprint};
@@ -253,6 +254,20 @@ fn main() -> ExitCode {
         return code;
     }
 
+    if inputs.args.len() <= xdev_core::cli::ARGS_COUNT_MAX
+        && matches!(
+            inputs.args.first().map(String::as_str),
+            Some("web" | "device")
+        )
+    {
+        return ExitCode::from(cmd_device::run(
+            &inputs,
+            output_format,
+            &mut stdout,
+            &mut stderr,
+        ));
+    }
+
     let code = match parse_command(&inputs.args, &inputs.cwd) {
         Ok(command) => {
             if let Some(eco_code) = cmd_ecosystem::try_dispatch_ecosystem_command(
@@ -386,6 +401,8 @@ fn dispatch_core_command(
             stderr,
         ),
         Command::Devices { output_format: fmt } => run_devices(ctx.env, *fmt, stdout, stderr),
+        Command::DeviceReady(options) => run_device_ready(ctx.env, options, stdout, stderr),
+        Command::OpenUrl(options) => run_open_url(ctx.env, options, stdout, stderr),
         Command::Fingerprint {
             project_dir,
             configuration,
@@ -739,6 +756,89 @@ fn build_cli_fingerprint_context(
 ) -> xdev_core::fingerprint::FingerprintContext {
     let probe = probe_toolchain(host, env);
     default_fingerprint_context(project_dir, kind, configuration, &probe, env)
+}
+
+/// Asks before device identifiers go to Apple. Anything but a clear yes means no.
+fn agrees_to_contact_apple(input: &mut dyn io::BufRead, stderr: &mut dyn Write) -> bool {
+    const ANSWER_BYTES_MAX: u64 = 64;
+    const QUESTION: &str = "\
+This device needs a developer image, and Apple must approve it for this device first.
+xdev would send Apple the device's unique chip number (ECID), its chip and board model,
+a one-time number and checksums of the image files. Your Apple ID and apps are not sent.
+Contact Apple and mount the image? [y/N] ";
+    if write!(stderr, "{QUESTION}")
+        .and_then(|()| stderr.flush())
+        .is_err()
+    {
+        return false;
+    }
+    let mut answer = String::new();
+    let read = io::BufRead::read_line(&mut io::Read::take(input, ANSWER_BYTES_MAX), &mut answer);
+    read.is_ok() && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn run_device_ready(
+    env: &EnvSnapshot,
+    options: &xdev_core::cli::DeviceReadyOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let format = options.output_format;
+    let interactive =
+        format == OutputFormat::Human && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let mut result = xdev_runtime::usb_launch::device_ready(env, options, stderr);
+    if interactive
+        && matches!(&result, Err(failure) if failure.needs_consent)
+        && agrees_to_contact_apple(&mut io::stdin().lock(), stderr)
+    {
+        let agreed = xdev_core::cli::DeviceReadyOptions {
+            personalize: true,
+            ..options.clone()
+        };
+        result = xdev_runtime::usb_launch::device_ready(env, &agreed, stderr);
+    }
+    let report = match result {
+        Ok(report) => report,
+        Err(failure) => return emit_error(&failure.error, format, stdout, stderr),
+    };
+    let message = match format {
+        OutputFormat::Human => report.to_string(),
+        OutputFormat::Json => match serde_json::to_string(&report) {
+            Ok(value) => value,
+            Err(_) => return EXIT_ERROR,
+        },
+    };
+    if writeln!(stdout, "{message}").is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    }
+}
+
+fn run_open_url(
+    env: &EnvSnapshot,
+    options: &OpenUrlOptions,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let format = options.output_format;
+    if let Err(err) = xdev_runtime::usb_launch::open_usb_url(
+        env,
+        options.udid.as_deref(),
+        &options.app_id,
+        &options.url,
+    ) {
+        return emit_error(&err, format, stdout, stderr);
+    }
+    let message = match format {
+        OutputFormat::Human => "iOS accepted the URL launch request.",
+        OutputFormat::Json => r#"{"ok":true}"#,
+    };
+    if writeln!(stdout, "{message}").is_ok() {
+        EXIT_OK
+    } else {
+        EXIT_ERROR
+    }
 }
 
 fn run_devices(
@@ -1285,4 +1385,57 @@ fn emit_json_or_human_build(
         }
     };
     if res.is_ok() { EXIT_OK } else { EXIT_ERROR }
+}
+
+#[cfg(test)]
+mod readiness_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_clear_yes_contacts_apple() {
+        for (answer, agreed) in [
+            ("y\n", true),
+            (" YES \n", true),
+            ("yes", true),
+            ("\n", false),
+            ("", false),
+            ("n\n", false),
+            ("yep\n", false),
+            ("no\nyes\n", false),
+        ] {
+            let mut question = Vec::new();
+            assert_eq!(
+                agrees_to_contact_apple(&mut answer.as_bytes(), &mut question),
+                agreed,
+                "{answer:?}"
+            );
+            let question = String::from_utf8(question).unwrap();
+            assert!(question.contains("ECID") && question.ends_with("[y/N] "));
+        }
+    }
+
+    #[test]
+    fn disconnected_device_reports_one_json_failure() {
+        let env = EnvSnapshot {
+            usbmuxd_socket_address: Some("/nonexistent/xdev-test.sock".to_owned()),
+            ..EnvSnapshot::default()
+        };
+        let options = xdev_core::cli::DeviceReadyOptions {
+            udid: None,
+            image: None,
+            personalize: false,
+            output_format: OutputFormat::Json,
+        };
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_ne!(
+            run_device_ready(&env, &options, &mut out, &mut err),
+            EXIT_OK
+        );
+        assert_eq!(err.as_slice(), b"");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap()["ok"],
+            false
+        );
+    }
 }

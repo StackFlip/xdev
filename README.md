@@ -58,6 +58,28 @@ and an app cannot load its JavaScript, shut it down and run `xdev run:ios --simu
 
 For physical devices on Linux, `xdev run:ios` discovers USB-connected iPhones and iPads via `usbmuxd`, sets up reverse tunnels for Metro and NitroUI Fast Refresh, and deploys without Xcode.
 
+To open a deep link in an installed app on a USB device running iOS or iPadOS 17.4 or newer,
+use the project's bundle identifier or its `XTL-` signed identifier. With multiple USB devices,
+add `--device <udid>` using the identifier from `xdev devices`.
+
+```bash
+xdev open-url 'demo://welcome' --app-id com.example.demo
+```
+
+USB URL delivery has not been confirmed on a physical device. Success means iOS accepted
+the launch request. Check the destination screen in the app to confirm routing.
+
+An ordinary launch can work even when the CoreDevice app service needed for links is missing.
+Unlock the device and run `xdev device-ready`. This checks for the service and can mount a
+local Developer Disk Image. Start with `xdev device image status` for a read-only check.
+Through iOS 16, use `xdev device-ready --image /path/to/DeviceSupport` with the matching
+legacy image and signature. On Linux with iOS 17 or newer, pass `--image /path/to/Xcode.xip`,
+an Xcode.app directory, iOS_DDI.dmg or the extracted Restore directory. xdev reads archives directly.
+In a terminal xdev asks before it contacts Apple. In scripts and with `--json`, add
+`--personalize` only if you agree to send device identifiers
+(ECID, chip and board) and a nonce to Apple for signing. Builds and launches never mount
+images automatically. See [developer images](docs/device/developer-images.md) for details.
+
 ### If a native dependency is missing
 
 On Linux, Expo and React Native builds check native dependencies before compiling the app.
@@ -136,6 +158,21 @@ remove the selected apps and stale index records. By default pruning keeps the
 most recently modified app across both roots. Use `--keep 0` to remove all indexed
 apps. Unindexed files and shared downloads stay in place. Pruning refuses locked
 builds, symlinks, and records outside the expected fingerprint directories.
+
+## Inspect Safari and web views
+
+Unlock your iPhone or iPad, trust the computer and enable **Settings > Apps > Safari >
+Advanced > Web Inspector**. Keep a tab or an inspectable app in the foreground.
+
+```sh
+xdev web list
+xdev web inspect
+```
+
+Paste the printed address into Chrome. With several pages, run `xdev web inspect PAGE`
+using the ID from the list. Add `--device UDID` to select a device. On iOS 16.4 and later
+set `webView.isInspectable = true` in your app. See the [Web Inspector guide](docs/device/web-inspector.md)
+for the CDP subset and local access limits. Use `xdev debug inspector` for the simulator.
 
 ## Supported Frameworks
 

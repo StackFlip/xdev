@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::time::Duration;
 
+use idevice::core_device::CoreDeviceServiceClient;
 use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::dvt::device_info::DeviceInfoClient;
 use idevice::dvt::message::AuxValue;
@@ -47,6 +48,8 @@ pub(crate) enum DvtLaunchError {
     TunnelUnsupported,
     /// `usbmuxd` does not accept connections.
     UsbmuxdUnreachable,
+    /// The tunnel works but its service directory lacks the URL launch endpoint.
+    AppServiceUnavailable,
     /// The device refused to launch the app; the text is its explanation.
     Rejected(String),
     /// Connecting to the device or one of its services failed.
@@ -75,6 +78,74 @@ pub(crate) fn launch_over_dvt(target: &DvtTarget<'_>) -> Result<(), DvtLaunchErr
         let mut client = Box::pin(connect_instruments(&mut tunnel)).await?;
         start_process(&mut client, target).await
     })
+}
+
+/// Deliver a URL through `CoreDevice` app service. Launch arguments alone never
+/// generate `UIKit`'s URL callback, and killing a running app loses its navigation state.
+pub(crate) fn open_url_over_tunnel(
+    target: &DvtTarget<'_>,
+    url: &str,
+) -> Result<(), DvtLaunchError> {
+    block_on_device(target.timeout, async {
+        let mut tunnel = Box::pin(reach_device(target)).await?;
+        let discovery = tunnel.connections.connect(tunnel.discovery_port).await?;
+        let services = Box::pin(RsdHandshake::new(discovery)).await?;
+        let service = services
+            .services
+            .get(xdev_device::images::APP_SERVICE)
+            .ok_or(DvtLaunchError::AppServiceUnavailable)?;
+        let stream = tunnel.connections.connect(service.port).await?;
+        let mut client = Box::pin(CoreDeviceServiceClient::new(stream)).await?;
+        let input = url_launch_input(target.bundle_identifier, url)?;
+        // A rejection may include the full URL, including private query parameters.
+        let output = Box::pin(client.invoke_with_plist("com.apple.coredevice.feature.launchapplication", input))
+            .await
+            .map_err(|_| {
+                DvtLaunchError::Rejected(
+                    "iOS did not confirm the URL launch. Check the installed bundle ID and unlock the device"
+                        .to_owned(),
+                )
+            })?;
+        confirm_url_launch(&output)
+    })
+}
+
+/// `CoreDevice` encodes a Foundation URL as a relative string with an optional base.
+/// The absolute URL is passed verbatim, including percent escapes and fragments.
+fn url_launch_input(bundle_id: &str, url: &str) -> Result<Dictionary, DvtLaunchError> {
+    let mut platform = Vec::new();
+    Value::Dictionary(Dictionary::new())
+        .to_writer_binary(&mut platform)
+        .map_err(|_| DvtLaunchError::Rejected("could not encode launch options".to_owned()))?;
+    Ok(plist::plist_dict! {
+        "applicationSpecifier": {"bundleIdentifier": {"_0": bundle_id}},
+        "options": {
+            "arguments": [],
+            "environmentVariables": {},
+            "standardIOUsesPseudoterminals": false,
+            "startStopped": false,
+            "terminateExisting": false,
+            "user": {"active": true},
+            "platformSpecificOptions": Value::Data(platform),
+            "payloadURL": {"relative": url}
+        },
+        "standardIOIdentifiers": {}
+    })
+}
+
+fn confirm_url_launch(output: &Value) -> Result<(), DvtLaunchError> {
+    let pid = output
+        .as_dictionary()
+        .and_then(|dict| dict.get("processToken"))
+        .and_then(Value::as_dictionary)
+        .and_then(|dict| dict.get("processIdentifier"))
+        .and_then(Value::as_unsigned_integer);
+    if pid.is_some_and(|id| id > 0) {
+        return Ok(());
+    }
+    Err(DvtLaunchError::Rejected(
+        "iOS returned no process for the URL launch".to_owned(),
+    ))
 }
 
 /// Check only the signed bundle on the device that rejected the launch. Give a fresh
@@ -304,6 +375,39 @@ mod tests {
     use tokio::net::UnixStream;
 
     use super::*;
+
+    #[test]
+    fn url_launch_preserves_the_full_payload_and_running_app() {
+        let url = "alby://onboarding?return=a%2Fb&empty=#step";
+        let input = url_launch_input("XTL-TEAM.com.example.app", url).unwrap();
+        assert_eq!(
+            input["applicationSpecifier"],
+            plist::plist!({"bundleIdentifier": {"_0": "XTL-TEAM.com.example.app"}})
+        );
+        let options = input["options"].as_dictionary().unwrap();
+        assert_eq!(options["payloadURL"], plist::plist!({"relative": url}));
+        assert_eq!(options["terminateExisting"], Value::Boolean(false));
+        assert_eq!(options["arguments"], Value::Array(vec![]));
+        let bytes = options["platformSpecificOptions"].as_data().unwrap();
+        assert_eq!(
+            Value::from_reader(std::io::Cursor::new(bytes)).unwrap(),
+            plist::plist!({})
+        );
+    }
+
+    #[test]
+    fn url_launch_requires_a_device_process_token() {
+        assert!(
+            confirm_url_launch(&plist::plist!({"processToken": {"processIdentifier": 42}})).is_ok()
+        );
+        for reply in [
+            plist::plist!({}),
+            plist::plist!({"processToken": {"processIdentifier": 0}}),
+            plist::plist!({"processToken": {"processIdentifier": "42"}}),
+        ] {
+            assert!(confirm_url_launch(&reply).is_err());
+        }
+    }
 
     /// Archives an `NSError` the way the device sends a refused launch.
     fn archived_error(description: &str) -> Vec<u8> {

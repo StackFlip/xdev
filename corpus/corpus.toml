@@ -3,8 +3,8 @@
 #
 # Strict isolation:
 # - Zero developer-local filesystem paths or private apps.
-# - Read by `scripts/corpus-gate0.sh` (validated offline via `--validate-only`),
-#   never read by Cargo unit/integration tests so `just check` stays fast & hermetic.
+# - Read by `scripts/corpus-gate0.sh` (validated offline via `--validate-only`) and by the
+#   tests of `xdev-tasks`. `xdev` and its tests never read it.
 
 schema_version = 1
 

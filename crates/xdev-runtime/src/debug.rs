@@ -791,7 +791,7 @@ fn resolve_pairing_record_path(
                 pairing_dir.display()
             ),
         )
-        .with_hint("pair once over USB first and copy the remote_<udid>.plist with mode 0600")),
+        .with_hint("connect by USB and run `xdev device pair remote --pairing-dir ~/.xdev-pairing` then pass --pairing-record <file>")),
         _ => Err(XdevError::new(
             ErrorCode::InvalidArgument,
             format!(

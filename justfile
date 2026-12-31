@@ -20,9 +20,7 @@ hygiene-check:
 
 # Verify the changelog, release and helper scripts and corpus manifest schema
 scripts-check:
-    python3 -B scripts/release_notes.py
-    python3 -B scripts/test_release_notes.py
-    python3 -B scripts/test_corpus_checkout.py
+    cargo run --locked --offline --quiet -p xdev-tasks -- release-notes
     sh -n scripts/build-release.sh
     sh -n scripts/corpus-gate0.sh
     scripts/corpus-gate0.sh --validate-only
@@ -36,7 +34,7 @@ corpus-rehearsal *args:
 
 # Preview release notes offline from Git history
 release-notes version:
-    python3 -B scripts/release_notes.py {{quote(version)}}
+    cargo run --locked --offline --quiet -p xdev-tasks -- release-notes {{quote(version)}}
 
 # Run full offline verification suite
 check: rust-check hygiene-check scripts-check
