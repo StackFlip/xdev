@@ -287,11 +287,7 @@ fn populate_expo_plan(
     let podfile_props = read_podfile_properties(Some(&project_dir.join("ios")));
     let mut remotes = BTreeSet::new();
     let (expo_manifest, rn_manifest) = resolve_plan_manifests(node_bin, &al_bin, project_dir)?;
-    let expo_packages: BTreeSet<String> = expo_manifest
-        .modules
-        .iter()
-        .map(|module| module.package_name.clone())
-        .collect();
+    let expo_packages = expo_manifest.packages_covering_rn(&rn_manifest);
     for module in &expo_manifest.modules {
         let planned = classify_expo_module(module, flavor, &podfile_props, &mut remotes);
         if planned.strategy == ModuleResolutionStrategy::Pending {

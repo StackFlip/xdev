@@ -87,19 +87,46 @@ For example, `DemoCamera requires CameraSDK/Video (~> 2.0)` means the DemoCamera
 requests a subspec of CameraSDK and xdev could not find a provider for it. The JSON error
 code is `unresolved_native_dependency`.
 
-Check that the package providing the pod is installed and autolinked for iOS. If its
-upstream SwiftPM product has the same name as the pod, you can supply a mapping in
-`ios/Podfile.properties.json`. The `apple.extraPods` value is a JSON-encoded string.
-Replace the example URL and version with the package's own HTTPS Git URL and release.
+Check that the package providing the pod is installed and autolinked for iOS.
+xdev already knows the mappings for OpenIAP, Google Sign-In, SuperwallKit, and
+Cloudflare's RTKWebRTC 137.7151.10.2. Keep the original npm packages unchanged.
+
+To override a mapping or add another library, set `apple.extraPods` in
+`ios/Podfile.properties.json`. Expo stores the array as a JSON-encoded string.
+For example, the `openiap` pod uses a SwiftPM product named `OpenIAP`.
 
 ```json
 {
-  "apple.extraPods": "[{\"name\":\"CameraSDK\",\"git\":\"https://example.org/CameraSDK.git\",\"version\":\"2.0.0\"}]"
+  "apple.extraPods": "[{\"name\":\"openiap\",\"product\":\"OpenIAP\",\"git\":\"https://github.com/hyodotdev/openiap.git\",\"version\":\"3.6.0\"}]"
 }
 ```
 
-If the product and pod names differ, report both names and the requested version so
-xdev can map them. For example, the `JitsiWebRTC` pod maps to the `WebRTC` product.
+`product` defaults to the pod name. For an XCFramework archive, use `url` and `checksum`
+in place of `git` and `version`. SwiftPM checks the SHA-256 digest of the HTTPS ZIP.
+Use the checksum for the exact archive. For example, this entry describes the
+Cloudflare binary before encoding the array.
+
+```json
+[
+  {
+    "name": "RTKWebRTC",
+    "url": "https://sdk-assets.realtime.cloudflare.com/RTKWebRTC-137.7151.10.2.zip",
+    "checksum": "2a56715d11dc3cbb722b43fc712fec68d9838b68b7297076e7ac3d0f8e9b6ccb"
+  }
+]
+```
+
+### Linux build tools
+
+Expo SDK 57 includes the Swift macro sources. If the newer scanner is unavailable,
+xdev builds the host plugin in the isolated build directory and reuses it while
+the sources and Swift compiler version match. SwiftPM may fetch SwiftSyntax on
+the first build.
+
+xdev compiles Core Data models and generates their classes on Linux using
+[Paron’s Rust library](https://github.com/matinzd/paron/tree/v0.1.0-alpha.6).
+If the SDK lacks a runnable `momc`, the isolated platform overlay uses xdev’s
+built-in compiler. No separate installation or SDK changes are required.
 
 ### If signing stops before installation
 

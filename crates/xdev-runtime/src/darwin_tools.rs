@@ -1,4 +1,4 @@
-//! Isolated Linux shims and dispatchers for Darwin build tools (`actool`, `ibtool`, `xcstringstool`).
+//! Isolated Linux shims and dispatchers for Darwin build tools (`actool`, `ibtool`, `momc`, `xcstringstool`).
 //!
 //! Materializes tiny POSIX wrappers strictly inside `<build_root>/shims/darwin-tools/`, links
 //! an isolated `<build_root>/shims/darwin-overlay/` platform tree for `SwiftBuild`
@@ -29,7 +29,7 @@ use crate::toolchain::{EnvSnapshot, find_executable_in_env};
 const DARWIN_TOOLS_SHIM_SUBDIR: &str = "darwin-tools";
 const DARWIN_OVERLAY_SHIM_SUBDIR: &str = "darwin-overlay";
 const SWIFT_WRAPPER_SHIM_SUBDIR: &str = "swift";
-const DARWIN_BUILD_TOOLS: [&str; 3] = ["actool", "ibtool", "xcstringstool"];
+const DARWIN_BUILD_TOOLS: [&str; 4] = ["actool", "ibtool", "xcstringstool", "momc"];
 const MAX_PLATFORMS: usize = 32;
 const WARNED_IMAGES_MAX: usize = 5;
 const MAX_SDK_DIR_ENTRIES: usize = 256;
@@ -73,7 +73,15 @@ pub fn prepare_darwin_build_tool_shims(
     let shim_root = shims_parent.open_subdir(Path::new(DARWIN_TOOLS_SHIM_SUBDIR))?;
     let quoted_exe = shell_single_quote(&xdev_exe.to_string_lossy());
     for tool in DARWIN_BUILD_TOOLS {
-        let script = format!("#!/bin/sh\nexec {quoted_exe} __darwin-tool {tool} \"$@\"\n");
+        let root = if tool == "momc" {
+            format!(
+                " {}",
+                shell_single_quote(&build_root.path().to_string_lossy())
+            )
+        } else {
+            String::new()
+        };
+        let script = format!("#!/bin/sh\nexec {quoted_exe} __darwin-tool {tool}{root} \"$@\"\n");
         write_executable_shim(&shim_root, tool, &script)?;
     }
     Ok(shim_root.path().to_path_buf())
@@ -1057,6 +1065,7 @@ pub fn run_darwin_tool_with_stdin(
     stderr: &mut dyn Write,
 ) -> u8 {
     match tool {
+        "momc" => crate::momc::run(args, stdout, stderr),
         "xcstringstool" => run_xcstringstool(args, stdout, stderr),
         "ibtool" => run_ibtool(args, stdout, stderr),
         "actool" => run_actool_with_rasterizers(args, env, stdout, stderr),
@@ -1186,7 +1195,7 @@ mod tests {
         stderr.clear();
         let bad_code = run_darwin_tool("momc", &[], &env, &mut stdout, &mut stderr);
         assert_eq!(bad_code, 1);
-        assert!(String::from_utf8_lossy(&stderr).contains("unknown darwin build tool"));
+        assert!(String::from_utf8_lossy(&stderr).contains("Core Data models"));
     }
 
     #[cfg(unix)]

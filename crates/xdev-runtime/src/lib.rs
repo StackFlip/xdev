@@ -24,6 +24,7 @@ pub mod expo_build;
 pub mod expo_dev_launcher_autoconnect;
 mod expo_extension_plist;
 pub mod expo_extensions;
+mod expo_release;
 pub mod expo_resources;
 pub mod expo_shim;
 pub mod expo_targets;
@@ -35,6 +36,7 @@ pub mod macos_sim;
 pub mod metro;
 #[cfg(test)]
 mod mock_usbmuxd;
+mod momc;
 mod native_cache;
 pub mod nitro_shim;
 pub mod nitro_ui;
