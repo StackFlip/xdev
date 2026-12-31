@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::app_extension::{AppExtensionBundle, app_extension_bundles};
+use crate::bundle_seal::{BundleSeal, seal_bundle};
 use crate::error::{ErrorCode, XdevError};
 use crate::macho::{CPU_TYPE_ARM64, CPU_TYPE_X86_64, inspect_macho_file_for_cputype};
 use crate::plist_util::{INFO_PLIST_BYTES_MAX, encode_xml_plist};
@@ -31,6 +32,8 @@ const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
 const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
 const CSMAGIC_EMBEDDED_DER_ENTITLEMENTS: u32 = 0xfade_7172;
 const CSSLOT_CODEDIRECTORY: u32 = 0;
+const CSSLOT_INFO_PLIST: u32 = 1;
+const CSSLOT_RESOURCES: u32 = 3;
 const CSSLOT_ENTITLEMENTS: u32 = 5;
 const CSSLOT_DER_ENTITLEMENTS: u32 = 7;
 const CD_VERSION_EXEC_SEG: u32 = 0x0002_0400;
@@ -45,6 +48,8 @@ const ENTITLEMENTS_DEPTH_MAX: usize = 16;
 const ENTITLEMENT_BLOB_BYTES_MAX: usize = 256 * 1024;
 const LOAD_COMMANDS_BYTES_MAX: usize = 8 * 1024 * 1024;
 const IDENT_READ_MAX: usize = 4096;
+/// Header, identifier and special slots of a code directory.
+const CODEDIR_HEAD_MAX: usize = 2 * IDENT_READ_MAX;
 const CS_SHA256_LEN: usize = 32;
 const CODE_PAGE_SIZE: usize = 4096;
 const CODE_PAGE_SHIFT: u8 = 12;
@@ -163,6 +168,8 @@ struct SigPatch {
 struct CodeDirBlobs<'a> {
     xml_entitlements: Option<&'a [u8]>,
     der_entitlements: Option<&'a [u8]>,
+    /// The digests of the bundle around the program.
+    seal: Option<BundleSeal>,
     /// Marks the signature as one a linker made, which any later signer may replace.
     is_linker_signed: bool,
 }
@@ -172,8 +179,24 @@ impl CodeDirBlobs<'_> {
     const LINKER: Self = Self {
         xml_entitlements: None,
         der_entitlements: None,
+        seal: None,
         is_linker_signed: true,
     };
+
+    fn entitlement_pair(&self) -> Option<(&[u8], &[u8])> {
+        self.xml_entitlements.zip(self.der_entitlements)
+    }
+
+    /// The number of special slots, which count down from the first code page.
+    const fn special_slot_count(&self) -> u32 {
+        if self.xml_entitlements.is_some() && self.der_entitlements.is_some() {
+            CSSLOT_DER_ENTITLEMENTS
+        } else if self.seal.is_some() {
+            CSSLOT_RESOURCES
+        } else {
+            0
+        }
+    }
 }
 
 /// What the ad-hoc signature of a binary has to hold.
@@ -181,10 +204,9 @@ impl CodeDirBlobs<'_> {
 enum SignatureContent<'a> {
     /// Any signature will do, as for frameworks and dylibs.
     Any,
-    /// The bundle's identifier alone. The program holds its entitlements in a section.
-    Identifier,
-    /// The bundle's identifier and these entitlements.
-    Entitlements(&'a SimulatorEntitlements),
+    /// The identifier and the seal of the bundle, and these entitlements unless the program holds
+    /// its entitlements in a section.
+    Bundle(BundleSeal, Option<&'a SimulatorEntitlements>),
 }
 
 /// Ensures every Mach-O executable and embedded framework/dylib in `app_bundle_dir`, including
@@ -199,6 +221,9 @@ enum SignatureContent<'a> {
 /// entitlements, the only form that starts on a Mac as well. For any other executable the signature
 /// holds [`SimulatorEntitlements`] (XML slot 5 + DER slot 7). Each App Extension executable gets the
 /// same for its own identifier. Embedded frameworks and dylibs remain signed without entitlements.
+///
+/// The app and its extensions also get a list of their files (`_CodeSignature/CodeResources`), which
+/// the signature covers. Changing any file afterwards breaks the signature.
 ///
 /// # Errors
 ///
@@ -225,15 +250,6 @@ pub fn adhoc_sign_app_bundle(
         bytes_saved: stripped_bytes,
         ..AdhocSignReport::default()
     };
-    sign_bundle_program(
-        &canonical_bundle,
-        &main_bin,
-        bundle_id.as_deref(),
-        executable_name,
-        target_cputype,
-        &mut report,
-    )?;
-
     sign_bundle_frameworks(
         &canonical_bundle,
         app_bundle_dir,
@@ -243,6 +259,15 @@ pub fn adhoc_sign_app_bundle(
     for extension in app_extension_bundles(app_bundle_dir)? {
         sign_app_extension(&canonical_bundle, &extension, target_cputype, &mut report)?;
     }
+    // Last, because its signature covers all other files.
+    sign_bundle_program(
+        &canonical_bundle,
+        app_bundle_dir,
+        executable_name,
+        bundle_id.as_deref(),
+        target_cputype,
+        &mut report,
+    )?;
     Ok(report)
 }
 
@@ -263,38 +288,41 @@ fn sign_app_extension(
             format!("App Extension executable missing: {}", executable.display()),
         ));
     }
+    sign_bundle_frameworks(canonical_bundle, &extension.path, target_cputype, report)?;
     sign_bundle_program(
         canonical_bundle,
-        &executable,
-        extension.bundle_id.as_deref(),
+        &extension.path,
         &extension.executable,
+        extension.bundle_id.as_deref(),
         target_cputype,
         report,
-    )?;
-    sign_bundle_frameworks(canonical_bundle, &extension.path, target_cputype, report)
+    )
 }
 
-/// Signs the executable of the app or of one of its extensions as `bundle_id`.
+/// Seals `bundle`, the app or one of its extensions, and signs its executable as `bundle_id`.
 fn sign_bundle_program(
     canonical_bundle: &Path,
-    path: &Path,
-    bundle_id: Option<&str>,
+    bundle: &Path,
     executable_name: &str,
+    bundle_id: Option<&str>,
     target_cputype: u32,
     report: &mut AdhocSignReport,
 ) -> Result<(), XdevError> {
-    assert_inside_bundle(canonical_bundle, path)?;
+    let path = bundle.join(executable_name);
+    assert_inside_bundle(canonical_bundle, &path)?;
     let entitlements = bundle_id.map(SimulatorEntitlements::for_bundle_id);
-    let content = match &entitlements {
-        None => SignatureContent::Any,
-        Some(_) if has_entitlements_section(path, Some(target_cputype))? => {
-            SignatureContent::Identifier
-        }
-        Some(entitlements) => SignatureContent::Entitlements(entitlements),
+    let content = if entitlements.is_some() {
+        let is_linked = has_entitlements_section(&path, Some(target_cputype))?;
+        SignatureContent::Bundle(
+            seal_bundle(bundle, executable_name)?,
+            entitlements.as_ref().filter(|_| !is_linked),
+        )
+    } else {
+        SignatureContent::Any
     };
     sign_bundle_target(
         canonical_bundle,
-        path,
+        &path,
         bundle_id.unwrap_or(executable_name),
         target_cputype,
         content,
@@ -485,6 +513,7 @@ pub fn embed_entitlements(
     let blobs = CodeDirBlobs {
         xml_entitlements: Some(&blobs.xml),
         der_entitlements: Some(&blobs.der),
+        seal: None,
         is_linker_signed: false,
     };
     let signed = write_adhoc_signature(&bytes, &layout, identifier, blobs)?;
@@ -492,7 +521,7 @@ pub fn embed_entitlements(
 }
 
 /// Signs `rewritten`, a processed copy of the ad-hoc signed `original` (for example one without
-/// debug symbols), with the identifier and entitlements that `original` was signed with.
+/// debug symbols), with the identifier, entitlements and bundle seal that `original` was signed with.
 ///
 /// Tools such as `llvm-objcopy` replace an existing signature by a bare one, which would lose the
 /// entitlements an installer reads back from the binary.
@@ -552,11 +581,30 @@ fn read_adhoc_signature(bytes: &[u8]) -> Option<AdhocSignature<'_>> {
     let blobs = CodeDirBlobs {
         xml_entitlements: blob(CSSLOT_ENTITLEMENTS),
         der_entitlements: blob(CSSLOT_DER_ENTITLEMENTS),
+        seal: read_seal(directory),
         is_linker_signed: flags & CS_ADHOC_LINKER_SIGNED == CS_ADHOC_LINKER_SIGNED,
     };
     // The writer hashes both entitlement forms or neither.
     (blobs.xml_entitlements.is_some() == blobs.der_entitlements.is_some())
         .then_some(AdhocSignature { identifier, blobs })
+}
+
+/// The digests of `Info.plist` and the resource list in a code directory, if it has both.
+fn read_seal(directory: &[u8]) -> Option<BundleSeal> {
+    let first_page = usize::try_from(read_be_u32(directory, 16).ok()?).ok()?;
+    let count = read_be_u32(directory, 24).ok()?;
+    if count < CSSLOT_RESOURCES || directory.get(36) != Some(&32) {
+        return None;
+    }
+    let digest = |slot: u32| -> Option<[u8; CS_SHA256_LEN]> {
+        let start = first_page.checked_sub(usize::try_from(slot).ok()? * CS_SHA256_LEN)?;
+        let digest = directory.get(start..start.checked_add(CS_SHA256_LEN)?)?;
+        digest.try_into().ok().filter(|digest| *digest != [0; 32])
+    };
+    Some(BundleSeal {
+        info_plist: digest(CSSLOT_INFO_PLIST)?,
+        resources: digest(CSSLOT_RESOURCES)?,
+    })
 }
 
 fn superblob_slot(superblob: &[u8], wanted: u32) -> Option<&[u8]> {
@@ -599,6 +647,7 @@ fn sign_thin_slice(
             CodeDirBlobs {
                 xml_entitlements: Some(xml),
                 der_entitlements: Some(der),
+                seal: None,
                 is_linker_signed: false,
             }
         });
@@ -808,11 +857,15 @@ fn ensure_file_adhoc_signed(
 ) -> Result<(bool, bool, u64), XdevError> {
     let already_ok = match content {
         SignatureContent::Any => is_already_signed_thin_macho(path, target_cputype)?,
-        SignatureContent::Identifier => {
-            is_already_signed_as(path, identifier, target_cputype, false)?
-        }
-        SignatureContent::Entitlements(_) => {
-            is_already_signed_as(path, identifier, target_cputype, true)?
+        SignatureContent::Bundle(seal, entitlements) => {
+            let has_entitlements = entitlements.is_some();
+            is_already_signed_as(
+                path,
+                identifier,
+                target_cputype,
+                has_entitlements,
+                Some(seal),
+            )?
         }
     };
     if already_ok {
@@ -820,15 +873,18 @@ fn ensure_file_adhoc_signed(
         return Ok((false, false, 0));
     }
     let raw = fs::read(path).map_err(|err| XdevError::io(path, &err))?;
-    let entitlements = match content {
-        SignatureContent::Entitlements(entitlements) => Some(entitlements),
-        SignatureContent::Any | SignatureContent::Identifier => None,
-    };
     let (mut updated, mut signed, thinned) =
-        adhoc_sign_macho_bytes_with_entitlements(&raw, identifier, target_cputype, entitlements)?;
-    if matches!(content, SignatureContent::Identifier) {
+        adhoc_sign_macho_bytes(&raw, identifier, target_cputype)?;
+    if let SignatureContent::Bundle(seal, entitlements) = content {
+        let entitlements = build_optional_entitlement_blobs(entitlements)?;
+        let blobs = CodeDirBlobs {
+            xml_entitlements: entitlements.as_ref().map(|blobs| blobs.xml.as_slice()),
+            der_entitlements: entitlements.as_ref().map(|blobs| blobs.der.as_slice()),
+            seal: Some(seal),
+            is_linker_signed: false,
+        };
         let layout = scan_thin_macho(&updated, identifier, target_cputype)?;
-        updated = write_adhoc_signature(&updated, &layout, identifier, CodeDirBlobs::default())?;
+        updated = write_adhoc_signature(&updated, &layout, identifier, blobs)?;
         signed = true;
     }
     if signed || thinned {
@@ -984,13 +1040,14 @@ pub fn parse_app_group_entitlements_xml(xml_bytes: &[u8]) -> Vec<String> {
 }
 
 /// Bounded seek-based check for whether an existing thin Mach-O already has a `CodeDirectory`
-/// (`SuperBlob` slot `0`) for `identifier`, and either both forms of entitlements (slots `5` and
-/// `7`) or none.
+/// (`SuperBlob` slot `0`) for `identifier`, either both forms of entitlements (slots `5` and `7`)
+/// or none, and the digests of `seal` if one is given.
 fn is_already_signed_as(
     path: &Path,
     identifier: &str,
     target_cputype: Option<u32>,
     with_entitlements: bool,
+    seal: Option<BundleSeal>,
 ) -> Result<bool, XdevError> {
     let mut file = File::open(path).map_err(|err| XdevError::io(path, &err))?;
     let mut header = [0u8; 32];
@@ -1016,7 +1073,14 @@ fn is_already_signed_as(
     let Some(dataoff) = find_codesig_dataoff(&cmds_buf, ncmds) else {
         return Ok(false);
     };
-    read_entitlement_superblob_slots(&mut file, path, dataoff, identifier, with_entitlements)
+    read_entitlement_superblob_slots(
+        &mut file,
+        path,
+        dataoff,
+        identifier,
+        with_entitlements,
+        seal,
+    )
 }
 
 fn read_exact_or_eof(file: &mut File, path: &Path, buf: &mut [u8]) -> Result<bool, XdevError> {
@@ -1054,6 +1118,7 @@ fn read_entitlement_superblob_slots(
     dataoff: u64,
     identifier: &str,
     with_entitlements: bool,
+    seal: Option<BundleSeal>,
 ) -> Result<bool, XdevError> {
     file.seek(SeekFrom::Start(dataoff))
         .map_err(|err| XdevError::io(path, &err))?;
@@ -1077,7 +1142,7 @@ fn read_entitlement_superblob_slots(
     if !with_entitlements {
         return Ok(xml_off.is_none()
             && der_off.is_none()
-            && check_codedir_ident(file, path, codedir, identifier)?);
+            && check_codedir(file, path, codedir, identifier, seal)?);
     }
     let (Some(xml_rel), Some(der_rel)) = (xml_off, der_off) else {
         return Ok(false);
@@ -1098,7 +1163,7 @@ fn read_entitlement_superblob_slots(
     )? {
         return Ok(false);
     }
-    check_codedir_ident(file, path, codedir, identifier)
+    check_codedir(file, path, codedir, identifier, seal)
 }
 
 fn parse_superblob_offsets(index: &[u8], count: usize) -> (Option<u32>, Option<u32>, Option<u32>) {
@@ -1141,11 +1206,12 @@ fn check_blob_magic(
     Ok(u32::from_be_bytes(magic_buf) == expected_magic)
 }
 
-fn check_codedir_ident(
+fn check_codedir(
     file: &mut File,
     path: &Path,
     cd_offset: Option<u64>,
     identifier: &str,
+    seal: Option<BundleSeal>,
 ) -> Result<bool, XdevError> {
     let Some(cd_abs) = cd_offset else {
         return Ok(false);
@@ -1174,7 +1240,21 @@ fn check_codedir_ident(
     if !read_exact_or_eof(file, path, &mut ident_buf)? {
         return Ok(false);
     }
-    Ok(ident_buf.strip_prefix(identifier.as_bytes()) == Some(&[0]))
+    if ident_buf.strip_prefix(identifier.as_bytes()) != Some(&[0]) {
+        return Ok(false);
+    }
+    let Some(seal) = seal else {
+        return Ok(true);
+    };
+    // The special slots end where the page hashes begin.
+    let first_page = usize::try_from(read_be_u32(&cd_hdr, 16)?).unwrap_or(usize::MAX);
+    if first_page > CODEDIR_HEAD_MAX {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(cd_abs))
+        .map_err(|err| XdevError::io(path, &err))?;
+    let mut head = vec![0u8; first_page];
+    Ok(read_exact_or_eof(file, path, &mut head)? && read_seal(&head) == Some(seal))
 }
 
 fn write_atomic_executable(path: &Path, bytes: &[u8]) -> Result<(), XdevError> {
@@ -1480,9 +1560,7 @@ fn write_adhoc_signature(
     })?;
     let region = prepare_code_region(bytes, layout, linkedit, identifier)?;
 
-    let n_special =
-        usize::from(blobs.xml_entitlements.is_some() && blobs.der_entitlements.is_some())
-            .saturating_mul(usize::try_from(CSSLOT_DER_ENTITLEMENTS).unwrap_or(0));
+    let n_special = usize::try_from(blobs.special_slot_count()).unwrap_or(0);
     let n_code_slots = region.sig_offset.div_ceil(CODE_PAGE_SIZE);
     let hash_offset = CD_FIXED_HEADER_LEN
         .saturating_add(identifier.len().saturating_add(1))
@@ -1768,12 +1846,7 @@ fn build_code_directory(
     sig_offset: usize,
     blobs: CodeDirBlobs<'_>,
 ) -> Result<Vec<u8>, XdevError> {
-    let ent_pair = blobs.xml_entitlements.zip(blobs.der_entitlements);
-    let n_special = if ent_pair.is_some() {
-        CSSLOT_DER_ENTITLEMENTS
-    } else {
-        0
-    };
+    let n_special = blobs.special_slot_count();
     let flags = if blobs.is_linker_signed {
         CS_ADHOC_LINKER_SIGNED
     } else {
@@ -1810,10 +1883,16 @@ fn build_code_directory(
     cd.extend_from_slice(identifier.as_bytes());
     cd.push(0);
 
-    if let Some((xml, der)) = ent_pair {
-        cd.resize(hash_offset_usize, 0);
-        write_special_slot_hash(&mut cd, hash_offset_usize, CSSLOT_ENTITLEMENTS, xml)?;
-        write_special_slot_hash(&mut cd, hash_offset_usize, CSSLOT_DER_ENTITLEMENTS, der)?;
+    cd.resize(hash_offset_usize, 0);
+    let mut write_slot =
+        |slot, digest: &[u8]| write_special_slot(&mut cd, hash_offset_usize, slot, digest);
+    if let Some(seal) = &blobs.seal {
+        write_slot(CSSLOT_INFO_PLIST, &seal.info_plist)?;
+        write_slot(CSSLOT_RESOURCES, &seal.resources)?;
+    }
+    if let Some((xml, der)) = blobs.entitlement_pair() {
+        write_slot(CSSLOT_ENTITLEMENTS, &Sha256::digest(xml))?;
+        write_slot(CSSLOT_DER_ENTITLEMENTS, &Sha256::digest(der))?;
     }
     for chunk in code_bytes.chunks(CODE_PAGE_SIZE) {
         let digest = Sha256::digest(chunk);
@@ -1862,11 +1941,11 @@ fn write_codedir_header(
     cd.resize(CD_FIXED_HEADER_LEN, 0);
 }
 
-fn write_special_slot_hash(
+fn write_special_slot(
     cd: &mut [u8],
     hash_offset: usize,
     slot: u32,
-    blob: &[u8],
+    digest: &[u8],
 ) -> Result<(), XdevError> {
     let slot_bytes = usize::try_from(slot)
         .unwrap_or(0)
@@ -1881,7 +1960,7 @@ fn write_special_slot_hash(
             "special slot range out of bounds",
         )
     })?;
-    dst.copy_from_slice(&Sha256::digest(blob));
+    dst.copy_from_slice(digest);
     Ok(())
 }
 
@@ -2754,7 +2833,8 @@ mod tests {
                 &appex.join("Widgets"),
                 "dev.demo.app.widgets",
                 Some(CPU_TYPE_X86_64),
-                true
+                true,
+                None
             )
             .unwrap()
         );
@@ -2808,10 +2888,28 @@ mod tests {
             assert!(signature.blobs.xml_entitlements.is_none());
             assert!(signature.blobs.der_entitlements.is_none());
             assert!(!signature.blobs.is_linker_signed);
+            let bundle = path.parent().unwrap();
+            let digest = |name: &str| Sha256::digest(fs::read(bundle.join(name)).unwrap());
+            let seal = signature.blobs.seal.unwrap();
+            assert_eq!(seal.info_plist, digest("Info.plist").as_slice());
+            assert_eq!(
+                seal.resources,
+                digest("_CodeSignature/CodeResources").as_slice()
+            );
             assert_eq!(restore_adhoc_signature(&signed, &signed).unwrap(), signed);
         }
-        let again = adhoc_sign_app_bundle(&app, "Demo", CPU_TYPE_X86_64).unwrap();
-        assert_eq!(again.binaries_signed, 0);
+        let sign_again = || {
+            adhoc_sign_app_bundle(&app, "Demo", CPU_TYPE_X86_64)
+                .unwrap()
+                .binaries_signed
+        };
+        assert_eq!(sign_again(), 0);
+        fs::write(app.join("main.jsbundle"), "new").unwrap();
+        assert_eq!(sign_again(), 1);
+        // The app's list holds the extension's files too.
+        fs::write(appex.join("Assets.car"), "new").unwrap();
+        assert_eq!(sign_again(), 2);
+        assert_eq!(sign_again(), 0);
     }
 
     #[test]
@@ -2821,15 +2919,26 @@ mod tests {
         let entitlements = SimulatorEntitlements::for_bundle_id("dev.demo.app");
         fs::write(&path, build_synthetic_segment_macho(CPU_TYPE_ARM64, false)).unwrap();
         embed_entitlements(&path, "dev.demo.app", &entitlements.to_xml_plist().unwrap()).unwrap();
-        assert!(!is_already_signed_as(&path, "dev.demo.app", None, false).unwrap());
+        assert!(!is_already_signed_as(&path, "dev.demo.app", None, false, None).unwrap());
 
+        let seal = BundleSeal {
+            info_plist: [1; 32],
+            resources: [3; 32],
+        };
+        let content = SignatureContent::Bundle(seal, None);
         let (signed, _, _) =
-            ensure_file_adhoc_signed(&path, "dev.demo.app", None, SignatureContent::Identifier)
-                .unwrap();
+            ensure_file_adhoc_signed(&path, "dev.demo.app", None, content).unwrap();
         assert!(signed);
-        assert!(is_already_signed_as(&path, "dev.demo.app", None, false).unwrap());
-        assert!(!is_already_signed_as(&path, "dev.demo.app", None, true).unwrap());
-        assert!(!is_already_signed_as(&path, "dev.demo.other", None, false).unwrap());
+        let is_sealed =
+            |seal| is_already_signed_as(&path, "dev.demo.app", None, false, Some(seal)).unwrap();
+        assert!(is_sealed(seal));
+        assert!(!is_sealed(BundleSeal {
+            resources: [4; 32],
+            ..seal
+        }));
+        assert!(is_already_signed_as(&path, "dev.demo.app", None, false, None).unwrap());
+        assert!(!is_already_signed_as(&path, "dev.demo.app", None, true, None).unwrap());
+        assert!(!is_already_signed_as(&path, "dev.demo.other", None, false, None).unwrap());
     }
 
     #[test]
@@ -2862,7 +2971,7 @@ mod tests {
         ]
         .concat();
         assert_eq!(&der[8..], expected);
-        assert!(is_already_signed_as(&path, "dev.demo.app", None, true).unwrap());
+        assert!(is_already_signed_as(&path, "dev.demo.app", None, true, None).unwrap());
 
         embed_entitlements(&path, "dev.demo.app", &entitlements).unwrap();
         assert_eq!(fs::read(&path).unwrap(), signed);

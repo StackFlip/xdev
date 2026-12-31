@@ -8,6 +8,7 @@ mod app_intent_values;
 pub mod app_intents;
 pub mod autolinking;
 pub mod automation;
+mod bundle_seal;
 pub mod car;
 pub mod cli;
 mod cli_debug;
