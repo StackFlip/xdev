@@ -330,6 +330,8 @@ pub fn compute_native_fingerprint(
 
 fn hash_context_header(hasher: &mut Sha256, ctx: &FingerprintContext) {
     hash_tagged_str(hasher, "schema", FINGERPRINT_SCHEMA);
+    // Invalidate old catalogs even for local builds sharing a preview version.
+    hash_tagged_str(hasher, "actool", "2");
     hash_tagged_str(hasher, "kind", &format!("{:?}", ctx.kind));
     hash_tagged_str(hasher, "config", &format!("{:?}", ctx.configuration));
     if let Some(triple) = &ctx.target_triple {

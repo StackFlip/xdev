@@ -80,6 +80,19 @@ In a terminal xdev asks before it contacts Apple. In scripts and with `--json`, 
 (ECID, chip and board) and a nonce to Apple for signing. Builds and launches never mount
 images automatically. See [developer images](docs/device/developer-images.md) for details.
 
+### Asset catalogs on Linux
+
+The built-in `actool` stores PNG images, JPEG originals, and SVG and PDF sources
+in `Assets.car`. It compresses bitmap strips and SVGs with LZFSE when that
+saves space. JPEG and PDF data stay intact. Color, scale, device and appearance
+variants share the same named asset.
+
+For raster fallbacks, xdev can use an installed SVG converter such as
+`rsvg-convert` or a PDF converter such as `pdftocairo`. Valid vector sources
+remain in the catalog if conversion fails. Set `preserves-vector-representation`
+in an image set’s `Contents.json` for a resizable PDF. After adding a converter,
+run `xdev run:ios --no-build-cache` to regenerate the fallbacks.
+
 ### If a native dependency is missing
 
 On Linux, Expo and React Native builds check native dependencies before compiling the app.

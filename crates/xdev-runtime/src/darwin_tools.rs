@@ -966,7 +966,7 @@ fn rasterize_vector_asset(
 
 /// Runs `actool`, converting SVG and PDF images with the tools found in `env`.
 ///
-/// Images that could not be converted are reported on `stderr` and left out of `Assets.car`.
+/// Missing raster fallbacks are reported on `stderr`. Valid originals are still embedded.
 pub(crate) fn run_actool_with_rasterizers(
     args: &[String],
     env: &EnvSnapshot,
@@ -1050,7 +1050,7 @@ fn warn_unconverted_images(
     };
     drop(writeln!(
         stderr,
-        "[xdev] warning: {kind} images are missing from Assets.car because {reason}: {listed}; \
+        "[xdev] warning: {kind} raster fallbacks are missing because {reason}: {listed}; \
          install {tools}, then rebuild with `xdev run:ios --no-build-cache`"
     ));
 }
